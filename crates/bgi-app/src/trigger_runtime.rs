@@ -32,6 +32,7 @@ pub(crate) struct TriggerRuntime {
     replay: Option<FrameReplay>,
     pending_pathing: Option<(String, String)>,
     pending_auto_pick: bool,
+    force_auto_pick: bool,
     auto_pick_config: Option<AutoPickConfig>,
     auto_pick_matcher: AutoPickMatcher,
     auto_pick_gate: AutoPickPromptGate,
@@ -50,6 +51,7 @@ impl TriggerRuntime {
             replay: None,
             pending_pathing: None,
             pending_auto_pick: false,
+            force_auto_pick: false,
             auto_pick_config: None,
             auto_pick_matcher: AutoPickMatcher::new(),
             auto_pick_gate: AutoPickPromptGate::default(),
@@ -147,10 +149,15 @@ impl TriggerRuntime {
         self.auto_pick_matcher = AutoPickMatcher::new();
         self.auto_pick_gate.reset();
         self.pending_auto_pick = false;
+        self.force_auto_pick = false;
     }
 
     pub(crate) fn take_auto_pick_request(&mut self) -> bool {
         std::mem::take(&mut self.pending_auto_pick)
+    }
+
+    pub(crate) fn take_auto_pick_force(&mut self) -> bool {
+        std::mem::take(&mut self.force_auto_pick)
     }
 
     pub(crate) fn observe_auto_pick_prompt(&mut self, identity: Option<u64>) -> AutoPickGateState {
@@ -164,6 +171,47 @@ impl TriggerRuntime {
         selected_hwnd: Option<isize>,
         hits: Vec<OcrHit>,
         cancelled: bool,
+        core: &CoreEndpoint,
+    ) -> usize {
+        self.apply_auto_pick_hits_impl(
+            context,
+            active_task_id,
+            selected_hwnd,
+            hits,
+            cancelled,
+            false,
+            core,
+        )
+    }
+
+    pub(crate) fn apply_auto_pick_force(
+        &mut self,
+        context: &AutoPickExecutionContext,
+        active_task_id: Option<u64>,
+        selected_hwnd: Option<isize>,
+        cancelled: bool,
+        core: &CoreEndpoint,
+    ) -> usize {
+        self.apply_auto_pick_hits_impl(
+            context,
+            active_task_id,
+            selected_hwnd,
+            Vec::new(),
+            cancelled,
+            true,
+            core,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_auto_pick_hits_impl(
+        &mut self,
+        context: &AutoPickExecutionContext,
+        active_task_id: Option<u64>,
+        selected_hwnd: Option<isize>,
+        hits: Vec<OcrHit>,
+        cancelled: bool,
+        force: bool,
         core: &CoreEndpoint,
     ) -> usize {
         use bgi_task::{AUTO_PICK_MAX_OBSERVATION_AGE, AutoPickGateState};
@@ -184,22 +232,23 @@ impl TriggerRuntime {
         let Some(config) = &self.auto_pick_config else {
             return 0;
         };
-        let accepted = hits.into_iter().any(|hit| {
-            self.auto_pick_matcher
-                .decide(
-                    &OcrCandidate {
-                        text: hit.text,
-                        confidence: f64::from(hit.confidence),
-                        roi_center: RoiCenter {
-                            x: f64::from(hit.center_x) / f64::from(context.frame_size.0),
-                            y: f64::from(hit.center_y) / f64::from(context.frame_size.1),
+        let accepted = force
+            || hits.into_iter().any(|hit| {
+                self.auto_pick_matcher
+                    .decide(
+                        &OcrCandidate {
+                            text: hit.text,
+                            confidence: f64::from(hit.confidence),
+                            roi_center: RoiCenter {
+                                x: f64::from(hit.center_x) / f64::from(context.frame_size.0),
+                                y: f64::from(hit.center_y) / f64::from(context.frame_size.1),
+                            },
                         },
-                    },
-                    config,
-                    Instant::now(),
-                )
-                .should_interact()
-        });
+                        config,
+                        Instant::now(),
+                    )
+                    .should_interact()
+            });
         if !accepted {
             return 0;
         }
@@ -221,7 +270,11 @@ impl TriggerRuntime {
         core.emit_log(
             LogLevel::Debug,
             "AutoPick",
-            "实时触发器完成 1 次正例白名单拾取",
+            if force {
+                "实时触发器完成 1 次强制交互拾取"
+            } else {
+                "实时触发器完成 1 次正例白名单拾取"
+            },
         );
         1
     }
@@ -459,9 +512,16 @@ impl TriggerRuntime {
                     bgi_input::key_tap(0x20, 80);
                 }
                 DecisionAction::Custom(name)
+                    if name == builtin_triggers::AUTO_PICK_FORCE_ACTION =>
+                {
+                    self.pending_auto_pick = true;
+                    self.force_auto_pick = true;
+                }
+                DecisionAction::Custom(name)
                     if name == builtin_triggers::AUTO_PICK_TRIGGER_NAME =>
                 {
                     self.pending_auto_pick = true;
+                    self.force_auto_pick = false;
                 }
                 DecisionAction::Custom(name) => core.emit_log(
                     LogLevel::Debug,
@@ -730,6 +790,36 @@ mod tests {
         leases.clear();
         assert!(!runtime.has_triggers());
         assert!(runtime.lease_status().is_empty());
+    }
+
+    #[test]
+    fn script_auto_pick_lease_supports_force_and_default_options() {
+        let mut runtime = TriggerRuntime::new(false, false);
+        runtime.set_task_mode(true);
+        let lease = runtime
+            .task_leases()
+            .lease(
+                "AutoPick",
+                json!({"forceInteraction": true, "textList": ["测试"]}),
+            )
+            .unwrap();
+        let decisions = tick(&mut runtime, 4, true);
+        assert!(decisions.iter().any(|decision| {
+            decision.action
+                == DecisionAction::Custom(builtin_triggers::AUTO_PICK_FORCE_ACTION.into())
+        }));
+        drop(lease);
+
+        let lease = runtime
+            .task_leases()
+            .lease("AutoPick", Value::Null)
+            .unwrap();
+        let decisions = tick(&mut runtime, 8, true);
+        assert!(decisions.iter().any(|decision| {
+            decision.action
+                == DecisionAction::Custom(builtin_triggers::AUTO_PICK_TRIGGER_NAME.into())
+        }));
+        drop(lease);
     }
 
     #[test]

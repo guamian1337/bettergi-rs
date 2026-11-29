@@ -6,6 +6,7 @@ use serde_json::Value;
 
 pub(super) const PATH_REQUEST_TRIGGER_NAME: &str = "PathRequest";
 pub(super) const AUTO_PICK_TRIGGER_NAME: &str = "AutoPick";
+pub(super) const AUTO_PICK_FORCE_ACTION: &str = "AutoPickForce";
 pub(super) const AUTO_SKIP_TRIGGER_NAME: &str = "AutoSkip";
 pub(super) const AUTO_EAT_TRIGGER_NAME: &str = "AutoEat";
 
@@ -67,6 +68,7 @@ impl Trigger for PathRequestTrigger {
 #[derive(Debug, Default)]
 pub(super) struct AutoPickTrigger {
     request_every_n: Option<u64>,
+    force_interaction: bool,
 }
 
 impl Trigger for AutoPickTrigger {
@@ -82,12 +84,26 @@ impl Trigger for AutoPickTrigger {
     }
 
     fn on_enable(&mut self, options: &Value) -> Result<(), RuntimeError> {
+        self.force_interaction = false;
+        self.request_every_n = Some(4);
+        if options.is_null() {
+            return Ok(());
+        }
         let object = options
             .as_object()
             .ok_or_else(|| auto_pick_error("选项必须是 JSON 对象"))?;
         let mut unknown: Vec<_> = object
             .keys()
-            .filter(|key| key.as_str() != "request_every_n")
+            .filter(|key| {
+                !matches!(
+                    key.as_str(),
+                    "request_every_n"
+                        | "forceInteraction"
+                        | "force_interaction"
+                        | "textList"
+                        | "TextList"
+                )
+            })
             .cloned()
             .collect();
         unknown.sort_unstable();
@@ -97,17 +113,26 @@ impl Trigger for AutoPickTrigger {
                 unknown.join(", ")
             )));
         }
-        let interval = object
-            .get("request_every_n")
-            .and_then(Value::as_u64)
-            .filter(|interval| *interval > 0)
-            .ok_or_else(|| auto_pick_error("request_every_n 必须是大于 0 的整数"))?;
-        self.request_every_n = Some(interval);
+        if let Some(interval) = object.get("request_every_n") {
+            self.request_every_n = Some(
+                interval
+                    .as_u64()
+                    .filter(|interval| *interval > 0)
+                    .ok_or_else(|| auto_pick_error("request_every_n 必须是大于 0 的整数"))?,
+            );
+        }
+        self.force_interaction = object
+            .get("forceInteraction")
+            .or_else(|| object.get("force_interaction"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // textList 在 C# 当前 AutoPickTrigger 执行链中同样未被读取，接受但不伪造筛选行为。
         Ok(())
     }
 
     fn on_disable(&mut self) -> Result<(), RuntimeError> {
         self.request_every_n = None;
+        self.force_interaction = false;
         Ok(())
     }
 
@@ -121,7 +146,14 @@ impl Trigger for AutoPickTrigger {
         }
         Ok(vec![Decision {
             trigger: AUTO_PICK_TRIGGER_NAME.into(),
-            action: DecisionAction::Custom(AUTO_PICK_TRIGGER_NAME.into()),
+            action: DecisionAction::Custom(
+                if self.force_interaction {
+                    AUTO_PICK_FORCE_ACTION
+                } else {
+                    AUTO_PICK_TRIGGER_NAME
+                }
+                .into(),
+            ),
         }])
     }
 }
