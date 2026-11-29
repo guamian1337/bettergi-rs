@@ -96,8 +96,8 @@ impl Manifest {
         Ok(())
     }
 
-    /// 宿主最低版本要求。本移植版**不强制**这个约束：Rust 侧版本号为 0.1.0，
-    /// 若照搬 C# 的「脚本 bgi_version ≤ 宿主版本」判断，所有现有脚本都会被拒。
+    /// 宿主最低版本要求。本移植版**不强制**这个约束：Rust 侧版本号为 0.67.0
+    /// （对齐当前 C# 生态代差），早于 0.45 的历史顾虑已消除。
     /// 只解析、只提示，由上层决定是否提示用户。
     pub fn required_bgi_version(&self) -> Option<&str> {
         self.bgi_version.as_deref()
@@ -123,11 +123,17 @@ pub fn safe_relative(relative: &str) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for segment in trimmed.split(['/', '\\']) {
         match segment {
-            "" | "." | ".." => return None,
+            // C# Path 处理会忽略空段与 "."：脚本生态大量使用尾部斜杠目录
+            // （"records/"、"CDInfo/"）和 "./" 前缀，只有 ".." 才是真正的越界。
+            "" | "." => {}
+            ".." => return None,
             _ => out.push(segment),
         }
     }
     if out.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    if out.as_os_str().is_empty() {
         return None;
     }
     Some(out)
@@ -282,14 +288,19 @@ mod tests {
             Some(PathBuf::from("assets").join("imgs").join("a.png"))
         );
         assert_eq!(safe_relative("main.js"), Some(PathBuf::from("main.js")));
+        // C# Path 处理语义：空段与 "." 忽略（尾部斜杠目录、重复分隔符、"./" 前缀）
+        assert_eq!(safe_relative("records/"), Some(PathBuf::from("records")));
+        assert_eq!(safe_relative("CDInfo\\"), Some(PathBuf::from("CDInfo")));
+        assert_eq!(safe_relative("a//b"), Some(PathBuf::from("a").join("b")));
+        assert_eq!(safe_relative("./a"), Some(PathBuf::from("a")));
         for bad in [
             "..",
             "a/../b",
-            "./a",
-            "a//b",
             "\\\\server\\share",
             "D:/x",
             "a:b",
+            "./",
+            "/",
         ] {
             assert_eq!(safe_relative(bad), None, "应拒绝 {bad:?}");
         }

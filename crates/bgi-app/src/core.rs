@@ -23,10 +23,22 @@ use bgi_task::{
     PipelineStage, UiCategory,
 };
 
+struct ActiveScript {
+    id: u64,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct ScriptFinished {
+    id: u64,
+    result: Result<bgi_script::ScriptOutcome, bgi_script::ScriptError>,
+    elapsed_ms: u128,
+}
+
 struct PendingAutoPick {
     context: AutoPickExecutionContext,
     join: tokio::task::JoinHandle<Result<Vec<bgi_pathing::OcrHit>, String>>,
     started: std::time::Instant,
+    force: bool,
 }
 
 pub struct CoreHandle {
@@ -152,6 +164,7 @@ async fn run_core_loop(
     let cv_ocr = Arc::new(Mutex::new(CvOcrServices::new(
         PathBuf::from(&snapshot.config.assets_dir),
         core.log_publisher(),
+        bgi_cv::teyvat_minimap::FineGrayMode::parse(&snapshot.config.map_gray_mode),
     )));
 
     let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<RawInputSignal>();
@@ -216,6 +229,8 @@ async fn run_core_loop(
         TriggerRuntime::new(snapshot.config.auto_skip, snapshot.config.auto_eat);
     let capturer: Arc<Mutex<ActiveCapturer>> = Arc::new(Mutex::new(None));
     let (pathing_tx, mut pathing_rx) = mpsc::unbounded_channel::<PathingEvent>();
+    let (script_tx, mut script_rx) = mpsc::unbounded_channel::<ScriptFinished>();
+    let mut active_script: Option<ActiveScript> = None;
     let mut active_pathing: Option<ActiveTask> = None;
     let mut next_task_id = 1u64;
     let mut frame_seq = 0u64;
@@ -335,7 +350,11 @@ async fn run_core_loop(
                             })
                             .map_err(|e| e.to_string()),
                         CoreCommand::StopScriptGroup => {
+                            if let Some(active) = active_script.take() {
+                                active.cancel.store(true, std::sync::atomic::Ordering::Release);
+                            }
                             group_runner.stop();
+                            trigger_runtime.set_task_mode(false);
                             group_task_id = None;
                             snapshot.script_group_progress = None;
                             // 若当前路径任务属于配置组，一并停止。
@@ -354,8 +373,8 @@ async fn run_core_loop(
                             Ok(())
                         }
                         CoreCommand::StartScriptGroup { name, from_index } => {
-                            if active_pathing.is_some() || snapshot.task_state.is_task_active() {
-                                Err("已有任务在执行，无法启动配置组".to_string())
+                            if active_script.is_some() || active_pathing.is_some() || snapshot.task_state.is_task_active() {
+                                Err("已有任务或 JS 脚本在执行，无法启动配置组".to_string())
                             } else {
                                 group_runner.set_pathing_root(resolve_pathing_root(&snapshot));
                                 match group_runner.start(name, *from_index) {
@@ -376,6 +395,8 @@ async fn run_core_loop(
                                             &mut active_pathing,
                                             &mut next_task_id,
                                             &pathing_tx,
+                                            &mut active_script,
+                                            &script_tx,
                                             &core,
                                             &mut group_task_id,
                                         )
@@ -513,6 +534,43 @@ async fn run_core_loop(
                 }
                 core.publish_snapshot(Arc::new(snapshot.clone()));
             }
+            Some(finished) = script_rx.recv() => {
+                if active_script.as_ref().map(|active| active.id) != Some(finished.id) {
+                    continue;
+                }
+                active_script = None;
+                trigger_runtime.set_task_mode(false);
+                let success = matches!(&finished.result, Ok(outcome) if outcome.completed && outcome.error.is_none());
+                match &finished.result {
+                    Ok(outcome) => {
+                        if let Some(error) = &outcome.error {
+                            core.emit_log(LogLevel::Warn, "ScriptGroup", format!("JS 脚本异常: {error}（{}ms）", finished.elapsed_ms));
+                        }
+                    }
+                    Err(error) => {
+                        if matches!(error, bgi_script::ScriptError::Cancelled) {
+                            core.emit_log(LogLevel::Info, "ScriptGroup", "JS 脚本已取消");
+                        } else {
+                            core.emit_log(LogLevel::Warn, "ScriptGroup", format!("JS 脚本失败: {error}（{}ms）", finished.elapsed_ms));
+                        }
+                    }
+                }
+                if group_runner.is_running() {
+                    let step = group_runner.on_finished(success).unwrap_or(Step::Done);
+                    let advance = advance_group_step(
+                        step, &mut group_runner, &mut snapshot, &raw_hub, &capturer,
+                        &pool, &mut frame_seq, &mut dbg_seq, &mut pace, &cv_ocr,
+                        &mut trigger_runtime, &mut active_pathing, &mut next_task_id,
+                        &pathing_tx, &mut active_script, &script_tx, &core, &mut group_task_id,
+                    ).await;
+                    if let Err(error) = advance {
+                        core.emit_log(LogLevel::Warn, "ScriptGroup", format!("推进配置组失败: {error}"));
+                        group_runner.stop();
+                        group_task_id = None;
+                        snapshot.script_group_progress = None;
+                    }
+                }
+            }
             Some(pev) = pathing_rx.recv() => {
                 match pev {
                     PathingEvent::Progress { task_id, current_index, total_points } => {
@@ -529,10 +587,11 @@ async fn run_core_loop(
                             core.publish_snapshot(Arc::new(snapshot.clone()));
                         }
                     }
-                    PathingEvent::Log { task_id, level, message } => {
-                        if accepts_event(&active_pathing, task_id) {
-                            core.emit_log(level, "Pathing", message);
-                        }
+                    PathingEvent::Log { task_id: _, level, message } => {
+                        // 不做 accepts_event 过滤：脚本 runFile 的寻路 host 不在
+                        // active_pathing 里，过滤会把执行器全部过程日志（卡住/重试/
+                        // 失焦恢复）静默吞掉。
+                        core.emit_log(level, "Pathing", message);
                     }
                     PathingEvent::SalvagePreviewFinished { task_id, result, preview } => {
                         if !accepts_event(&active_pathing, task_id) {
@@ -641,7 +700,7 @@ async fn run_core_loop(
                                     step, &mut group_runner, &mut snapshot, &raw_hub, &capturer,
                                     &pool, &mut frame_seq, &mut dbg_seq, &mut pace, &cv_ocr,
                                     &mut trigger_runtime, &mut active_pathing, &mut next_task_id,
-                                    &pathing_tx, &core, &mut group_task_id,
+                                    &pathing_tx, &mut active_script, &script_tx, &core, &mut group_task_id,
                                 ).await;
                                 if let Err(error) = advance {
                                     core.emit_log(LogLevel::Warn, "ScriptGroup", format!("推进配置组失败: {error}"));
@@ -667,14 +726,24 @@ async fn run_core_loop(
                         let cancelled = active_pathing.as_ref().is_some_and(|task| {
                             task.cancel.load(std::sync::atomic::Ordering::Acquire)
                         });
-                        trigger_runtime.apply_auto_pick_hits(
-                            &job.context,
-                            active_pathing.as_ref().map(|task| task.id),
-                            snapshot.selected_window.as_ref().map(|window| window.hwnd),
-                            hits,
-                            cancelled,
-                            &core,
-                        );
+                        if job.force {
+                            trigger_runtime.apply_auto_pick_force(
+                                &job.context,
+                                active_pathing.as_ref().map(|task| task.id),
+                                snapshot.selected_window.as_ref().map(|window| window.hwnd),
+                                cancelled,
+                                &core,
+                            );
+                        } else {
+                            trigger_runtime.apply_auto_pick_hits(
+                                &job.context,
+                                active_pathing.as_ref().map(|task| task.id),
+                                snapshot.selected_window.as_ref().map(|window| window.hwnd),
+                                hits,
+                                cancelled,
+                                &core,
+                            );
+                        }
                     }
                     Ok(Ok(_)) => core.emit_log(
                         LogLevel::Debug,
@@ -788,30 +857,35 @@ async fn run_core_loop(
                             snapshot.selected_window.as_ref().map(|window| window.hwnd),
                         ) && prompt.identity == identity
                         {
-                            let cv = cv_ocr.clone();
                             let width = frame.width;
                             let height = frame.height;
                             let is_bgr24 = frame.format.is_bgr24();
-                            let data = frame.data.as_slice().to_vec();
-                            let roi = prompt.text_roi;
                             let started = std::time::Instant::now();
-                            let join = tokio::spawn(async move {
-                                tokio::task::spawn_blocking(move || {
-                                    let mut guard = cv.lock().unwrap();
-                                    guard.ocr_roi_step(
-                                        &data,
-                                        width,
-                                        height,
-                                        is_bgr24,
-                                        roi.x0,
-                                        roi.y0,
-                                        roi.x1,
-                                        roi.y1,
-                                    )
+                            let force = trigger_runtime.take_auto_pick_force();
+                            let join = if force {
+                                tokio::spawn(async { Ok::<Vec<bgi_pathing::OcrHit>, String>(Vec::new()) })
+                            } else {
+                                let cv = cv_ocr.clone();
+                                let data = frame.data.as_slice().to_vec();
+                                let roi = prompt.text_roi;
+                                tokio::spawn(async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        let mut guard = cv.lock().unwrap();
+                                        guard.ocr_roi_step(
+                                            &data,
+                                            width,
+                                            height,
+                                            is_bgr24,
+                                            roi.x0,
+                                            roi.y0,
+                                            roi.x1,
+                                            roi.y1,
+                                        )
+                                    })
+                                    .await
+                                    .map_err(|e| format!("实时拾取 OCR 线程失败: {e}"))?
                                 })
-                                .await
-                                .map_err(|e| format!("实时拾取 OCR 线程失败: {e}"))?
-                            });
+                            };
                             pending_auto_pick = Some(PendingAutoPick {
                                 context: AutoPickExecutionContext {
                                     prompt,
@@ -822,6 +896,7 @@ async fn run_core_loop(
                                 },
                                 join,
                                 started,
+                                force,
                             });
                         }
                     }
@@ -953,6 +1028,8 @@ async fn advance_group_step(
     active_pathing: &mut Option<ActiveTask>,
     next_task_id: &mut u64,
     pathing_tx: &mpsc::UnboundedSender<PathingEvent>,
+    active_script: &mut Option<ActiveScript>,
+    script_tx: &mpsc::UnboundedSender<ScriptFinished>,
     core: &CoreEndpoint,
     group_task_id: &mut Option<u64>,
 ) -> Result<(), String> {
@@ -988,45 +1065,62 @@ async fn advance_group_step(
                     allowed_methods: Vec::new(),
                 };
                 let cancel = script_run.cancel.clone();
-                let kernel = std::sync::Arc::new(CoreHostKernel::new(
-                    core.log_publisher(),
-                    project_dir.clone(),
-                    cancel.clone(),
-                ));
+                let mut script_kernel =
+                    CoreHostKernel::new(core.log_publisher(), project_dir.clone(), cancel.clone());
+                if let Some(window) = snapshot.selected_window.as_ref() {
+                    script_kernel = script_kernel.with_runtime(
+                        window.hwnd,
+                        window.process_name.clone(),
+                        snapshot.config.restore_focus_on_lost,
+                        snapshot.config.capture_mode,
+                        capturer.clone(),
+                        pool.clone(),
+                        cv_ocr.clone(),
+                        std::path::PathBuf::from(&snapshot.config.assets_dir),
+                        std::path::PathBuf::from(&snapshot.config.pathing_dir),
+                        pathing_tx.clone(),
+                        trigger_runtime.task_pauses(),
+                        trigger_runtime.task_leases(),
+                        crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
+                        snapshot.config.enable_e_skill_classify,
+                    );
+                }
+                let kernel = std::sync::Arc::new(script_kernel);
                 core.emit_log(
                     LogLevel::Info,
                     "ScriptGroup",
                     format!("执行 JS 脚本「{}」", project_dir.display()),
                 );
-                let started = std::time::Instant::now();
-                let result = QuickJsEngine.run(&script_run, kernel).await;
-                let elapsed_ms = started.elapsed().as_millis();
-                let success = match &result {
-                    Ok(outcome) => outcome.completed && outcome.error.is_none(),
-                    Err(_) => false,
-                };
-                match &result {
-                    Ok(outcome) => {
-                        if let Some(error) = &outcome.error {
-                            core.emit_log(
-                                LogLevel::Warn,
-                                "ScriptGroup",
-                                format!("JS 脚本异常: {error}（{elapsed_ms}ms）"),
-                            );
-                        }
-                    }
+                let script_id = *next_task_id;
+                *next_task_id += 1;
+                *active_script = Some(ActiveScript {
+                    id: script_id,
+                    cancel: cancel.clone(),
+                });
+                trigger_runtime.set_task_mode(true);
+                match crate::commands::load_auto_pick_config(&snapshot.config.assets_dir) {
+                    Ok(config) => trigger_runtime.set_auto_pick_config(Some(config)),
                     Err(error) => {
                         core.emit_log(
                             LogLevel::Warn,
-                            "ScriptGroup",
-                            format!("JS 脚本失败: {error}（{elapsed_ms}ms）"),
+                            "AutoPick",
+                            format!("JS 拾取配置加载失败，使用默认配置: {error}"),
                         );
+                        trigger_runtime.set_auto_pick_config(Some(Default::default()));
                     }
                 }
-                // 脚本不占用 ActiveTask 槽，但需要能被 StopScriptGroup 取消：
-                // 这里只记录进度，取消由 group_runner.stop() + 后续项目的 is_cancelled 检查实现。
-                let _ = cancel;
-                step = group_runner.on_finished(success).unwrap_or(Step::Done);
+                let finished_tx = script_tx.clone();
+                tokio::spawn(async move {
+                    let started = std::time::Instant::now();
+                    let result = QuickJsEngine.run(&script_run, kernel).await;
+                    let _ = finished_tx.send(ScriptFinished {
+                        id: script_id,
+                        result,
+                        elapsed_ms: started.elapsed().as_millis(),
+                    });
+                });
+                snapshot.script_group_progress = group_runner.progress();
+                return Ok(());
             }
             Step::Done => {
                 let group_name = group_runner.current_group_name().to_string();

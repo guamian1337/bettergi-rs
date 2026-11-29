@@ -950,16 +950,33 @@ impl GroupRunner {
                     .unwrap_or(Path::new("."))
                     .join("JsScript");
                 let project_dir = script_root.join(&project.folder_name);
-                if !project_dir.join("manifest.json").is_file() {
+                let manifest_path = project_dir.join("manifest.json");
+                if !manifest_path.is_file() {
                     return Err(format!("找不到 JS 脚本项目: {}", project_dir.display()));
                 }
+                let manifest_text = fs::read_to_string(&manifest_path)
+                    .map_err(|e| format!("读取 JS manifest 失败: {e}"))?;
+                let manifest = bgi_script::Manifest::parse(&manifest_text)
+                    .map_err(|e| format!("解析 JS manifest 失败: {e}"))?;
+                let mut defaults = std::collections::BTreeMap::new();
+                if let Some(settings_ui) = manifest.settings_ui.as_deref() {
+                    let settings_path = bgi_script::safe_join(&project_dir, settings_ui)
+                        .ok_or_else(|| format!("settings_ui 路径非法: {settings_ui}"))?;
+                    let settings_text = fs::read_to_string(&settings_path)
+                        .map_err(|e| format!("读取 JS settings 失败 {settings_ui}: {e}"))?;
+                    let controls = bgi_script::parse_settings_ui(&settings_text)
+                        .map_err(|e| format!("解析 JS settings 失败 {settings_ui}: {e}"))?;
+                    defaults = bgi_script::settings_defaults(&controls);
+                }
+                let settings = bgi_script::merge_settings(
+                    &defaults,
+                    project.js_script_settings_object.as_ref(),
+                );
                 Ok(Step::RunScript {
                     project_dir,
-                    main: "main.js".into(),
-                    settings: project
-                        .js_script_settings_object
-                        .clone()
-                        .unwrap_or(Value::Null),
+                    main: manifest.main,
+                    settings: serde_json::to_value(settings)
+                        .map_err(|e| format!("合并 JS settings 失败: {e}"))?,
                 })
             }
             ProjectType::Pathing => {

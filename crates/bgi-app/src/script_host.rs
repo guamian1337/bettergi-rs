@@ -1,29 +1,330 @@
 //! `bgi-app` 侧的 `HostKernel` 实现：把脚本三原语接到现有游戏能力上。
 //!
-//! 一期覆盖范围（按真实脚本使用频率）：
-//! - P0：log / sleep / file / 键鼠全局函数 / settings
-//! - P1：captureGameRegion（返回句柄占位，区域识别一期不实现）
-//! - 其余：明确返回 `Unimplemented`，由 shim 在 JS 侧 throw
-//!
-//! 安全边界：`file.*` 的所有路径必须落在脚本项目根目录内。
+//! - 文件访问限定在脚本项目目录内。
+//! - 截图、Mat、识别配置和识别结果都是真实宿主资源，由引擎统一回收。
+//! - 尚未具备底层能力的操作明确报错，不返回假坐标或假成功。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use bgi_control::{LogLevel, LogPublisher};
+use bgi_capture::{CaptureError, CapturedFrame, CapturerBackend, FrameBufferPool};
+use bgi_control::{CaptureMode, LogLevel, LogPublisher};
+use bgi_cv::matchers::{frame_to_bgr_mat, match_template_subpix};
+use bgi_pathing::{PathExecutor, PathingTaskFile, TpTask};
 use bgi_script::error::HostError;
 use bgi_script::kernel::{HostFuture, HostHandle, HostKernel, HostValue, canonical_method};
+use bgi_task::{PauseController, TriggerLease, TriggerLeaseRegistry, UiCategory};
+use opencv::core::{Mat, MatTraitConst, Point, Rect, Scalar, Size, min_max_loc, no_array};
+use opencv::{imgcodecs, imgproc};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::capture_host::ActiveCapturer;
+use crate::combat_vision::CombatVisionState;
+use crate::cv_service::CvOcrServices;
+use crate::mining_host::MiningActionLimits;
+use crate::pathing_host::{CorePathingHost, PathingEvent};
+use crate::script_macro::{ActionSink, MouseButton, play_key_mouse};
+
+/// 一次 JS 运行共享的游戏侧服务。所有字段均来自 core 的同一组实例，
+/// 避免 JS 截图与预览/寻路各自打开互相竞争的抓图会话。
+pub(crate) struct ScriptHostRuntime {
+    pub hwnd: isize,
+    /// 绑定窗口的进程名（含 .exe），供"当前焦点不是原神"按进程名判定。
+    pub process_name: String,
+    /// 失焦时是否自动激活游戏窗口（false = 软暂停等待切回）。
+    pub restore_focus_on_lost: bool,
+    pub mode: CaptureMode,
+    pub capturer: Arc<Mutex<ActiveCapturer>>,
+    pub pool: Arc<FrameBufferPool>,
+    pub cv_ocr: Arc<Mutex<CvOcrServices>>,
+    pub assets_dir: PathBuf,
+    pub pathing_dir: PathBuf,
+    pub pathing_tx: mpsc::UnboundedSender<PathingEvent>,
+    pub pauses: PauseController,
+    pub trigger_leases: TriggerLeaseRegistry,
+    pub mining_limits: MiningActionLimits,
+    pub enable_e_skill_classify: bool,
+    metrics: Mutex<GameMetrics>,
+    template_cache: Mutex<HashMap<PathBuf, Mat>>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TpFile {
+    data: Vec<TpScene>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TpScene {
+    map_name: String,
+    #[serde(default)]
+    points: Vec<TpPoint>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TpPoint {
+    #[serde(rename = "type")]
+    point_type: String,
+    position: Vec<f64>,
+}
+
+impl TpPoint {
+    fn xy(&self) -> Option<(f64, f64)> {
+        Some((*self.position.get(2)?, *self.position.first()?))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GameMetrics {
+    width: u32,
+    height: u32,
+    dpi: f64,
+}
+
+impl Default for GameMetrics {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            dpi: 1.0,
+        }
+    }
+}
+
+impl ScriptHostRuntime {
+    fn capture_once(&self) -> Result<Option<CapturedFrame>, HostError> {
+        let mut guard = self.capturer.lock().unwrap();
+        let reopen = match &*guard {
+            Some((hwnd, mode, _)) => *hwnd != self.hwnd || *mode != self.mode,
+            None => true,
+        };
+        if reopen {
+            *guard = None;
+            let backend = CapturerBackend::open(self.hwnd, self.mode, 16)
+                .map_err(|e| HostError::Runtime("capture".into(), e.to_string()))?;
+            *guard = Some((self.hwnd, self.mode, backend));
+        }
+        let backend = &mut guard.as_mut().unwrap().2;
+        match backend.capture(&self.pool) {
+            Ok(frame) => Ok(Some(frame)),
+            Err(CaptureError::FrameNotReady) => Ok(None),
+            Err(error) => {
+                *guard = None;
+                Err(HostError::Runtime("capture".into(), error.to_string()))
+            }
+        }
+    }
+
+    fn capture_frame(&self, cancel: &AtomicBool) -> Result<CapturedFrame, HostError> {
+        for _ in 0..50 {
+            if cancel.load(Ordering::Acquire) {
+                return Err(HostError::Cancelled);
+            }
+            if let Some(frame) = self.capture_once()? {
+                return Ok(frame);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err(HostError::Runtime(
+            "capture".into(),
+            "等待游戏画面超时".into(),
+        ))
+    }
+
+    fn capture_mat(&self, cancel: &AtomicBool) -> Result<Mat, HostError> {
+        let frame = self.capture_frame(cancel)?;
+        frame_to_bgr_mat(
+            frame.data.as_slice(),
+            frame.width,
+            frame.height,
+            frame.format.is_bgr24(),
+        )
+        .map_err(|e| HostError::Runtime("capture".into(), e.to_string()))
+    }
+
+    fn avatar_names(&self, cancel: Arc<AtomicBool>) -> Result<Vec<String>, HostError> {
+        let mut host = self.pathing_host(0, cancel);
+        let team = crate::fight_host::recognize_team_with_retry(&mut host)
+            .map_err(|error| HostError::Runtime("avatars".into(), error))?;
+        if !team.identities_complete {
+            return Err(HostError::Runtime(
+                "avatars".into(),
+                "队伍身份不完整".into(),
+            ));
+        }
+        Ok(team.names())
+    }
+
+    fn camera_orientation(&self, cancel: &AtomicBool) -> Result<i32, HostError> {
+        let frame = self.capture_frame(cancel)?;
+        self.cv_ocr
+            .lock()
+            .unwrap()
+            .locate_minimap_step(
+                frame.data.as_slice(),
+                frame.width,
+                frame.height,
+                frame.format.is_bgr24(),
+                None,
+            )
+            .map_err(|e| HostError::Runtime("camera".into(), e))?
+            .map(|observation| observation.camera_angle.round() as i32)
+            .ok_or_else(|| HostError::Runtime("camera".into(), "无法识别当前视角".into()))
+    }
+
+    fn game_root(&self) -> PathBuf {
+        self.assets_dir
+            .parent()
+            .unwrap_or(self.assets_dir.as_path())
+            .to_path_buf()
+    }
+
+    fn template(&self, relative: &str) -> Result<Mat, HostError> {
+        let path = self.game_root().join(relative);
+        let mut cache = self.template_cache.lock().unwrap();
+        if let Some(mat) = cache.get(&path) {
+            return mat
+                .try_clone()
+                .map_err(|e| HostError::Runtime("template".into(), e.to_string()));
+        }
+        let mat = imgcodecs::imread(path.to_string_lossy().as_ref(), imgcodecs::IMREAD_COLOR)
+            .map_err(|e| HostError::Runtime("template".into(), e.to_string()))?;
+        if mat.empty() {
+            return Err(HostError::Io(format!(
+                "模板不存在或无法读取: {}",
+                path.display()
+            )));
+        }
+        cache.insert(path, mat.try_clone().map_err(cv_runtime)?);
+        Ok(mat)
+    }
+
+    fn find_template(
+        &self,
+        source: &Mat,
+        relative: &str,
+        roi: Option<Rect>,
+    ) -> Result<RegionResult, HostError> {
+        let mut template = self.template(relative)?;
+        let scale = (source.cols() as f64 / 1920.0)
+            .min(source.rows() as f64 / 1080.0)
+            .max(0.01);
+        if (scale - 1.0).abs() > 0.01 {
+            let mut resized = Mat::default();
+            imgproc::resize(
+                &template,
+                &mut resized,
+                Size::new(
+                    (template.cols() as f64 * scale).round().max(1.0) as i32,
+                    (template.rows() as f64 * scale).round().max(1.0) as i32,
+                ),
+                0.0,
+                0.0,
+                imgproc::INTER_AREA,
+            )
+            .map_err(cv_runtime)?;
+            template = resized;
+        }
+        template_find_one(source, &template, roi, &json!({"threshold": 0.8}))
+    }
+
+    fn pathing_host(&self, task_id: u64, cancel: Arc<AtomicBool>) -> CorePathingHost {
+        CorePathingHost {
+            task_id,
+            hwnd: self.hwnd,
+            process_name: self.process_name.clone(),
+            restore_focus_on_lost: self.restore_focus_on_lost,
+            mode: self.mode,
+            cancel,
+            capturer: self.capturer.clone(),
+            pool: self.pool.clone(),
+            cv_ocr: self.cv_ocr.clone(),
+            events_tx: self.pathing_tx.clone(),
+            current_index: None,
+            pauses: self.pauses.clone(),
+            input_pause: None,
+            held_keys: Default::default(),
+            right_mouse_held: false,
+            mining_limits: self.mining_limits,
+            combat_vision: CombatVisionState::new(self.enable_e_skill_classify),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RegionResult {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    score: f64,
+    text: String,
+    exists: bool,
+}
+
+impl RegionResult {
+    fn empty() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            score: 0.0,
+            text: String::new(),
+            exists: false,
+        }
+    }
+
+    fn into_value(self, id: u64) -> Value {
+        json!({
+            "$handle": id,
+            "$kind": "ImageRegion",
+            "x": self.x,
+            "y": self.y,
+            "width": self.width,
+            "height": self.height,
+            "matchScore": self.score,
+            "text": self.text,
+            "isEmpty": !self.exists,
+        })
+    }
+}
+
+enum RecognitionKind {
+    Template(Mat),
+    Ocr,
+}
+
+struct RecognitionSpec {
+    kind: RecognitionKind,
+    roi: Option<Rect>,
+}
+
+enum ResourceValue {
+    Mat(Mat),
+    Recognition(RecognitionSpec),
+    Region(RegionResult),
+}
+
+struct ResourceEntry {
+    kind: &'static str,
+    value: ResourceValue,
+}
 
 /// 脚本宿主实现。一个实例对应一次脚本运行，句柄作用域在实例内。
 pub struct CoreHostKernel {
     log_pub: LogPublisher,
     project_dir: PathBuf,
     cancel: Arc<AtomicBool>,
+    runtime: Option<Arc<ScriptHostRuntime>>,
     next_handle: AtomicU64,
-    handles: std::sync::Mutex<HashMap<u64, String>>,
+    handles: Mutex<HashMap<u64, ResourceEntry>>,
+    timers: Mutex<Vec<TriggerLease>>,
     log_calls: AtomicU64,
 }
 
@@ -32,6 +333,7 @@ impl std::fmt::Debug for CoreHostKernel {
         f.debug_struct("CoreHostKernel")
             .field("project_dir", &self.project_dir)
             .field("cancelled", &self.cancel.load(Ordering::Acquire))
+            .field("has_runtime", &self.runtime.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -42,10 +344,51 @@ impl CoreHostKernel {
             log_pub,
             project_dir,
             cancel,
+            runtime: None,
             next_handle: AtomicU64::new(1),
-            handles: std::sync::Mutex::new(HashMap::new()),
+            handles: Mutex::new(HashMap::new()),
+            timers: Mutex::new(Vec::new()),
             log_calls: AtomicU64::new(0),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_runtime(
+        mut self,
+        hwnd: isize,
+        process_name: String,
+        restore_focus_on_lost: bool,
+        mode: CaptureMode,
+        capturer: Arc<Mutex<ActiveCapturer>>,
+        pool: Arc<FrameBufferPool>,
+        cv_ocr: Arc<Mutex<CvOcrServices>>,
+        assets_dir: PathBuf,
+        pathing_dir: PathBuf,
+        pathing_tx: mpsc::UnboundedSender<PathingEvent>,
+        pauses: PauseController,
+        trigger_leases: TriggerLeaseRegistry,
+        mining_limits: MiningActionLimits,
+        enable_e_skill_classify: bool,
+    ) -> Self {
+        self.runtime = Some(Arc::new(ScriptHostRuntime {
+            hwnd,
+            process_name,
+            restore_focus_on_lost,
+            mode,
+            capturer,
+            pool,
+            cv_ocr,
+            assets_dir,
+            pathing_dir,
+            pathing_tx,
+            pauses,
+            trigger_leases,
+            mining_limits,
+            enable_e_skill_classify,
+            metrics: Mutex::new(GameMetrics::default()),
+            template_cache: Mutex::new(HashMap::new()),
+        }));
+        self
     }
 
     #[allow(dead_code)]
@@ -53,19 +396,126 @@ impl CoreHostKernel {
         self.log_calls.load(Ordering::Relaxed)
     }
 
+    fn runtime(&self) -> Result<&Arc<ScriptHostRuntime>, HostError> {
+        self.runtime
+            .as_ref()
+            .ok_or_else(|| HostError::Runtime("game".into(), "尚未选择目标游戏窗口".into()))
+    }
+
+    /// 对齐 C# TaskControl.CheckAndActivateGameWindow 的焦点检查（在 sleep 边界触发）。
+    ///
+    /// 判定：前台句柄等于绑定窗口（快速路径），或前台进程名与绑定进程名一致
+    /// （游戏重启换句柄的场景，对齐 C# IsGenshinImpactActiveByProcess）。
+    /// - `restore_focus_on_lost = false`（默认）：警告后软暂停，每秒重查最多 100 次，
+    ///   期间切回则无感继续，超时以「当前获取焦点的窗口不是原神」终止脚本。
+    /// - `restore_focus_on_lost = true`：每秒自动激活窗口，10 次失败起每 10 次
+    ///   升级为"最小化后激活"，无超时，直到恢复或取消。
+    async fn ensure_game_focus(
+        runtime: &Arc<ScriptHostRuntime>,
+        log_pub: &LogPublisher,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(), HostError> {
+        let hwnd = runtime.hwnd;
+        if hwnd == 0 || runtime.process_name.is_empty() {
+            return Ok(());
+        }
+        let is_focused = |foreground: &Option<String>| -> bool {
+            if bgi_input::is_foreground_window(hwnd) {
+                return true;
+            }
+            foreground
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&runtime.process_name))
+        };
+        let display_name = |foreground: &Option<String>| -> String {
+            foreground
+                .as_deref()
+                .and_then(|name| Path::new(name).file_stem())
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "未知".to_string())
+        };
+        let wait_one_second = async || -> Result<(), HostError> {
+            for _ in 0..20 {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(HostError::Cancelled);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok(())
+        };
+
+        let foreground = bgi_capture::windows_enum::foreground_process_name();
+        if is_focused(&foreground) {
+            return Ok(());
+        }
+
+        if runtime.restore_focus_on_lost {
+            log_pub.emit(
+                LogLevel::Warn,
+                "Script",
+                format!(
+                    "当前获取焦点的窗口为: {}，不是原神，尝试恢复窗口",
+                    display_name(&foreground)
+                ),
+            );
+            let mut count = 0u32;
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(HostError::Cancelled);
+                }
+                count += 1;
+                if count >= 10 && count % 10 == 0 {
+                    log_pub.emit(
+                        LogLevel::Info,
+                        "Script",
+                        "多次尝试未恢复，尝试最小化后激活窗口！".to_string(),
+                    );
+                    bgi_input::minimize_and_activate_window(hwnd);
+                } else {
+                    bgi_input::focus_window(hwnd);
+                }
+                wait_one_second().await?;
+                let foreground = bgi_capture::windows_enum::foreground_process_name();
+                if is_focused(&foreground) {
+                    return Ok(());
+                }
+            }
+        }
+
+        log_pub.emit(
+            LogLevel::Warn,
+            "Script",
+            format!(
+                "当前获取焦点的窗口为: {}，不是原神，暂停",
+                display_name(&foreground)
+            ),
+        );
+        for attempt in 1..=100u32 {
+            wait_one_second().await?;
+            let foreground = bgi_capture::windows_enum::foreground_process_name();
+            if is_focused(&foreground) {
+                return Ok(());
+            }
+            if attempt % 10 == 0 {
+                log_pub.emit(
+                    LogLevel::Warn,
+                    "Script",
+                    format!(
+                        "当前获取焦点的窗口为: {}，不是原神，暂停",
+                        display_name(&foreground)
+                    ),
+                );
+            }
+        }
+        Err(HostError::Runtime(
+            "sleep".into(),
+            "当前获取焦点的窗口不是原神".into(),
+        ))
+    }
+
     /// 校验路径必须落在脚本项目根目录内。
     fn resolve_path(&self, raw: &str) -> Result<PathBuf, HostError> {
-        let relative = bgi_script::safe_relative(raw)
-            .ok_or_else(|| HostError::Io(format!("非法脚本路径: {raw}")))?;
-        let path = self.project_dir.join(relative);
-        // 词法前缀校验：safe_relative 已拒绝 .. / 绝对路径 / 盘符，
-        // 这里再确认拼接结果确实落在 root 下。不用 canonicalize——
-        // 写文件时目标还不存在，canonicalize 会失败。
-        let root = &self.project_dir;
-        if !path.starts_with(root) {
-            return Err(HostError::Io(format!("路径越界: {raw}")));
-        }
-        Ok(path)
+        resolve_under(&self.project_dir, raw)
     }
 
     fn arg(args: &[Value], index: usize) -> Result<&Value, HostError> {
@@ -87,19 +537,788 @@ impl CoreHostKernel {
     }
 
     fn arg_i64(args: &[Value], index: usize) -> Result<i64, HostError> {
-        Self::arg(args, index)?
-            .as_i64()
+        value_i64(Self::arg(args, index)?)
             .ok_or_else(|| HostError::InvalidArgs(format!("参数 {index}"), "应为整数".into()))
     }
 
-    fn alloc_handle(&self, kind: &'static str) -> HostValue {
+    fn arg_f64(args: &[Value], index: usize) -> Result<f64, HostError> {
+        value_f64(Self::arg(args, index)?)
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| HostError::InvalidArgs(format!("参数 {index}"), "应为有限数值".into()))
+    }
+
+    fn alloc_resource(&self, kind: &'static str, value: ResourceValue) -> u64 {
         let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.handles.lock().unwrap().insert(id, kind.to_string());
+        self.handles
+            .lock()
+            .unwrap()
+            .insert(id, ResourceEntry { kind, value });
+        id
+    }
+
+    fn alloc_mat(&self, kind: &'static str, mat: Mat) -> HostValue {
+        let id = self.alloc_resource(kind, ResourceValue::Mat(mat));
         HostHandle { id, kind }.to_value()
     }
 
-    fn handle_exists(&self, handle: u64) -> bool {
-        self.handles.lock().unwrap().contains_key(&handle)
+    fn alloc_recognition(&self, spec: RecognitionSpec) -> HostValue {
+        let id = self.alloc_resource("RecognitionObject", ResourceValue::Recognition(spec));
+        HostHandle {
+            id,
+            kind: "RecognitionObject",
+        }
+        .to_value()
+    }
+
+    fn alloc_region(&self, result: RegionResult) -> HostValue {
+        let id = self.alloc_resource("ImageRegion", ResourceValue::Region(result.clone()));
+        result.into_value(id)
+    }
+
+    fn handle_id(value: &Value) -> Result<u64, HostError> {
+        value
+            .get("$handle")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| HostError::InvalidArgs("handle".into(), "缺少有效句柄".into()))
+    }
+
+    fn resource_kind(&self, id: u64) -> Result<&'static str, HostError> {
+        self.handles
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|entry| entry.kind)
+            .ok_or_else(|| HostError::Runtime("region".into(), "句柄已释放".into()))
+    }
+
+    fn clone_mat(&self, value: &Value) -> Result<Mat, HostError> {
+        let id = Self::handle_id(value)?;
+        let kind = self.resource_kind(id)?;
+        let guard = self.handles.lock().unwrap();
+        match &guard.get(&id).map(|entry| &entry.value) {
+            Some(ResourceValue::Mat(mat)) => mat
+                .try_clone()
+                .map_err(|e| HostError::Runtime("Mat".into(), e.to_string())),
+            _ => Err(HostError::InvalidArgs(
+                "handle".into(),
+                format!("句柄类型 {kind} 不是图像区域或 Mat"),
+            )),
+        }
+    }
+
+    fn clone_region(&self, value: &Value) -> Result<RegionResult, HostError> {
+        let id = Self::handle_id(value)?;
+        let guard = self.handles.lock().unwrap();
+        match &guard.get(&id).map(|entry| &entry.value) {
+            Some(ResourceValue::Region(region)) => Ok(region.clone()),
+            _ => Err(HostError::InvalidArgs(
+                "handle".into(),
+                "句柄不是识别结果".into(),
+            )),
+        }
+    }
+
+    fn create_recognition(&self, method: &str, args: &[Value]) -> Result<HostValue, HostError> {
+        let name = canonical_method(method);
+        if name.eq_ignore_ascii_case("recognitionObject.ocr")
+            || name.eq_ignore_ascii_case("recognitionObject.ocrMatch")
+        {
+            return Ok(self.alloc_recognition(RecognitionSpec {
+                kind: RecognitionKind::Ocr,
+                roi: parse_roi(args, 0)?,
+            }));
+        }
+        let template = self.clone_mat(Self::arg(args, 0)?)?;
+        Ok(self.alloc_recognition(RecognitionSpec {
+            kind: RecognitionKind::Template(template),
+            roi: parse_roi(args, 1)?,
+        }))
+    }
+
+    /// 识别匹配入口：在句柄表锁内借用源 Mat 与识别模板直接匹配，避免每次深拷贝整帧
+    /// （拾取循环每帧对数十个模板各调一次 find，深拷贝 6MB 源图会拖慢交互响应）。
+    /// 匹配是纯 CV 调用、不回调 kernel，持锁安全；alloc_region 前先放锁。
+    fn find(
+        &self,
+        source_value: &Value,
+        recognition_value: &Value,
+        multi: bool,
+    ) -> Result<HostValue, HostError> {
+        let source_id = Self::handle_id(source_value)?;
+        let recog_id = Self::handle_id(recognition_value)?;
+        let guard = self.handles.lock().unwrap();
+        let source = match guard.get(&source_id).map(|entry| &entry.value) {
+            Some(ResourceValue::Mat(mat)) => mat,
+            Some(_) => {
+                let kind = guard
+                    .get(&source_id)
+                    .map(|entry| entry.kind)
+                    .unwrap_or("未知");
+                return Err(HostError::InvalidArgs(
+                    "handle".into(),
+                    format!("句柄类型 {kind} 不是图像区域或 Mat"),
+                ));
+            }
+            None => return Err(HostError::Runtime("region".into(), "句柄已释放".into())),
+        };
+        let spec = match guard.get(&recog_id).map(|entry| &entry.value) {
+            Some(ResourceValue::Recognition(spec)) => spec,
+            Some(_) => {
+                return Err(HostError::InvalidArgs(
+                    "handle".into(),
+                    "句柄不是 RecognitionObject".into(),
+                ));
+            }
+            None => {
+                return Err(HostError::Runtime(
+                    "region".into(),
+                    "识别对象句柄已释放".into(),
+                ));
+            }
+        };
+        let roi = clamp_roi(source.cols(), source.rows(), spec.roi)?;
+        match &spec.kind {
+            RecognitionKind::Template(template) => {
+                if multi {
+                    let results = template_find_multi(source, template, roi, recognition_value)?;
+                    drop(guard);
+                    return Ok(Value::Array(
+                        results.into_iter().map(|r| self.alloc_region(r)).collect(),
+                    ));
+                }
+                let result = template_find_one(source, template, roi, recognition_value)?;
+                drop(guard);
+                return Ok(self.alloc_region(result));
+            }
+            RecognitionKind::Ocr => {
+                let source_cols = source.cols();
+                let source_rows = source.rows();
+                let ocr_result = self
+                    .runtime()?
+                    .cv_ocr
+                    .lock()
+                    .unwrap()
+                    .ocr_script_mat(source, roi)
+                    .map_err(|e| HostError::Runtime("OCR".into(), e))?;
+                drop(guard);
+                if multi {
+                    return Ok(Value::Array(
+                        ocr_result
+                            .regions
+                            .into_iter()
+                            .map(|item| {
+                                self.alloc_region(RegionResult {
+                                    x: item.x as f64,
+                                    y: item.y as f64,
+                                    width: item.width as f64,
+                                    height: item.height as f64,
+                                    score: item.score as f64,
+                                    text: item.text,
+                                    exists: true,
+                                })
+                            })
+                            .collect(),
+                    ));
+                }
+                let rect = roi.unwrap_or(Rect::new(0, 0, source_cols, source_rows));
+                return Ok(self.alloc_region(RegionResult {
+                    x: rect.x as f64,
+                    y: rect.y as f64,
+                    width: rect.width as f64,
+                    height: rect.height as f64,
+                    score: ocr_result.regions.first().map_or(0.0, |r| r.score as f64),
+                    exists: !ocr_result.text.trim().is_empty(),
+                    text: ocr_result.text,
+                }));
+            }
+        }
+    }
+
+    fn click_client(&self, x: i32, y: i32) -> Result<(), HostError> {
+        let runtime = self.runtime()?;
+        let metrics = *runtime.metrics.lock().unwrap();
+        let (actual_w, actual_h) = bgi_input::window_client_size(runtime.hwnd)
+            .ok_or_else(|| HostError::Runtime("input".into(), "无法读取游戏客户区尺寸".into()))?;
+        let sx = actual_w as f64 / metrics.width.max(1) as f64;
+        let sy = actual_h as f64 / metrics.height.max(1) as f64;
+        let actual_x = (x as f64 * sx).round() as i32;
+        let actual_y = (y as f64 * sy).round() as i32;
+        let _pause = runtime.pauses.pause();
+        if bgi_input::mouse_left_click_client_checked(runtime.hwnd, actual_x, actual_y) {
+            Ok(())
+        } else {
+            Err(HostError::Runtime(
+                "input".into(),
+                "游戏窗口不在前台或点击发送失败".into(),
+            ))
+        }
+    }
+
+    fn minimap(&self) -> Result<bgi_pathing::MinimapObservation, HostError> {
+        let runtime = self.runtime()?;
+        let frame = runtime.capture_frame(&self.cancel)?;
+        runtime
+            .cv_ocr
+            .lock()
+            .unwrap()
+            .locate_minimap_step(
+                frame.data.as_slice(),
+                frame.width,
+                frame.height,
+                frame.format.is_bgr24(),
+                None,
+            )
+            .map_err(|e| HostError::Runtime("minimap".into(), e))?
+            .ok_or_else(|| HostError::Runtime("minimap".into(), "未能定位小地图坐标".into()))
+    }
+
+    fn bigmap(&self) -> Result<(bgi_pathing::BigMapProjection, usize), HostError> {
+        let runtime = self.runtime()?;
+        let frame = runtime.capture_frame(&self.cancel)?;
+        runtime
+            .cv_ocr
+            .lock()
+            .unwrap()
+            .locate_bigmap_step(
+                frame.data.as_slice(),
+                frame.width,
+                frame.height,
+                frame.format.is_bgr24(),
+            )
+            .map_err(|e| HostError::Runtime("bigmap".into(), e))?
+            .ok_or_else(|| HostError::Runtime("bigmap".into(), "未能定位大地图坐标".into()))
+    }
+
+    fn run_pathing(
+        runtime: Arc<ScriptHostRuntime>,
+        cancel: Arc<AtomicBool>,
+        task_id: u64,
+        name: String,
+        task: PathingTaskFile,
+    ) -> Result<HostValue, HostError> {
+        let mut host = runtime.pathing_host(task_id, cancel);
+        let result = PathExecutor::run(&mut host, &name, &task);
+        bgi_input::release_all_keys();
+        result.map_err(|e| HostError::Runtime("pathingScript".into(), e))?;
+        Ok(Value::Null)
+    }
+
+    fn click_white_confirm(
+        runtime: &Arc<ScriptHostRuntime>,
+        source: &Mat,
+        left: bool,
+    ) -> Result<bool, HostError> {
+        let width = source.cols();
+        let height = source.rows();
+        let roi = Rect::new(
+            if left { 0 } else { width * 3 / 4 },
+            height / 4,
+            width / 4,
+            height - height / 4,
+        );
+        let button = runtime.find_template(
+            source,
+            "GameTask/Common/Element/Assets/1920x1080/btn_white_confirm.png",
+            Some(roi),
+        )?;
+        if button.exists {
+            click_result(runtime, &button)?;
+        }
+        Ok(button.exists)
+    }
+
+    fn switch_party(
+        runtime: Arc<ScriptHostRuntime>,
+        cancel: Arc<AtomicBool>,
+        party_name: String,
+    ) -> Result<bool, HostError> {
+        let pattern = regex::Regex::new(&party_name)
+            .map_err(|e| HostError::InvalidArgs("partyName".into(), e.to_string()))?;
+        bgi_input::focus_window(runtime.hwnd);
+        let mut opened_by_job = false;
+        let mut source = runtime.capture_mat(&cancel)?;
+        let choose_path = "GameTask/Common/Element/Assets/1920x1080/party_btn_choose_view.png";
+        let delete_path = "GameTask/Common/Element/Assets/1920x1080/party_btn_delete.png";
+        let mut scale = asset_scale(&source);
+        let mut choose =
+            runtime.find_template(&source, choose_path, Some(party_choose_roi(&source, scale)))?;
+        if !choose.exists {
+            Self::return_main_ui(runtime.clone(), cancel.clone())?;
+            opened_by_job = true;
+            for _ in 0..2 {
+                bgi_input::key_tap(0x4C, 35); // L：队伍配置
+                for _ in 0..7 {
+                    job_sleep(&cancel, 600)?;
+                    source = runtime.capture_mat(&cancel)?;
+                    scale = asset_scale(&source);
+                    choose = runtime.find_template(
+                        &source,
+                        choose_path,
+                        Some(party_choose_roi(&source, scale)),
+                    )?;
+                    if choose.exists {
+                        break;
+                    }
+                }
+                if choose.exists {
+                    break;
+                }
+            }
+            if !choose.exists {
+                return Ok(false);
+            }
+            job_sleep(&cancel, 500)?;
+            source = runtime.capture_mat(&cancel)?;
+            choose = runtime.find_template(
+                &source,
+                choose_path,
+                Some(party_choose_roi(&source, scale)),
+            )?;
+        }
+
+        let current_roi = Rect::new(
+            (choose.x + choose.width) as i32,
+            choose.y as i32,
+            (350.0 * scale) as i32,
+            choose.height.max(1.0) as i32,
+        );
+        let current = runtime
+            .cv_ocr
+            .lock()
+            .unwrap()
+            .ocr_script_mat(&source, Some(current_roi))
+            .map_err(|e| HostError::Runtime("partyOcr".into(), e))?;
+        let current_name = current
+            .text
+            .replace(['"', '\r'], "")
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if pattern.is_match(&current_name) {
+            if opened_by_job {
+                bgi_input::key_tap(0x1B, 35);
+                job_sleep(&cancel, 500)?;
+                Self::return_main_ui(runtime, cancel)?;
+            }
+            return Ok(true);
+        }
+
+        let mut delete = RegionResult::empty();
+        for _ in 0..4 {
+            click_result(&runtime, &choose)?;
+            job_sleep(&cancel, 500)?;
+            source = runtime.capture_mat(&cancel)?;
+            scale = asset_scale(&source);
+            let roi = Rect::new(
+                source.cols() / 4,
+                source.rows() - (120.0 * scale) as i32,
+                source.cols() / 2,
+                (120.0 * scale) as i32,
+            );
+            delete = runtime.find_template(&source, delete_path, Some(roi))?;
+            if delete.exists {
+                break;
+            }
+        }
+        if !delete.exists {
+            if opened_by_job {
+                Self::return_main_ui(runtime, cancel)?;
+            }
+            return Ok(false);
+        }
+
+        click_logical(&runtime, 700.0, 125.0)?;
+        job_sleep(&cancel, 50)?;
+        bgi_input::mouse_left_down();
+        job_sleep(&cancel, 450)?;
+        bgi_input::mouse_left_up();
+        job_sleep(&cancel, 100)?;
+
+        for page in 0..16 {
+            source = runtime.capture_mat(&cancel)?;
+            let roi = Rect::new(
+                0,
+                (80.0 * scale) as i32,
+                (delete.x + delete.width) as i32,
+                (delete.y - 80.0 * scale).max(1.0) as i32,
+            );
+            let ocr = runtime
+                .cv_ocr
+                .lock()
+                .unwrap()
+                .ocr_script_mat(&source, Some(roi))
+                .map_err(|e| HostError::Runtime("partyOcr".into(), e))?;
+            if let Some(found) = ocr
+                .regions
+                .iter()
+                .find(|region| pattern.is_match(&region.text))
+            {
+                click_actual(
+                    &runtime,
+                    (found.x + found.width + 100.0 * scale as f32) as i32,
+                    (found.y + found.height) as i32,
+                )?;
+                job_sleep(&cancel, 200)?;
+                let confirm_source = runtime.capture_mat(&cancel)?;
+                Self::click_white_confirm(&runtime, &confirm_source, true)?;
+                for _ in 0..10 {
+                    job_sleep(&cancel, 1000)?;
+                    let current = runtime.capture_mat(&cancel)?;
+                    let current_delete = runtime.find_template(&current, delete_path, None)?;
+                    if !current_delete.exists {
+                        let second = runtime.capture_mat(&cancel)?;
+                        Self::click_white_confirm(&runtime, &second, false)?;
+                        job_sleep(&cancel, 500)?;
+                        if opened_by_job {
+                            Self::return_main_ui(runtime, cancel)?;
+                        }
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            let Some(lowest) = ocr
+                .regions
+                .iter()
+                .filter(|region| region.x > 35.0 * scale as f32 && region.x < 100.0 * scale as f32)
+                .max_by(|a, b| a.y.total_cmp(&b.y))
+            else {
+                break;
+            };
+            if lowest.y < 777.0 * scale as f32 && page > 0 {
+                break;
+            }
+            if page == 0 {
+                click_logical(&runtime, 600.0, 200.0)?;
+                job_sleep(&cancel, 300)?;
+            }
+            click_actual(
+                &runtime,
+                roi.x + roi.width / 2,
+                (lowest.y + lowest.height) as i32,
+            )?;
+            job_sleep(&cancel, 400)?;
+        }
+        Self::return_main_ui(runtime, cancel)?;
+        Ok(false)
+    }
+
+    fn wait_main_ui(
+        runtime: &Arc<ScriptHostRuntime>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<bool, HostError> {
+        for _ in 0..120 {
+            let source = runtime.capture_mat(cancel)?;
+            let roi = Rect::new(0, 0, source.cols() / 4, source.rows() / 4);
+            let paimon = runtime.find_template(
+                &source,
+                "GameTask/Common/Element/Assets/1920x1080/paimon_menu.png",
+                Some(roi),
+            )?;
+            if paimon.exists {
+                return Ok(true);
+            }
+            job_sleep(cancel, 1000)?;
+        }
+        Ok(false)
+    }
+
+    fn relogin(runtime: Arc<ScriptHostRuntime>, cancel: Arc<AtomicBool>) -> Result<(), HostError> {
+        const MENU: &str = "GameTask/AutoWood/Assets/1920x1080/menu_bag.png";
+        const CONFIRM: &str = "GameTask/AutoWood/Assets/1920x1080/confirm.png";
+        const ENTER: &str = "GameTask/AutoWood/Assets/1920x1080/exit_welcome.png";
+        bgi_input::focus_window(runtime.hwnd);
+        for _ in 0..10 {
+            bgi_input::key_tap(0x1B, 35);
+            job_sleep(&cancel, 1200)?;
+            let source = runtime.capture_mat(&cancel)?;
+            let menu = runtime.find_template(
+                &source,
+                MENU,
+                Some(Rect::new(0, 0, source.cols() / 2, source.rows())),
+            )?;
+            if menu.exists {
+                break;
+            }
+        }
+        for _ in 0..5 {
+            click_logical(&runtime, 50.0, 1030.0)?;
+            job_sleep(&cancel, 800)?;
+            let source = runtime.capture_mat(&cancel)?;
+            if runtime.find_template(&source, CONFIRM, None)?.exists {
+                break;
+            }
+        }
+        for _ in 0..5 {
+            let source = runtime.capture_mat(&cancel)?;
+            let confirm = runtime.find_template(&source, CONFIRM, None)?;
+            if !confirm.exists {
+                break;
+            }
+            click_result(&runtime, &confirm)?;
+            job_sleep(&cancel, 1000)?;
+        }
+        job_sleep(&cancel, 1000)?;
+
+        let mut entered = false;
+        for _ in 0..120 {
+            let source = runtime.capture_mat(&cancel)?;
+            let enter = runtime.find_template(
+                &source,
+                ENTER,
+                Some(Rect::new(
+                    0,
+                    source.rows() / 2,
+                    source.cols(),
+                    source.rows() / 2,
+                )),
+            )?;
+            if enter.exists {
+                entered = true;
+                break;
+            }
+            job_sleep(&cancel, 1000)?;
+        }
+        if !entered {
+            return Err(HostError::Runtime(
+                "genshin.relogin".into(),
+                "未检测到进入游戏界面".into(),
+            ));
+        }
+        let mut closed = false;
+        for _ in 0..120 {
+            click_logical(&runtime, 955.0, 666.0)?;
+            job_sleep(&cancel, 1000)?;
+            let source = runtime.capture_mat(&cancel)?;
+            if !runtime.find_template(&source, ENTER, None)?.exists {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            return Err(HostError::Runtime(
+                "genshin.relogin".into(),
+                "进入游戏按钮未消失，可能未点击成功".into(),
+            ));
+        }
+        let _ = Self::wait_main_ui(&runtime, &cancel)?;
+        job_sleep(&cancel, 500)
+    }
+
+    fn click_black_confirm(
+        runtime: &Arc<ScriptHostRuntime>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<bool, HostError> {
+        for _ in 0..5 {
+            let source = runtime.capture_mat(cancel)?;
+            let button = runtime.find_template(
+                &source,
+                "GameTask/Common/Element/Assets/1920x1080/btn_black_confirm.png",
+                None,
+            )?;
+            if !button.exists {
+                return Ok(true);
+            }
+            click_result(runtime, &button)?;
+            job_sleep(cancel, 1000)?;
+        }
+        Ok(false)
+    }
+
+    fn wonderland_cycle(
+        runtime: Arc<ScriptHostRuntime>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(), HostError> {
+        const CLOSE: &str = "GameTask/Common/Element/Assets/1920x1080/wonderland_close.png";
+        const BACK: &str = "GameTask/Common/Element/Assets/1920x1080/btn_back_teyvat.png";
+        const BLACK: &str = "GameTask/Common/Element/Assets/1920x1080/btn_black_confirm.png";
+        bgi_input::focus_window(runtime.hwnd);
+        for _ in 0..10 {
+            bgi_input::key_tap(0x75, 35); // F6
+            job_sleep(&cancel, 1000)?;
+            let source = runtime.capture_mat(&cancel)?;
+            if runtime.find_template(&source, CLOSE, None)?.exists {
+                break;
+            }
+        }
+        for _ in 0..5 {
+            click_logical(&runtime, 680.0, 310.0)?;
+            job_sleep(&cancel, 800)?;
+            let source = runtime.capture_mat(&cancel)?;
+            if runtime.find_template(&source, BLACK, None)?.exists {
+                break;
+            }
+        }
+        let _ = Self::click_black_confirm(&runtime, &cancel)?;
+        job_sleep(&cancel, 1000)?;
+        let _ = Self::wait_main_ui(&runtime, &cancel)?;
+        job_sleep(&cancel, 500)?;
+
+        for _ in 0..20 {
+            bgi_input::key_tap(0x1B, 35);
+            job_sleep(&cancel, 800)?;
+            let source = runtime.capture_mat(&cancel)?;
+            if runtime.find_template(&source, BACK, None)?.exists {
+                break;
+            }
+        }
+        for _ in 0..5 {
+            let source = runtime.capture_mat(&cancel)?;
+            let back = runtime.find_template(&source, BACK, None)?;
+            if back.exists {
+                click_result(&runtime, &back)?;
+            }
+            job_sleep(&cancel, 800)?;
+            let confirm_source = runtime.capture_mat(&cancel)?;
+            if runtime.find_template(&confirm_source, BLACK, None)?.exists {
+                break;
+            }
+        }
+        let _ = Self::click_black_confirm(&runtime, &cancel)?;
+        job_sleep(&cancel, 1000)?;
+        let _ = Self::wait_main_ui(&runtime, &cancel)?;
+        job_sleep(&cancel, 500)
+    }
+
+    fn tp_to_statue(
+        runtime: Arc<ScriptHostRuntime>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(), HostError> {
+        let frame = runtime.capture_frame(&cancel)?;
+        let position = runtime
+            .cv_ocr
+            .lock()
+            .unwrap()
+            .locate_minimap_step(
+                frame.data.as_slice(),
+                frame.width,
+                frame.height,
+                frame.format.is_bgr24(),
+                None,
+            )
+            .map_err(|e| HostError::Runtime("minimap".into(), e))?
+            .ok_or_else(|| HostError::Runtime("minimap".into(), "无法确定当前位置".into()))?;
+        let path = runtime
+            .game_root()
+            .join("GameTask/AutoTrackPath/Assets/tp.json");
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| HostError::Io(format!("{}: {e}", path.display())))?;
+        let file: TpFile = serde_json::from_str(&text)
+            .map_err(|e| HostError::Runtime("tp.json".into(), e.to_string()))?;
+        let (x, y) = file
+            .data
+            .iter()
+            .filter(|scene| scene.map_name == "Teyvat")
+            .flat_map(|scene| &scene.points)
+            .filter(|point| point.point_type == "Goddess")
+            .filter_map(TpPoint::xy)
+            .min_by(|(ax, ay), (bx, by)| {
+                let ad =
+                    (ax - position.game_x as f64).powi(2) + (ay - position.game_y as f64).powi(2);
+                let bd =
+                    (bx - position.game_x as f64).powi(2) + (by - position.game_y as f64).powi(2);
+                ad.total_cmp(&bd)
+            })
+            .ok_or_else(|| HostError::Runtime("tp.json".into(), "未找到七天神像".into()))?;
+        let mut host = runtime.pathing_host(0, cancel.clone());
+        let result = TpTask::teleport(&mut host, x, y);
+        bgi_input::release_all_keys();
+        result.map_err(|e| HostError::Runtime("genshin.tpToStatueOfTheSeven".into(), e))?;
+        job_sleep(&cancel, 5000)
+    }
+
+    fn return_main_ui(
+        runtime: Arc<ScriptHostRuntime>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(), HostError> {
+        // 对齐 C# ReturnMainUiTask：主界面判定 = 彩色 paimon_menu 模板 @ 左上 1/4（阈值 0.8）。
+        // 背包等系统页打开时左上角派蒙按钮消失 → 判非主界面 → 按 ESC 关闭。
+        // 旧实现复用 classify_ui_step 的灰度判定会在背包页误命中而不按 ESC，
+        // 导致脚本随后 keyPress("B") 反而把背包关掉。
+        const PAIMON: &str = "GameTask/Common/Element/Assets/1920x1080/paimon_menu.png";
+        const EXIT_DOOR: &str = "GameTask/Common/Element/Assets/1920x1080/btn_exit_door.png";
+        let paimon_ready = runtime.template(PAIMON).is_ok();
+        let door = runtime.template(EXIT_DOOR).ok();
+        if paimon_ready {
+            let is_in_main_ui = |source: &Mat| -> Result<bool, HostError> {
+                let roi = Rect::new(0, 0, source.cols() / 4, source.rows() / 4);
+                let result = runtime.find_template(source, PAIMON, Some(roi))?;
+                Ok(result.exists)
+            };
+
+            let frame = runtime.capture_mat(&cancel)?;
+            if is_in_main_ui(&frame)? {
+                return Ok(());
+            }
+            for _ in 0..8 {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(HostError::Cancelled);
+                }
+                bgi_input::key_tap(0x1B, 35);
+                job_sleep(&cancel, 900)?;
+                let frame = runtime.capture_mat(&cancel)?;
+                if is_in_main_ui(&frame)? {
+                    return Ok(());
+                }
+                // 秘境 ESC 菜单里的红色“退出秘境”门按钮：命中则点击并等传送
+                if let Some(door_mat) = &door {
+                    let door_result =
+                        template_find_one(&frame, door_mat, None, &json!({"threshold": 0.8}))?;
+                    if door_result.exists {
+                        let _pause = runtime.pauses.pause();
+                        bgi_input::mouse_left_click_client(
+                            runtime.hwnd,
+                            (door_result.x + door_result.width / 2.0) as i32,
+                            (door_result.y + door_result.height / 2.0) as i32,
+                        );
+                        drop(_pause);
+                        job_sleep(&cancel, 5000)?;
+                        let frame = runtime.capture_mat(&cancel)?;
+                        if is_in_main_ui(&frame)? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            // 兜底：RETURN → 500ms → ESC（对齐 C# 未知页面处理，静默结束不抛错）
+            bgi_input::key_tap(0x0D, 35);
+            job_sleep(&cancel, 500)?;
+            bgi_input::key_tap(0x1B, 35);
+            return Ok(());
+        }
+        Self::return_main_ui_legacy(runtime, cancel)
+    }
+
+    /// 旧实现：依赖 classify_ui_step 的灰度 UI 分类（C# 模板资产缺失时的兜底）。
+    fn return_main_ui_legacy(
+        runtime: Arc<ScriptHostRuntime>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(), HostError> {
+        for attempt in 0..8 {
+            if cancel.load(Ordering::Acquire) {
+                return Err(HostError::Cancelled);
+            }
+            let frame = runtime.capture_frame(&cancel)?;
+            let category = runtime.cv_ocr.lock().unwrap().classify_ui_step(
+                frame.data.as_slice(),
+                frame.width,
+                frame.height,
+                frame.format.is_bgr24(),
+            );
+            if category == UiCategory::Gameplay {
+                return Ok(());
+            }
+            if attempt > 0 {
+                bgi_input::key_tap(0x1B, 35);
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Err(HostError::Runtime(
+            "genshin.returnMainUi".into(),
+            "连续返回后仍未识别到游戏主界面".into(),
+        ))
     }
 }
 
@@ -107,7 +1326,6 @@ impl HostKernel for CoreHostKernel {
     fn sync_call(&self, method: &str, args: Vec<HostValue>) -> Result<HostValue, HostError> {
         let name = canonical_method(method);
         match name.as_str() {
-            // ---- log ----
             "log.info" | "log.warn" | "log.error" | "log.debug" => {
                 let message = Self::arg_str(&args, 0)?;
                 let level = match name.as_str() {
@@ -120,105 +1338,177 @@ impl HostKernel for CoreHostKernel {
                 self.log_pub.emit(level, "Script", message);
                 Ok(Value::Null)
             }
-
-            // ---- 键鼠全局函数 ----
-            "keyDown" | "keyup" | "keypress" => {
-                let vk = Self::arg_u64(&args, 0)? as u16;
+            "notification.send" | "notification.error" => {
+                let title = Self::arg_str(&args, 0)?;
+                let message = args.get(1).and_then(Value::as_str).unwrap_or("");
+                let text = if message.is_empty() {
+                    title
+                } else {
+                    format!("{title}: {message}")
+                };
+                let level = if name == "notification.error" {
+                    LogLevel::Error
+                } else {
+                    LogLevel::Info
+                };
+                self.log_pub.emit(level, "Notification", text);
+                Ok(Value::Bool(true))
+            }
+            "keyDown" | "keyUp" | "keyPress" => {
+                let vk = parse_vk(Self::arg(&args, 0)?)?;
                 match name.as_str() {
-                    "keydown" => bgi_input::key_down(vk),
-                    "keyup" => bgi_input::key_up(vk),
+                    "keyDown" => bgi_input::key_down(vk),
+                    "keyUp" => bgi_input::key_up(vk),
                     _ => bgi_input::key_tap(vk, 25),
                 }
                 Ok(Value::Null)
             }
             "click" => {
-                // 客户端坐标点击需要窗口句柄，一期只支持无参点击（当前鼠标位置）
+                if args.len() >= 2 && !args[0].is_null() && !args[1].is_null() {
+                    self.click_client(
+                        Self::arg_i64(&args, 0)? as i32,
+                        Self::arg_i64(&args, 1)? as i32,
+                    )?;
+                } else {
+                    bgi_input::mouse_left_click();
+                }
+                Ok(Value::Null)
+            }
+            "leftButtonClick" => {
                 bgi_input::mouse_left_click();
                 Ok(Value::Null)
             }
-            "leftbuttonclick" => {
-                bgi_input::mouse_left_click();
-                Ok(Value::Null)
-            }
-            "leftbuttondown" => {
+            "leftButtonDown" => {
                 bgi_input::mouse_left_down();
                 Ok(Value::Null)
             }
-            "leftbuttonup" => {
+            "leftButtonUp" => {
                 bgi_input::mouse_left_up();
                 Ok(Value::Null)
             }
-            "rightbuttonclick" => {
+            "rightButtonClick" => {
                 bgi_input::mouse_right_click();
                 Ok(Value::Null)
             }
-            "rightbuttondown" => {
+            "rightButtonDown" => {
                 bgi_input::mouse_right_down();
                 Ok(Value::Null)
             }
-            "rightbuttonup" => {
+            "rightButtonUp" => {
                 bgi_input::mouse_right_up();
                 Ok(Value::Null)
             }
-            "mousemoveby" => {
+            "middleButtonClick" => {
+                bgi_input::mouse_middle_down();
+                bgi_input::mouse_middle_up();
+                Ok(Value::Null)
+            }
+            "moveMouseBy" => {
                 bgi_input::mouse_move_rel(
                     Self::arg_i64(&args, 0)? as i32,
                     Self::arg_i64(&args, 1)? as i32,
                 );
                 Ok(Value::Null)
             }
-            "verticalscroll" => {
+            "moveMouseTo" => {
+                let runtime = self.runtime()?;
+                bgi_input::mouse_move_to_client(
+                    runtime.hwnd,
+                    Self::arg_i64(&args, 0)? as i32,
+                    Self::arg_i64(&args, 1)? as i32,
+                );
+                Ok(Value::Null)
+            }
+            "verticalScroll" => {
                 bgi_input::mouse_wheel(Self::arg_i64(&args, 0)? as i32);
                 Ok(Value::Null)
             }
-            "inputtext" => {
-                // C# 用剪贴板 + Ctrl+V，一期返回未实现，避免误输入
-                Err(HostError::Unimplemented(method.to_string()))
+            "inputText" => {
+                let text = Self::arg_str(&args, 0)?;
+                bgi_input::input_text(&text)
+                    .map_err(|e| HostError::Runtime("inputText".into(), e))?;
+                Ok(Value::Null)
             }
-
-            // ---- file ----
-            "file.readtextsync" | "file.readtext" => {
+            "setGameMetrics" => {
+                let runtime = self.runtime()?;
+                let mut metrics = runtime.metrics.lock().unwrap();
+                if args.len() >= 2 {
+                    metrics.width = Self::arg_u64(&args, 0)?.clamp(1, 16384) as u32;
+                    metrics.height = Self::arg_u64(&args, 1)?.clamp(1, 16384) as u32;
+                    metrics.dpi = args.get(2).and_then(value_f64).unwrap_or(1.0);
+                } else if let Some(value) = args.first() {
+                    metrics.width =
+                        value.get("width").and_then(Value::as_u64).unwrap_or(1920) as u32;
+                    metrics.height =
+                        value.get("height").and_then(Value::as_u64).unwrap_or(1080) as u32;
+                    metrics.dpi = value.get("dpi").and_then(value_f64).unwrap_or(1.0);
+                }
+                Ok(Value::Null)
+            }
+            "getGameMetrics" => {
+                let metrics = *self.runtime()?.metrics.lock().unwrap();
+                Ok(json!({"width": metrics.width, "height": metrics.height, "dpi": metrics.dpi}))
+            }
+            "getAvatars" => {
+                let names = self.runtime()?.avatar_names(self.cancel.clone())?;
+                Ok(serde_json::to_value(names).unwrap_or_else(|_| json!([])))
+            }
+            "file.readTextSync" => {
                 let path = self.resolve_path(&Self::arg_str(&args, 0)?)?;
                 let text = std::fs::read_to_string(&path)
                     .map_err(|e| HostError::Io(format!("{}: {e}", path.display())))?;
                 Ok(Value::String(text))
             }
-            "file.writetextsync" | "file.writetext" => {
-                let path = self.resolve_path(&Self::arg_str(&args, 0)?)?;
-                let text = Self::arg_str(&args, 1)?;
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| HostError::Io(format!("创建目录失败: {e}")))?;
-                }
-                std::fs::write(&path, text).map_err(|e| HostError::Io(format!("写入失败: {e}")))?;
+            "file.writeTextSync" => {
+                write_text(
+                    self.resolve_path(&Self::arg_str(&args, 0)?)?,
+                    Self::arg_str(&args, 1)?,
+                )?;
                 Ok(Value::Bool(true))
             }
-            "file.readpathsync" => {
+            "file.readPathSync" => {
                 let path = self.resolve_path(&Self::arg_str(&args, 0)?)?;
-                let entries = std::fs::read_dir(&path)
-                    .map_err(|e| HostError::Io(e.to_string()))?
-                    .filter_map(Result::ok)
-                    .filter_map(|e| e.file_name().into_string().ok())
-                    .map(Value::String)
-                    .collect();
-                Ok(Value::Array(entries))
+                if !path.is_dir() {
+                    return Ok(Value::Array(Vec::new()));
+                }
+                let mut files: Vec<String> = Vec::new();
+                let mut dirs: Vec<String> = Vec::new();
+                for entry in std::fs::read_dir(&path).map_err(|e| HostError::Io(e.to_string()))? {
+                    let entry = entry.map_err(|e| HostError::Io(e.to_string()))?;
+                    let full = entry.path();
+                    let relative = full
+                        .strip_prefix(&self.project_dir)
+                        .map_err(|_| HostError::Io(format!("目录项越界: {}", full.display())))?;
+                    // C# LimitedFile.ReadPathSync 用 Path.GetRelativePath（Windows 下反斜杠分隔）
+                    // 且先文件后目录；脚本按反斜杠比较路径、split('\\') 取文件名，保持一致。
+                    let text = relative.to_string_lossy().to_string();
+                    if full.is_dir() {
+                        dirs.push(text);
+                    } else {
+                        files.push(text);
+                    }
+                }
+                files.sort();
+                dirs.sort();
+                files.extend(dirs);
+                Ok(Value::Array(files.into_iter().map(Value::String).collect()))
             }
-            "file.isfolder" | "file.isfile" | "file.isexists" => {
+            "file.isFolder" | "file.isFile" | "file.isExists" => {
                 let path = self.resolve_path(&Self::arg_str(&args, 0)?)?;
                 let exists = path.exists();
                 let matched = match name.as_str() {
-                    "file.isfolder" => exists && path.is_dir(),
-                    "file.isfile" => exists && path.is_file(),
+                    "file.isFolder" => exists && path.is_dir(),
+                    "file.isFile" => exists && path.is_file(),
                     _ => exists,
                 };
                 Ok(Value::Bool(matched))
             }
-            "file.createdirectory" => {
+            "file.createDirectory" => {
                 let path = self.resolve_path(&Self::arg_str(&args, 0)?)?;
                 std::fs::create_dir_all(&path).map_err(|e| HostError::Io(e.to_string()))?;
                 Ok(Value::Bool(true))
             }
-            "file.deletepathsync" => {
+            "file.deletePathSync" => {
                 let path = self.resolve_path(&Self::arg_str(&args, 0)?)?;
                 if path.is_dir() {
                     std::fs::remove_dir_all(&path)
@@ -228,46 +1518,186 @@ impl HostKernel for CoreHostKernel {
                 .map_err(|e| HostError::Io(e.to_string()))?;
                 Ok(Value::Bool(true))
             }
-            "file.renamepathsync" => {
+            "file.renamePathSync" => {
                 let from = self.resolve_path(&Self::arg_str(&args, 0)?)?;
                 let to = self.resolve_path(&Self::arg_str(&args, 1)?)?;
+                if let Some(parent) = to.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| HostError::Io(e.to_string()))?;
+                }
                 std::fs::rename(from, to).map_err(|e| HostError::Io(e.to_string()))?;
                 Ok(Value::Bool(true))
             }
-            "file.readimagematsync" | "file.readimagewithresizesync" | "file.writeimagesync" => {
-                // 图像对象一期不注入到脚本（需要 OpenCV Mat 的 JS 包装）
-                Err(HostError::Unimplemented(method.to_string()))
-            }
-
-            // ---- 截图与识别：返回句柄，方法调用未实现 ----
-            "capturegameregion" => Ok(self.alloc_handle("ImageRegion")),
-            "genshin.getpositionfrommap" | "genshin.getpositionfrombigmap" => {
-                Ok(json!({ "x": 0.0, "y": 0.0 }))
-            }
-            "genshin.getcameraorientation" => Ok(json!(0.0)),
-            "genshin.getbigmapzoomlevel" => Ok(json!(1.0)),
-            "getavatars" => Ok(json!([])),
-
-            // ---- dispatcher：一期未开启动态任务 ----
-            "dispatcher.addtimer"
-            | "dispatcher.addtrigger"
-            | "dispatcher.clearalltriggers"
-            | "dispatcher.getlinkedcancellationToken" => {
-                Err(HostError::Unimplemented(method.to_string()))
-            }
-
-            // ---- 句柄上的区域方法（shim 走 region.*） ----
-            m if m.starts_with("region.") => {
-                let handle = Self::arg(args.as_slice(), 0)?
-                    .get("$handle")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| HostError::InvalidArgs("handle".into(), "缺少句柄".into()))?;
-                if !self.handle_exists(handle) {
-                    return Err(HostError::Runtime("region".into(), "句柄已释放".into()));
+            "file.readImageMatSync"
+            | "file.readImageMatWithResizeSync"
+            | "file.readImageWithResizeSync" => {
+                let path = self.resolve_path(&Self::arg_str(&args, 0)?)?;
+                // cv::imread 在 Windows 上按 ANSI 代码页解释路径，脚本 assets 里的中文
+                // 文件名（如 拾取滚轮.png）会被读成乱码而找不到；C# 版用 File.OpenRead
+                // 读字节再 Mat.FromStream 绕开，这里同样自己读字节后 imdecode。
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| HostError::Io(format!("无法读取图片 {}: {e}", path.display())))?;
+                let mut mat = imgcodecs::imdecode(
+                    &opencv::core::Vector::<u8>::from_slice(&bytes),
+                    imgcodecs::IMREAD_COLOR,
+                )
+                .map_err(|e| HostError::Runtime("Mat".into(), e.to_string()))?;
+                if mat.empty() {
+                    return Err(HostError::Io(format!("无法读取图片: {}", path.display())));
                 }
-                Err(HostError::Unimplemented(method.to_string()))
+                if name != "file.readImageMatSync" {
+                    let width = Self::arg_i64(&args, 1)?.clamp(1, 16384) as i32;
+                    let height = Self::arg_i64(&args, 2)?.clamp(1, 16384) as i32;
+                    let mut resized = Mat::default();
+                    imgproc::resize(
+                        &mat,
+                        &mut resized,
+                        Size::new(width, height),
+                        0.0,
+                        0.0,
+                        imgproc::INTER_AREA,
+                    )
+                    .map_err(|e| HostError::Runtime("Mat".into(), e.to_string()))?;
+                    mat = resized;
+                }
+                Ok(self.alloc_mat("Mat", mat))
             }
-
+            "file.writeImageSync" => {
+                let path = self.resolve_path(&Self::arg_str(&args, 0)?)?;
+                let mat = self.clone_mat(Self::arg(&args, 1)?)?;
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| HostError::Io(e.to_string()))?;
+                }
+                // 与 readImageMatSync 对称：imwrite 同样按 ANSI 代码页解释路径，
+                // 先编码到内存缓冲，再用 std::fs（走 CreateFileW，支持中文路径）写盘。
+                let ext = path
+                    .extension()
+                    .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+                    .unwrap_or_else(|| ".png".to_string());
+                let mut buf = opencv::core::Vector::<u8>::new();
+                if !imgcodecs::imencode_def(&ext, &mat, &mut buf)
+                    .map_err(|e| HostError::Runtime("Mat".into(), e.to_string()))?
+                {
+                    return Err(HostError::Runtime(
+                        "Mat".into(),
+                        format!("图片编码失败: {}", path.display()),
+                    ));
+                }
+                std::fs::write(&path, buf.as_slice())
+                    .map_err(|e| HostError::Io(format!("无法写入图片 {}: {e}", path.display())))?;
+                Ok(Value::Bool(true))
+            }
+            "captureGameRegion" => {
+                let mat = self.runtime()?.capture_mat(&self.cancel)?;
+                Ok(self.alloc_mat("ImageRegion", mat))
+            }
+            "recognitionObject.templateMatch"
+            | "recognitionObject.ocr"
+            | "recognitionObject.ocrMatch" => self.create_recognition(&name, &args),
+            "genshin.getPositionFromMap" | "genshin.getPositionFromMapWithMatchingMethod" => {
+                let position = self.minimap()?;
+                Ok(json!({"x": position.game_x, "y": position.game_y}))
+            }
+            "genshin.getCameraOrientation" => Ok(json!(self.minimap()?.camera_angle)),
+            "genshin.getPositionFromBigMap" => {
+                let (projection, _) = self.bigmap()?;
+                Ok(json!({
+                    "x": (projection.game_tl_x + projection.game_br_x) as f64 / 2.0,
+                    "y": (projection.game_tl_y + projection.game_br_y) as f64 / 2.0,
+                }))
+            }
+            "genshin.getBigMapZoomLevel" => {
+                let (projection, _) = self.bigmap()?;
+                Ok(json!(bgi_pathing::planner::estimate_bigmap_zoom_level(
+                    &projection
+                )))
+            }
+            "dispatcher.getLinkedCancellationToken" => Ok(json!({
+                "isCancellationRequested": self.cancel.load(Ordering::Acquire)
+            })),
+            "dispatcher.addTimer" | "dispatcher.addTrigger" => {
+                let timer = args.first().ok_or_else(|| {
+                    HostError::InvalidArgs("timer".into(), "缺少 RealtimeTimer/Trigger".into())
+                })?;
+                let timer_name = timer
+                    .get("name")
+                    .or_else(|| timer.get("Name"))
+                    .and_then(Value::as_str)
+                    .or_else(|| timer.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !matches!(timer_name.as_str(), "AutoPick" | "AutoSkip" | "AutoEat") {
+                    return Err(HostError::InvalidArgs(
+                        "timer".into(),
+                        format!("不支持的 RealtimeTimer: {timer_name}"),
+                    ));
+                }
+                let options = timer
+                    .get("config")
+                    .or_else(|| timer.get("Config"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let mut timers = self.timers.lock().unwrap();
+                if name == "dispatcher.addTimer" {
+                    timers.clear();
+                }
+                let lease = self
+                    .runtime()?
+                    .trigger_leases
+                    .lease(&timer_name, options)
+                    .map_err(|e| HostError::Runtime("dispatcher".into(), e.to_string()))?;
+                timers.push(lease);
+                Ok(Value::Null)
+            }
+            "dispatcher.clearAllTriggers" => {
+                self.timers.lock().unwrap().clear();
+                Ok(Value::Null)
+            }
+            "region.find" | "region.findMulti" => {
+                let source = Self::arg(&args, 0)?;
+                let recognition = Self::arg(&args, 1)?;
+                self.find(source, recognition, name == "region.findMulti")
+            }
+            "region.isExist" | "region.isEmpty" => {
+                let region = self.clone_region(Self::arg(&args, 0)?)?;
+                Ok(Value::Bool(if name == "region.isExist" {
+                    region.exists
+                } else {
+                    !region.exists
+                }))
+            }
+            "region.click" => {
+                let region = self.clone_region(Self::arg(&args, 0)?)?;
+                if !region.exists {
+                    return Ok(Value::Bool(false));
+                }
+                self.click_client(
+                    (region.x + region.width / 2.0).round() as i32,
+                    (region.y + region.height / 2.0).round() as i32,
+                )?;
+                Ok(Value::Bool(true))
+            }
+            "region.ocr" => {
+                let source_id = Self::handle_id(Self::arg(&args, 0)?)?;
+                let guard = self.handles.lock().unwrap();
+                let source = match guard.get(&source_id).map(|entry| &entry.value) {
+                    Some(ResourceValue::Mat(mat)) => mat,
+                    _ => {
+                        return Err(HostError::InvalidArgs(
+                            "handle".into(),
+                            "句柄不是图像区域或 Mat".into(),
+                        ));
+                    }
+                };
+                let result = self
+                    .runtime()?
+                    .cv_ocr
+                    .lock()
+                    .unwrap()
+                    .ocr_script_mat(source, None)
+                    .map_err(|e| HostError::Runtime("OCR".into(), e))?;
+                drop(guard);
+                Ok(Value::String(result.text))
+            }
             _ => Err(HostError::Unimplemented(method.to_string())),
         }
     }
@@ -276,22 +1706,179 @@ impl HostKernel for CoreHostKernel {
         let name = canonical_method(method);
         let method_owned = method.to_string();
         let cancel = self.cancel.clone();
+        let project_dir = self.project_dir.clone();
+        let runtime = self.runtime.clone();
+        let log_pub = self.log_pub.clone();
+        let next_task_id = self.next_handle.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
             if cancel.load(Ordering::Acquire) {
                 return Err(HostError::Cancelled);
             }
             match name.as_str() {
-                // sleep：可被取消打断，不阻塞线程
                 "sleep" => {
                     let ms = Self::arg_u64(args.as_slice(), 0)?;
-                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-                    if cancel.load(Ordering::Acquire) {
-                        return Err(HostError::Cancelled);
+                    let started = tokio::time::Instant::now();
+                    let total = Duration::from_millis(ms);
+                    // C# TaskControl.Sleep/Delay 边界的"当前焦点不是原神"检查：
+                    // 失焦时软暂停等用户切回（或按配置自动激活），不把输入打进别的窗口。
+                    if let Some(runtime) = runtime.as_ref() {
+                        Self::ensure_game_focus(runtime, &log_pub, &cancel).await?;
+                    }
+                    loop {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(HostError::Cancelled);
+                        }
+                        let remaining = total.saturating_sub(started.elapsed());
+                        if remaining.is_zero() {
+                            return Ok(Value::Null);
+                        }
+                        tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
+                    }
+                }
+                "file.readText" => {
+                    let path = resolve_under(&project_dir, &Self::arg_str(args.as_slice(), 0)?)?;
+                    let text = tokio::fs::read_to_string(&path)
+                        .await
+                        .map_err(|e| HostError::Io(format!("{}: {e}", path.display())))?;
+                    Ok(Value::String(text))
+                }
+                "file.writeText" => {
+                    let path = resolve_under(&project_dir, &Self::arg_str(args.as_slice(), 0)?)?;
+                    let text = Self::arg_str(args.as_slice(), 1)?;
+                    if let Some(parent) = path.parent() {
+                        tokio::fs::create_dir_all(parent)
+                            .await
+                            .map_err(|e| HostError::Io(e.to_string()))?;
+                    }
+                    tokio::fs::write(&path, text)
+                        .await
+                        .map_err(|e| HostError::Io(format!("写入失败 {}: {e}", path.display())))?;
+                    Ok(Value::Bool(true))
+                }
+                "genshin.returnMainUi" => {
+                    let runtime = required_runtime(runtime)?;
+                    run_blocking(move || Self::return_main_ui(runtime, cancel)).await?;
+                    Ok(Value::Null)
+                }
+                "genshin.tpToStatueOfTheSeven" => {
+                    let runtime = required_runtime(runtime)?;
+                    run_blocking(move || Self::tp_to_statue(runtime, cancel)).await?;
+                    Ok(Value::Null)
+                }
+                "genshin.tp" => {
+                    let x = Self::arg_f64(args.as_slice(), 0)?;
+                    let y = Self::arg_f64(args.as_slice(), 1)?;
+                    let runtime = required_runtime(runtime)?;
+                    run_blocking(move || {
+                        let mut host = runtime.pathing_host(next_task_id, cancel);
+                        let result = TpTask::teleport(&mut host, x, y);
+                        bgi_input::release_all_keys();
+                        result.map_err(|e| HostError::Runtime("genshin.tp".into(), e))
+                    })
+                    .await?;
+                    Ok(Value::Null)
+                }
+                "genshin.switchParty" => {
+                    let party = Self::arg_str(args.as_slice(), 0)?;
+                    let runtime = required_runtime(runtime)?;
+                    let switched =
+                        run_blocking(move || Self::switch_party(runtime, cancel, party)).await?;
+                    Ok(Value::Bool(switched))
+                }
+                "genshin.relogin" => {
+                    let runtime = required_runtime(runtime)?;
+                    run_blocking(move || Self::relogin(runtime, cancel)).await?;
+                    Ok(Value::Null)
+                }
+                "genshin.wonderlandCycle" => {
+                    let runtime = required_runtime(runtime)?;
+                    run_blocking(move || Self::wonderland_cycle(runtime, cancel)).await?;
+                    Ok(Value::Null)
+                }
+                "genshin.switchCharacter" => {
+                    let index = Self::arg_u64(args.as_slice(), 0)?;
+                    if !(1..=4).contains(&index) {
+                        return Err(HostError::InvalidArgs(
+                            "index".into(),
+                            "角色序号必须为 1..4".into(),
+                        ));
+                    }
+                    bgi_input::key_tap(0x30 + index as u16, 25);
+                    Ok(Value::Null)
+                }
+                "keyMouseScript.run" => {
+                    let json = Self::arg_str(args.as_slice(), 0)?;
+                    let runtime = required_runtime(runtime)?;
+                    run_blocking(move || run_key_mouse_task(runtime, cancel, json)).await?;
+                    Ok(Value::Null)
+                }
+                "keyMouseScript.runFile" => {
+                    let path = resolve_under(&project_dir, &Self::arg_str(args.as_slice(), 0)?)?;
+                    let runtime = required_runtime(runtime)?;
+                    run_blocking(move || {
+                        let json = std::fs::read_to_string(&path)
+                            .map_err(|e| HostError::Io(format!("{}: {e}", path.display())))?;
+                        run_key_mouse_task(runtime, cancel, json)
+                    })
+                    .await?;
+                    Ok(Value::Null)
+                }
+                "dispatcher.runCombatScript" => {
+                    let script = Self::arg_str(args.as_slice(), 0)?;
+                    let avatar = args
+                        .get(1)
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string);
+                    let runtime = required_runtime(runtime)?;
+                    run_blocking(move || {
+                        run_combat_task(runtime, cancel, next_task_id, script, avatar)
+                    })
+                    .await?;
+                    Ok(Value::Null)
+                }
+                "dispatcher.runTask" => {
+                    // C# Dispatcher.RunTask() 本身也是空操作，保留其兼容语义。
+                    Ok(Value::Null)
+                }
+                "pathingScript.run" => {
+                    let text = Self::arg_str(args.as_slice(), 0)?;
+                    let task: PathingTaskFile = serde_json::from_str(&text)
+                        .map_err(|e| HostError::InvalidArgs("json".into(), e.to_string()))?;
+                    let runtime = required_runtime(runtime)?;
+                    run_blocking(move || {
+                        Self::run_pathing(
+                            runtime,
+                            cancel,
+                            next_task_id,
+                            "JS pathingScript.run".into(),
+                            task,
+                        )
+                    })
+                    .await
+                }
+                "pathingScript.runFile" | "pathingScript.runFileFromUser" => {
+                    let raw = Self::arg_str(args.as_slice(), 0)?;
+                    let runtime = required_runtime(runtime)?;
+                    let path = if name == "pathingScript.runFile" {
+                        resolve_under(&project_dir, &raw)?
+                    } else {
+                        resolve_under(&runtime.pathing_dir, &raw)?
+                    };
+                    run_blocking(move || {
+                        let (_, task) = bgi_pathing::load_path_file(&path)
+                            .map_err(|e| HostError::Io(format!("{}: {e}", path.display())))?;
+                        let task_name = path.display().to_string();
+                        Self::run_pathing(runtime, cancel, next_task_id, task_name, task)
+                    })
+                    .await
+                }
+                "dispatcher.waitCancelled" => {
+                    while !cancel.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                     Ok(Value::Null)
                 }
-                // file 的异步版：一期与同步版等价（小文件，不阻塞）
-                "file.readtext" | "file.writetext" => Err(HostError::Unimplemented(method_owned)),
                 _ => Err(HostError::Unimplemented(method_owned)),
             }
         })
@@ -306,13 +1893,451 @@ impl HostKernel for CoreHostKernel {
     }
 }
 
+struct WindowsActionSink<'a> {
+    hwnd: isize,
+    camera: &'a mut dyn FnMut() -> Result<i32, String>,
+}
+
+impl ActionSink for WindowsActionSink<'_> {
+    fn window_size(&self) -> Result<(u32, u32), String> {
+        bgi_input::window_client_size(self.hwnd).ok_or_else(|| "无法读取游戏客户区尺寸".to_string())
+    }
+
+    fn dpi_scale(&self) -> f32 {
+        bgi_input::window_dpi_scale(self.hwnd)
+    }
+
+    fn focus(&mut self) {
+        bgi_input::focus_window(self.hwnd);
+    }
+
+    fn key_down(&mut self, vk: u16) {
+        bgi_input::key_down(vk);
+    }
+
+    fn key_up(&mut self, vk: u16) {
+        bgi_input::key_up(vk);
+    }
+
+    fn mouse_move_to(&mut self, x: i32, y: i32) {
+        bgi_input::mouse_move_to_client(self.hwnd, x, y);
+    }
+
+    fn mouse_move_by(&mut self, dx: i32, dy: i32) {
+        bgi_input::mouse_move_rel(dx, dy);
+    }
+
+    fn mouse_down(&mut self, button: MouseButton) {
+        match button {
+            MouseButton::Left => bgi_input::mouse_left_down(),
+            MouseButton::Right => bgi_input::mouse_right_down(),
+            MouseButton::Middle => bgi_input::mouse_middle_down(),
+        }
+    }
+
+    fn mouse_up(&mut self, button: MouseButton) {
+        match button {
+            MouseButton::Left => bgi_input::mouse_left_up(),
+            MouseButton::Right => bgi_input::mouse_right_up(),
+            MouseButton::Middle => bgi_input::mouse_middle_up(),
+        }
+    }
+
+    fn mouse_wheel(&mut self, notches: i32) {
+        bgi_input::mouse_wheel(notches);
+    }
+
+    fn camera_orientation(&mut self) -> Result<i32, String> {
+        (self.camera)()
+    }
+}
+
+fn macro_sink<'a>(
+    hwnd: isize,
+    camera: &'a mut dyn FnMut() -> Result<i32, String>,
+) -> WindowsActionSink<'a> {
+    WindowsActionSink { hwnd, camera }
+}
+
+fn macro_closures(
+    runtime: &Arc<ScriptHostRuntime>,
+    cancel: &Arc<AtomicBool>,
+) -> impl FnMut() -> Result<i32, String> {
+    let camera_runtime = runtime.clone();
+    let camera_cancel = cancel.clone();
+    move || {
+        camera_runtime
+            .camera_orientation(&camera_cancel)
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn run_key_mouse_task(
+    runtime: Arc<ScriptHostRuntime>,
+    cancel: Arc<AtomicBool>,
+    json: String,
+) -> Result<(), HostError> {
+    let mut camera = macro_closures(&runtime, &cancel);
+    let mut sink = macro_sink(runtime.hwnd, &mut camera);
+    let result = play_key_mouse(&json, &cancel, &mut sink)
+        .map_err(|e| HostError::Runtime("keyMouseScript".into(), e));
+    bgi_input::release_all_keys();
+    result
+}
+
+fn run_combat_task(
+    runtime: Arc<ScriptHostRuntime>,
+    cancel: Arc<AtomicBool>,
+    task_id: u64,
+    script: String,
+    avatar: Option<String>,
+) -> Result<(), HostError> {
+    bgi_input::focus_window(runtime.hwnd);
+    let mut host = runtime.pathing_host(task_id, cancel);
+    let result = crate::fight_host::run_combat_script_action(&mut host, &script, avatar.as_deref())
+        .map_err(|error| HostError::Runtime("combatScript".into(), error));
+    bgi_input::release_all_keys();
+    result
+}
+
+fn job_sleep(cancel: &AtomicBool, ms: u64) -> Result<(), HostError> {
+    crate::script_macro::sleep_cancelable(ms, cancel).map_err(|_| HostError::Cancelled)
+}
+
+fn click_actual(runtime: &ScriptHostRuntime, x: i32, y: i32) -> Result<(), HostError> {
+    let _pause = runtime.pauses.pause();
+    if bgi_input::mouse_left_click_client_checked(runtime.hwnd, x, y) {
+        Ok(())
+    } else {
+        Err(HostError::Runtime(
+            "input".into(),
+            "游戏窗口不在前台，点击已取消".into(),
+        ))
+    }
+}
+
+fn click_logical(runtime: &ScriptHostRuntime, x: f64, y: f64) -> Result<(), HostError> {
+    let (width, height) = bgi_input::window_client_size(runtime.hwnd)
+        .ok_or_else(|| HostError::Runtime("input".into(), "无法读取客户区尺寸".into()))?;
+    click_actual(
+        runtime,
+        (x * width as f64 / 1920.0).round() as i32,
+        (y * height as f64 / 1080.0).round() as i32,
+    )
+}
+
+fn click_result(runtime: &ScriptHostRuntime, result: &RegionResult) -> Result<(), HostError> {
+    if !result.exists {
+        return Err(HostError::Runtime("click".into(), "目标区域不存在".into()));
+    }
+    click_actual(
+        runtime,
+        (result.x + result.width / 2.0).round() as i32,
+        (result.y + result.height / 2.0).round() as i32,
+    )
+}
+
+fn asset_scale(source: &Mat) -> f64 {
+    (source.cols() as f64 / 1920.0).min(source.rows() as f64 / 1080.0)
+}
+
+fn party_choose_roi(source: &Mat, scale: f64) -> Rect {
+    Rect::new(
+        0,
+        source.rows() - (120.0 * scale) as i32,
+        source.cols() / 7,
+        (120.0 * scale) as i32,
+    )
+}
+
+fn required_runtime(
+    runtime: Option<Arc<ScriptHostRuntime>>,
+) -> Result<Arc<ScriptHostRuntime>, HostError> {
+    runtime.ok_or_else(|| HostError::Runtime("game".into(), "尚未选择目标游戏窗口".into()))
+}
+
+async fn run_blocking<T>(
+    f: impl FnOnce() -> Result<T, HostError> + Send + 'static,
+) -> Result<T, HostError>
+where
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| HostError::Runtime("worker".into(), e.to_string()))?
+}
+
+fn resolve_under(root: &Path, raw: &str) -> Result<PathBuf, HostError> {
+    let relative = bgi_script::safe_relative(raw)
+        .ok_or_else(|| HostError::Io(format!("非法脚本路径: {raw}")))?;
+    let path = root.join(relative);
+    if !path.starts_with(root) {
+        return Err(HostError::Io(format!("路径越界: {raw}")));
+    }
+    Ok(path)
+}
+
+fn write_text(path: PathBuf, text: String) -> Result<(), HostError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| HostError::Io(format!("创建目录失败: {e}")))?;
+    }
+    std::fs::write(&path, text).map_err(|e| HostError::Io(format!("写入失败: {e}")))
+}
+
+fn value_i64(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
+        .or_else(|| value.as_str()?.parse().ok())
+}
+
+fn value_f64(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn parse_vk(value: &Value) -> Result<u16, HostError> {
+    if let Some(vk) = value.as_u64().and_then(|v| u16::try_from(v).ok()) {
+        if vk > 0 {
+            return Ok(vk);
+        }
+    }
+    let raw = value.as_str().ok_or_else(|| {
+        HostError::InvalidArgs(
+            "vk".into(),
+            "应为 VK 数值或键名，例如 F2、VK_ESCAPE、B".into(),
+        )
+    })?;
+    let upper = raw.trim().to_ascii_uppercase();
+    let key = upper.strip_prefix("VK_").unwrap_or(&upper);
+    if key.len() == 1 {
+        let byte = key.as_bytes()[0];
+        if byte.is_ascii_alphanumeric() {
+            return Ok(byte as u16);
+        }
+    }
+    if let Some(number) = key.strip_prefix('F')
+        && let Ok(number) = number.parse::<u16>()
+        && (1..=24).contains(&number)
+    {
+        return Ok(0x70 + number - 1);
+    }
+    let vk = match key {
+        "ESCAPE" | "ESC" => 0x1B,
+        "ENTER" | "RETURN" => 0x0D,
+        "SPACE" => 0x20,
+        "TAB" => 0x09,
+        "BACK" | "BACKSPACE" => 0x08,
+        "SHIFT" => 0x10,
+        "CONTROL" | "CTRL" => 0x11,
+        "MENU" | "ALT" => 0x12,
+        "LSHIFT" => 0xA0,
+        "RSHIFT" => 0xA1,
+        "LCONTROL" | "LCTRL" => 0xA2,
+        "RCONTROL" | "RCTRL" => 0xA3,
+        "LMENU" | "LALT" => 0xA4,
+        "RMENU" | "RALT" => 0xA5,
+        "LEFT" => 0x25,
+        "UP" => 0x26,
+        "RIGHT" => 0x27,
+        "DOWN" => 0x28,
+        "INSERT" => 0x2D,
+        "DELETE" => 0x2E,
+        "HOME" => 0x24,
+        "END" => 0x23,
+        "PRIOR" | "PAGEUP" => 0x21,
+        "NEXT" | "PAGEDOWN" => 0x22,
+        "CAPITAL" | "CAPSLOCK" => 0x14,
+        "LWIN" => 0x5B,
+        "RWIN" => 0x5C,
+        "OEM_1" => 0xBA,
+        "OEM_PLUS" => 0xBB,
+        "OEM_COMMA" => 0xBC,
+        "OEM_MINUS" => 0xBD,
+        "OEM_PERIOD" => 0xBE,
+        "OEM_2" => 0xBF,
+        "OEM_3" => 0xC0,
+        "OEM_4" => 0xDB,
+        "OEM_5" => 0xDC,
+        "OEM_6" => 0xDD,
+        "OEM_7" => 0xDE,
+        _ => {
+            return Err(HostError::InvalidArgs(
+                "vk".into(),
+                format!("未知键名: {raw}"),
+            ));
+        }
+    };
+    Ok(vk)
+}
+
+fn parse_roi(args: &[Value], start: usize) -> Result<Option<Rect>, HostError> {
+    if args.len() < start + 4 {
+        return Ok(None);
+    }
+    let mut values = [0.0; 4];
+    for (offset, value) in values.iter_mut().enumerate() {
+        *value = value_f64(&args[start + offset])
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| HostError::InvalidArgs("roi".into(), "坐标应为数值".into()))?;
+    }
+    if values[2] <= 0.0 || values[3] <= 0.0 {
+        return Err(HostError::InvalidArgs(
+            "roi".into(),
+            "宽高必须大于 0".into(),
+        ));
+    }
+    Ok(Some(Rect::new(
+        values[0].round() as i32,
+        values[1].round() as i32,
+        values[2].round() as i32,
+        values[3].round() as i32,
+    )))
+}
+
+fn clamp_roi(width: i32, height: i32, roi: Option<Rect>) -> Result<Option<Rect>, HostError> {
+    let Some(roi) = roi else {
+        return Ok(None);
+    };
+    if width <= 0 || height <= 0 || roi.width <= 0 || roi.height <= 0 {
+        return Err(HostError::InvalidArgs("roi".into(), "识别区域为空".into()));
+    }
+    let x0 = roi.x.clamp(0, width - 1);
+    let y0 = roi.y.clamp(0, height - 1);
+    let x1 = (roi.x as i64 + roi.width as i64).clamp(x0 as i64 + 1, width as i64) as i32;
+    let y1 = (roi.y as i64 + roi.height as i64).clamp(y0 as i64 + 1, height as i64) as i32;
+    Ok(Some(Rect::new(x0, y0, x1 - x0, y1 - y0)))
+}
+
+fn recognition_threshold(value: &Value) -> f64 {
+    value
+        .get("threshold")
+        .or_else(|| value.get("Threshold"))
+        .and_then(value_f64)
+        .unwrap_or(0.8)
+}
+
+fn template_find_one(
+    source: &Mat,
+    template: &Mat,
+    roi: Option<Rect>,
+    recognition: &Value,
+) -> Result<RegionResult, HostError> {
+    let threshold = recognition_threshold(recognition);
+    let rect = roi.unwrap_or(Rect::new(0, 0, source.cols(), source.rows()));
+    if template.cols() <= 0
+        || template.rows() <= 0
+        || template.cols() > rect.width
+        || template.rows() > rect.height
+    {
+        return Ok(RegionResult::empty());
+    }
+    let search = Mat::roi(source, rect).map_err(cv_runtime)?;
+    let (point, score) = match_template_subpix(&search, template, imgproc::TM_CCOEFF_NORMED, None)
+        .map_err(|e| HostError::Runtime("TemplateMatch".into(), e.to_string()))?;
+    let exists = score.is_finite() && score >= threshold;
+    Ok(RegionResult {
+        x: rect.x as f64 + point.x as f64,
+        y: rect.y as f64 + point.y as f64,
+        width: template.cols() as f64,
+        height: template.rows() as f64,
+        score,
+        text: String::new(),
+        exists,
+    })
+}
+
+fn template_find_multi(
+    source: &Mat,
+    template: &Mat,
+    roi: Option<Rect>,
+    recognition: &Value,
+) -> Result<Vec<RegionResult>, HostError> {
+    let threshold = recognition_threshold(recognition);
+    let rect = roi.unwrap_or(Rect::new(0, 0, source.cols(), source.rows()));
+    if template.cols() <= 0
+        || template.rows() <= 0
+        || template.cols() > rect.width
+        || template.rows() > rect.height
+    {
+        return Ok(Vec::new());
+    }
+    let search = Mat::roi(source, rect).map_err(cv_runtime)?;
+    let mut scores = Mat::default();
+    imgproc::match_template(
+        &search,
+        template,
+        &mut scores,
+        imgproc::TM_CCOEFF_NORMED,
+        &no_array(),
+    )
+    .map_err(cv_runtime)?;
+    let max_matches = recognition
+        .get("maxMatchCount")
+        .or_else(|| recognition.get("MaxMatchCount"))
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    let mut results = Vec::new();
+    for _ in 0..1000 {
+        let mut min_value = 0.0;
+        let mut max_value = 0.0;
+        let mut min_location = Point::default();
+        let mut max_location = Point::default();
+        min_max_loc(
+            &scores,
+            Some(&mut min_value),
+            Some(&mut max_value),
+            Some(&mut min_location),
+            Some(&mut max_location),
+            &no_array(),
+        )
+        .map_err(cv_runtime)?;
+        if !max_value.is_finite() || max_value < threshold {
+            break;
+        }
+        results.push(RegionResult {
+            x: (rect.x + max_location.x) as f64,
+            y: (rect.y + max_location.y) as f64,
+            width: template.cols() as f64,
+            height: template.rows() as f64,
+            score: max_value,
+            text: String::new(),
+            exists: true,
+        });
+        if max_matches >= 0 && results.len() >= max_matches as usize {
+            break;
+        }
+        let suppress = Rect::new(
+            max_location.x,
+            max_location.y,
+            template.cols().min(scores.cols() - max_location.x),
+            template.rows().min(scores.rows() - max_location.y),
+        );
+        if suppress.width <= 0 || suppress.height <= 0 {
+            break;
+        }
+        imgproc::rectangle(
+            &mut scores,
+            suppress,
+            Scalar::all(-1.0),
+            -1,
+            imgproc::LINE_8,
+            0,
+        )
+        .map_err(cv_runtime)?;
+    }
+    Ok(results)
+}
+
+fn cv_runtime(error: opencv::Error) -> HostError {
+    HostError::Runtime("OpenCV".into(), error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use bgi_control::create_control_bus;
-    use std::path::Path;
 
-    fn kernel(dir: &Path) -> (CoreHostKernel, std::sync::Arc<AtomicBool>) {
+    fn kernel(dir: &Path) -> (CoreHostKernel, Arc<AtomicBool>) {
         let (_, _, endpoint) = create_control_bus(bgi_control::UiSnapshot::default());
         let cancel = Arc::new(AtomicBool::new(false));
         let k = CoreHostKernel::new(endpoint.log_publisher(), dir.to_path_buf(), cancel.clone());
@@ -324,7 +2349,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bgi-script-host-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let (k, _) = kernel(&dir);
-        // 绝对路径与 .. 逃逸都要拒绝
         assert!(k.resolve_path("C:/Windows/win.ini").is_err());
         assert!(k.resolve_path("../../evil.txt").is_err());
         assert!(k.resolve_path("records/a.txt").is_ok());
@@ -332,11 +2356,92 @@ mod tests {
     }
 
     #[test]
+    fn read_path_returns_root_relative_child_paths() {
+        let dir = std::env::temp_dir().join(format!("bgi-script-read-path-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("targets/nested")).unwrap();
+        std::fs::write(dir.join("targets/a.png"), b"x").unwrap();
+        let (k, _) = kernel(&dir);
+        let result = k
+            .sync_call("file.readPathSync", vec![json!("targets")])
+            .unwrap();
+        let paths: Vec<&str> = result
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        // 对齐 C# LimitedFile.ReadPathSync：返回根目录相对的反斜杠路径。
+        assert!(paths.contains(&"targets\\a.png"), "{paths:?}");
+        assert!(paths.contains(&"targets\\nested"), "{paths:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn unimplemented_methods_report_clear_errors() {
         let dir = std::env::temp_dir();
         let (k, _) = kernel(&dir);
-        let err = k.sync_call("genshin.tp", vec![]).unwrap_err();
+        let err = k.sync_call("genshin.nonExistentApi", vec![]).unwrap_err();
         assert!(matches!(err, HostError::Unimplemented(_)), "{err:?}");
+    }
+
+    #[test]
+    fn parses_csharp_script_key_names() {
+        assert_eq!(parse_vk(&json!("F2")).unwrap(), 0x71);
+        assert_eq!(parse_vk(&json!("VK_ESCAPE")).unwrap(), 0x1B);
+        assert_eq!(parse_vk(&json!("Escape")).unwrap(), 0x1B);
+        assert_eq!(parse_vk(&json!("B")).unwrap(), 0x42);
+        assert_eq!(parse_vk(&json!(0x59)).unwrap(), 0x59);
+        assert!(parse_vk(&json!("not-a-key")).is_err());
+    }
+
+    #[test]
+    fn template_matching_finds_expected_regions() {
+        let mut source =
+            Mat::new_rows_cols_with_default(100, 120, opencv::core::CV_8UC3, Scalar::all(0.0))
+                .unwrap();
+        for rect in [Rect::new(20, 30, 10, 12), Rect::new(70, 50, 10, 12)] {
+            imgproc::rectangle(
+                &mut source,
+                rect,
+                Scalar::all(255.0),
+                -1,
+                imgproc::LINE_8,
+                0,
+            )
+            .unwrap();
+            imgproc::rectangle(
+                &mut source,
+                Rect::new(rect.x + 2, rect.y + 2, rect.width - 4, rect.height - 4),
+                Scalar::all(0.0),
+                -1,
+                imgproc::LINE_8,
+                0,
+            )
+            .unwrap();
+        }
+        let template = Mat::roi(&source, Rect::new(20, 30, 10, 12))
+            .unwrap()
+            .try_clone()
+            .unwrap();
+        let recognition = json!({"threshold": 0.9});
+        let one = template_find_one(&source, &template, None, &recognition).unwrap();
+        assert!(one.exists, "{one:?}");
+        assert!((one.x - 20.0).abs() <= 1.0, "{one:?}");
+        assert!((one.y - 30.0).abs() <= 1.0, "{one:?}");
+        let many = template_find_multi(&source, &template, None, &recognition).unwrap();
+        assert_eq!(many.len(), 2, "{many:?}");
+        assert!(
+            many.iter()
+                .any(|r| (r.x - 70.0).abs() <= 1.0 && (r.y - 50.0).abs() <= 1.0)
+        );
+    }
+
+    #[test]
+    fn notification_without_title_is_still_accepted() {
+        let dir = std::env::temp_dir();
+        let (k, _) = kernel(&dir);
+        let result = k.sync_call("notification.send", vec![json!("hello"), Value::Null]);
+        assert!(result.is_ok());
     }
 
     #[tokio::test]
@@ -345,5 +2450,24 @@ mod tests {
         cancel.store(true, Ordering::Release);
         let result = k.async_call("sleep", vec![json!(5000)]).await;
         assert!(matches!(result, Err(HostError::Cancelled)), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn async_file_read_write_round_trip() {
+        let dir =
+            std::env::temp_dir().join(format!("bgi-script-async-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (k, _) = kernel(&dir);
+        let written = k
+            .async_call("file.writeText", vec![json!("data/a.txt"), json!("hello")])
+            .await
+            .unwrap();
+        assert_eq!(written, Value::Bool(true));
+        let text = k
+            .async_call("file.readText", vec![json!("data/a.txt")])
+            .await
+            .unwrap();
+        assert_eq!(text, Value::String("hello".into()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

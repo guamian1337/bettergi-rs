@@ -135,14 +135,24 @@ impl HandleScope {
 pub struct EchoKernel {
     pub cancelled: std::sync::atomic::AtomicBool,
     pub dropped: std::sync::Mutex<Vec<HostHandle>>,
+    /// 记录所有收到的调用，形如 `sync log.info(1)`。
+    pub calls: std::sync::Mutex<Vec<String>>,
 }
 
 impl HostKernel for EchoKernel {
     fn sync_call(&self, method: &str, args: Vec<HostValue>) -> Result<HostValue, HostError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("sync {method}({})", args.len()));
         Ok(json!({ "method": method, "args": args }))
     }
 
     fn async_call(&self, method: &str, args: Vec<HostValue>) -> HostFuture {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("async {method}({})", args.len()));
         let value = json!({ "method": method, "args": args });
         Box::pin(std::future::ready(Ok(value)))
     }
