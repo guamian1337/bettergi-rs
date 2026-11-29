@@ -6,8 +6,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClientRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible,
+    EnumWindows, GetClientRect, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible,
 };
 use windows::core::BOOL;
 
@@ -86,6 +86,16 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     });
 
     BOOL(1)
+}
+
+/// 当前前台窗口的进程名（含 .exe 扩展名）。无前台窗口/查询受限时返回 None。
+/// 供"当前焦点不是原神"检查按进程名判定（对齐 C# IsGenshinImpactActiveByProcess）。
+pub fn foreground_process_name() -> Option<String> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() || hwnd.0.is_null() {
+        return None;
+    }
+    query_process_name(hwnd)
 }
 
 fn query_process_name(hwnd: HWND) -> Option<String> {

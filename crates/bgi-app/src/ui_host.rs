@@ -13,9 +13,9 @@ use egui_wgpu::wgpu::rwh::{
     RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
 };
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
@@ -144,8 +144,20 @@ impl UiHost {
             raw_display_handle: Some(RawDisplayHandle::Windows(WindowsDisplayHandle::new())),
             raw_window_handle: RawWindowHandle::Win32(raw_window),
         };
+        // debug 构建下 wgpu 默认走 InstanceFlags::debugging()（DEBUG|VALIDATION），会拉进
+        // D3D12 debug layer 与 Vulkan 校验层：实测 D3D12SDKLayers 按 descriptor heap 容量镜像
+        // 一份 CDescriptor，单块 145MB，空闲时还额外烧半个核 CPU。这里默认关掉，
+        // 需要抓校验层报错时设 BGI_WGPU_VALIDATION=1。
+        let instance_flags = if std::env::var("BGI_WGPU_VALIDATION").is_ok_and(|v| v != "0") {
+            wgpu::InstanceFlags::debugging()
+        } else if cfg!(debug_assertions) {
+            wgpu::InstanceFlags::empty()
+        } else {
+            wgpu::InstanceFlags::default()
+        };
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
+            flags: instance_flags,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let surface = unsafe { instance.create_surface_unsafe(make_target()) }
@@ -609,6 +621,16 @@ unsafe extern "system" fn ui_wnd_proc(
             return LRESULT(0);
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
+            // Ctrl+V：TextEdit 依赖平台合成 Event::Paste，而 Ctrl+V 的 WM_CHAR 是
+            // 控制字符进不了 Text 通道；egui-winit 由它自己读剪贴板，这里手写
+            // 消息循环必须自己补上，否则所有输入框粘贴静默无效。
+            if wparam.0 as u16 == 'V' as u16
+                && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0
+                && let Some(text) = read_clipboard_text(hwnd)
+            {
+                state.events.push(Event::Paste(text));
+                state.needs_repaint = true;
+            }
             if let Some(key) = map_vk_to_egui(wparam.0 as u16) {
                 state.events.push(Event::Key {
                     key,
@@ -739,5 +761,31 @@ fn copy_to_clipboard(hwnd: HWND, text: &str) {
             }
         }
         let _ = CloseClipboard();
+    }
+}
+
+/// 读取剪贴板 CF_UNICODETEXT 文本，供 Ctrl+V 合成 `Event::Paste`。
+/// 剪贴板为空 / 不是文本 / 打不开时返回 None，不产生事件。
+fn read_clipboard_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return None;
+        }
+        let text = (|| {
+            let handle = GetClipboardData(13).ok()?; // CF_UNICODETEXT
+            let ptr = GlobalLock(HGLOBAL(handle.0)) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let _ = GlobalUnlock(HGLOBAL(handle.0));
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        text
     }
 }

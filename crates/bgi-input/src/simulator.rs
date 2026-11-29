@@ -1,18 +1,24 @@
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput,
+    SetActiveWindow, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetForegroundWindow, GetSystemMetrics, IsIconic, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow,
-    ShowWindow,
+    BringWindowToTop, FindWindowW, GetClientRect, GetForegroundWindow, GetSystemMetrics, IsIconic,
+    SC_RESTORE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SendMessageW, SetForegroundWindow, WM_COMMAND, WM_SYSCOMMAND,
 };
+use windows::core::w;
 
 const WHEEL_DELTA_NOTCH: i32 = 120;
 
@@ -41,17 +47,45 @@ fn window_has_expected_client_size(hwnd: isize, frame_size: (u32, u32)) -> bool 
     window_client_size(hwnd) == Some(frame_size)
 }
 
+/// 激活窗口并对齐 C# `SystemControl.FocusWindow` 的完整序列：
+/// SC_RESTORE 还原 → SetForegroundWindow → 等待脱离最小化 → BringWindowToTop → SetActiveWindow。
 pub fn focus_window(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
     let h = HWND(hwnd as *mut _);
     unsafe {
-        if IsIconic(h).as_bool() {
-            let _ = ShowWindow(h, SW_RESTORE);
-        }
+        let _ = SendMessageW(
+            h,
+            WM_SYSCOMMAND,
+            Some(WPARAM(SC_RESTORE as usize)),
+            Some(LPARAM(0)),
+        );
         let _ = SetForegroundWindow(h);
+        let mut waited = 0u32;
+        while IsIconic(h).as_bool() && waited < 200 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            waited += 10;
+        }
+        let _ = BringWindowToTop(h);
+        let _ = SetActiveWindow(h);
     }
+}
+
+/// 对齐 C# `SystemControl.MinimizeAndActivateWindow`：先向任务栏发
+/// WM_COMMAND(419) 触发"显示桌面"切换把所有窗口最小化，500ms 后再激活目标窗口。
+/// 用作 SetForegroundWindow 连续失败（Windows 前台锁）时的兜底升级路径。
+pub fn minimize_and_activate_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            let _ = SendMessageW(tray, WM_COMMAND, Some(WPARAM(419)), Some(LPARAM(0)));
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    focus_window(hwnd);
 }
 
 pub fn window_client_size(hwnd: isize) -> Option<(u32, u32)> {
@@ -437,6 +471,67 @@ pub fn mouse_middle_up_checked() -> Result<(), &'static str> {
     } else {
         Err("鼠标中键松开输入发送失败")
     }
+}
+
+/// 与 C# 脚本宿主一致：通过 Unicode 剪贴板和 Ctrl+V 输入文本。
+pub fn input_text(text: &str) -> Result<(), String> {
+    set_clipboard_text(text)?;
+    key_down(0x11); // VK_CONTROL
+    key_tap(0x56, 25); // V
+    key_up(0x11);
+    Ok(())
+}
+
+struct ClipboardGuard;
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+fn set_clipboard_text(text: &str) -> Result<(), String> {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let mut opened = false;
+    for _ in 0..10 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !opened {
+        return Err("打开剪贴板失败".into());
+    }
+    let _guard = ClipboardGuard;
+    unsafe {
+        EmptyClipboard().map_err(|e| format!("清空剪贴板失败: {e}"))?;
+        let memory = GlobalAlloc(GMEM_MOVEABLE, wide.len() * size_of::<u16>())
+            .map_err(|e| format!("分配剪贴板内存失败: {e}"))?;
+        let pointer = GlobalLock(memory);
+        if pointer.is_null() {
+            let _ = GlobalFree(Some(memory));
+            return Err("锁定剪贴板内存失败".into());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), pointer.cast::<u16>(), wide.len());
+        let _ = GlobalUnlock(memory);
+        if let Err(error) = SetClipboardData(13, Some(HANDLE(memory.0))) {
+            let _ = GlobalFree(Some(memory));
+            return Err(format!("写入剪贴板失败: {error}"));
+        }
+        // SetClipboardData 成功后内存所有权已移交系统。
+        Ok(())
+    }
+}
+
+/// 查询系统实际按键状态（对齐 C# Simulation.IsKeyDown / SendInputChannel.IsKeyDown）。
+/// 用于寻路循环每帧校验 W 是否仍被游戏侧按住（拾取/失焦会清键）。
+pub fn is_key_down(vk: u16) -> bool {
+    let state = unsafe { GetAsyncKeyState(vk as i32) };
+    (state as u16 & 0x8000) != 0
 }
 
 /// Releases common movement/modifier keys and mouse buttons on emergency stop.
