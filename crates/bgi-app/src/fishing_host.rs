@@ -648,6 +648,7 @@ mod tests {
                     cv_ocr: Arc::new(Mutex::new(CvOcrServices::new(
                         std::path::PathBuf::from("."),
                         core.log_publisher(),
+                        bgi_cv::teyvat_minimap::FineGrayMode::LazyLru,
                     ))),
                     events_tx,
                     pauses: PauseController::default(),
@@ -801,6 +802,7 @@ mod tests {
             cv_ocr: Arc::new(Mutex::new(CvOcrServices::new(
                 std::path::PathBuf::from("."),
                 core.log_publisher(),
+                bgi_cv::teyvat_minimap::FineGrayMode::LazyLru,
             ))),
             events_tx,
             pauses: PauseController::default(),

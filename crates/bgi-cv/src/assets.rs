@@ -194,7 +194,21 @@ impl AssetCatalog {
                 dict: r"Model\PaddleOCR\Rec\V5\PP-OCRv5_mobile_rec_infer\inference.yml".into(),
             },
             maps: BTreeMap::from([("Teyvat".into(), r"Map\Teyvat".into())]),
-            models: BTreeMap::from([("mine".into(), r"Model\Mine\bgi_mine.onnx".into())]),
+            models: BTreeMap::from([
+                ("mine".into(), r"Model\Mine\bgi_mine.onnx".into()),
+                (
+                    "combat.avatar_side".into(),
+                    r"Model\Common\avatar_side_classify_sim.onnx".into(),
+                ),
+                (
+                    "combat.e_skill".into(),
+                    r"Model\Common\e_classify_sim.onnx".into(),
+                ),
+                (
+                    "combat.q_burst".into(),
+                    r"Model\Common\q_classify_sim.onnx".into(),
+                ),
+            ]),
             ..Default::default()
         };
         let mut locales = BTreeMap::new();
@@ -307,6 +321,88 @@ pub fn validate_relative_path(path: impl AsRef<Path>) -> Result<(), AssetError> 
         return Err(AssetError::UnsafePath(path.display().to_string()));
     }
     Ok(())
+}
+
+/// NuGet package id for BetterGI's map assets (lowercase on-disk directory name).
+pub const BETTERGI_ASSETS_MAP_PACKAGE: &str = "bettergi.assets.map";
+/// BetterGI `BetterGI.Assets.Map` version preferred by the Rust version.
+pub const BETTERGI_ASSETS_MAP_VERSION: &str = "1.0.28";
+/// Content directory inside `BetterGI.Assets.Map`.
+pub const BETTERGI_ASSETS_MAP_CONTENT_DIR: &str = "contentFiles/any/any/Assets";
+/// Environment override pointing at an `Assets` root, `Map`, `Teyvat`, or the package root.
+pub const BGI_MAP_ASSETS_DIR_ENV: &str = "BGI_MAP_ASSETS_DIR";
+
+/// Returns `BGI_MAP_ASSETS_DIR` normalized to `.../Map/Teyvat` when it exists.
+pub fn teyvat_map_dir_override() -> Option<PathBuf> {
+    std::env::var_os(BGI_MAP_ASSETS_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| teyvat_map_dir_from(PathBuf::from(v)))
+}
+
+/// Returns NuGet-cached `BetterGI.Assets.Map` 1.0.28 `Assets/Map/Teyvat` when present.
+///
+/// The package contains map materials only; it is not a complete BetterGI `Assets` root
+/// (`index.json`, `Model`, `Templates`, ... are absent), so callers should keep using
+/// `AssetCatalog` for non-map assets and only replace the Teyvat map directory.
+pub fn nuget_teyvat_map_dir() -> Option<PathBuf> {
+    for base in nuget_packages_dirs() {
+        let root = base
+            .join(BETTERGI_ASSETS_MAP_PACKAGE)
+            .join(BETTERGI_ASSETS_MAP_VERSION)
+            .join(BETTERGI_ASSETS_MAP_CONTENT_DIR);
+        if let Some(dir) = teyvat_map_dir_from(root) {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// NuGet global-packages folders, in preference order.
+pub fn nuget_packages_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(v) = std::env::var_os("NUGET_PACKAGES").filter(|v| !v.is_empty()) {
+        push_unique_path(&mut dirs, PathBuf::from(v));
+    }
+    if let Some(v) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+    {
+        push_unique_path(&mut dirs, PathBuf::from(v).join(".nuget").join("packages"));
+    }
+    dirs
+}
+
+/// Normalizes a user/NuGet path to `.../Map/Teyvat` if it looks like Teyvat map materials.
+pub fn teyvat_map_dir_from(root: impl Into<PathBuf>) -> Option<PathBuf> {
+    let root = root.into();
+    let candidates = [
+        root.clone(),
+        root.join("Teyvat"),
+        root.join("Map").join("Teyvat"),
+        root.join("Assets").join("Map").join("Teyvat"),
+        root.join("contentFiles")
+            .join("any")
+            .join("any")
+            .join("Assets")
+            .join("Map")
+            .join("Teyvat"),
+    ];
+    candidates.into_iter().find(|p| is_teyvat_map_dir(p))
+}
+
+fn is_teyvat_map_dir(path: &Path) -> bool {
+    path.is_dir()
+        && (path.join("Teyvat_0_256_SIFT.kp.bin").is_file()
+            || path.join("Teyvat_0_256.png").is_file()
+            || path.join("mapback_info.json").is_file()
+            || path.join("layer_map_info.json").is_file()
+            || path.join("path_map_info.json").is_file())
+}
+
+fn push_unique_path(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dirs.iter().any(|d| d == &dir) {
+        dirs.push(dir);
+    }
 }
 
 fn ensure_contained_file(path: &Path, root: &Path) -> Result<(), AssetError> {

@@ -345,7 +345,12 @@ mod tests {
 
     #[test]
     fn loads_real_teyvat_256_sift_features_if_present() {
-        let dir = Path::new(r"d:\bgiprro\bgi_publish_new\Assets\Map\Teyvat");
+        let owned_dir = crate::assets::teyvat_map_dir_override()
+            .or_else(crate::assets::nuget_teyvat_map_dir)
+            .unwrap_or_else(|| {
+                Path::new(r"d:\bgiprro\bgi_publish_new\Assets\Map\Teyvat").to_path_buf()
+            });
+        let dir = owned_dir.as_path();
         if !dir.join("Teyvat_0_256_SIFT.kp.bin").exists() {
             return;
         }
@@ -354,12 +359,21 @@ mod tests {
         assert_eq!(matcher.train_desc.rows() as usize, matcher.keypoint_count());
         assert_eq!(matcher.train_desc.cols(), 128);
 
-        // Self-localization regression test against Mondstadt region of Teyvat_0_256.png
-        // Verifies both SIFT matching and UpRows origin alignment ((-876, 2278), not +4096 off).
+        // Self-localization regression test against Mondstadt region of Teyvat_0_256.png.
+        // Verifies SIFT matching and UpRows origin alignment. NuGet BetterGI.Assets.Map 1.0.28
+        // uses a 19-row 5632x4864 Teyvat_0_256.png (UpRows=11); older bgi_publish_new used
+        // 15-row 5632x3840 (UpRows=7). Choose a crop that exists in both maps' SIFT kp.bin.
         let map_256_path = dir.join("Teyvat_0_256.png");
         if map_256_path.exists() {
             let full_256 = imread(&*map_256_path.to_string_lossy(), IMREAD_GRAYSCALE).unwrap();
-            let crop_rect = core::Rect::new(4105, 1348, 420, 260);
+            let (crop_rect, expected_x, expected_y) = if full_256.rows() >= 4864 {
+                // NuGet 1.0.28 / 19-row Teyvat: kp.bin has a dense Mondstadt cluster here.
+                // image_to_game(2519.6877*8, 656.6989*8) with origin=(32768,24576), scale=2.
+                (core::Rect::new(2309, 526, 420, 260), 6305.0, 9661.0)
+            } else {
+                // Older 15-row Teyvat: verify not +4096 off.
+                (core::Rect::new(4105, 1348, 420, 260), -876.0, 2278.0)
+            };
             let crop = Mat::roi(&full_256, crop_rect).unwrap().clone_pointee();
             // Upscale 4x to mimic 1080p game screenshot before locate_big_map's 0.25x resize
             let mut upscaled = Mat::default();
@@ -376,8 +390,8 @@ mod tests {
             let (gx, gy, inliers) = matcher.locate_big_map(&upscaled).unwrap();
             assert!(inliers >= 20, "expected >=20 RANSAC inliers, got {inliers}");
             assert!(
-                (gx - (-876.0)).abs() < 4.0 && (gy - 2278.0).abs() < 4.0,
-                "expected Mondstadt (-876, 2278), got ({gx}, {gy})"
+                (gx - expected_x).abs() < 4.0 && (gy - expected_y).abs() < 4.0,
+                "expected ({expected_x}, {expected_y}), got ({gx}, {gy})"
             );
         }
     }

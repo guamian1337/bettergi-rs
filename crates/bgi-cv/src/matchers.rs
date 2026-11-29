@@ -247,7 +247,13 @@ fn ccoeff_match_value(template: &Mat, mask: Option<&Mat>) -> Result<(f64, f64), 
 /// Fast weighted-mask SqDiff matcher mirroring `BetterGenshinImpact`'s `FastSqDiffMatcher.cs`.
 pub struct FastSqDiffMatcher {
     pub source: Vec<Mat>,
-    source_sq: Vec<Mat>,
+    /// 通道平方和 `Σ_c I_c²`（单通道 CV_32F）。
+    ///
+    /// 原实现按通道各存一张 32F 平方图（C# 版 `_sourceSq` 同样如此），每层 12 字节/像素，
+    /// 占 `FastSqDiffMatcher` 常驻内存的 4/5。因为遮罩对每个通道都相同，
+    /// `Σ_c Σ_x I_c²·M = Σ_x M·Σ_c I_c²`，所以可以先把通道折叠掉：
+    /// 内存降到 4 字节/像素，匹配时平方项也从 3 次 `matchTemplate` 合成 1 次。
+    source_sq_sum: Mat,
 }
 
 impl FastSqDiffMatcher {
@@ -261,19 +267,33 @@ impl FastSqDiffMatcher {
 
         let mut split_src = Vector::<Mat>::new();
         core::split(source, &mut split_src)?;
-
-        let mut src_f = Mat::default();
-        source.convert_to(&mut src_f, CV_32F, 1.0, 0.0)?;
-        let mut src_sq_full = Mat::default();
-        core::multiply(&src_f, &src_f, &mut src_sq_full, 1.0, -1)?;
-
-        let mut split_sq = Vector::<Mat>::new();
-        core::split(&src_sq_full, &mut split_sq)?;
+        let source: Vec<Mat> = split_src.into_iter().collect();
+        let source_sq_sum = Self::sq_sum_from(&source)?;
 
         Ok(Self {
-            source: split_src.into_iter().collect(),
-            source_sq: split_sq.into_iter().collect(),
+            source,
+            source_sq_sum,
         })
+    }
+
+    /// 由若干 8U 单通道图构造 `Σ_c I_c²`（单通道 CV_32F）。
+    fn sq_sum_from(channels: &[Mat]) -> Result<Mat, CvError> {
+        let mut acc: Option<Mat> = None;
+        for src in channels {
+            let mut f = Mat::default();
+            src.convert_to(&mut f, CV_32F, 1.0, 0.0)?;
+            let mut sq = Mat::default();
+            core::multiply(&f, &f, &mut sq, 1.0, -1)?;
+            acc = Some(match acc {
+                None => sq,
+                Some(prev) => {
+                    let mut sum = Mat::default();
+                    core::add(&prev, &sq, &mut sum, &core::no_array(), -1)?;
+                    sum
+                }
+            });
+        }
+        acc.ok_or_else(|| CvError::InvalidImage("源图像没有可用通道".into()))
     }
 
     pub fn width(&self) -> i32 {
@@ -331,7 +351,7 @@ impl FastSqDiffMatcher {
         masked_templates: &[Mat],
         mask_f: &Mat,
     ) -> Result<(Point, f64), CvError> {
-        self.match_slices(&self.source, &self.source_sq, masked_templates, mask_f)
+        self.match_slices(&self.source, &self.source_sq_sum, masked_templates, mask_f)
     }
 
     pub fn match_roi(
@@ -342,7 +362,6 @@ impl FastSqDiffMatcher {
         channels: Option<&[usize]>,
     ) -> Result<(Point, f64), CvError> {
         let mut src_views = Vec::with_capacity(self.source.len());
-        let mut sq_views = Vec::with_capacity(self.source_sq.len());
         let mut tpl_views = Vec::with_capacity(masked_templates.len());
 
         let indices: Vec<usize> = match channels {
@@ -354,19 +373,25 @@ impl FastSqDiffMatcher {
             None => (0..self.source.len()).collect(),
         };
 
-        for idx in indices {
+        for &idx in &indices {
             src_views.push(Mat::roi(&self.source[idx], rect)?.clone_pointee());
-            sq_views.push(Mat::roi(&self.source_sq[idx], rect)?.clone_pointee());
             tpl_views.push(masked_templates[idx].clone());
         }
 
-        self.match_slices(&src_views, &sq_views, &tpl_views, mask_f)
+        // 全通道直接用预计算的通道平方和；只取部分通道时按需重算（ROI 很小）。
+        let sq_view = if indices.len() == self.source.len() {
+            Mat::roi(&self.source_sq_sum, rect)?.clone_pointee()
+        } else {
+            Self::sq_sum_from(&src_views)?
+        };
+
+        self.match_slices(&src_views, &sq_view, &tpl_views, mask_f)
     }
 
     fn match_slices(
         &self,
         source: &[Mat],
-        source_sq: &[Mat],
+        source_sq_sum: &Mat,
         masked_templates: &[Mat],
         mask_f: &Mat,
     ) -> Result<(Point, f64), CvError> {
@@ -404,12 +429,17 @@ impl FastSqDiffMatcher {
         cross_corr.convert_to(&mut scaled, -1, -2.0, 0.0)?;
         cross_corr = scaled;
 
-        for sq in source_sq {
-            imgproc::match_template(sq, mask_f, &mut temp, TM_CCORR, &core::no_array())?;
-            let mut sum = Mat::default();
-            core::add(&cross_corr, &temp, &mut sum, &core::no_array(), -1)?;
-            cross_corr = sum;
-        }
+        // 平方项：单通道 Σ_c I_c² 与遮罩做一次 CCORR 即可（原来按通道做 3 次再相加）。
+        imgproc::match_template(
+            source_sq_sum,
+            mask_f,
+            &mut temp,
+            TM_CCORR,
+            &core::no_array(),
+        )?;
+        let mut sum = Mat::default();
+        core::add(&cross_corr, &temp, &mut sum, &core::no_array(), -1)?;
+        cross_corr = sum;
 
         let mut min_val = 0.0;
         let mut min_loc = Point::default();
@@ -481,15 +511,23 @@ pub fn subpix_fit(src: &Mat, loc: Point) -> Result<Point2f, CvError> {
 
     let offset_x: f64 = ((2.0 * c[1] * c[3] - c[2] * c[4]) / discriminant).clamp(-1.0, 1.0);
     let offset_y: f64 = ((2.0 * c[0] * c[4] - c[2] * c[3]) / discriminant).clamp(-1.0, 1.0);
-    Ok(Point2f::new(
-        (offset_x + clamped_x as f64) as f32,
-        (offset_y + clamped_y as f64) as f32,
-    ))
+    let fitted_x = offset_x + clamped_x as f64;
+    let fitted_y = offset_y + clamped_y as f64;
+    // 平台区没有可靠的二次峰面，拟合可能把最佳点拉走数十像素。
+    // 亚像素修正只能落在整数最佳点邻域内，否则回退到原最佳点。
+    if !fitted_x.is_finite()
+        || !fitted_y.is_finite()
+        || (fitted_x - loc.x as f64).abs() > 1.0
+        || (fitted_y - loc.y as f64).abs() > 1.0
+    {
+        return Ok(Point2f::new(loc.x as f32, loc.y as f32));
+    }
+    Ok(Point2f::new(fitted_x as f32, fitted_y as f32))
 }
 
 pub fn match_template_subpix(
-    big_mat: &Mat,
-    small_mat: &Mat,
+    big_mat: &(impl core::MatTraitConst + core::ToInputArray),
+    small_mat: &(impl core::MatTraitConst + core::ToInputArray),
     mode: i32,
     mask: Option<&Mat>,
 ) -> Result<(Point2f, f64), CvError> {
