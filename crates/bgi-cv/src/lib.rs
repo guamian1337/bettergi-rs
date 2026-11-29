@@ -10,6 +10,8 @@ pub mod auto_wood_templates;
 #[cfg(feature = "opencv411")]
 pub mod chest_templates;
 #[cfg(feature = "opencv411")]
+pub mod combat_templates;
+#[cfg(feature = "opencv411")]
 pub mod expedition;
 #[cfg(feature = "opencv411")]
 pub mod fishing_templates;

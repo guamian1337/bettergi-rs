@@ -1,10 +1,16 @@
+#[cfg(feature = "combat")]
+pub mod combat_classifier;
+#[cfg(feature = "combat")]
+pub use combat_classifier::{
+    CombatCandidate, CombatClassification, CombatClassifier, CombatModelInfo, CombatModelKind,
+};
 #[cfg(feature = "paddle-ocr")]
 pub mod item_icon;
 #[cfg(feature = "paddle-ocr")]
 pub use item_icon::{ArtifactIconMatch, ItemIconMatch, ItemIconPaths, ItemIconRecognizer};
 #[cfg(feature = "paddle-ocr")]
 pub mod mining;
-#[cfg(feature = "paddle-ocr")]
+#[cfg(any(feature = "paddle-ocr", feature = "combat"))]
 pub mod paddle_ocr;
 #[cfg(feature = "paddle-ocr")]
 pub use mining::{MiningDetection, MiningDetector};
@@ -26,7 +32,7 @@ pub enum InferError {
     Runtime(String),
     #[error("I/O 失败: {0}")]
     Io(#[from] std::io::Error),
-    #[cfg(feature = "paddle-ocr")]
+    #[cfg(any(feature = "paddle-ocr", feature = "combat"))]
     #[error("OpenCV 前后处理失败: {0}")]
     Cv(#[from] bgi_cv::CvError),
 }

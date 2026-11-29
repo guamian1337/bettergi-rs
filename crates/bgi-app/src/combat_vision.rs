@@ -1,0 +1,1193 @@
+//! Combat-side team, active-avatar and E/Q vision integration.
+//!
+//! Model/template preparation is fail-closed and happens before capture. Individual
+//! avatar inference failures are recoverable through same-frame OCR; unknown team
+//! identities remain explicit `None` values for the combat engine to reject.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use bgi_cv::combat_templates::{
+    AvatarActiveCheckContext, CombatLayout, CombatTemplateMatcher, LayoutSource, asset_scale,
+    avatar_ocr_rect, avatar_side_icon_rect, combat_rois, index_rect_refresh_eligible,
+    is_white_rect, refresh_index_rects, to_gray,
+};
+use bgi_infer::combat_classifier::CombatClassification;
+use bgi_pathing::PathingHost;
+use bgi_task::fight::avatar::{Avatar, CombatAvatar, CombatAvatarTable};
+use bgi_task::fight::io::{
+    ESkillReadiness, FightIo, FightLogLevel, RecognitionMethod, SkillCdState, TeamRecognition,
+    TeamSlot,
+};
+use opencv::core::{Mat, MatTraitConst, Rect};
+use opencv::imgproc;
+
+use crate::fight_host::{extract_chinese, hsv_white_mask, try_parse_double};
+use crate::pathing_host::CorePathingHost;
+
+const CLASSIFY_CONFIDENCE: f32 = 0.7;
+const QIN_OR_COSTUME_CONFIDENCE: f32 = 0.51;
+const FAILURE_DUMP_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Default)]
+struct FailureDumpState {
+    by_category: HashMap<String, (String, Instant)>,
+}
+
+impl FailureDumpState {
+    fn should_save(&mut self, category: &str, state: &str) -> bool {
+        let now = Instant::now();
+        let changed = self
+            .by_category
+            .get(category)
+            .is_none_or(|(previous, _)| previous != state);
+        let due = self
+            .by_category
+            .get(category)
+            .is_none_or(|(_, at)| at.elapsed() >= FAILURE_DUMP_INTERVAL);
+        if changed || due {
+            self.by_category
+                .insert(category.to_string(), (state.to_string(), now));
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Long-lived visual context owned by one `CorePathingHost` instance.
+#[derive(Debug)]
+pub(crate) struct CombatVisionState {
+    pub(crate) matcher: Option<CombatTemplateMatcher>,
+    pub(crate) layout: Option<CombatLayout>,
+    pub(crate) active_context: AvatarActiveCheckContext,
+    pub(crate) last_team: Option<TeamRecognition>,
+    pub(crate) enable_e_skill_classify: bool,
+    failure_dumps: FailureDumpState,
+}
+
+impl CombatVisionState {
+    pub(crate) fn new(enable_e_skill_classify: bool) -> Self {
+        Self {
+            matcher: None,
+            layout: None,
+            active_context: AvatarActiveCheckContext::default(),
+            last_team: None,
+            enable_e_skill_classify,
+            failure_dumps: FailureDumpState::default(),
+        }
+    }
+}
+
+fn avatar_identity_from_label(
+    classification: &CombatClassification,
+) -> Result<(String, f32), String> {
+    let label = classification.label.as_str();
+    let threshold = if label.starts_with("Qin") || label.contains("Costume") {
+        QIN_OR_COSTUME_CONFIDENCE
+    } else {
+        CLASSIFY_CONFIDENCE
+    };
+    if !classification.confidence.is_finite() || classification.confidence < threshold {
+        return Err(format!(
+            "confidence={:.4} threshold={threshold:.2}",
+            classification.confidence
+        ));
+    }
+    // C# strips the first Costume suffix before looking up nameEn.
+    let name_en = label.split_once("Costume").map_or(label, |(base, _)| base);
+    if name_en.is_empty() || name_en.eq_ignore_ascii_case("Unknown") {
+        return Err(format!("unmapped nameEn={name_en}"));
+    }
+    let table = CombatAvatarTable::global();
+    let name = table
+        .standardize_english_name(name_en)
+        .filter(|name| *name != "未知角色")
+        .map(str::to_owned)
+        .ok_or_else(|| format!("unmapped nameEn={name_en}"))?;
+    if !table.is_known_avatar_name(&name) {
+        return Err(format!(
+            "mapped name is not known to CombatAvatarTable: {name}"
+        ));
+    }
+    Ok((name, threshold))
+}
+
+fn e_state_from_label(label: &str, name_en: &str) -> (SkillCdState, &'static str) {
+    if label
+        .split_whitespace()
+        .nth(1)
+        .is_none_or(|part| !part.eq_ignore_ascii_case(name_en))
+    {
+        return (SkillCdState::Unknown, "avatar_mismatch");
+    }
+    let parts: Vec<&str> = label.split_whitespace().collect();
+    if parts.len() < 4 {
+        return (SkillCdState::Unknown, "malformed_label");
+    }
+    if !parts[2].eq_ignore_ascii_case("01") {
+        return (SkillCdState::Cooldown, "non_01_code");
+    }
+    let lower = label.to_lowercase();
+    // `nocd` contains `cd`; this order is required.
+    if lower.contains("nocd") {
+        (SkillCdState::Ready, "classifier_nocd")
+    } else if lower.contains("cd") {
+        (SkillCdState::Cooldown, "classifier_cd")
+    } else {
+        (SkillCdState::Unknown, "unknown_label")
+    }
+}
+
+fn q_state_from_label(label: &str) -> (SkillCdState, &'static str) {
+    let lower = label.to_lowercase();
+    if lower.contains("cd 1") {
+        (SkillCdState::Cooldown, "classifier_cd_1")
+    } else if lower.contains("energy 1") && lower.contains("cd 0") {
+        (SkillCdState::Ready, "classifier_energy_1_cd_0")
+    } else {
+        (SkillCdState::Unknown, "unknown_label")
+    }
+}
+
+fn top_candidates(classification: &CombatClassification) -> String {
+    classification
+        .candidates
+        .iter()
+        .take(3)
+        .map(|candidate| format!("{}#{:.4}", candidate.label, candidate.confidence))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn save_combat_failure(
+    host: &mut CorePathingHost,
+    category: &str,
+    state: &str,
+    tag: &str,
+    frame: &Mat,
+    crop: Option<&Mat>,
+) {
+    if !host
+        .combat_vision
+        .failure_dumps
+        .should_save(category, state)
+    {
+        return;
+    }
+    let mut saved = Vec::new();
+    let mut errors = Vec::new();
+    if let Some(crop) = crop {
+        match crate::logging::save_failed_mat(tag, crop) {
+            Ok(path) => saved.push(path),
+            Err(error) => errors.push(format!("crop: {error}")),
+        }
+    }
+    match crate::logging::save_failed_mat(&format!("{tag}_frame"), frame) {
+        Ok(path) => saved.push(path),
+        Err(error) => errors.push(format!("frame: {error}")),
+    }
+    let paths = saved
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let suffix = if errors.is_empty() {
+        format!(" saved={paths}")
+    } else {
+        format!(" saved={paths} save_errors={}", errors.join(";"))
+    };
+    FightIo::log(
+        host,
+        FightLogLevel::Warn,
+        format!("[战斗视觉] 失败图 tag={tag} state={state}{suffix}"),
+    );
+}
+
+pub(crate) fn record_combat_failure(host: &mut CorePathingHost, tag: &str, state: &str) {
+    let frame = match host.capture_bgr_frame() {
+        Ok(frame) => frame,
+        Err(error) => {
+            FightIo::log(
+                host,
+                FightLogLevel::Warn,
+                format!("[战斗视觉] 失败图 tag={tag} 截图失败: {error}"),
+            );
+            return;
+        }
+    };
+    save_combat_failure(host, tag, state, tag, &frame, None);
+}
+
+pub(crate) fn prepare_combat_vision(host: &mut CorePathingHost) -> Result<(), String> {
+    let load_e = host.combat_vision.enable_e_skill_classify;
+    {
+        let cv_ocr = host.cv_ocr.clone();
+        let mut cv = cv_ocr.lock().unwrap();
+        cv.prepare_combat_vision(load_e)?;
+    }
+    if host.combat_vision.matcher.is_none() {
+        let matcher = CombatTemplateMatcher::new().map_err(|error| {
+            let message = format!("[战斗视觉] 嵌入模板加载失败: {error}");
+            FightIo::log(host, FightLogLevel::Error, message.clone());
+            message
+        })?;
+        host.combat_vision.matcher = Some(matcher);
+        FightIo::log(
+            host,
+            FightLogLevel::Info,
+            "[战斗视觉] 模板就绪 source=embedded count=7".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Five captures at most, one second apart. Asset preparation errors are returned
+/// immediately, before the first capture.
+pub(crate) fn recognize_team_with_retry(
+    host: &mut CorePathingHost,
+) -> Result<TeamRecognition, String> {
+    prepare_combat_vision(host)?;
+    let mut last_error = String::new();
+    for attempt in 0..5 {
+        if FightIo::is_cancelled(host) {
+            return Err("已取消".to_string());
+        }
+        match recognize_team_once(host, attempt + 1) {
+            Ok(team) => {
+                host.combat_vision.active_context.reset();
+                host.combat_vision.last_team = Some(team.clone());
+                return Ok(team);
+            }
+            Err(error) => {
+                last_error = error;
+                if attempt < 4 {
+                    FightIo::log(
+                        host,
+                        FightLogLevel::Warn,
+                        format!(
+                            "[队伍识别] attempt={} 失败，1 秒后重试: {last_error}",
+                            attempt + 1
+                        ),
+                    );
+                    PathingHost::sleep_ms(host, 1000);
+                }
+            }
+        }
+    }
+    let message = format!("识别队伍角色失败（已重试 5 次）: {last_error}");
+    FightIo::log(host, FightLogLevel::Error, message.clone());
+    Err(message)
+}
+
+struct SlotObservation {
+    avatar_roi: Rect,
+    ocr_roi: Rect,
+    avatar_crop: Mat,
+    classification: Option<CombatClassification>,
+    classification_error: Option<String>,
+    ocr_text: Option<String>,
+    ocr_confidence: f64,
+    ocr_error: Option<String>,
+}
+
+fn recognize_team_once(
+    host: &mut CorePathingHost,
+    attempt: usize,
+) -> Result<TeamRecognition, String> {
+    let frame = host.capture_bgr_frame()?;
+    let width = frame.cols();
+    let height = frame.rows();
+    let scale = asset_scale(width, height);
+    let matcher = host
+        .combat_vision
+        .matcher
+        .as_ref()
+        .expect("prepare_combat_vision loaded the matcher")
+        .clone();
+    let multiplayer = matcher
+        .detect_multiplayer(&frame)
+        .map_err(|error| format!("联机检测失败: {error}"))?;
+    let status = multiplayer.status;
+    FightIo::log(
+        host,
+        FightLogLevel::Info,
+        format!(
+            "[联机检测] multiplayer={} host={} players={} max_control={} source={:?} p_matches={} attempt={attempt}",
+            status.is_in_multi_game,
+            status.is_host,
+            status.player_count,
+            status
+                .max_control_avatar_count()
+                .map_err(|error| error.to_string())?,
+            multiplayer.source,
+            multiplayer.p_matches.len()
+        ),
+    );
+    let layout = matcher
+        .discover_layout_or_fixed(&frame, status, scale)
+        .map_err(|error| format!("队伍布局识别失败: {error}"))?;
+    if layout.source == LayoutSource::FixedFallback {
+        FightIo::log(
+            host,
+            FightLogLevel::Warn,
+            format!(
+                "[队伍布局] 动态布局失败，使用固定布局 reason={}",
+                layout.fallback_reason.as_deref().unwrap_or("unknown")
+            ),
+        );
+    }
+    FightIo::log(
+        host,
+        FightLogLevel::Debug,
+        format!(
+            "[队伍布局] source={:?} slots={} index={:?} scores={:?} reconstructed={:?} arrow={:?} grass_dew={} scale={scale:.4} frame={width}x{height}",
+            layout.source,
+            layout.index_rects.len(),
+            layout.index_rects,
+            layout.index_scores,
+            layout.reconstructed,
+            layout.arrow,
+            layout.grass_dew_offset_applied
+        ),
+    );
+    if layout.avatar_rois.is_empty() {
+        return Err("队伍布局没有可控角色槽位".to_string());
+    }
+
+    let mut observations = Vec::with_capacity(layout.avatar_rois.len());
+    for (index, (&avatar_roi, &ocr_roi)) in
+        layout.avatar_rois.iter().zip(&layout.ocr_rois).enumerate()
+    {
+        let avatar_crop = Mat::roi(&frame, avatar_roi)
+            .and_then(|view| view.try_clone())
+            .map_err(|error| format!("槽位 {} 头像 ROI 无效: {error}", index + 1))?;
+        observations.push(SlotObservation {
+            avatar_roi,
+            ocr_roi,
+            avatar_crop,
+            classification: None,
+            classification_error: None,
+            ocr_text: None,
+            ocr_confidence: 0.0,
+            ocr_error: None,
+        });
+    }
+
+    {
+        let cv_ocr = host.cv_ocr.clone();
+        let mut cv = cv_ocr.lock().unwrap();
+        cv.ensure_combat_classifier(host.combat_vision.enable_e_skill_classify)?;
+        for (index, observation) in observations.iter_mut().enumerate() {
+            let accepted = {
+                let classifier =
+                    cv.ensure_combat_classifier(host.combat_vision.enable_e_skill_classify)?;
+                match classifier.classify_avatar(&observation.avatar_crop) {
+                    Ok(classification) => {
+                        let accepted = avatar_identity_from_label(&classification).is_ok();
+                        observation.classification = Some(classification);
+                        accepted
+                    }
+                    Err(error) => {
+                        observation.classification_error =
+                            Some(format!("slot={} error={error}", index + 1));
+                        false
+                    }
+                }
+            };
+            if accepted {
+                continue;
+            }
+            match cv.ocr_script_mat(&frame, Some(observation.ocr_roi)) {
+                Ok(result) => {
+                    observation.ocr_confidence = result
+                        .regions
+                        .iter()
+                        .map(|region| f64::from(region.score))
+                        .fold(0.0_f64, f64::max);
+                    observation.ocr_text = Some(result.text);
+                }
+                Err(error) => observation.ocr_error = Some(error),
+            }
+        }
+    }
+
+    let table = CombatAvatarTable::global();
+    let mut slots = Vec::with_capacity(observations.len());
+    for (index, observation) in observations.into_iter().enumerate() {
+        let position = index + 1;
+        let classifier_result = observation
+            .classification
+            .as_ref()
+            .map(avatar_identity_from_label)
+            .transpose();
+        let (slot, fallback_reason) = match classifier_result {
+            Ok(Some((name, _))) => (
+                TeamSlot {
+                    position,
+                    name: Some(name),
+                    confidence: observation.classification.as_ref().unwrap().confidence as f64,
+                    method: RecognitionMethod::AvatarClassifier,
+                },
+                None,
+            ),
+            Ok(None) => (TeamSlot::unknown(position), Some("not_classified".into())),
+            Err(error) => {
+                let reason = observation.classification_error.clone().unwrap_or(error);
+                (TeamSlot::unknown(position), Some(reason))
+            }
+        };
+
+        let candidates = observation
+            .classification
+            .as_ref()
+            .map(top_candidates)
+            .unwrap_or_else(|| "-".to_string());
+        let raw_label = observation
+            .classification
+            .as_ref()
+            .map(|value| value.label.as_str())
+            .unwrap_or("-");
+        let confidence = observation
+            .classification
+            .as_ref()
+            .map_or(0.0, |value| value.confidence);
+        FightIo::log(
+            host,
+            FightLogLevel::Debug,
+            format!(
+                "[队伍槽位] position={position} avatar_roi={:?} ocr_roi={:?} label={raw_label} confidence={confidence:.4} top3={candidates} raw_ocr={:?} ocr_confidence={:.4} ocr_error={:?} infer_error={:?}",
+                observation.avatar_roi,
+                observation.ocr_roi,
+                observation.ocr_text,
+                observation.ocr_confidence,
+                observation.ocr_error,
+                observation.classification_error
+            ),
+        );
+
+        let mut slot = slot;
+        if let Some(reason) = fallback_reason {
+            FightIo::log(
+                host,
+                FightLogLevel::Warn,
+                format!("[队伍槽位] position={position} 分类不可用，回退 OCR reason={reason}"),
+            );
+            if let Some(text) = observation.ocr_text.as_deref() {
+                let chinese = extract_chinese(text);
+                if let Some(name) = table
+                    .standardize_name(&chinese)
+                    .filter(|name| table.is_known_avatar_name(name) && *name != "未知角色")
+                {
+                    slot = TeamSlot {
+                        position,
+                        name: Some(name.to_string()),
+                        confidence: observation.ocr_confidence.clamp(0.0, 1.0),
+                        method: RecognitionMethod::Ocr,
+                    };
+                }
+            }
+            if let Some(classification) = &observation.classification
+                && classification.confidence.is_finite()
+                && classification.confidence < CLASSIFY_CONFIDENCE
+            {
+                save_combat_failure(
+                    host,
+                    &format!("team_slot_{position}_low_confidence"),
+                    &classification.label,
+                    &format!("team_slot_{position}_low_confidence"),
+                    &frame,
+                    Some(&observation.avatar_crop),
+                );
+            }
+        }
+        if slot.name.is_none() {
+            FightIo::log(
+                host,
+                FightLogLevel::Warn,
+                format!("[队伍槽位] position={position} 身份未知 final=Unknown"),
+            );
+            save_combat_failure(
+                host,
+                &format!("team_slot_{position}_unknown"),
+                "unknown",
+                &format!("team_slot_{position}"),
+                &frame,
+                Some(&observation.avatar_crop),
+            );
+        } else {
+            FightIo::log(
+                host,
+                FightLogLevel::Info,
+                format!(
+                    "[队伍槽位] position={position} name={} confidence={:.4} source={:?} final=Known",
+                    slot.name.as_deref().unwrap_or("未知"),
+                    slot.confidence,
+                    slot.method
+                ),
+            );
+        }
+        slots.push(slot);
+    }
+
+    let identities_complete = !slots.is_empty()
+        && slots.iter().all(|slot| slot.name.is_some())
+        && slots
+            .iter()
+            .enumerate()
+            .all(|(index, slot)| slot.position == index + 1);
+    let max_controllable = status
+        .max_control_avatar_count()
+        .map_err(|error| error.to_string())?;
+    let team = TeamRecognition {
+        slots,
+        player_count: status.player_count as usize,
+        max_controllable_avatars: max_controllable as usize,
+        is_host: status.is_host,
+        identities_complete,
+    };
+    host.combat_vision.layout = Some(layout);
+    FightIo::log(
+        host,
+        FightLogLevel::Info,
+        format!(
+            "[队伍识别] final players={} host={} max_control={max_controllable} identities_complete={identities_complete} slots=[{}]",
+            team.player_count,
+            team.is_host,
+            team.slots
+                .iter()
+                .map(|slot| format!(
+                    "{}:{}:{:?}",
+                    slot.position,
+                    slot.name.as_deref().unwrap_or("Unknown"),
+                    slot.method
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    );
+    Ok(team)
+}
+
+pub(crate) fn active_avatar_index(host: &mut CorePathingHost) -> i32 {
+    let frame = match host.capture_bgr_frame() {
+        Ok(frame) => frame,
+        Err(error) => {
+            FightIo::log(
+                host,
+                FightLogLevel::Warn,
+                format!("[当前角色] 截图失败 code=-1 error={error}"),
+            );
+            return -1;
+        }
+    };
+    let gray = match to_gray(&frame) {
+        Ok(gray) => gray,
+        Err(error) => {
+            FightIo::log(
+                host,
+                FightLogLevel::Warn,
+                format!("[当前角色] 灰度转换失败 code=-1 error={error}"),
+            );
+            return -1;
+        }
+    };
+    let scale = asset_scale(frame.cols(), frame.rows());
+    let matcher = match host.combat_vision.matcher.as_ref() {
+        Some(matcher) => matcher.clone(),
+        None => {
+            FightIo::log(
+                host,
+                FightLogLevel::Warn,
+                "[当前角色] 模板未准备 code=-1".to_string(),
+            );
+            return -1;
+        }
+    };
+    if host.combat_vision.layout.is_none() {
+        let status = match matcher.detect_multiplayer(&frame) {
+            Ok(detection) => detection.status,
+            Err(error) => {
+                FightIo::log(
+                    host,
+                    FightLogLevel::Warn,
+                    format!("[当前角色] 无布局且联机检测失败 code=-1 error={error}"),
+                );
+                return -1;
+            }
+        };
+        match matcher.discover_layout_or_fixed(&frame, status, scale) {
+            Ok(layout) => host.combat_vision.layout = Some(layout),
+            Err(error) => {
+                FightIo::log(
+                    host,
+                    FightLogLevel::Warn,
+                    format!("[当前角色] 无布局且布局发现失败 code=-1 error={error}"),
+                );
+                return -1;
+            }
+        }
+    }
+    let layout = host
+        .combat_vision
+        .layout
+        .as_ref()
+        .expect("layout discovered");
+    let result = match matcher.detect_active_avatar(
+        &gray,
+        &layout.index_rects,
+        scale,
+        &mut host.combat_vision.active_context,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            FightIo::log(
+                host,
+                FightLogLevel::Warn,
+                format!("[当前角色] 检测失败 code=-1 error={error}"),
+            );
+            return -1;
+        }
+    };
+    FightIo::log(
+        host,
+        FightLogLevel::Debug,
+        format!(
+            "[当前角色] method={:?} evidence={:?} votes={:?} arrow={:?} arrow_counts={:?} failed_count={} layout={:?}",
+            result.detection.method,
+            result.detection.evidence,
+            result.detection.votes,
+            result.detection.arrow,
+            result.context.active_index_by_arrow_count,
+            result.context.total_check_failed_count,
+            layout.source
+        ),
+    );
+    if result.code > 0 {
+        FightIo::log(
+            host,
+            FightLogLevel::Info,
+            format!(
+                "[当前角色] final index={} method={:?}",
+                result.code, result.detection.method
+            ),
+        );
+        return result.code;
+    }
+    if result.code == -2 {
+        FightIo::log(
+            host,
+            FightLogLevel::Info,
+            "[当前角色] final code=-2 method=ArrowPending 无输入重试".to_string(),
+        );
+        return result.code;
+    }
+
+    let failed_count = result.context.total_check_failed_count;
+    let level = if failed_count >= 3 {
+        FightLogLevel::Error
+    } else {
+        FightLogLevel::Warn
+    };
+    FightIo::log(
+        host,
+        level,
+        format!(
+            "[当前角色] final code=-1 method={:?} failed_count={failed_count}",
+            result.detection.method
+        ),
+    );
+    let expected = host
+        .combat_vision
+        .last_team
+        .as_ref()
+        .map_or(0, |team| team.slots.len());
+    let observed = host
+        .combat_vision
+        .layout
+        .as_ref()
+        .map_or(0, |layout| layout.index_rects.len());
+    if index_rect_refresh_eligible(result.context.total_check_failed_count, observed, expected) {
+        save_combat_failure(
+            host,
+            "layout_refresh",
+            &format!("failed_{}", result.context.total_check_failed_count),
+            "layout_refresh",
+            &frame,
+            None,
+        );
+        let status = match matcher.detect_multiplayer(&frame) {
+            Ok(detection) => detection.status,
+            Err(error) => {
+                FightIo::log(
+                    host,
+                    FightLogLevel::Warn,
+                    format!("[编号框刷新] 联机检测失败: {error}"),
+                );
+                return -1;
+            }
+        };
+        match matcher.discover_dynamic_layout(&gray, status, scale) {
+            Ok(dynamic) => {
+                let (level, message) = {
+                    let layout = host.combat_vision.layout.as_mut().expect("layout exists");
+                    match refresh_index_rects(&mut layout.index_rects, &dynamic) {
+                        Ok(refresh) if refresh.accepted => {
+                            layout.avatar_rois = layout
+                                .index_rects
+                                .iter()
+                                .map(|rect| avatar_side_icon_rect(*rect, scale))
+                                .collect::<Result<Vec<_>, _>>()
+                                .unwrap_or_default();
+                            layout.ocr_rois = layout
+                                .index_rects
+                                .iter()
+                                .map(|rect| avatar_ocr_rect(*rect, scale))
+                                .collect::<Result<Vec<_>, _>>()
+                                .unwrap_or_default();
+                            layout.source = dynamic.source;
+                            layout.index_scores = dynamic.index_scores;
+                            layout.reconstructed = dynamic.reconstructed;
+                            layout.arrow = dynamic.arrow;
+                            layout.grass_dew_offset_applied = false;
+                            layout.fallback_reason = None;
+                            host.combat_vision
+                                .active_context
+                                .reset_failures_after_success_or_refresh();
+                            (
+                                FightLogLevel::Info,
+                                format!(
+                                    "[编号框刷新] accepted=true slots={} source={:?} previous={:?} replacement={:?}",
+                                    layout.index_rects.len(),
+                                    layout.source,
+                                    refresh.previous,
+                                    refresh.replacement
+                                ),
+                            )
+                        }
+                        Ok(refresh) => (
+                            FightLogLevel::Warn,
+                            format!("[编号框刷新] accepted=false reason={:?}", refresh.reason),
+                        ),
+                        Err(error) => (
+                            FightLogLevel::Warn,
+                            format!("[编号框刷新] 更新失败: {error}"),
+                        ),
+                    }
+                };
+                FightIo::log(host, level, message);
+            }
+            Err(error) => FightIo::log(
+                host,
+                FightLogLevel::Warn,
+                format!("[编号框刷新] 动态发现失败: {error}"),
+            ),
+        }
+    } else {
+        save_combat_failure(
+            host,
+            "active_unknown",
+            &format!("{:?}", result.detection.method),
+            "active_unknown",
+            &frame,
+            None,
+        );
+    }
+    -1
+}
+
+pub(crate) fn has_any_index_rect(host: &mut CorePathingHost) -> bool {
+    let frame = match host.capture_bgr_frame() {
+        Ok(frame) => frame,
+        Err(_) => return false,
+    };
+    let gray = match to_gray(&frame) {
+        Ok(gray) => gray,
+        Err(_) => return false,
+    };
+    let scale = asset_scale(frame.cols(), frame.rows());
+    let matcher = match host.combat_vision.matcher.as_ref() {
+        Some(matcher) => matcher.clone(),
+        None => return false,
+    };
+    if host.combat_vision.layout.is_none() {
+        let status = match matcher.detect_multiplayer(&frame) {
+            Ok(detection) => detection.status,
+            Err(_) => return false,
+        };
+        match matcher.discover_layout_or_fixed(&frame, status, scale) {
+            Ok(layout) => host.combat_vision.layout = Some(layout),
+            Err(_) => return false,
+        }
+    }
+    let found = host.combat_vision.layout.as_ref().is_some_and(|layout| {
+        layout.index_rects.iter().any(|rect| {
+            Mat::roi(&gray, *rect)
+                .and_then(|view| view.try_clone())
+                .ok()
+                .and_then(|view| is_white_rect(&view).ok())
+                .unwrap_or(false)
+        })
+    });
+    FightIo::log(
+        host,
+        FightLogLevel::Debug,
+        format!("[编号框存在性] final={found}"),
+    );
+    found
+}
+
+fn readiness_unknown(
+    host: &mut CorePathingHost,
+    skill: &str,
+    reason: &str,
+    frame: &Mat,
+    crop: Option<&Mat>,
+    classification: Option<&CombatClassification>,
+) -> SkillCdState {
+    let state = classification.map_or_else(
+        || reason.to_string(),
+        |value| format!("{}:{:.4}", value.label, value.confidence),
+    );
+    FightIo::log(
+        host,
+        FightLogLevel::Warn,
+        format!("[技能就绪] skill={skill} final=Unknown reason={reason} evidence={state}"),
+    );
+    save_combat_failure(
+        host,
+        &format!("readiness_unknown_{skill}"),
+        &state,
+        &format!("readiness_unknown_{skill}"),
+        frame,
+        crop,
+    );
+    SkillCdState::Unknown
+}
+
+pub(crate) fn read_e_skill_state(
+    host: &mut CorePathingHost,
+    config: &CombatAvatar,
+) -> Option<ESkillReadiness> {
+    if !host.combat_vision.enable_e_skill_classify {
+        return None;
+    }
+    let frame = match host.capture_bgr_frame() {
+        Ok(frame) => frame,
+        Err(error) => {
+            FightIo::log(
+                host,
+                FightLogLevel::Warn,
+                format!("[技能就绪] skill=E final=Unknown reason=capture error={error}"),
+            );
+            return Some(ESkillReadiness::unknown());
+        }
+    };
+    let rois = match combat_rois(
+        frame.cols(),
+        frame.rows(),
+        asset_scale(frame.cols(), frame.rows()),
+    ) {
+        Ok(rois) => rois,
+        Err(error) => {
+            FightIo::log(
+                host,
+                FightLogLevel::Warn,
+                format!("[技能就绪] skill=E final=Unknown reason=roi error={error}"),
+            );
+            return Some(ESkillReadiness::unknown());
+        }
+    };
+    let crop = match Mat::roi(&frame, rois.e_classify).and_then(|view| view.try_clone()) {
+        Ok(crop) => crop,
+        Err(error) => {
+            FightIo::log(
+                host,
+                FightLogLevel::Warn,
+                format!("[技能就绪] skill=E final=Unknown reason=crop error={error}"),
+            );
+            return Some(ESkillReadiness::unknown());
+        }
+    };
+    // Prepare the OCR image from this exact captured frame before inference. It is
+    // used only when the classifier explicitly reports Cooldown.
+    let cd_image = hsv_white_mask(&frame, rois.e_cooldown)
+        .ok()
+        .and_then(|mask| {
+            let mut bgr = Mat::default();
+            imgproc::cvt_color(
+                &mask,
+                &mut bgr,
+                imgproc::COLOR_GRAY2BGR,
+                0,
+                opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
+            )
+            .ok()?;
+            Some(bgr)
+        });
+    let (classification, cd_seconds) = {
+        let cv_ocr = host.cv_ocr.clone();
+        let mut cv = cv_ocr.lock().unwrap();
+        let classifier = match cv.ensure_combat_classifier(true) {
+            Ok(classifier) => classifier,
+            Err(error) => {
+                FightIo::log(host, FightLogLevel::Error, error);
+                return Some(ESkillReadiness::unknown());
+            }
+        };
+        let classification = match classifier.classify_e(&crop) {
+            Ok(classification) => classification,
+            Err(error) => {
+                FightIo::log(
+                    host,
+                    FightLogLevel::Error,
+                    format!("[技能就绪] skill=E 推理失败: {error}"),
+                );
+                return Some(ESkillReadiness::unknown());
+            }
+        };
+        let mut cd_seconds = None;
+        if classification.confidence.is_finite()
+            && classification.confidence > CLASSIFY_CONFIDENCE
+            && e_state_from_label(&classification.label, &config.name_en).0
+                == SkillCdState::Cooldown
+            && let Some(cd_image) = cd_image.as_ref()
+        {
+            cd_seconds = cv
+                .ocr_rec_only_mat(cd_image)
+                .ok()
+                .and_then(|result| try_parse_double(&result.text))
+                .filter(|cd| *cd > 0.0 && *cd <= config.skill_cd);
+        }
+        (classification, cd_seconds)
+    };
+    FightIo::log(
+        host,
+        FightLogLevel::Debug,
+        format!(
+            "[技能就绪] skill=E avatar={} name_en={} roi={:?} cd_roi={:?} label={} confidence={:.4} top3={} ocr_cd={:?}",
+            config.name,
+            config.name_en,
+            rois.e_classify,
+            rois.e_cooldown,
+            classification.label,
+            classification.confidence,
+            top_candidates(&classification),
+            cd_seconds
+        ),
+    );
+    if !classification.confidence.is_finite() || classification.confidence <= CLASSIFY_CONFIDENCE {
+        return Some(ESkillReadiness {
+            state: readiness_unknown(
+                host,
+                "E",
+                "low_confidence",
+                &frame,
+                Some(&crop),
+                Some(&classification),
+            ),
+            cd_seconds: None,
+        });
+    }
+    let (state, source) = e_state_from_label(&classification.label, &config.name_en);
+    if state == SkillCdState::Unknown {
+        return Some(ESkillReadiness {
+            state: readiness_unknown(
+                host,
+                "E",
+                source,
+                &frame,
+                Some(&crop),
+                Some(&classification),
+            ),
+            cd_seconds: None,
+        });
+    }
+    FightIo::log(
+        host,
+        FightLogLevel::Info,
+        format!(
+            "[技能就绪] skill=E avatar={} final={state:?} source={source} label={} confidence={:.4} cd={:?}",
+            config.name, classification.label, classification.confidence, cd_seconds
+        ),
+    );
+    Some(ESkillReadiness {
+        state,
+        cd_seconds: (state == SkillCdState::Cooldown)
+            .then_some(cd_seconds)
+            .flatten(),
+    })
+}
+
+pub(crate) fn burst_state(host: &mut CorePathingHost) -> SkillCdState {
+    let frame = match host.capture_bgr_frame() {
+        Ok(frame) => frame,
+        Err(error) => {
+            FightIo::log(
+                host,
+                FightLogLevel::Warn,
+                format!("[技能就绪] skill=Q final=Unknown reason=capture error={error}"),
+            );
+            return SkillCdState::Unknown;
+        }
+    };
+    let rois = match combat_rois(
+        frame.cols(),
+        frame.rows(),
+        asset_scale(frame.cols(), frame.rows()),
+    ) {
+        Ok(rois) => rois,
+        Err(error) => {
+            FightIo::log(
+                host,
+                FightLogLevel::Warn,
+                format!("[技能就绪] skill=Q final=Unknown reason=roi error={error}"),
+            );
+            return SkillCdState::Unknown;
+        }
+    };
+    let crop = match Mat::roi(&frame, rois.q_classify).and_then(|view| view.try_clone()) {
+        Ok(crop) => crop,
+        Err(error) => {
+            FightIo::log(
+                host,
+                FightLogLevel::Warn,
+                format!("[技能就绪] skill=Q final=Unknown reason=crop error={error}"),
+            );
+            return SkillCdState::Unknown;
+        }
+    };
+    let classification = {
+        let cv_ocr = host.cv_ocr.clone();
+        let mut cv = cv_ocr.lock().unwrap();
+        match cv.ensure_combat_classifier(host.combat_vision.enable_e_skill_classify) {
+            Ok(classifier) => match classifier.classify_q(&crop) {
+                Ok(classification) => Some(classification),
+                Err(error) => {
+                    FightIo::log(
+                        host,
+                        FightLogLevel::Error,
+                        format!("[技能就绪] skill=Q 推理失败: {error}"),
+                    );
+                    None
+                }
+            },
+            Err(error) => {
+                FightIo::log(host, FightLogLevel::Error, error);
+                None
+            }
+        }
+    };
+    let Some(classification) = classification else {
+        return readiness_unknown(host, "Q", "inference", &frame, Some(&crop), None);
+    };
+    FightIo::log(
+        host,
+        FightLogLevel::Debug,
+        format!(
+            "[技能就绪] skill=Q roi={:?} label={} confidence={:.4} top3={}",
+            rois.q_classify,
+            classification.label,
+            classification.confidence,
+            top_candidates(&classification)
+        ),
+    );
+    if !classification.confidence.is_finite() || classification.confidence <= CLASSIFY_CONFIDENCE {
+        return readiness_unknown(
+            host,
+            "Q",
+            "low_confidence",
+            &frame,
+            Some(&crop),
+            Some(&classification),
+        );
+    }
+    let (state, source) = q_state_from_label(&classification.label);
+    if state == SkillCdState::Unknown {
+        return readiness_unknown(
+            host,
+            "Q",
+            source,
+            &frame,
+            Some(&crop),
+            Some(&classification),
+        );
+    }
+    FightIo::log(
+        host,
+        FightLogLevel::Info,
+        format!(
+            "[技能就绪] skill=Q final={state:?} source={source} label={} confidence={:.4}",
+            classification.label, classification.confidence
+        ),
+    );
+    state
+}
+
+/// Best-effort non-combat callers keep known slots without renumbering them.
+pub(crate) fn avatars_from_team(team: &TeamRecognition) -> Vec<Avatar> {
+    team.slots
+        .iter()
+        .filter_map(|slot| {
+            slot.name
+                .as_ref()
+                .map(|name| Avatar::new(name.clone(), slot.position, -1.0))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn classification(label: &str, confidence: f32) -> CombatClassification {
+        CombatClassification {
+            label: label.to_string(),
+            confidence,
+            candidates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn avatar_thresholds_costume_qin_and_unknown_mapping_are_explicit() {
+        assert!(avatar_identity_from_label(&classification("Ayaka", 0.69)).is_err());
+        assert!(avatar_identity_from_label(&classification("Ayaka", 0.70)).is_ok());
+        assert!(avatar_identity_from_label(&classification("Qin", 0.51)).is_ok());
+        assert!(avatar_identity_from_label(&classification("AyakaCostume", 0.51)).is_ok());
+        assert!(avatar_identity_from_label(&classification("NotAnAvatar", 0.99)).is_err());
+        assert!(avatar_identity_from_label(&classification("Unknown", 0.99)).is_err());
+    }
+
+    #[test]
+    fn e_label_contract_checks_identity_code_and_nocd_order() {
+        assert_eq!(
+            e_state_from_label("S Arlecchino 01 nocd", "Arlecchino"),
+            (SkillCdState::Ready, "classifier_nocd")
+        );
+        assert_eq!(
+            e_state_from_label("S Arlecchino 02 nocd", "Arlecchino"),
+            (SkillCdState::Cooldown, "non_01_code")
+        );
+        assert_eq!(
+            e_state_from_label("S Arlecchino 01 cd", "Arlecchino"),
+            (SkillCdState::Cooldown, "classifier_cd")
+        );
+        assert_eq!(
+            e_state_from_label("S Ayaka 01 nocd", "Arlecchino").0,
+            SkillCdState::Unknown
+        );
+    }
+
+    #[test]
+    fn q_label_contract_accepts_only_two_explicit_states() {
+        assert_eq!(
+            q_state_from_label("cd 1"),
+            (SkillCdState::Cooldown, "classifier_cd_1")
+        );
+        assert_eq!(
+            q_state_from_label("energy 1 cd 0"),
+            (SkillCdState::Ready, "classifier_energy_1_cd_0")
+        );
+        assert_eq!(q_state_from_label("energy 0 cd 0").0, SkillCdState::Unknown);
+    }
+}

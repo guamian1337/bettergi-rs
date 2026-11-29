@@ -1,3 +1,5 @@
+use opencv::prelude::MatTraitConst;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -5,7 +7,7 @@ use bgi_control::{CvDebugResult, LogLevel, LogPublisher};
 use bgi_cv::artifact_salvage::{
     ArtifactSalvageMatcher, ArtifactSalvageObservation, resize_card_for_icon,
 };
-use bgi_cv::assets::AssetCatalog;
+use bgi_cv::assets::{AssetCatalog, nuget_teyvat_map_dir, teyvat_map_dir_override};
 use bgi_cv::attribute_page::attribute_tab_ocr_image;
 use bgi_cv::auto_pick_templates::{AutoPickObservation, AutoPickPromptMatcher};
 use bgi_cv::auto_wood_templates::{AutoWoodMatcher, AutoWoodObservation, AutoWoodProbes};
@@ -19,10 +21,11 @@ use bgi_cv::reward_cards::{
 };
 use bgi_cv::reward_templates::RewardTemplateMatcher;
 use bgi_cv::sift_map::BigMapSiftMatcher;
-use bgi_cv::teyvat_minimap::{LayerLoadScope, TeyvatMiniMapLocalizer};
+use bgi_cv::teyvat_minimap::{FineGrayMode, LayerLoadScope, TeyvatMiniMapLocalizer};
 use bgi_cv::ui_templates::{
     MotionStatus as CvMotionStatus, ScreenProbe, UiScreenMatcher, UiScreenProbes, UiTemplateMatcher,
 };
+use bgi_infer::combat_classifier::{CombatClassifier, CombatModelKind};
 use bgi_infer::paddle_ocr::{NormalizedRoi, PaddleOcrEngine, PaddleOcrPaths};
 use bgi_infer::{
     IdleUnloadPolicy, ItemIconMatch, ItemIconRecognizer, MiningDetector, OcrResult, OcrService,
@@ -91,7 +94,11 @@ pub(crate) struct CvOcrServices {
     item_icon_recognizer: Option<ItemIconRecognizer>,
     mining_detector: Option<MiningDetector>,
     weapon_name_catalog: Option<WeaponNameCatalog>,
+    combat_classifier: Option<CombatClassifier>,
+    combat_load_e: Option<bool>,
+    combat_classifier_last_used: Option<Instant>,
     ocr: Option<PaddleOcrEngine>,
+    map_gray_mode: FineGrayMode,
     last_minimap_pos: Option<(f32, f32)>,
     cooking_ui_checked: Option<Instant>,
     cooking_page: bool,
@@ -103,7 +110,11 @@ pub(crate) struct CvOcrServices {
 }
 
 impl CvOcrServices {
-    pub(crate) fn new(assets_dir: PathBuf, log_pub: LogPublisher) -> Self {
+    pub(crate) fn new(
+        assets_dir: PathBuf,
+        log_pub: LogPublisher,
+        map_gray_mode: FineGrayMode,
+    ) -> Self {
         let assets = AssetCatalog::load(&assets_dir, "zh-CN")
             .or_else(|_| AssetCatalog::embedded_fallback(&assets_dir))
             .unwrap_or_else(|_| {
@@ -126,12 +137,16 @@ impl CvOcrServices {
             item_icon_recognizer: None,
             mining_detector: None,
             weapon_name_catalog: None,
+            combat_classifier: None,
+            combat_load_e: None,
+            combat_classifier_last_used: None,
             ocr: None,
             last_minimap_pos: None,
             cooking_ui_checked: None,
             cooking_page: false,
             cooking_confirm: None,
             cooking_recover: None,
+            map_gray_mode,
             log_pub,
             last_failed_save: None,
             auto_wood_report: None,
@@ -203,15 +218,18 @@ impl CvOcrServices {
 
     fn ensure_minimap(&mut self) -> Result<&mut TeyvatMiniMapLocalizer, String> {
         if self.minimap.is_none() {
-            let teyvat_dir = self
-                .assets
-                .map("Teyvat")
-                .unwrap_or_else(|_| self.assets_root().join("Map").join("Teyvat"));
+            let teyvat_dir = self.teyvat_map_dir();
             let started = Instant::now();
-            let mut localizer = TeyvatMiniMapLocalizer::new(
+            // 环境变量 BGI_MAP_GRAY_MODE 优先于 core_config.json 的 map_gray_mode。
+            let mode = match std::env::var("BGI_MAP_GRAY_MODE") {
+                Ok(v) if !v.is_empty() => FineGrayMode::parse(&v),
+                _ => self.map_gray_mode,
+            };
+            let mut localizer = TeyvatMiniMapLocalizer::new_with_mode(
                 &teyvat_dir,
                 LayerLoadScope::AllLayers,
                 Duration::from_secs(180),
+                mode,
             )
             .map_err(|e| e.to_string())?;
             localizer.ensure_loaded().map_err(|e| e.to_string())?;
@@ -219,9 +237,10 @@ impl CvOcrServices {
                 LogLevel::Info,
                 "CV",
                 format!(
-                    "[小地图] 已加载全量地表与分层模板 ({} 层, {:.0}ms)",
+                    "[小地图] 已加载全量地表与分层模板 ({} 层, {:.0}ms, 精匹配模式: {})",
                     localizer.loaded_layer_count(),
-                    started.elapsed().as_secs_f32() * 1000.0
+                    started.elapsed().as_secs_f32() * 1000.0,
+                    mode.as_str(),
                 ),
             );
             self.minimap = Some(localizer);
@@ -231,10 +250,7 @@ impl CvOcrServices {
 
     fn ensure_sift(&mut self) -> Result<&mut BigMapSiftMatcher, String> {
         if self.sift.is_none() {
-            let teyvat_dir = self
-                .assets
-                .map("Teyvat")
-                .unwrap_or_else(|_| self.assets_root().join("Map").join("Teyvat"));
+            let teyvat_dir = self.teyvat_map_dir();
             let sift =
                 BigMapSiftMatcher::load_teyvat_256(&teyvat_dir).map_err(|e| e.to_string())?;
             let ct = sift.coord_transform();
@@ -277,6 +293,61 @@ impl CvOcrServices {
             ));
         }
         Ok(self.ocr.as_mut().unwrap())
+    }
+
+    /// Loads all combat models before the first capture. E is optional and is never
+    /// loaded while the feature is disabled. A changed E setting is applied only at
+    /// a preparation boundary, not while a combat recognition loop is running.
+    pub(crate) fn prepare_combat_vision(&mut self, load_e: bool) -> Result<(), String> {
+        self.ensure_combat_classifier(load_e)?;
+        // OCR is the required fallback for every uncertain avatar slot.
+        self.ensure_ocr()?;
+        Ok(())
+    }
+
+    pub(crate) fn ensure_combat_classifier(
+        &mut self,
+        load_e: bool,
+    ) -> Result<&mut CombatClassifier, String> {
+        let reload_for_e = self.combat_load_e.is_some_and(|loaded| loaded != load_e);
+        if self.combat_classifier.is_none() || reload_for_e {
+            let model_dir = self.assets.root().join("Model").join("Common");
+            let started = Instant::now();
+            let classifier = CombatClassifier::load(&model_dir, load_e).map_err(|error| {
+                let message = format!(
+                    "[战斗视觉] 模型加载失败 model_dir={} load_e={load_e} error={error}",
+                    model_dir.display()
+                );
+                self.log_pub.emit(LogLevel::Error, "CV", message.clone());
+                message
+            })?;
+            for kind in [
+                CombatModelKind::Avatar,
+                CombatModelKind::Q,
+                CombatModelKind::E,
+            ] {
+                let Some(info) = classifier.model_info(kind) else {
+                    continue;
+                };
+                self.log_pub.emit(
+                    LogLevel::Info,
+                    "CV",
+                    format!(
+                        "[战斗视觉] 模型就绪 kind={:?} path={} sha256={} classes={} labels={} load_ms={:.0}",
+                        kind,
+                        info.model_path.display(),
+                        info.sha256,
+                        info.class_count,
+                        classifier.labels(kind).map_or(0, <[String]>::len),
+                        started.elapsed().as_secs_f64() * 1000.0
+                    ),
+                );
+            }
+            self.combat_classifier = Some(classifier);
+            self.combat_load_e = Some(load_e);
+        }
+        self.combat_classifier_last_used = Some(Instant::now());
+        Ok(self.combat_classifier.as_mut().expect("just loaded"))
     }
 
     fn ensure_ui_matcher(&mut self) -> Result<&UiTemplateMatcher, String> {
@@ -1087,6 +1158,99 @@ impl CvOcrServices {
         Ok((observation, hits))
     }
 
+    /// rec-only OCR（小面积白字裁剪，如 E 技能 CD 数字）。
+    pub(crate) fn ocr_rec_only_mat(
+        &mut self,
+        mat: &opencv::core::Mat,
+    ) -> Result<OcrResult, String> {
+        self.ensure_ocr()?
+            .recognize_cropped_bgr_mat(mat)
+            .map_err(|e| e.to_string())
+    }
+
+    /// 派蒙图标可见（`Bv.IsInMainUi` 主判定）。
+    pub(crate) fn detect_paimon_visible_step(
+        &mut self,
+        frame: &opencv::core::Mat,
+    ) -> Result<bool, String> {
+        let screens = self
+            .ensure_ui_screens()?
+            .detect(frame)
+            .map_err(|e| e.to_string())?;
+        Ok(screens.paimon_menu)
+    }
+
+    /// 复苏界面图标可见（`Bv.IsInRevivePrompt`）。
+    pub(crate) fn detect_resurrection_visible_step(
+        &mut self,
+        frame: &opencv::core::Mat,
+    ) -> Result<bool, String> {
+        let (_, _, resurrection) = self
+            .ensure_ui_screens()?
+            .detect_auto_eat(frame)
+            .map_err(|e| e.to_string())?;
+        Ok(resurrection)
+    }
+
+    /// 通用模板探测：灰度 matchTemplate，命中返回中心点与分数。
+    /// `template_id` 来自 assets/index.json 的 `ui.*` 键。
+    pub(crate) fn find_template_step(
+        &mut self,
+        frame: &opencv::core::Mat,
+        template_id: &str,
+        threshold: f64,
+    ) -> Result<Option<(i32, i32, f64)>, String> {
+        let path = self
+            .assets
+            .template(template_id)
+            .map_err(|e| e.to_string())?;
+        let template = opencv::imgcodecs::imread(
+            &*path.to_string_lossy(),
+            opencv::imgcodecs::IMREAD_GRAYSCALE,
+        )
+        .map_err(|e| format!("读取模板 {template_id} 失败: {e}"))?;
+        if template.empty() {
+            return Err(format!("模板 {template_id} 为空"));
+        }
+        let mut grey = opencv::core::Mat::default();
+        opencv::imgproc::cvt_color(
+            frame,
+            &mut grey,
+            opencv::imgproc::COLOR_BGR2GRAY,
+            0,
+            opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut result = opencv::core::Mat::default();
+        opencv::imgproc::match_template(
+            &grey,
+            &template,
+            &mut result,
+            opencv::imgproc::TM_CCOEFF_NORMED,
+            &opencv::core::no_array(),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut min_val = 0.0;
+        let mut max_val = 0.0;
+        let mut min_loc = opencv::core::Point::default();
+        let mut max_loc = opencv::core::Point::default();
+        opencv::core::min_max_loc(
+            &result,
+            Some(&mut min_val),
+            Some(&mut max_val),
+            Some(&mut min_loc),
+            Some(&mut max_loc),
+            &opencv::core::no_array(),
+        )
+        .map_err(|e| e.to_string())?;
+        if max_val < threshold {
+            return Ok(None);
+        }
+        let x = max_loc.x + template.cols() / 2;
+        let y = max_loc.y + template.rows() / 2;
+        Ok(Some((x, y, max_val)))
+    }
+
     pub(crate) fn detect_chest_step(
         &mut self,
         bytes: &[u8],
@@ -1124,6 +1288,15 @@ impl CvOcrServices {
 
     fn assets_root(&self) -> &std::path::Path {
         self.assets.root()
+    }
+
+    /// Teyvat map directory. Prefer explicit override, then NuGet `BetterGI.Assets.Map 1.0.28`,
+    /// then `AssetCatalog`, then `assets_root/Map/Teyvat`.
+    fn teyvat_map_dir(&self) -> PathBuf {
+        teyvat_map_dir_override()
+            .or_else(nuget_teyvat_map_dir)
+            .or_else(|| self.assets.map("Teyvat").ok())
+            .unwrap_or_else(|| self.assets_root().join("Map").join("Teyvat"))
     }
 
     pub(crate) fn detect_bigmap_layer_buttons_step(
@@ -1382,6 +1555,41 @@ impl CvOcrServices {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// JS `ImageRegion.find/findMulti` 的通用 OCR 入口。
+    /// 返回坐标统一平移到输入 Mat 坐标系，避免把 ROI 内坐标误当屏幕坐标。
+    pub(crate) fn ocr_script_mat(
+        &mut self,
+        source: &opencv::core::Mat,
+        roi: Option<opencv::core::Rect>,
+    ) -> Result<OcrResult, String> {
+        let width = source.cols();
+        let height = source.rows();
+        if width <= 0 || height <= 0 {
+            return Err("OCR 输入图像为空".into());
+        }
+        let full = opencv::core::Rect::new(0, 0, width, height);
+        let requested = roi.unwrap_or(full);
+        let x0 = requested.x.clamp(0, width - 1);
+        let y0 = requested.y.clamp(0, height - 1);
+        let x1 = (requested.x + requested.width).clamp(x0 + 1, width);
+        let y1 = (requested.y + requested.height).clamp(y0 + 1, height);
+        if requested.width <= 0 || requested.height <= 0 {
+            return Err(format!("OCR 区域无效: {requested:?}"));
+        }
+        let rect = opencv::core::Rect::new(x0, y0, x1 - x0, y1 - y0);
+        let view = opencv::core::Mat::roi(source, rect).map_err(|e| e.to_string())?;
+        let contiguous = view.try_clone().map_err(|e| e.to_string())?;
+        let mut result = self
+            .ensure_ocr()?
+            .recognize_bgr_mat(&contiguous)
+            .map_err(|e| e.to_string())?;
+        for region in &mut result.regions {
+            region.x += x0 as f32;
+            region.y += y0 as f32;
+        }
+        Ok(result)
+    }
+
     pub(crate) fn ocr_roi_step(
         &mut self,
         bytes: &[u8],
@@ -1454,6 +1662,9 @@ impl CvOcrServices {
         self.item_icon_recognizer = None;
         self.mining_detector = None;
         self.weapon_name_catalog = None;
+        self.combat_classifier = None;
+        self.combat_load_e = None;
+        self.combat_classifier_last_used = None;
         self.ocr = None;
         self.last_minimap_pos = None;
     }
@@ -1471,6 +1682,16 @@ impl CvOcrServices {
             if was_loaded && !ocr.is_loaded() {
                 unloaded.push("PaddleOCR");
             }
+        }
+        if self.combat_classifier.is_some()
+            && self
+                .combat_classifier_last_used
+                .is_none_or(|used| used.elapsed() >= Duration::from_secs(60))
+        {
+            self.combat_classifier = None;
+            self.combat_load_e = None;
+            self.combat_classifier_last_used = None;
+            unloaded.push("CombatClassifier");
         }
         unloaded
     }
@@ -1955,7 +2176,11 @@ mod tests {
     #[test]
     fn weapon_name_catalog_resets_with_assets() {
         let (_, _, core) = create_control_bus(UiSnapshot::default());
-        let mut services = CvOcrServices::new(PathBuf::from("."), core.log_publisher());
+        let mut services = CvOcrServices::new(
+            PathBuf::from("."),
+            core.log_publisher(),
+            bgi_cv::teyvat_minimap::FineGrayMode::Resident,
+        );
         services.weapon_name_catalog = Some(
             WeaponNameCatalog::from_csv("item_name,item_class_id\n西风剑,weapon:sword\n").unwrap(),
         );
@@ -1966,7 +2191,11 @@ mod tests {
     #[test]
     fn fishing_matcher_is_lazy_builtin_and_resets_with_assets() {
         let (_, _, core) = create_control_bus(UiSnapshot::default());
-        let mut services = CvOcrServices::new(PathBuf::from("."), core.log_publisher());
+        let mut services = CvOcrServices::new(
+            PathBuf::from("."),
+            core.log_publisher(),
+            bgi_cv::teyvat_minimap::FineGrayMode::Resident,
+        );
         assert!(services.fishing_matcher.is_none());
 
         services.ensure_fishing_matcher().unwrap();
@@ -1979,7 +2208,11 @@ mod tests {
     #[test]
     fn expedition_matcher_is_lazy_builtin_and_never_invents_completion() {
         let (_, _, core) = create_control_bus(UiSnapshot::default());
-        let mut services = CvOcrServices::new(PathBuf::from("."), core.log_publisher());
+        let mut services = CvOcrServices::new(
+            PathBuf::from("."),
+            core.log_publisher(),
+            bgi_cv::teyvat_minimap::FineGrayMode::Resident,
+        );
         assert!(services.expedition_matcher.is_none());
 
         let blank = vec![0_u8; 1920 * 1080 * 3].into_boxed_slice();
