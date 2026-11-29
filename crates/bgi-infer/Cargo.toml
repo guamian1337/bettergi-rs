@@ -8,6 +8,7 @@ license.workspace = true
 default = []
 ort-dynamic = ["dep:ort"]
 paddle-ocr = ["ort-dynamic", "dep:bgi-cv", "dep:opencv"]
+combat = ["ort-dynamic", "dep:bgi-cv", "dep:opencv"]
 
 [dependencies]
 bgi-cv = { path = "../bgi-cv", optional = true, features = ["opencv411"] }

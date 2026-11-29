@@ -1,13 +1,17 @@
 mod capture_host;
+mod combat_vision;
 mod commands;
 mod config_store;
 mod core;
 mod cv_service;
+mod fight_host;
 mod fishing_host;
 mod logging;
 mod mining_host;
+mod pathing_actions;
 mod pathing_host;
 mod script_group;
+mod script_macro;
 mod task_runtime;
 mod tray;
 mod trigger_runtime;

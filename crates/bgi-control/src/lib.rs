@@ -388,12 +388,22 @@ pub struct CoreConfig {
     pub auto_skip: bool,
     #[serde(default)]
     pub auto_eat: bool,
+    /// 失去焦点时自动激活游戏窗口（对齐 C# OtherConfig.RestoreFocusOnLostEnabled，
+    /// 默认 false = 软暂停等待切回）。
+    #[serde(default)]
+    pub restore_focus_on_lost: bool,
     #[serde(default = "default_auto_cook_interval")]
     pub auto_cook_interval_ms: u64,
     #[serde(default = "default_true")]
     pub auto_cook_stop_on_recover: bool,
     #[serde(default = "default_auto_cook_timeout")]
     pub auto_cook_timeout_ms: u64,
+    /// 小地图精匹配灰度图缓存模式："lazy"=按需解码+LRU(3)（默认，省 ~430MB），
+    /// "resident"=全量常驻（原版行为）。可用环境变量 BGI_MAP_GRAY_MODE 临时覆盖。
+    #[serde(default = "default_map_gray_mode")]
+    pub map_gray_mode: String,
+    #[serde(default)]
+    pub enable_e_skill_classify: bool,
     #[serde(default)]
     pub task_limits: TaskLimitsConfig,
     #[serde(default = "default_true")]
@@ -434,6 +444,10 @@ fn default_auto_cook_timeout() -> u64 {
     120_000
 }
 
+fn default_map_gray_mode() -> String {
+    "lazy".to_string()
+}
+
 impl Default for CoreConfig {
     fn default() -> Self {
         Self {
@@ -449,9 +463,12 @@ impl Default for CoreConfig {
             pathing_auto_pick: false,
             auto_skip: false,
             auto_eat: false,
+            restore_focus_on_lost: false,
             auto_cook_interval_ms: default_auto_cook_interval(),
             auto_cook_stop_on_recover: true,
             auto_cook_timeout_ms: default_auto_cook_timeout(),
+            map_gray_mode: "lazy".to_string(),
+            enable_e_skill_classify: false,
             task_limits: TaskLimitsConfig::default(),
             fishing_dry_run: true,
             hotkeys: vec![

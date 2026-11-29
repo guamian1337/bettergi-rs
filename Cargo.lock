@@ -107,7 +107,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bgi-app"
-version = "0.1.0"
+version = "0.67.0"
 dependencies = [
  "bgi-capture",
  "bgi-control",
@@ -121,9 +121,11 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "image",
+ "json5",
  "mimalloc",
  "opencv",
  "raw-window-handle",
+ "regex",
  "serde",
  "serde_json",
  "tokio",
@@ -134,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "bgi-capture"
-version = "0.1.0"
+version = "0.67.0"
 dependencies = [
  "bgi-control",
  "thiserror",
@@ -143,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "bgi-control"
-version = "0.1.0"
+version = "0.67.0"
 dependencies = [
  "arc-swap",
  "serde",
@@ -153,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "bgi-cv"
-version = "0.1.0"
+version = "0.67.0"
 dependencies = [
  "bgi-task",
  "opencv",
@@ -164,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "bgi-infer"
-version = "0.1.0"
+version = "0.67.0"
 dependencies = [
  "bgi-cv",
  "opencv",
@@ -174,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "bgi-input"
-version = "0.1.0"
+version = "0.67.0"
 dependencies = [
  "bgi-control",
  "thiserror",
@@ -183,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "bgi-pathing"
-version = "0.1.0"
+version = "0.67.0"
 dependencies = [
  "bgi-control",
  "bgi-task",
@@ -196,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "bgi-script"
-version = "0.1.0"
+version = "0.67.0"
 dependencies = [
  "rquickjs",
  "semver",
@@ -209,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "bgi-task"
-version = "0.1.0"
+version = "0.67.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -219,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "bgi-ui"
-version = "0.1.0"
+version = "0.67.0"
 dependencies = [
  "bgi-control",
  "egui",

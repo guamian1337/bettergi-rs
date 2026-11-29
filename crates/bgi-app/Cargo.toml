@@ -12,7 +12,7 @@ path = "src/main.rs"
 bgi-capture = { path = "../bgi-capture" }
 bgi-control = { path = "../bgi-control" }
 bgi-cv = { path = "../bgi-cv", features = ["opencv411"] }
-bgi-infer = { path = "../bgi-infer", features = ["paddle-ocr"] }
+bgi-infer = { path = "../bgi-infer", features = ["paddle-ocr", "combat"] }
 bgi-input = { path = "../bgi-input" }
 bgi-pathing = { path = "../bgi-pathing" }
 bgi-script = { path = "../bgi-script" }
@@ -21,12 +21,14 @@ bgi-ui = { path = "../bgi-ui" }
 egui.workspace = true
 egui-wgpu.workspace = true
 image.workspace = true
+json5.workspace = true
 mimalloc.workspace = true
 opencv.workspace = true
 raw-window-handle.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 windows.workspace = true
