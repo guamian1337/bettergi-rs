@@ -27,7 +27,9 @@
         "ui.auto_pick.pick": "Templates/auto_pick_F.png",
         "ui.auto_pick.l": "Templates/auto_pick_L.png",
         "ui.auto_pick.settings": "Templates/auto_pick_settings.png",
-        "ui.auto_pick.chat": "Templates/auto_pick_chat.png"
+        "ui.auto_pick.chat": "Templates/auto_pick_chat.png",
+        "ui.wonderland.close": "Templates/wonderland_close.png",
+        "ui.back_teyvat": "Templates/btn_back_teyvat.png"
       },
       "ocr": {
         "det": "Model/PaddleOCR/Det/V5/PP-OCRv5_mobile_det_infer/slim.onnx",
@@ -35,12 +37,22 @@
         "dict": "Model/PaddleOCR/Rec/V5/PP-OCRv5_mobile_rec_infer/inference.yml"
       },
       "models": {
-        "mine": "Model/Mine/bgi_mine.onnx"
+        "mine": "Model/Mine/bgi_mine.onnx",
+        "combat.avatar_side": "Model/Common/avatar_side_classify_sim.onnx",
+        "combat.e_skill": "Model/Common/e_classify_sim.onnx",
+        "combat.q_burst": "Model/Common/q_classify_sim.onnx"
       },
       "text": {
-        "start": ["开始", "启动"],
-        "stop": ["停止"],
-        "confirm": ["确认"]
+        "start": [
+          "开始",
+          "启动"
+        ],
+        "stop": [
+          "停止"
+        ],
+        "confirm": [
+          "确认"
+        ]
       },
       "maps": {
         "Teyvat": "Map/Teyvat"
@@ -52,8 +64,18 @@
       "base_width": 1920,
       "base_height": 1080,
       "rois": {
-        "minimap": { "x": 0.0322916667, "y": 0.0175925926, "width": 0.1104166667, "height": 0.1962962963 },
-        "key_tip": { "x": 0.8177083333, "y": 0.9351851852, "width": 0.1041666667, "height": 0.0648148148 }
+        "minimap": {
+          "x": 0.0322916667,
+          "y": 0.0175925926,
+          "width": 0.1104166667,
+          "height": 0.1962962963
+        },
+        "key_tip": {
+          "x": 0.8177083333,
+          "y": 0.9351851852,
+          "width": 0.1041666667,
+          "height": 0.0648148148
+        }
       }
     }
   }
