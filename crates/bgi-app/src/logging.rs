@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use bgi_control::{LogEntry, LogLevel, LogPublisher};
 use image::RgbImage;
+use opencv::core::{CV_8UC3, Mat, MatTraitConst, MatTraitConstManual};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::prelude::*;
@@ -78,6 +79,30 @@ pub fn save_failed_image(
     bytes: &[u8],
 ) -> Result<PathBuf, String> {
     save_failed_image_in_dir(&failed_dir_path(), tag, width, height, is_bgr24, bytes)
+}
+
+pub fn save_failed_mat(tag: &str, mat: &Mat) -> Result<PathBuf, String> {
+    if mat.rows() <= 0 || mat.cols() <= 0 || mat.typ() != CV_8UC3 {
+        return Err(format!(
+            "失败截图必须是有效的 CV_8UC3 Mat，实际为 {}x{}、类型 {}",
+            mat.cols(),
+            mat.rows(),
+            mat.typ()
+        ));
+    }
+    let contiguous;
+    let mat = if mat.is_continuous() {
+        mat
+    } else {
+        contiguous = mat
+            .try_clone()
+            .map_err(|e| format!("复制失败截图 Mat 出错: {e}"))?;
+        &contiguous
+    };
+    let bytes = mat
+        .data_bytes()
+        .map_err(|e| format!("读取失败截图 Mat 出错: {e}"))?;
+    save_failed_image(tag, mat.cols() as u32, mat.rows() as u32, true, bytes)
 }
 
 fn save_failed_image_in_dir(
@@ -169,6 +194,8 @@ struct RollingFileLogger {
     current_date: String,
     writer: Option<BufWriter<File>>,
     last_flush: Instant,
+    /// write_entry 已写入但尚未 flush 的标记；空闲进程靠后台线程据此刷盘。
+    dirty: bool,
 }
 
 impl RollingFileLogger {
@@ -178,6 +205,7 @@ impl RollingFileLogger {
             current_date: String::new(),
             writer: None,
             last_flush: Instant::now(),
+            dirty: false,
         };
         let (date, _) = local_date_and_time();
         let _ = logger.ensure_writer(&date);
@@ -213,8 +241,10 @@ impl RollingFileLogger {
         }
         if let Some(writer) = self.writer.as_mut() {
             let _ = writeln!(writer, "{line}");
+            self.dirty = true;
             if force_flush || self.last_flush.elapsed() >= FLUSH_INTERVAL {
                 let _ = writer.flush();
+                self.dirty = false;
                 self.last_flush = Instant::now();
             }
         }
@@ -224,6 +254,14 @@ impl RollingFileLogger {
         if let Some(writer) = self.writer.as_mut() {
             let _ = writer.flush();
             self.last_flush = Instant::now();
+        }
+        self.dirty = false;
+    }
+
+    /// 空闲期刷盘：仅当有未落盘内容时才执行 I/O。
+    fn flush_if_dirty(&mut self) {
+        if self.dirty {
+            self.flush();
         }
     }
 }
@@ -378,6 +416,20 @@ pub fn init_logging(publisher: LogPublisher) -> LoggingGuard {
         })
         .try_init();
 
+    // 空闲期刷盘线程：没有新日志时 write_entry 永远不会触发定时 flush，
+    // 空闲进程的启动日志会一直滞留在 BufWriter 里（debug 下常见 Warn/Error
+    // 强刷掩盖了这个问题）。每 FLUSH_INTERVAL 检查一次 dirty 标记。
+    let flusher = file_logger.clone();
+    let _ = std::thread::Builder::new()
+        .name("log-flush".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(FLUSH_INTERVAL);
+                let mut guard = flusher.lock().unwrap_or_else(|err| err.into_inner());
+                guard.flush_if_dirty();
+            }
+        });
+
     install_panic_hook(publisher, file_logger.clone());
 
     LoggingGuard { file_logger }
@@ -434,6 +486,7 @@ mod tests {
                 current_date: String::new(),
                 writer: None,
                 last_flush: Instant::now(),
+                dirty: false,
             };
             for day in 1..=16 {
                 let date = format!("2026-11-{day:02}");
