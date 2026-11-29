@@ -281,93 +281,93 @@ const ACTION_CAPABILITIES: &[ActionCapability] = &[
     ActionCapability {
         code: "pick_around",
         phase: ActionPhase::After,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Any,
-        parameters: "requires prompt-confirmed AutoPick; blind F fallback removed",
+        parameters: "N 圈绕行拾取（参数=圈数，默认 1）；中键回正 + A 键绕圈",
     },
     ActionCapability {
         code: "force_tp",
         phase: ActionPhase::Before,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Any,
-        parameters: "none",
+        parameters: "传送点原生坐标直传（等价 teleport 语义）",
     },
     ActionCapability {
         code: "nahida_collect",
         phase: ActionPhase::After,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Any,
-        parameters: "none",
+        parameters: "切纳西妲长按 E 360° 收集",
     },
     ActionCapability {
         code: "fight",
         phase: ActionPhase::After,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Path,
-        parameters: "combat configuration",
+        parameters: "完整自动战斗引擎（策略匹配/轮转/结束检测/战后拾取）",
     },
     ActionCapability {
         code: "normal_attack",
         phase: ActionPhase::After,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Any,
-        parameters: "attack configuration",
+        parameters: "普通攻击（C# 已废弃，行为保留）",
     },
     ActionCapability {
         code: "elemental_skill",
         phase: ActionPhase::After,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Any,
-        parameters: "skill configuration",
+        parameters: "元素战技（C# 已废弃，行为保留）",
     },
     ActionCapability {
         code: "up_down_grab_leaf",
         phase: ActionPhase::Before,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Any,
-        parameters: "none",
+        parameters: "四叶印上下搜索 + 交互（Before 相位）",
     },
     ActionCapability {
         code: "hydro_collect",
         phase: ActionPhase::After,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Target,
-        parameters: "none",
+        parameters: "按元素配置切人采集（普通攻击或战技）",
     },
     ActionCapability {
         code: "electro_collect",
         phase: ActionPhase::After,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Target,
-        parameters: "none",
+        parameters: "按元素配置切人采集（普通攻击或战技）",
     },
     ActionCapability {
         code: "anemo_collect",
         phase: ActionPhase::After,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Target,
-        parameters: "none",
+        parameters: "按元素配置切人采集（普通攻击或战技）",
     },
     ActionCapability {
         code: "pyro_collect",
         phase: ActionPhase::After,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Target,
-        parameters: "none",
+        parameters: "按元素配置切人采集（普通攻击或战技）",
     },
     ActionCapability {
         code: "combat_script",
         phase: ActionPhase::After,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Any,
-        parameters: "required script",
+        parameters: "内联战斗脚本单遍执行（队伍识别 + 切人）",
     },
     ActionCapability {
         code: "mining",
         phase: ActionPhase::After,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Any,
-        parameters: "character-specific attack combo; needs the combat/party module",
+        parameters: "预置挖矿动作串（首个队内角色命中执行）+ 掉落扫描",
     },
     ActionCapability {
         code: "linnea_mining",
@@ -379,37 +379,37 @@ const ACTION_CAPABILITIES: &[ActionCapability] = &[
     ActionCapability {
         code: "fishing",
         phase: ActionPhase::After,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Any,
-        parameters: "fishing configuration",
+        parameters: "接入自动钓鱼运行时",
     },
     ActionCapability {
         code: "exit_and_relogin",
         phase: ActionPhase::After,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Any,
-        parameters: "none",
+        parameters: "退出至登录页并重新进入游戏（模板识别驱动）",
     },
     ActionCapability {
         code: "wonderland_cycle",
         phase: ActionPhase::After,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Any,
-        parameters: "none",
+        parameters: "进入千星奇域并返回提瓦特（模板识别驱动）",
     },
     ActionCapability {
         code: "set_time",
         phase: ActionPhase::After,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Any,
-        parameters: "required time",
+        parameters: "时间拨盘 UI 序列（参数 HH:MM[:skip]）",
     },
     ActionCapability {
         code: "pick_up_collect",
         phase: ActionPhase::After,
-        support: ActionSupport::Unsupported,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Any,
-        parameters: "pickup configuration",
+        parameters: "万叶/琴聚怪拾取（参数：角色[-动作]）",
     },
 ];
 
@@ -569,12 +569,13 @@ mod tests {
         assert!(is_basic_action_supported(
             parsed.positions[2].action.as_deref()
         ));
-        assert!(!is_basic_action_supported(
+        // 所有既有动作均已实现（全量移植后不再有 Unsupported 降级）
+        assert!(is_basic_action_supported(
             parsed.positions[3].action.as_deref()
         ));
-        assert!(!is_basic_action_supported(Some("force_tp")));
+        assert!(is_basic_action_supported(Some("force_tp")));
         assert!(is_basic_action_supported(Some("linnea_mining")));
-        assert!(!is_basic_action_supported(Some("mining")));
+        assert!(is_basic_action_supported(Some("mining")));
         // 动作码按 C# 路径文件的大小写精确匹配。
         assert!(!is_basic_action_supported(Some("LINNEA_MINING")));
     }
@@ -712,8 +713,8 @@ mod tests {
             WaypointConstraint::Target
         );
         assert_eq!(action_capability(Some("future_action")), None);
-        assert!(!is_basic_action_supported(Some("pick_around")));
-        assert!(!is_basic_action_supported(Some("combat_script")));
+        assert!(is_basic_action_supported(Some("pick_around")));
+        assert!(is_basic_action_supported(Some("combat_script")));
     }
 
     #[test]

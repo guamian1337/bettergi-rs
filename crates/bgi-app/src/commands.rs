@@ -31,6 +31,7 @@ use crate::capture_host::{
     ActiveCapturer, CapturePaceState, capture_once, capture_raw_frame, close_capturer,
     release_idle_capturer,
 };
+use crate::combat_vision::CombatVisionState;
 use crate::cv_service::CvOcrServices;
 use crate::fishing_host::FishingHost;
 use crate::mining_host::{MINING_TASK_NAME, MiningHost, MiningRunConfig};
@@ -804,6 +805,8 @@ fn start_basic_pathing_task(
     let host_args = CorePathingHost {
         task_id,
         hwnd: win.hwnd,
+        process_name: win.process_name.clone(),
+        restore_focus_on_lost: snapshot.config.restore_focus_on_lost,
         mode: snapshot.config.capture_mode,
         cancel: cancel.clone(),
         capturer: capturer.clone(),
@@ -816,6 +819,7 @@ fn start_basic_pathing_task(
         held_keys: Default::default(),
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
+        combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
     };
 
     let worker_name = task_name.clone();
@@ -1059,6 +1063,8 @@ fn start_auto_cook_task(
     let host_args = CorePathingHost {
         task_id,
         hwnd: win.hwnd,
+        process_name: win.process_name.clone(),
+        restore_focus_on_lost: snapshot.config.restore_focus_on_lost,
         mode: snapshot.config.capture_mode,
         cancel: cancel.clone(),
         capturer: capturer.clone(),
@@ -1071,6 +1077,7 @@ fn start_auto_cook_task(
         held_keys: Default::default(),
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
+        combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
     };
     trigger_runtime.set_auto_pick_config(None);
     if let Ok(mut guard) = cv_ocr.try_lock() {
@@ -1297,6 +1304,8 @@ fn start_reward_claim_task(
     let host_args = CorePathingHost {
         task_id,
         hwnd: win.hwnd,
+        process_name: win.process_name.clone(),
+        restore_focus_on_lost: snapshot.config.restore_focus_on_lost,
         mode: snapshot.config.capture_mode,
         cancel: cancel.clone(),
         capturer: capturer.clone(),
@@ -1309,6 +1318,7 @@ fn start_reward_claim_task(
         held_keys: Default::default(),
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
+        combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
     };
     trigger_runtime.set_auto_pick_config(None);
     let join = std::thread::Builder::new()
@@ -1523,6 +1533,8 @@ fn start_one_key_expedition_task(
     let host_args = CorePathingHost {
         task_id,
         hwnd: win.hwnd,
+        process_name: win.process_name.clone(),
+        restore_focus_on_lost: snapshot.config.restore_focus_on_lost,
         mode: snapshot.config.capture_mode,
         cancel: cancel.clone(),
         capturer: capturer.clone(),
@@ -1535,6 +1547,7 @@ fn start_one_key_expedition_task(
         held_keys: Default::default(),
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
+        combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
     };
     trigger_runtime.set_auto_pick_config(None);
     let join = std::thread::Builder::new()
@@ -1997,6 +2010,8 @@ fn start_auto_wood_task(
     let host_args = CorePathingHost {
         task_id,
         hwnd: win.hwnd,
+        process_name: win.process_name.clone(),
+        restore_focus_on_lost: snapshot.config.restore_focus_on_lost,
         mode: snapshot.config.capture_mode,
         cancel: cancel.clone(),
         capturer: capturer.clone(),
@@ -2009,6 +2024,7 @@ fn start_auto_wood_task(
         held_keys: Default::default(),
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
+        combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
     };
     trigger_runtime.set_auto_pick_config(None);
     let join = std::thread::Builder::new()
@@ -2080,6 +2096,8 @@ fn start_open_current_chest_task(
     let host_args = CorePathingHost {
         task_id,
         hwnd: win.hwnd,
+        process_name: win.process_name.clone(),
+        restore_focus_on_lost: snapshot.config.restore_focus_on_lost,
         mode: snapshot.config.capture_mode,
         cancel: cancel.clone(),
         capturer: capturer.clone(),
@@ -2092,6 +2110,7 @@ fn start_open_current_chest_task(
         held_keys: Default::default(),
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
+        combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
     };
     trigger_runtime.set_auto_pick_config(None);
     let join = std::thread::Builder::new()
@@ -2589,6 +2608,8 @@ fn start_artifact_salvage_preview_task(
     let host_args = CorePathingHost {
         task_id,
         hwnd: win.hwnd,
+        process_name: win.process_name.clone(),
+        restore_focus_on_lost: snapshot.config.restore_focus_on_lost,
         mode: snapshot.config.capture_mode,
         cancel: cancel.clone(),
         capturer: capturer.clone(),
@@ -2601,6 +2622,7 @@ fn start_artifact_salvage_preview_task(
         held_keys: Default::default(),
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
+        combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
     };
     snapshot.last_salvage_preview_report = None;
     trigger_runtime.set_auto_pick_config(None);

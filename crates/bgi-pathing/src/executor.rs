@@ -16,10 +16,19 @@ const BIGMAP_CLICK_MAX_ZOOM: f32 = 3.4;
 const BIGMAP_CLICK_TARGET_ZOOM: f32 = 2.4;
 const BIGMAP_ZOOM_PER_NOTCH: f32 = 0.085;
 
+/// 对齐 C# RetryException 语义（PathExecutor.cs:810/:897）：仅「3 次卡死」与
+/// 「单点超时」参与段重试；其余错误（取消、识别失败、传送失败等）直接向调用方
+/// 传播，与 C# 只捕获 RetryException 的行为一致。
+fn is_retryable_error(err: &str) -> bool {
+    err.contains("3次卡死") || err.contains("移动超时")
+}
+
 pub const VK_W: u16 = 0x57;
 pub const VK_A: u16 = 0x41;
+pub const VK_S: u16 = 0x53;
 pub const VK_D: u16 = 0x44;
 pub const VK_F: u16 = 0x46;
+pub const VK_X: u16 = 0x58;
 pub const VK_M: u16 = 0x4D;
 pub const VK_Z: u16 = 0x5A;
 pub const VK_SPACE: u16 = 0x20;
@@ -105,6 +114,16 @@ impl PathingCheckpoint {
 
 pub trait PathingHost {
     fn is_cancelled(&self) -> bool;
+    /// 查询系统实际按键状态（对齐 C# InputHub.IsKeyDown）。
+    /// 默认 false：mock 宿主无真实键盘，move_to 每帧会补按 VK_W（对齐 C# :801-804）。
+    fn is_key_down(&self, _vk: u16) -> bool {
+        false
+    }
+    /// 动作间隙的焦点门控：前台不是游戏窗口时阻塞等待切回（期间不得发送输入），
+    /// 返回 true 表示经历过失焦暂停（调用方应重置脱困监测基准）。Err = 已取消。
+    fn ensure_focus(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
     fn current_waypoint_index(&self) -> Option<usize> {
         None
     }
@@ -149,6 +168,8 @@ pub trait PathingHost {
     fn mouse_right_click(&mut self) {}
     fn mouse_right_down(&mut self) {}
     fn mouse_right_up(&mut self) {}
+    /// 中键点击（视角回正；C# MiddleButtonClick）。
+    fn mouse_middle_click(&mut self) {}
     fn mouse_left_click_client(&mut self, x: i32, y: i32);
     fn mouse_drag_client(&mut self, x1: i32, y1: i32, x2: i32, y2: i32);
     fn mouse_wheel(&mut self, notches: i32);
@@ -165,6 +186,66 @@ pub trait PathingHost {
     fn run_linnea_mining(&mut self, _params: Option<&str>) -> Result<(), String> {
         Err("莉奈娅挖矿动作需要采矿运行时，当前 host 未接入".into())
     }
+
+    // ---- 完整动作处理（C# AutoPathing/Handler 移植，实现在 bgi-app） ----
+
+    /// combat_script：内联战斗脚本单遍执行（CombatScriptHandler）。
+    fn run_combat_script(&mut self, _script: &str) -> Result<(), String> {
+        Err("combat_script 需要战斗运行时，当前 host 未接入".into())
+    }
+    /// fight：完整自动战斗（AutoFightHandler / AutoFightTask）。
+    fn run_fight(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("fight 需要战斗运行时，当前 host 未接入".into())
+    }
+    /// mining：预置挖矿动作（MiningHandler）。
+    fn run_mining(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("mining 需要战斗运行时，当前 host 未接入".into())
+    }
+    /// normal_attack：普通攻击（C# 已标记 Obsolete，行为保留）。
+    fn run_normal_attack(&mut self) -> Result<(), String> {
+        Err("normal_attack 需要战斗运行时，当前 host 未接入".into())
+    }
+    /// elemental_skill：元素战技（C# 已标记 Obsolete，行为保留）。
+    fn run_elemental_skill(&mut self) -> Result<(), String> {
+        Err("elemental_skill 需要战斗运行时，当前 host 未接入".into())
+    }
+    /// set_time：`"HH:MM"` 或 `"HH:MM:skip"`（SetTimeTask 拨盘 UI）。
+    fn run_set_time(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("set_time 需要拨盘 UI 运行时，当前 host 未接入".into())
+    }
+    /// pick_around：小范围绕圈拾取，参数为圈数（PickAroundHandler）。
+    fn run_pick_around(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("pick_around 需要拾取运行时，当前 host 未接入".into())
+    }
+    /// up_down_grab_leaf：须弥四叶印（UpDownGrabLeafHandler，Before 相位）。
+    fn run_up_down_grab_leaf(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("up_down_grab_leaf 需要像素检测运行时，当前 host 未接入".into())
+    }
+    /// fishing：自动钓鱼（FishingHandler）。
+    fn run_fishing(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("fishing 需要钓鱼运行时，当前 host 未接入".into())
+    }
+    /// pick_up_collect：万叶/琴聚怪拾取（PickUpCollectHandler）。
+    fn run_pick_up_collect(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("pick_up_collect 需要战斗运行时，当前 host 未接入".into())
+    }
+    /// nahida_collect：纳西妲长按 E 转圈收集（NahidaCollectHandler）。
+    fn run_nahida_collect(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("nahida_collect 需要战斗运行时，当前 host 未接入".into())
+    }
+    /// 元素采集：element ∈ Hydro/Electro/Anemo/Pyro（ElementalCollectHandler）。
+    fn run_element_collect(&mut self, _element: &str) -> Result<(), String> {
+        Err("元素采集需要战斗运行时，当前 host 未接入".into())
+    }
+    /// exit_and_relogin：退出重登（ExitAndReloginJob）。
+    fn run_exit_and_relogin(&mut self) -> Result<(), String> {
+        Err("exit_and_relogin 需要模板识别运行时，当前 host 未接入".into())
+    }
+    /// wonderland_cycle：进出千星奇域（EnterAndExitWonderlandJob）。
+    fn run_wonderland_cycle(&mut self) -> Result<(), String> {
+        Err("wonderland_cycle 需要模板识别运行时，当前 host 未接入".into())
+    }
+
     fn release_all_keys(&mut self);
     fn on_progress(&mut self, current_index: usize, total_points: usize);
     fn on_checkpoint(&mut self, _checkpoint: &PathingCheckpoint) {}
@@ -319,6 +400,8 @@ impl TpTask {
             if host.is_cancelled() {
                 return Err("已取消".to_string());
             }
+            // 拖图/点击大地图前确认焦点：暂停期间不得拖动地图。
+            host.ensure_focus()?;
             let Some((cx, cy)) = project_bigmap_click(&bigmap.projection, tp_x, tp_y) else {
                 return Err("大地图投影无效".to_string());
             };
@@ -529,6 +612,7 @@ impl TpTask {
             if host.is_cancelled() {
                 return Err("已取消".to_string());
             }
+            host.ensure_focus()?;
             match host.capture_bigmap() {
                 Ok(Some(bm)) if bm.inliers >= 12 => {
                     let cx = (bm.projection.game_tl_x + bm.projection.game_br_x) * 0.5;
@@ -748,29 +832,92 @@ impl PathExecutor {
         let guard = KeyReleaseGuard::new(host);
         let segments = split_segments_by_teleport(&task.positions);
 
-        for segment in segments {
-            if let Some(first) = segment.iter().find(|item| item.index >= resume_index)
-                && first.waypoint.waypoint_type != "teleport"
+        // 执行前汇总未支持动作：让"特殊动作没执行"在日志里一目了然，而不是静默路过。
+        let mut skipped_actions: std::collections::BTreeMap<&str, usize> = Default::default();
+        for item in segments.iter().flatten() {
+            if !item.basic_action_supported
+                && let Some(act) = item.waypoint.action.as_deref()
             {
-                guard
-                    .host
-                    .set_minimap_prev_pos(first.waypoint.x as f32, first.waypoint.y as f32);
+                *skipped_actions.entry(act).or_default() += 1;
             }
+        }
+        if !skipped_actions.is_empty() {
+            let summary = skipped_actions
+                .iter()
+                .map(|(act, count)| format!("{act}×{count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            guard.host.on_log(
+                LogLevel::Warn,
+                format!("本路线包含未支持动作，对应点位将按仅跑图经过: {summary}"),
+            );
+        }
 
-            for item in segment {
-                if item.index < resume_index {
-                    continue;
+        // 对齐 C# Pathing 结构（PathExecutor.cs:171-304）：按传送段尝试，RetryTimes=2。
+        // 可重试错误（3 次卡死 / 单点超时）第 1 次失败重试当前段（段首是传送点会
+        // 重新传送），第 2 次仍失败跳过该段继续后续段；仅最后一段重试耗尽才向调用方
+        // 报错（保持 JS 层能感知路线失败）。其余错误直接传播。
+        // in_trap 对齐 C# _inTrap：跨段、跨重试累计，不清零。
+        let mut in_trap = 0usize;
+        let segment_count = segments.len();
+        for (seg_idx, segment) in segments.into_iter().enumerate() {
+            let is_last_segment = seg_idx + 1 == segment_count;
+            let mut final_error: Option<String> = None;
+            for attempt in 0..2 {
+                if let Some(first) = segment.iter().find(|item| item.index >= resume_index)
+                    && first.waypoint.waypoint_type != "teleport"
+                {
+                    guard
+                        .host
+                        .set_minimap_prev_pos(first.waypoint.x as f32, first.waypoint.y as f32);
                 }
-                if guard.host.is_cancelled() {
-                    return Err("已手动停止寻路".into());
+                let mut outcome = Ok(());
+                for item in &segment {
+                    if item.index < resume_index {
+                        continue;
+                    }
+                    if guard.host.is_cancelled() {
+                        outcome = Err("已手动停止寻路".to_string());
+                        break;
+                    }
+                    guard.host.on_progress(item.index + 1, total);
+                    let checkpoint = PathingCheckpoint {
+                        path_fingerprint,
+                        current_index: item.index,
+                    };
+                    guard.host.on_checkpoint(&checkpoint);
+                    if let Err(err) = Self::execute_waypoint(guard.host, item, total, &mut in_trap)
+                    {
+                        outcome = Err(err);
+                        break;
+                    }
                 }
-                guard.host.on_progress(item.index + 1, total);
-                let checkpoint = PathingCheckpoint {
-                    path_fingerprint,
-                    current_index: item.index,
-                };
-                guard.host.on_checkpoint(&checkpoint);
-                Self::execute_waypoint(guard.host, &item, total)?;
+                match outcome {
+                    Ok(()) => {
+                        final_error = None;
+                        break;
+                    }
+                    Err(err) if is_retryable_error(&err) => {
+                        if attempt == 0 {
+                            guard
+                                .host
+                                .on_log(LogLevel::Warn, format!("段执行失败，重试当前段: {err}"));
+                        } else {
+                            guard
+                                .host
+                                .on_log(LogLevel::Warn, format!("段重试后仍失败，跳过该段: {err}"));
+                            final_error = Some(err);
+                            break;
+                        }
+                    }
+                    // 取消/识别失败/传送失败等硬错误：直接传播，不重试
+                    Err(err) => return Err(err),
+                }
+            }
+            if let Some(err) = final_error
+                && is_last_segment
+            {
+                return Err(err);
             }
         }
 
@@ -785,9 +932,12 @@ impl PathExecutor {
         host: &mut H,
         item: &PlannedWaypoint,
         total: usize,
+        in_trap: &mut usize,
     ) -> Result<(), String> {
         let wp = &item.waypoint;
         let idx1 = item.index + 1;
+        // 每个点位开始前先做焦点门控：失焦期间不发任何输入（传送/转视角/移动）。
+        host.ensure_focus()?;
         if wp.waypoint_type == "teleport" {
             host.on_log(
                 LogLevel::Info,
@@ -796,63 +946,81 @@ impl PathExecutor {
             return TpTask::teleport(host, wp.x, wp.y);
         }
 
-        if wp.waypoint_type == "orientation" {
+        let is_orientation = wp.waypoint_type == "orientation";
+        if is_orientation {
+            // 方位点：只转向不移动（C# PathExecutor.cs:214-221 FaceTo）。
+            // 其后的 action（combat_script / log_output 等）照常执行——
+            // C# 221-240 行对 orientation 点同样走 AfterMoveToTarget，
+            // 注释原话"方位点大概率是作为执行action的最后一个点"。
             let obs = Self::locate_minimap_retry(host, None, 5)?
                 .ok_or_else(|| format!("[{idx1}/{total}] 方向点初始定位失败"))?;
             let target_angle =
                 target_orientation_deg(obs.game_x as f64, obs.game_y as f64, wp.x, wp.y);
             Self::wait_until_rotated_to(host, target_angle, 3.0, 25)?;
-            return Ok(());
+            if wp.action.as_deref() == Some("log_output")
+                && let Some(msg) = wp.action_params.as_deref()
+            {
+                host.on_log(LogLevel::Info, format!("[{idx1}/{total}] {msg}"));
+            }
+        } else {
+            if !item.basic_action_supported
+                && let Some(act) = wp.action.as_deref()
+            {
+                host.on_log(
+                    LogLevel::Warn,
+                    format!("[{idx1}/{total}] 复杂动作「{act}」暂未实现，按仅跑图经过"),
+                );
+            } else if wp.action.as_deref() == Some("log_output")
+                && let Some(msg) = wp.action_params.as_deref()
+            {
+                host.on_log(LogLevel::Info, format!("[{idx1}/{total}] {msg}"));
+            }
+
+            // Before 相位：四叶印（C# PathExecutor.BeforeMoveToTarget）：
+            // 回正视角 → 朝向目标点 → 上下搜索四叶印并交互
+            if wp.action.as_deref() == Some("up_down_grab_leaf") {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 四叶印搜索 (up_down_grab_leaf)"),
+                );
+                host.mouse_middle_click();
+                host.sleep_ms(100);
+                if let Some(obs) = Self::locate_minimap_retry(host, None, 5)? {
+                    let target_angle =
+                        target_orientation_deg(obs.game_x as f64, obs.game_y as f64, wp.x, wp.y);
+                    Self::wait_until_rotated_to(host, target_angle, 10.0, 25)?;
+                }
+                host.run_up_down_grab_leaf(wp.action_params.as_deref())?;
+            }
+
+            Self::move_to(host, item, total, in_trap)?;
         }
 
-        if !item.basic_action_supported
-            && let Some(act) = wp.action.as_deref()
-        {
-            host.on_log(
-                LogLevel::Warn,
-                format!("[{idx1}/{total}] 复杂动作「{act}」暂未实现，按仅跑图经过"),
-            );
-        } else if wp.action.as_deref() == Some("log_output")
-            && let Some(msg) = wp.action_params.as_deref()
-        {
-            host.on_log(LogLevel::Info, format!("[{idx1}/{total}] {msg}"));
-        }
-
-        Self::move_to(host, item, total)?;
-
-        match wp.action.as_deref().map(str::trim) {
-            Some("stop_flying") => {
-                if let Some(wait_ms) = wp
+        // C# PathExecutor.cs:227-232：target 点先精确接近到 2u 内（MoveCloseTo）
+        // 再执行动作处理器；fly+stop_flying 例外——收伞落地后才能精确接近
+        // （对应 C# BeforeMoveCloseToTarget）。
+        let mut stop_fly_done = false;
+        if wp.waypoint_type == "target" {
+            if wp.move_mode == "fly" && wp.action.as_deref().map(str::trim) == Some("stop_flying") {
+                let wait_ms = wp
                     .action_params
                     .as_deref()
                     .and_then(|s| s.trim().parse::<u64>().ok())
-                    .filter(|&ms| ms > 0)
-                {
-                    host.key_tap(VK_SPACE, 40);
-                    host.sleep_ms(wait_ms.min(10_000));
-                    host.key_tap(VK_SPACE, 40);
-                    host.sleep_ms(300);
-                }
-                host.on_log(
-                    LogLevel::Info,
-                    format!("[{idx1}/{total}] 下落攻击 (stop_flying)"),
-                );
-                host.mouse_left_click();
-                host.sleep_ms(300);
-                let mut landed = false;
-                for _ in 0..45 {
-                    if host.is_cancelled() {
-                        break;
-                    }
-                    if host.detect_motion_status()? != MotionStatus::Fly {
-                        landed = true;
-                        break;
-                    }
-                    host.sleep_ms(300);
-                }
-                if !landed && !host.is_cancelled() {
-                    return Err(format!("[{idx1}/{total}] 下落攻击后仍处于飞行状态"));
-                }
+                    .filter(|&ms| ms > 0);
+                Self::run_stop_flying(host, idx1, total, wait_ms)?;
+                stop_fly_done = true;
+            }
+            Self::move_close_to(host, wp.x, wp.y, wp.move_mode == "climb")?;
+        }
+
+        match wp.action.as_deref().map(str::trim) {
+            Some("stop_flying") if !stop_fly_done => {
+                let wait_ms = wp
+                    .action_params
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|&ms| ms > 0);
+                Self::run_stop_flying(host, idx1, total, wait_ms)?;
             }
             Some("use_gadget") => {
                 host.on_log(
@@ -872,25 +1040,140 @@ impl PathExecutor {
                 );
                 host.run_linnea_mining(wp.action_params.as_deref())?;
             }
+            // After 相位动作处理（C# PathExecutor.AfterMoveToTarget：处理完统一等 1s）
+            Some("combat_script") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 执行战斗脚本 (combat_script)"),
+                );
+                host.run_combat_script(wp.action_params.as_deref().unwrap_or(""))?;
+                host.sleep_ms(1000);
+            }
+            Some("fight") => {
+                host.on_log(LogLevel::Info, format!("[{idx1}/{total}] 自动战斗 (fight)"));
+                host.run_fight(wp.action_params.as_deref())?;
+                host.sleep_ms(1000);
+            }
+            Some("mining") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 挖矿并拾取 (mining)"),
+                );
+                host.run_mining(wp.action_params.as_deref())?;
+                host.sleep_ms(1000);
+            }
+            Some("normal_attack") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 普通攻击 (normal_attack)"),
+                );
+                host.run_normal_attack()?;
+                host.sleep_ms(1000);
+            }
+            Some("elemental_skill") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 释放元素战技 (elemental_skill)"),
+                );
+                host.run_elemental_skill()?;
+                host.sleep_ms(1000);
+            }
+            Some("set_time") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!(
+                        "[{idx1}/{total}] 设置时间 (set_time {})",
+                        wp.action_params.as_deref().unwrap_or("")
+                    ),
+                );
+                host.run_set_time(wp.action_params.as_deref())?;
+                host.sleep_ms(1000);
+            }
+            Some("pick_around") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 小范围自动拾取 (pick_around)"),
+                );
+                host.run_pick_around(wp.action_params.as_deref())?;
+                host.sleep_ms(1000);
+            }
+            Some("nahida_collect") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 纳西妲长按E收集 (nahida_collect)"),
+                );
+                host.run_nahida_collect(wp.action_params.as_deref())?;
+                host.sleep_ms(1000);
+            }
+            Some("fishing") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 自动钓鱼 (fishing)"),
+                );
+                host.run_fishing(wp.action_params.as_deref())?;
+                host.sleep_ms(1000);
+            }
+            Some("pick_up_collect") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 聚集材料 (pick_up_collect)"),
+                );
+                host.run_pick_up_collect(wp.action_params.as_deref())?;
+                host.sleep_ms(1000);
+            }
+            Some("exit_and_relogin") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 退出重新登录 (exit_and_relogin)"),
+                );
+                host.run_exit_and_relogin()?;
+                host.sleep_ms(1000);
+            }
+            Some("wonderland_cycle") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 进出千星奇域 (wonderland_cycle)"),
+                );
+                host.run_wonderland_cycle()?;
+                host.sleep_ms(1000);
+            }
+            Some("hydro_collect") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 水元素力采集 (hydro_collect)"),
+                );
+                host.run_element_collect("Hydro")?;
+                host.sleep_ms(1000);
+            }
+            Some("electro_collect") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 雷元素力采集 (electro_collect)"),
+                );
+                host.run_element_collect("Electro")?;
+                host.sleep_ms(1000);
+            }
+            Some("anemo_collect") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 风元素力采集 (anemo_collect)"),
+                );
+                host.run_element_collect("Anemo")?;
+                host.sleep_ms(1000);
+            }
+            Some("pyro_collect") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 火元素力采集 (pyro_collect)"),
+                );
+                host.run_element_collect("Pyro")?;
+                host.sleep_ms(1000);
+            }
             _ => {}
         }
 
-        if wp.waypoint_type == "target" {
-            Self::move_close_to(host, wp.x, wp.y)?;
-            if item.basic_action_supported {
-                host.on_log(
-                    LogLevel::Info,
-                    format!("[{idx1}/{total}] 目标点交互 (按 F)"),
-                );
-                for _ in 0..3 {
-                    if host.is_cancelled() {
-                        break;
-                    }
-                    host.key_tap(VK_F, 40);
-                    host.sleep_ms(160);
-                }
-            }
-        }
+        // 裸目标点不按 F：拾取完全交给实时拾取触发器（对齐现行 C#——
+        // PathExecutor 无显式 F 按键，AfterMoveToTarget 只跑显式动作处理器）。
         Ok(())
     }
 
@@ -948,6 +1231,7 @@ impl PathExecutor {
         host: &mut H,
         item: &PlannedWaypoint,
         total: usize,
+        in_trap: &mut usize,
     ) -> Result<(), String> {
         let wp = &item.waypoint;
         let idx1 = item.index + 1;
@@ -967,19 +1251,17 @@ impl PathExecutor {
         Self::wait_until_rotated_to(host, init_angle, 5.0, 30)?;
 
         let dpi = host.dpi_scale();
-        let arrive_dist = if wp.waypoint_type == "target" {
-            4.0
-        } else {
-            4.5
-        };
+        // 到达判定：统一 1.0u（按用户调参；接近 C# 判定粒度且高于小地图
+        // 定位噪声，快机器 1~2 帧收敛，慢机器不易过冲震荡）。
+        let arrive_dist = 1.0;
         let start = Instant::now();
+        let mut last_telemetry = Instant::now();
         let mut last_dash = Instant::now() - Duration::from_secs(3);
         let mut last_jump = Instant::now() - Duration::from_secs(2);
         let mut sprint_held = false;
         let mut miss_count = 0usize;
-        let mut stuck = StuckMonitor::new(Duration::from_millis(2200), 2.5);
-        stuck.reset(Some((initial.game_x as f64, initial.game_y as f64)));
-        let mut stuck_recoveries = 0usize;
+        let mut stuck = StuckMonitor::new(Duration::from_secs(1), 3.0);
+        stuck.reset();
         let mut angle_offset = 0.0f32;
 
         host.key_down(VK_W);
@@ -993,13 +1275,22 @@ impl PathExecutor {
                 }
                 return Err("已取消".to_string());
             }
-            if start.elapsed() > Duration::from_secs(180) {
+            // 失焦软暂停：阻塞等切回，期间不发送任何输入；暂停后位移基准失效，重置脱困监测。
+            if host.ensure_focus()? {
+                stuck.reset();
+            }
+            // 每帧补按 W（对齐 C# PathExecutor.cs:801-804）：拾取/失焦/加载会清掉
+            // 游戏侧的按住状态，不补按角色就会一直站到脱困超限。
+            if !host.is_key_down(VK_W) {
+                host.key_down(VK_W);
+            }
+            if start.elapsed() > Duration::from_secs(240) {
                 host.key_up(VK_W);
                 if sprint_held {
                     host.mouse_right_up();
                     host.key_up(VK_LSHIFT);
                 }
-                return Err(format!("[{idx1}/{total}] 移动超时 (180s)"));
+                return Err(format!("[{idx1}/{total}] 移动超时 (240s)"));
             }
 
             let obs_opt = host.capture_minimap(None)?;
@@ -1041,35 +1332,45 @@ impl PathExecutor {
             }
 
             if stuck.observe((obs.game_x as f64, obs.game_y as f64)) {
-                stuck_recoveries += 1;
-                if stuck_recoveries > 4 {
+                // 对齐 C# _inTrap：跨点位、跨段重试累计，不清零；第 3 次抛错走段重试。
+                *in_trap += 1;
+                if *in_trap > 2 {
                     host.key_up(VK_W);
                     if sprint_held {
                         host.mouse_right_up();
                         host.key_up(VK_LSHIFT);
                     }
-                    return Err(format!("[{idx1}/{total}] 脱困次数超限"));
+                    return Err(format!(
+                        "[{idx1}/{total}] 此路线累计出现3次卡死，重试一次路线或放弃此路线！"
+                    ));
                 }
                 host.on_log(
                     LogLevel::Warn,
-                    format!("[{idx1}/{total}] 疑似卡住，执行脱困 #{stuck_recoveries}"),
+                    format!(
+                        "[{idx1}/{total}] 疑似卡住（距目标 {dist:.1}，运动状态 {motion:?}），执行脱困 #{in_trap}",
+                        motion = obs.motion
+                    ),
                 );
-                if obs.motion != MotionStatus::Fly {
-                    host.key_tap(VK_SPACE, 50);
-                }
-                let strafe = if stuck_recoveries % 2 == 1 {
-                    VK_A
-                } else {
-                    VK_D
+                // 对齐 C# TrapEscaper.RotateAndMove（TrapEscaper.cs:127-169）：
+                // 松 W → X 落地/脱攀爬 → 左键 → 按 (n-1)%3 轮换 后退S/左A/右D（带跳跃）
+                // → 随机 ±30~45° 偏角 → 重新按 W。省略连续脱困的时长递增。
+                host.key_up(VK_W);
+                host.key_tap(VK_X, 60);
+                host.mouse_left_click();
+                host.sleep_ms(400);
+                let (dir_vk, hold_ms): (u16, u64) = match (*in_trap - 1) % 3 {
+                    0 => (VK_S, 1000),
+                    1 => (VK_A, 700),
+                    _ => (VK_D, 700),
                 };
-                host.key_down(strafe);
-                host.sleep_ms(280);
-                host.key_up(strafe);
-                angle_offset = if stuck_recoveries % 2 == 1 {
-                    35.0
-                } else {
-                    -35.0
-                };
+                host.key_down(dir_vk);
+                host.sleep_ms(300);
+                host.key_tap(VK_SPACE, 45);
+                host.sleep_ms(hold_ms.saturating_sub(300));
+                host.key_up(dir_vk);
+                host.key_down(VK_W);
+                let jitter = ((*in_trap as u64).wrapping_mul(2654435761) % 16) as f32;
+                angle_offset = if *in_trap % 2 == 0 { 1.0 } else { -1.0 } * (30.0 + jitter);
             } else if angle_offset.abs() > 0.1 && dist > 12.0 {
                 angle_offset *= 0.85;
             } else {
@@ -1169,6 +1470,18 @@ impl PathExecutor {
                 }
             }
 
+            // 周期遥测：段内中途位置可见，用于判定"角色不动"类报告（停是走、停在哪）。
+            if last_telemetry.elapsed() >= Duration::from_secs(5) {
+                last_telemetry = Instant::now();
+                host.on_log(
+                    LogLevel::Debug,
+                    format!(
+                        "[{idx1}/{total}] 移动中 dist={dist:.1} pos=({:.1},{:.1}) cam={:.1}° motion={:?}",
+                        obs.game_x, obs.game_y, obs.camera_angle, obs.motion
+                    ),
+                );
+            }
+
             host.sleep_ms(75);
         }
 
@@ -1180,43 +1493,103 @@ impl PathExecutor {
         Ok(())
     }
 
+    /// C# StopFlyingHandler：收伞下落攻击并等待落地。
+    fn run_stop_flying<H: PathingHost + ?Sized>(
+        host: &mut H,
+        idx1: usize,
+        total: usize,
+        wait_ms: Option<u64>,
+    ) -> Result<(), String> {
+        if let Some(wait_ms) = wait_ms {
+            host.key_tap(VK_SPACE, 40);
+            host.sleep_ms(wait_ms.min(10_000));
+            host.key_tap(VK_SPACE, 40);
+            host.sleep_ms(300);
+        }
+        host.on_log(
+            LogLevel::Info,
+            format!("[{idx1}/{total}] 下落攻击 (stop_flying)"),
+        );
+        host.mouse_left_click();
+        host.sleep_ms(300);
+        let mut landed = false;
+        for _ in 0..45 {
+            if host.is_cancelled() {
+                break;
+            }
+            if host.detect_motion_status()? != MotionStatus::Fly {
+                landed = true;
+                break;
+            }
+            host.sleep_ms(300);
+        }
+        if !landed && !host.is_cancelled() {
+            return Err(format!("[{idx1}/{total}] 下落攻击后仍处于飞行状态"));
+        }
+        Ok(())
+    }
+
+    /// C# `MoveCloseTo`（PathExecutor.cs:1097-1138）：target 点的精确接近。
+    /// 小碎步（W 按住 60ms + 20ms 间隔）走到 2u 内，最多 25 步；
+    /// 与 C# 一致：超时只警告后继续（调用方继续执行动作），到位后停顿 1 秒。
     fn move_close_to<H: PathingHost + ?Sized>(
         host: &mut H,
         target_x: f64,
         target_y: f64,
+        climb_mode: bool,
     ) -> Result<(), String> {
-        for _ in 0..16 {
+        let mut steps = 0usize;
+        // 到位阈值：非 climb 目标统一 1.0u（碎步粒度 ~0.45u，2~3 步收敛，
+        // 高于定位噪声，不会因凑不进阈值烧满 30 步）；
+        // climb 目标维持 2.0u 触发续爬——调查点挂在崖壁上，横向 <2u ≠ 高度到位，
+        // 横向到位后继续长按 W 上爬，直到离开攀爬态（翻上崖顶）或爬满额外步数；
+        // 途中调查提示出现时 auto-pick 触发器会自动拾取（C# 同款表现）。
+        let arrive_close = if climb_mode { 2.0 } else { 1.0 };
+        let mut arrived_climb_steps = 0usize;
+        loop {
             if host.is_cancelled() {
                 return Err("已取消".to_string());
+            }
+            steps += 1;
+            if steps > 30 {
+                host.on_log(LogLevel::Warn, "精确接近超时".to_string());
+                break;
             }
             let Some(obs) = host.capture_minimap(None)? else {
                 host.sleep_ms(60);
                 continue;
             };
             let dist = distance_2d(obs.game_x as f64, obs.game_y as f64, target_x, target_y);
-            if dist < 2.0 {
-                break;
+            if dist < arrive_close {
+                if climb_mode && arrived_climb_steps < 5 {
+                    arrived_climb_steps += 1;
+                    if host.detect_motion_status()? != MotionStatus::Climb {
+                        host.on_log(LogLevel::Debug, "已到达路径点".to_string());
+                        break;
+                    }
+                } else {
+                    host.on_log(LogLevel::Debug, "已到达路径点".to_string());
+                    break;
+                }
             }
             let target_angle =
                 target_orientation_deg(obs.game_x as f64, obs.game_y as f64, target_x, target_y);
-            Self::wait_until_rotated_to(host, target_angle, 4.0, 12)?;
+            // C# WaitUntilRotatedTo 失败会先清异常界面再试一次，最终不报错；
+            // 对齐为：旋转失败不阻断精确接近，继续小碎步。
+            let _ = Self::wait_until_rotated_to(host, target_angle, 2.0, 12);
+            // 小碎步接近（C#: KeyDown 60ms → KeyUp，间隙按用户调参为 0）；
+            // 爬墙速度远低于奔跑，60ms 每步仅 ~0.15u，climb 目标改长按 400ms（~1u/步）。
             host.key_down(VK_W);
-            host.sleep_ms(65);
+            if climb_mode {
+                host.sleep_ms(400);
+            } else {
+                host.sleep_ms(60);
+            }
             host.key_up(VK_W);
-            host.sleep_ms(25);
         }
         host.key_up(VK_W);
-        host.sleep_ms(200);
-        if host.is_cancelled() {
-            return Err("已取消".to_string());
-        }
-        let obs = host
-            .capture_minimap(None)?
-            .ok_or_else(|| "接近目标失败: 最终小地图定位失败".to_string())?;
-        let dist = distance_2d(obs.game_x as f64, obs.game_y as f64, target_x, target_y);
-        if dist >= 2.0 {
-            return Err(format!("接近目标失败: 最终距离 {dist:.1}"));
-        }
+        // 到达目的地后停顿一秒（C# MoveCloseTo 尾部 Delay(1000)）
+        host.sleep_ms(1000);
         Ok(())
     }
 }
@@ -1264,6 +1637,10 @@ pub(crate) mod tests {
         pub(crate) ocr_hits: Vec<OcrHit>,
         pub(crate) auto_pick_frame: Option<crate::auto_pick::AutoPickFrame>,
         pub(crate) checked_input_error: Option<String>,
+        /// 前 N 次 capture_minimap 直接报错（段级重试测试用）。
+        pub(crate) fail_captures: usize,
+        /// 注入错误文案（默认 injected capture failure）。
+        pub(crate) capture_error_text: String,
         pos: (f32, f32),
         angle: f32,
         pub(crate) events: Vec<String>,
@@ -1289,6 +1666,8 @@ pub(crate) mod tests {
                 ocr_hits: Vec::new(),
                 auto_pick_frame: None,
                 checked_input_error: None,
+                fail_captures: 0,
+                capture_error_text: "injected capture failure".into(),
                 pos: start,
                 angle: 0.0,
                 events: Vec::new(),
@@ -1329,6 +1708,10 @@ pub(crate) mod tests {
             &mut self,
             prev: Option<(f32, f32)>,
         ) -> Result<Option<MinimapObservation>, String> {
+            if self.fail_captures > 0 {
+                self.fail_captures -= 1;
+                return Err(self.capture_error_text.clone());
+            }
             if self.fail_next_capture {
                 self.fail_next_capture = false;
                 return Err("injected capture failure".into());
@@ -1543,7 +1926,8 @@ pub(crate) mod tests {
         let mut host = MockHost::new((-500.0, -500.0));
         PathExecutor::run(&mut host, "MockRoute", &task).unwrap();
         assert_eq!(host.progress, vec![(1, 2), (2, 2)]);
-        assert!(host.events.iter().any(|e| e == "press_F"));
+        // 裸目标点不再按 F（拾取交给实时拾取触发器）
+        assert!(!host.events.iter().any(|e| e == "press_F"));
         assert_eq!(host.events.last().map(String::as_str), Some("release_all"));
     }
 
@@ -1581,7 +1965,74 @@ pub(crate) mod tests {
         PathExecutor::run_from(&mut host, "ResumeRoute", &task, Some(&checkpoint)).unwrap();
         assert_eq!(host.progress, [(3, 3)]);
         assert_eq!(host.checkpoints, [checkpoint]);
-        assert!(host.events.iter().any(|event| event == "press_F"));
+        assert!(!host.events.iter().any(|event| event == "press_F"));
+    }
+
+    #[test]
+    fn retryable_segment_failure_is_retried() {
+        let task = PathingTaskFile {
+            info: PathingInfo {
+                name: "RetryRoute".into(),
+                ..Default::default()
+            },
+            positions: vec![
+                Waypoint {
+                    x: 10.0,
+                    y: 20.0,
+                    waypoint_type: "path".into(),
+                    ..Default::default()
+                },
+                Waypoint {
+                    x: 20.0,
+                    y: 20.0,
+                    waypoint_type: "target".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut host = MockHost::new((0.0, 0.0));
+        host.fail_captures = 1;
+        host.capture_error_text = "移动超时 (240s)".into();
+        PathExecutor::run(&mut host, "RetryRoute", &task).unwrap();
+        // 重试会重放当前段的 on_progress：wp1 两次 + wp2 一次
+        assert_eq!(host.progress, vec![(1, 2), (1, 2), (2, 2)]);
+        assert!(
+            host.events
+                .iter()
+                .any(|e| e.contains("段执行失败，重试当前段"))
+        );
+    }
+
+    #[test]
+    fn last_segment_failure_after_retry_returns_error() {
+        let task = PathingTaskFile {
+            info: PathingInfo {
+                name: "FailRoute".into(),
+                ..Default::default()
+            },
+            positions: vec![Waypoint {
+                x: 10.0,
+                y: 20.0,
+                waypoint_type: "path".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut host = MockHost::new((0.0, 0.0));
+        host.fail_captures = 2;
+        host.capture_error_text = "移动超时 (240s)".into();
+        let err = PathExecutor::run(&mut host, "FailRoute", &task).unwrap_err();
+        assert!(err.contains("移动超时"), "{err}");
+        assert!(
+            host.events
+                .iter()
+                .any(|e| e.contains("段重试后仍失败，跳过该段"))
+        );
+        // 两次尝试各触发一次 on_progress，但点位未完成
+        assert_eq!(host.progress, vec![(1, 1), (1, 1)]);
+        // 中止路径已松键
+        assert!(!host.w_down);
     }
 
     #[test]
@@ -1614,11 +2065,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn close_approach_timeout_is_an_error() {
+    fn close_approach_timeout_warns_and_continues() {
+        // 对齐 C# MoveCloseTo：25 步走不到位只警告后继续（不报错），W 释放。
         let mut host = MockHost::new((0.0, 0.0));
         host.move_step = 0.0;
-        let err = PathExecutor::move_close_to(&mut host, 20.0, 0.0).unwrap_err();
-        assert!(err.contains("接近目标失败"), "{err}");
+        PathExecutor::move_close_to(&mut host, 20.0, 0.0, false).unwrap();
+        assert!(!host.w_down);
+    }
+
+    #[test]
+    fn close_approach_reaches_within_2u() {
+        let mut host = MockHost::new((0.0, 0.0));
+        host.move_step = 2.0;
+        PathExecutor::move_close_to(&mut host, 20.0, 0.0, false).unwrap();
         assert!(!host.w_down);
     }
 

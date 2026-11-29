@@ -13,6 +13,7 @@ use bgi_task::{AUTO_PICK_MAX_OBSERVATION_AGE, PauseController, PauseLease};
 use tokio::sync::mpsc;
 
 use crate::capture_host::ActiveCapturer;
+use crate::combat_vision::CombatVisionState;
 use crate::cv_service::{ArtifactSalvageStep, CvOcrServices};
 use crate::mining_host::{
     MiningActionLimits, MiningIoAdapter, MiningRunConfig, aim_params_for_window, run_mining_loop,
@@ -25,6 +26,8 @@ pub(crate) enum PathingEvent {
         total_points: usize,
     },
     Log {
+        // 消费端（core）现在无条件落盘，不再按 task_id 过滤；字段保留供事件契约完整。
+        #[allow(dead_code)]
         task_id: u64,
         level: LogLevel,
         message: String,
@@ -43,6 +46,10 @@ pub(crate) enum PathingEvent {
 pub(crate) struct CorePathingHost {
     pub task_id: u64,
     pub hwnd: isize,
+    /// 绑定游戏窗口的进程名（含 .exe），供执行器失焦软暂停按进程名判定。
+    pub process_name: String,
+    /// 失焦时是否自动激活游戏窗口（false = 软暂停等待切回）。
+    pub restore_focus_on_lost: bool,
     pub mode: CaptureMode,
     pub cancel: Arc<AtomicBool>,
     pub capturer: Arc<Mutex<ActiveCapturer>>,
@@ -55,6 +62,7 @@ pub(crate) struct CorePathingHost {
     pub(crate) held_keys: BTreeSet<u16>,
     pub(crate) right_mouse_held: bool,
     pub(crate) mining_limits: MiningActionLimits,
+    pub(crate) combat_vision: CombatVisionState,
 }
 
 impl CorePathingHost {
@@ -70,7 +78,7 @@ impl CorePathingHost {
         }
     }
 
-    fn capture_raw_frame(&self) -> Result<Option<CapturedFrame>, String> {
+    pub(crate) fn capture_raw_frame(&self) -> Result<Option<CapturedFrame>, String> {
         let mut guard = self.capturer.lock().unwrap();
         let need_reopen = match &*guard {
             Some((h, m, _)) => *h != self.hwnd || *m != self.mode,
@@ -246,6 +254,98 @@ impl CorePathingHost {
 impl PathingHost for CorePathingHost {
     fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
+    }
+
+    /// 执行器动作间隙的焦点门控（对齐 kernel sleep 边界的 ensure_game_focus 语义）：
+    /// 失焦时阻塞等待切回，期间不发送任何输入，避免"暂停"时仍拖地图/转视角。
+    /// 返回 true 表示经历过失焦暂停（调用方应重置脱困监测基准）。
+    fn ensure_focus(&mut self) -> Result<bool, String> {
+        if self.hwnd == 0 || self.process_name.is_empty() {
+            return Ok(false);
+        }
+        let hwnd = self.hwnd;
+        let proc_name = self.process_name.clone();
+        let is_focused = |foreground: &Option<String>| -> bool {
+            bgi_input::is_foreground_window(hwnd)
+                || foreground
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&proc_name))
+        };
+        let display_name = |foreground: &Option<String>| -> String {
+            foreground
+                .as_deref()
+                .and_then(|name| std::path::Path::new(name).file_stem())
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "未知".to_string())
+        };
+
+        let mut foreground = bgi_capture::windows_enum::foreground_process_name();
+        if is_focused(&foreground) {
+            return Ok(false);
+        }
+
+        if self.restore_focus_on_lost {
+            self.on_log(
+                LogLevel::Warn,
+                format!(
+                    "当前获取焦点的窗口为: {}，不是原神，尝试恢复窗口",
+                    display_name(&foreground)
+                ),
+            );
+            let mut count = 0u32;
+            loop {
+                if self.is_cancelled() {
+                    return Err("已取消".to_string());
+                }
+                count += 1;
+                if count >= 10 && count % 10 == 0 {
+                    self.on_log(
+                        LogLevel::Info,
+                        "多次尝试未恢复，尝试最小化后激活窗口！".to_string(),
+                    );
+                    bgi_input::minimize_and_activate_window(self.hwnd);
+                } else {
+                    bgi_input::focus_window(self.hwnd);
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                foreground = bgi_capture::windows_enum::foreground_process_name();
+                if is_focused(&foreground) {
+                    return Ok(true);
+                }
+            }
+        }
+
+        self.on_log(
+            LogLevel::Warn,
+            format!(
+                "当前获取焦点的窗口为: {}，不是原神，暂停",
+                display_name(&foreground)
+            ),
+        );
+        for attempt in 1.. {
+            if self.is_cancelled() {
+                return Err("已取消".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(1000));
+            foreground = bgi_capture::windows_enum::foreground_process_name();
+            if is_focused(&foreground) {
+                return Ok(true);
+            }
+            if attempt % 10 == 0 {
+                self.on_log(
+                    LogLevel::Warn,
+                    format!(
+                        "当前获取焦点的窗口为: {}，不是原神，暂停",
+                        display_name(&foreground)
+                    ),
+                );
+            }
+        }
+        unreachable!("软暂停循环仅在取消时退出")
+    }
+
+    fn is_key_down(&self, vk: u16) -> bool {
+        bgi_input::is_key_down(vk)
     }
 
     fn current_waypoint_index(&self) -> Option<usize> {
@@ -593,6 +693,66 @@ impl PathingHost for CorePathingHost {
         self.held_keys.clear();
         self.right_mouse_held = false;
         self.input_pause = None;
+    }
+
+    fn mouse_middle_click(&mut self) {
+        crate::pathing_actions::mouse_middle_click(self);
+    }
+
+    fn run_combat_script(&mut self, script: &str) -> Result<(), String> {
+        crate::pathing_actions::run_combat_script(self, script)
+    }
+
+    fn run_fight(&mut self, params: Option<&str>) -> Result<(), String> {
+        crate::pathing_actions::run_fight(self, params)
+    }
+
+    fn run_mining(&mut self, params: Option<&str>) -> Result<(), String> {
+        crate::pathing_actions::run_mining(self, params)
+    }
+
+    fn run_normal_attack(&mut self) -> Result<(), String> {
+        crate::pathing_actions::run_normal_attack(self)
+    }
+
+    fn run_elemental_skill(&mut self) -> Result<(), String> {
+        crate::pathing_actions::run_elemental_skill(self)
+    }
+
+    fn run_set_time(&mut self, params: Option<&str>) -> Result<(), String> {
+        crate::pathing_actions::run_set_time(self, params)
+    }
+
+    fn run_pick_around(&mut self, params: Option<&str>) -> Result<(), String> {
+        crate::pathing_actions::run_pick_around(self, params)
+    }
+
+    fn run_up_down_grab_leaf(&mut self, params: Option<&str>) -> Result<(), String> {
+        crate::pathing_actions::run_up_down_grab_leaf(self, params)
+    }
+
+    fn run_fishing(&mut self, params: Option<&str>) -> Result<(), String> {
+        crate::pathing_actions::run_fishing(self, params)
+    }
+
+    fn run_pick_up_collect(&mut self, params: Option<&str>) -> Result<(), String> {
+        crate::pathing_actions::run_pick_up_collect(self, params)
+    }
+
+    fn run_nahida_collect(&mut self, params: Option<&str>) -> Result<(), String> {
+        crate::pathing_actions::run_nahida_collect(self, params)
+    }
+
+    fn run_element_collect(&mut self, element: &str) -> Result<(), String> {
+        crate::pathing_actions::run_element_collect(self, element)
+    }
+
+    fn run_exit_and_relogin(&mut self) -> Result<(), String> {
+        crate::pathing_actions::run_exit_and_relogin(self)
+    }
+
+    fn run_wonderland_cycle(&mut self) -> Result<(), String> {
+        crate::pathing_actions::run_wonderland_cycle(self)
     }
 
     fn on_progress(&mut self, current_index: usize, total_points: usize) {

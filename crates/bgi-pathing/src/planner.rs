@@ -305,26 +305,32 @@ pub fn normalize_region_ocr_text(text: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// 对齐 C# PathExecutor 卡死判定（PathExecutor.cs:882-911）：
+/// 每 1s 采样一次位置，样本数 >8 后比较「最新 vs 8 个样本前」的曼哈顿距离，
+/// < `min_displacement`（C# 为 3）判定卡死一次。判卡后不清缓冲，
+/// 靠脱困后的真实位移自然稀释旧样本（与 C# 一致）。
 pub struct StuckMonitor {
-    window: Duration,
+    sample_interval: Duration,
     min_displacement: f64,
-    anchor_at: Instant,
-    anchor_pos: Option<(f64, f64)>,
+    points_needed: usize,
+    last_sample_at: Instant,
+    positions: Vec<(f64, f64)>,
 }
 
 impl StuckMonitor {
-    pub fn new(window: Duration, min_displacement: f64) -> Self {
+    pub fn new(sample_interval: Duration, min_displacement: f64) -> Self {
         Self {
-            window,
+            sample_interval,
             min_displacement,
-            anchor_at: Instant::now(),
-            anchor_pos: None,
+            points_needed: 8,
+            last_sample_at: Instant::now(),
+            positions: Vec::new(),
         }
     }
 
-    pub fn reset(&mut self, pos: Option<(f64, f64)>) {
-        self.anchor_at = Instant::now();
-        self.anchor_pos = pos;
+    pub fn reset(&mut self) {
+        self.last_sample_at = Instant::now();
+        self.positions.clear();
     }
 
     pub fn observe(&mut self, pos: (f64, f64)) -> bool {
@@ -332,18 +338,17 @@ impl StuckMonitor {
     }
 
     pub fn observe_at(&mut self, pos: (f64, f64), now: Instant) -> bool {
-        let Some(anchor) = self.anchor_pos else {
-            self.anchor_pos = Some(pos);
-            self.anchor_at = now;
-            return false;
-        };
-        if now.saturating_duration_since(self.anchor_at) < self.window {
+        if now.saturating_duration_since(self.last_sample_at) < self.sample_interval {
             return false;
         }
-        let moved = distance_2d(anchor.0, anchor.1, pos.0, pos.1);
-        self.anchor_pos = Some(pos);
-        self.anchor_at = now;
-        moved < self.min_displacement
+        self.last_sample_at = now;
+        self.positions.push(pos);
+        if self.positions.len() <= self.points_needed {
+            return false;
+        }
+        let old = self.positions[self.positions.len() - 1 - self.points_needed];
+        let newest = *self.positions.last().expect("positions 非空");
+        (newest.0 - old.0).abs() + (newest.1 - old.1).abs() < self.min_displacement
     }
 }
 
@@ -384,12 +389,45 @@ mod tests {
 
     #[test]
     fn stuck_monitor_flags_when_displacement_below_threshold() {
-        let mut mon = StuckMonitor::new(Duration::from_secs(2), 2.5);
+        // 对齐 C# 语义：1s 采样 × 8 点跨度（≈8s），L1 位移 < 3 判卡。
+        // 构造后首个样本在 1s 间隔到期时才入列，时间线从 t0+1s 起。
+        let mut mon = StuckMonitor::new(Duration::from_secs(1), 3.0);
         let t0 = Instant::now();
-        assert!(!mon.observe_at((100.0, 200.0), t0));
-        assert!(!mon.observe_at((100.5, 200.5), t0 + Duration::from_millis(1500)));
-        assert!(mon.observe_at((101.0, 200.5), t0 + Duration::from_millis(2200)));
-        assert!(!mon.observe_at((106.0, 205.0), t0 + Duration::from_millis(4500)));
+        // 前 8 个样本（静止，间隔 1s）都不判卡
+        for i in 0..8u64 {
+            assert!(
+                !mon.observe_at((100.0, 200.0), t0 + Duration::from_secs(i + 1)),
+                "样本 {i}"
+            );
+        }
+        // 第 9 个样本：与 8 个样本前比较，L1 = 0 < 3 → 判卡
+        assert!(mon.observe_at((100.0, 200.0), t0 + Duration::from_secs(9)));
+        // 脱困后大幅移动：L1 距离 25 不判卡
+        assert!(!mon.observe_at((115.0, 210.0), t0 + Duration::from_secs(10)));
+        // 之后 8 秒仍停在附近（L1 = 0.5 < 3）→ 再次判卡
+        for i in 0..7u64 {
+            assert!(
+                !mon.observe_at((114.5, 210.0), t0 + Duration::from_secs(11 + i)),
+                "脱困后样本 {i}"
+            );
+        }
+        assert!(mon.observe_at((114.5, 210.0), t0 + Duration::from_secs(18)));
+        // reset 清缓冲：重新积累样本，间隔内的帧被忽略
+        mon.reset();
+        assert!(!mon.observe_at((0.0, 0.0), t0 + Duration::from_secs(19)));
+        assert!(!mon.observe_at((0.5, 0.0), t0 + Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn stuck_monitor_ignores_samples_within_interval() {
+        let mut mon = StuckMonitor::new(Duration::from_secs(1), 3.0);
+        let t0 = Instant::now();
+        // 间隔不足 1s 的帧全部忽略（每帧调用 observe 的场景）
+        for i in 0..50u64 {
+            assert!(!mon.observe_at((100.0, 200.0), t0 + Duration::from_millis(i * 10)));
+        }
+        // 即使间隔内位置完全静止也不判卡
+        assert!(!mon.observe_at((100.0, 200.0), t0 + Duration::from_millis(600)));
     }
 
     #[test]
