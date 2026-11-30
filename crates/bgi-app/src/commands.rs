@@ -723,21 +723,33 @@ pub(crate) async fn stop_and_join_active_pathing(
     join_result
 }
 
-pub(crate) fn load_auto_pick_config(assets_dir: &str) -> Result<bgi_task::AutoPickConfig, String> {
-    let assets = PathBuf::from(assets_dir);
+pub(crate) fn auto_pick_key_vk(key: &str) -> u16 {
+    match key.trim().to_ascii_uppercase().as_str() {
+        "E" => 0x45,
+        "G" => 0x47,
+        _ => 0x46,
+    }
+}
+
+pub(crate) fn load_auto_pick_config_with_options(
+    config: &bgi_control::CoreConfig,
+) -> Result<bgi_task::AutoPickConfig, String> {
+    let assets = PathBuf::from(&config.assets_dir);
     let whitelist_path = assets.join("Config/Pick/default_pick_white_lists.json");
     let mut whitelist: Vec<String> = serde_json::from_slice(
         &std::fs::read(&whitelist_path)
             .map_err(|e| format!("读取默认拾取白名单失败 {}: {e}", whitelist_path.display()))?,
     )
     .map_err(|e| format!("解析默认拾取白名单失败: {e}"))?;
+    let mut blacklist: Vec<String> = Vec::new();
     let user_dir = assets
         .parent()
         .map(|path| path.join("User"))
         .unwrap_or_else(|| PathBuf::from("User"));
-    for (file_name, remove) in [
-        ("pick_whitelist_mode_pick_lists.txt", false),
-        ("pick_whitelist_mode_do_not_pick_lists.txt", true),
+    for (file_name, target_black, remove) in [
+        ("pick_whitelist_mode_pick_lists.txt", false, false),
+        ("pick_whitelist_mode_do_not_pick_lists.txt", false, true),
+        ("pick_blacklist_mode_do_not_pick_lists.txt", true, false),
     ] {
         let path = user_dir.join(file_name);
         if !path.is_file() {
@@ -746,17 +758,76 @@ pub(crate) fn load_auto_pick_config(assets_dir: &str) -> Result<bgi_task::AutoPi
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("读取拾取名单失败 {}: {e}", path.display()))?;
         for item in text.lines().map(str::trim).filter(|item| !item.is_empty()) {
-            if remove {
+            if target_black {
+                if !blacklist.iter().any(|existing| existing == item) {
+                    blacklist.push(item.to_string());
+                }
+            } else if remove {
                 whitelist.retain(|existing| existing != item);
             } else if !whitelist.iter().any(|existing| existing == item) {
                 whitelist.push(item.to_string());
             }
         }
     }
+    let extra_words = config
+        .auto_pick_custom_words
+        .split(['\n', '\r', ';', '；', ',', '，'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mode = match config.auto_pick_mode {
+        bgi_control::AutoPickListMode::Whitelist => {
+            for word in extra_words {
+                if !whitelist.iter().any(|existing| existing == word) {
+                    whitelist.push(word.to_string());
+                }
+            }
+            bgi_task::AutoPickMode::Whitelist
+        }
+        bgi_control::AutoPickListMode::Blacklist => {
+            for word in extra_words {
+                if !blacklist.iter().any(|existing| existing == word) {
+                    blacklist.push(word.to_string());
+                }
+            }
+            bgi_task::AutoPickMode::Blacklist
+        }
+    };
     Ok(bgi_task::AutoPickConfig {
+        mode,
         whitelist,
+        blacklist,
+        allow_fuzzy: config.auto_pick_fuzzy,
         ..Default::default()
     })
+}
+
+pub(crate) fn load_auto_pick_config(assets_dir: &str) -> Result<bgi_task::AutoPickConfig, String> {
+    let mut cfg = bgi_control::CoreConfig::default();
+    cfg.assets_dir = assets_dir.to_string();
+    load_auto_pick_config_with_options(&cfg)
+}
+
+pub(crate) fn sync_standalone_auto_pick(
+    snapshot: &UiSnapshot,
+    trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
+    core: &CoreEndpoint,
+) {
+    let vk = auto_pick_key_vk(&snapshot.config.auto_pick_key);
+    if !snapshot.config.pathing_auto_pick {
+        trigger_runtime.set_standalone_auto_pick(false, None, vk);
+        return;
+    }
+    match load_auto_pick_config_with_options(&snapshot.config) {
+        Ok(cfg) => trigger_runtime.set_standalone_auto_pick(true, Some(cfg), vk),
+        Err(error) => {
+            trigger_runtime.set_standalone_auto_pick(false, None, vk);
+            core.emit_log(
+                LogLevel::Warn,
+                "AutoPick",
+                format!("加载独立自动拾取配置失败: {error}"),
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -824,7 +895,7 @@ fn start_basic_pathing_task(
 
     let worker_name = task_name.clone();
     let auto_pick_config = if snapshot.config.pathing_auto_pick {
-        match load_auto_pick_config(&snapshot.config.assets_dir) {
+        match load_auto_pick_config_with_options(&snapshot.config) {
             Ok(config) => Some(config),
             Err(error) => {
                 core.emit_log(
@@ -838,6 +909,7 @@ fn start_basic_pathing_task(
     } else {
         None
     };
+    trigger_runtime.set_auto_pick_vk(auto_pick_key_vk(&snapshot.config.auto_pick_key));
     let trigger_leases =
         trigger_runtime.create_pathing_trigger_leases(&task.config, auto_pick_config.is_some())?;
     let realtime_auto_pick = trigger_leases
@@ -2374,6 +2446,125 @@ fn start_mining_task(
     Ok(())
 }
 
+const AUTO_FIGHT_TASK_NAME: &str = "自动战斗";
+
+#[allow(clippy::too_many_arguments)]
+fn start_auto_fight_task(
+    snapshot: &mut UiSnapshot,
+    capturer: &Arc<Mutex<ActiveCapturer>>,
+    pool: &Arc<FrameBufferPool>,
+    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
+    active_pathing: &mut Option<ActiveTask>,
+    next_task_id: &mut u64,
+    pathing_tx: &mpsc::UnboundedSender<PathingEvent>,
+    core: &CoreEndpoint,
+    strategy: String,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    ensure_task_inactive(snapshot)?;
+    let Some(win) = &snapshot.selected_window else {
+        return Err("请先选择目标游戏窗口".into());
+    };
+    let timeout_secs = timeout_secs.clamp(5, 3600);
+    snapshot.config.auto_fight_strategy = strategy.clone();
+    snapshot.config.auto_fight_timeout_secs = timeout_secs;
+
+    let task_id = allocate_task_id(next_task_id);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let host_args = CorePathingHost {
+        task_id,
+        hwnd: win.hwnd,
+        process_name: win.process_name.clone(),
+        restore_focus_on_lost: snapshot.config.restore_focus_on_lost,
+        mode: snapshot.config.capture_mode,
+        cancel: cancel.clone(),
+        capturer: capturer.clone(),
+        pool: pool.clone(),
+        cv_ocr: cv_ocr.clone(),
+        events_tx: pathing_tx.clone(),
+        current_index: None,
+        pauses: trigger_runtime.task_pauses(),
+        input_pause: None,
+        held_keys: Default::default(),
+        right_mouse_held: false,
+        mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
+        combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
+    };
+    trigger_runtime.set_auto_pick_config(None);
+
+    let strategy_label = if strategy.trim().is_empty() {
+        "自动匹配策略".to_string()
+    } else {
+        strategy.clone()
+    };
+    let join = std::thread::Builder::new()
+        .name(format!("bgi-auto-fight-{task_id}"))
+        .spawn(move || {
+            let mut host = host_args;
+            let task_id = host.task_id;
+            let events_tx = host.events_tx.clone();
+            let started = std::time::Instant::now();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::fight_host::run_standalone_fight(&mut host, &strategy, timeout_secs)
+            }))
+            .unwrap_or_else(|_| Err("自动战斗线程发生 panic".into()));
+            bgi_input::release_all_keys();
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let report = match result {
+                Ok(()) => TaskReport {
+                    task_id,
+                    task_name: AUTO_FIGHT_TASK_NAME.into(),
+                    outcome: TaskOutcome::Success,
+                    runs_completed: 1,
+                    runs_requested: 1,
+                    current_index: None,
+                    total_points: 1,
+                    failure: None,
+                    stage: "finished".into(),
+                    elapsed_ms,
+                },
+                Err(error) => {
+                    let cancelled = error.contains("取消");
+                    TaskReport {
+                        task_id,
+                        task_name: AUTO_FIGHT_TASK_NAME.into(),
+                        outcome: if cancelled {
+                            TaskOutcome::Cancelled
+                        } else {
+                            TaskOutcome::Failed
+                        },
+                        runs_completed: 0,
+                        runs_requested: 1,
+                        current_index: None,
+                        total_points: 1,
+                        failure: Some(error),
+                        stage: if cancelled { "cancelled" } else { "failed" }.into(),
+                        elapsed_ms,
+                    }
+                }
+            };
+            let _ = events_tx.send(PathingEvent::Finished {
+                task_id,
+                result: Ok(report),
+            });
+        })
+        .map_err(|e| format!("启动自动战斗线程失败: {e}"))?;
+
+    *active_pathing = Some(ActiveTask::with_input_policy(task_id, cancel, join, true));
+    trigger_runtime.set_task_mode(true);
+    snapshot.task_state = TaskState::Fighting {
+        task_id,
+        task_name: format!("{AUTO_FIGHT_TASK_NAME}（{strategy_label}）"),
+    };
+    core.emit_log(
+        LogLevel::Info,
+        "AutoFight",
+        format!("自动战斗已启动（{strategy_label}，超时 {timeout_secs} 秒）"),
+    );
+    Ok(())
+}
+
 const SALVAGE_PREVIEW_TASK_NAME: &str = "分解预览（不分解）";
 
 fn to_control_salvage_report(
@@ -2825,18 +3016,9 @@ pub(crate) async fn handle_command(
             Ok(())
         }
         CoreCommand::SetPreviewFps(fps) => {
-            ensure_task_inactive(snapshot)?;
             snapshot.config.preview_fps = fps.clamp(1, 60);
-            let interval_ms = (1000 / snapshot.config.preview_fps).max(16);
             let mut cap_guard = capturer.lock().unwrap();
-            let reopen = cap_guard
-                .as_ref()
-                .is_some_and(|(_, _, backend)| backend.needs_reopen_for_interval(interval_ms));
-            if reopen {
-                close_capturer(&mut cap_guard, core);
-            } else if let Some((_, _, backend)) = cap_guard.as_ref() {
-                backend.set_min_update_interval_ms(interval_ms);
-            }
+            crate::capture_host::sync_capturer_interval(snapshot, &mut cap_guard, core);
             Ok(())
         }
         CoreCommand::CaptureSingleFrame => {
@@ -2895,6 +3077,27 @@ pub(crate) async fn handle_command(
         CoreCommand::SetPathingAutoPick(enabled) => {
             ensure_task_inactive(snapshot)?;
             snapshot.config.pathing_auto_pick = enabled;
+            sync_standalone_auto_pick(snapshot, trigger_runtime, core);
+            Ok(())
+        }
+        CoreCommand::SetAutoPickOptions {
+            mode,
+            fuzzy,
+            key,
+            custom_words,
+            rec_only,
+        } => {
+            ensure_task_inactive(snapshot)?;
+            snapshot.config.auto_pick_mode = mode;
+            snapshot.config.auto_pick_fuzzy = fuzzy;
+            snapshot.config.auto_pick_key = match key.trim().to_ascii_uppercase().as_str() {
+                "E" => "E".to_string(),
+                "G" => "G".to_string(),
+                _ => "F".to_string(),
+            };
+            snapshot.config.auto_pick_custom_words = custom_words;
+            snapshot.config.auto_pick_rec_only = rec_only;
+            sync_standalone_auto_pick(snapshot, trigger_runtime, core);
             Ok(())
         }
         CoreCommand::SetAutoSkipEnabled(enabled) => {
@@ -2902,9 +3105,62 @@ pub(crate) async fn handle_command(
             trigger_runtime.set_builtin_config(snapshot.config.auto_skip, snapshot.config.auto_eat);
             Ok(())
         }
+        CoreCommand::SetAutoSkipOptions {
+            quick_advance,
+            interval_ms,
+            option_mode,
+            option_delay_ms,
+            custom_options,
+            submit_goods,
+        } => {
+            snapshot.config.auto_skip_quick_advance = quick_advance;
+            snapshot.config.auto_skip_interval_ms = interval_ms.clamp(50, 5000);
+            snapshot.config.auto_skip_option_mode = option_mode;
+            snapshot.config.auto_skip_option_delay_ms = option_delay_ms.clamp(0, 5000);
+            snapshot.config.auto_skip_custom_options = custom_options;
+            snapshot.config.auto_skip_submit_goods = submit_goods;
+            trigger_runtime.set_auto_skip_options(
+                snapshot.config.auto_skip_quick_advance,
+                snapshot.config.auto_skip_interval_ms,
+            );
+            Ok(())
+        }
         CoreCommand::SetAutoEatEnabled(enabled) => {
             snapshot.config.auto_eat = enabled;
             trigger_runtime.set_builtin_config(snapshot.config.auto_skip, snapshot.config.auto_eat);
+            Ok(())
+        }
+        CoreCommand::SetAutoEatOptions {
+            recover_cooldown_ms,
+            revive_cooldown_ms,
+        } => {
+            snapshot.config.auto_eat_recover_cooldown_ms = recover_cooldown_ms.clamp(200, 30_000);
+            snapshot.config.auto_eat_revive_cooldown_ms = revive_cooldown_ms.clamp(200, 30_000);
+            trigger_runtime.set_auto_eat_options(
+                snapshot.config.auto_eat_recover_cooldown_ms,
+                snapshot.config.auto_eat_revive_cooldown_ms,
+            );
+            Ok(())
+        }
+        CoreCommand::SetQuickTeleportEnabled(enabled) => {
+            snapshot.config.quick_teleport = enabled;
+            trigger_runtime.set_quick_teleport_enabled(enabled);
+            Ok(())
+        }
+        CoreCommand::SetQuickTeleportOptions {
+            list_click_delay_ms,
+            wait_panel_delay_ms,
+            require_alt,
+        } => {
+            snapshot.config.quick_teleport_list_click_delay_ms =
+                list_click_delay_ms.clamp(0, 2000);
+            snapshot.config.quick_teleport_wait_panel_delay_ms =
+                wait_panel_delay_ms.clamp(40, 2000);
+            snapshot.config.quick_teleport_require_alt = require_alt;
+            Ok(())
+        }
+        CoreCommand::RefreshFightStrategies => {
+            snapshot.fight_strategies = crate::fight_host::list_fight_strategies();
             Ok(())
         }
         CoreCommand::SetAutoCookIntervalMs(interval_ms) => {
@@ -2941,6 +3197,31 @@ pub(crate) async fn handle_command(
         CoreCommand::SetFishingDryRun(enabled) => {
             ensure_task_inactive(snapshot)?;
             snapshot.config.fishing_dry_run = enabled;
+            Ok(())
+        }
+        CoreCommand::SetAutoFishingTriggerEnabled(enabled) => {
+            snapshot.config.auto_fishing_trigger = enabled;
+            trigger_runtime.set_auto_fishing_trigger(enabled);
+            core.emit_log(
+                LogLevel::Info,
+                "AutoFishing",
+                format!("自动钓鱼实时触发器: {}", if enabled { "开启" } else { "关闭" }),
+            );
+            Ok(())
+        }
+        CoreCommand::SetSkillCdConfig(cfg) => {
+            snapshot.config.skill_cd = cfg;
+            core.emit_log(
+                LogLevel::Info,
+                "SkillCd",
+                format!(
+                    "技能 CD 悬浮提示: {} (PX={:.0}, PY={:.0}, Gap={:.1})",
+                    if snapshot.config.skill_cd.enabled { "开启" } else { "关闭" },
+                    snapshot.config.skill_cd.px,
+                    snapshot.config.skill_cd.py,
+                    snapshot.config.skill_cd.gap,
+                ),
+            );
             Ok(())
         }
         CoreCommand::SetAssetsDir(dir) => {
@@ -3265,6 +3546,340 @@ pub(crate) async fn handle_command(
             core,
             dry_run,
         ),
+        CoreCommand::StartContinuousFishing { dry_run } => {
+            if active_pathing.is_some() || snapshot.task_state.is_task_active() {
+                return Err("已有任务正在执行或停止".into());
+            }
+            let Some(win) = &snapshot.selected_window else {
+                return Err("请先选择目标游戏窗口".into());
+            };
+            snapshot.config.task_limits.validate()?;
+            let task_config = FishingConfig {
+                total_timeout_ms: snapshot.config.task_limits.fishing_total_timeout_ms,
+            };
+            task_config.validate().map_err(|error| error.to_string())?;
+            let task_id = allocate_task_id(next_task_id);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut host_args = FishingHost {
+                task_id,
+                hwnd: win.hwnd,
+                mode: snapshot.config.capture_mode,
+                cancel: cancel.clone(),
+                capturer: capturer.clone(),
+                pool: pool.clone(),
+                cv_ocr: cv_ocr.clone(),
+                events_tx: pathing_tx.clone(),
+                pauses: trigger_runtime.task_pauses(),
+            };
+            trigger_runtime.set_task_mode(true);
+            let tx = pathing_tx.clone();
+            let join = std::thread::Builder::new()
+                .name("bgi-continuous-fishing".into())
+                .spawn(move || {
+                    let result = host_args.run_continuous_fishing(dry_run, task_config, 20);
+                    let _ = tx.send(PathingEvent::Finished { task_id, result });
+                })
+                .map_err(|e| e.to_string())?;
+            *active_pathing = Some(ActiveTask::with_input_policy(
+                task_id, cancel, join, !dry_run,
+            ));
+            snapshot.task_state = TaskState::Fishing {
+                task_id,
+                task_name: "连续自动钓鱼".to_string(),
+            };
+            core.emit_log(LogLevel::Info, "AutoFishing", "已启动连续自动钓鱼循环（上限 20 竿）");
+            Ok(())
+        }
+        CoreCommand::SetMacroConfig(cfg) => {
+            snapshot.config.macro_cfg = cfg;
+            core.emit_log(LogLevel::Info, "QuickMacro", "已保存宏与分解配置");
+            Ok(())
+        }
+        CoreCommand::SetAutoDomainConfig(cfg) => {
+            snapshot.config.auto_domain = cfg;
+            core.emit_log(LogLevel::Info, "AutoDomain", "已保存自动秘境配置");
+            Ok(())
+        }
+        CoreCommand::SetAutoLeyLineConfig(cfg) => {
+            snapshot.config.auto_ley_line = cfg;
+            core.emit_log(LogLevel::Info, "AutoLeyLine", "已保存自动地脉花配置");
+            Ok(())
+        }
+        CoreCommand::StartAutoDomain(cfg) => {
+            if active_pathing.is_some() || snapshot.task_state.is_task_active() {
+                return Err("已有任务正在执行或停止".into());
+            }
+            let Some(win) = &snapshot.selected_window else {
+                return Err("请先选择目标游戏窗口".into());
+            };
+            snapshot.config.auto_domain = cfg.clone();
+            let task_id = allocate_task_id(next_task_id);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut host = CorePathingHost {
+                task_id,
+                hwnd: win.hwnd,
+                process_name: win.process_name.clone(),
+                restore_focus_on_lost: snapshot.config.restore_focus_on_lost,
+                mode: snapshot.config.capture_mode,
+                cancel: cancel.clone(),
+                capturer: capturer.clone(),
+                pool: pool.clone(),
+                cv_ocr: cv_ocr.clone(),
+                events_tx: pathing_tx.clone(),
+                current_index: None,
+                pauses: trigger_runtime.task_pauses(),
+                input_pause: None,
+                held_keys: Default::default(),
+                right_mouse_held: false,
+                mining_limits: crate::mining_host::MiningActionLimits::from(
+                    &snapshot.config.task_limits,
+                ),
+                combat_vision: crate::combat_vision::CombatVisionState::new(
+                    snapshot.config.enable_e_skill_classify,
+                ),
+            };
+            let assets_dir = PathBuf::from(&snapshot.config.assets_dir);
+            let tx = pathing_tx.clone();
+            trigger_runtime.set_task_mode(true);
+            let task_cfg = cfg.clone();
+            let join = std::thread::Builder::new()
+                .name("bgi-auto-domain".into())
+                .spawn(move || {
+                    let started = Instant::now();
+                    let res = crate::domain_leyline::run_auto_domain(&mut host, &assets_dir, &task_cfg);
+                    bgi_input::release_all_keys();
+                    let (outcome, runs_completed, failure) = match res {
+                        Ok(n) => (TaskOutcome::Success, n, None),
+                        Err(e) if e.contains("取消") => (TaskOutcome::Cancelled, 0, Some(e)),
+                        Err(e) => (TaskOutcome::Failed, 0, Some(e)),
+                    };
+                    let report = TaskReport {
+                        task_id,
+                        task_name: "自动秘境".into(),
+                        outcome,
+                        runs_completed,
+                        runs_requested: task_cfg.rounds.max(1),
+                        current_index: None,
+                        total_points: task_cfg.rounds.max(1) as usize,
+                        failure,
+                        stage: "auto_domain".into(),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    };
+                    let _ = tx.send(PathingEvent::Finished {
+                        task_id,
+                        result: Ok(report),
+                    });
+                })
+                .map_err(|e| e.to_string())?;
+            *active_pathing = Some(ActiveTask::with_input_policy(
+                task_id, cancel, join, true,
+            ));
+            snapshot.task_state = TaskState::Fighting {
+                task_id,
+                task_name: format!(
+                    "自动秘境：{}",
+                    if cfg.domain_name.is_empty() {
+                        "当前秘境"
+                    } else {
+                        &cfg.domain_name
+                    }
+                ),
+            };
+            Ok(())
+        }
+        CoreCommand::StartAutoLeyLineOutcrop(cfg) => {
+            if active_pathing.is_some() || snapshot.task_state.is_task_active() {
+                return Err("已有任务正在执行或停止".into());
+            }
+            let Some(win) = &snapshot.selected_window else {
+                return Err("请先选择目标游戏窗口".into());
+            };
+            snapshot.config.auto_ley_line = cfg.clone();
+            let task_id = allocate_task_id(next_task_id);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut host = CorePathingHost {
+                task_id,
+                hwnd: win.hwnd,
+                process_name: win.process_name.clone(),
+                restore_focus_on_lost: snapshot.config.restore_focus_on_lost,
+                mode: snapshot.config.capture_mode,
+                cancel: cancel.clone(),
+                capturer: capturer.clone(),
+                pool: pool.clone(),
+                cv_ocr: cv_ocr.clone(),
+                events_tx: pathing_tx.clone(),
+                current_index: None,
+                pauses: trigger_runtime.task_pauses(),
+                input_pause: None,
+                held_keys: Default::default(),
+                right_mouse_held: false,
+                mining_limits: crate::mining_host::MiningActionLimits::from(
+                    &snapshot.config.task_limits,
+                ),
+                combat_vision: crate::combat_vision::CombatVisionState::new(
+                    snapshot.config.enable_e_skill_classify,
+                ),
+            };
+            let assets_dir = PathBuf::from(&snapshot.config.assets_dir);
+            let tx = pathing_tx.clone();
+            trigger_runtime.set_task_mode(true);
+            let task_cfg = cfg.clone();
+            let join = std::thread::Builder::new()
+                .name("bgi-ley-line".into())
+                .spawn(move || {
+                    let started = Instant::now();
+                    let res = crate::domain_leyline::run_auto_ley_line(&mut host, &assets_dir, &task_cfg);
+                    bgi_input::release_all_keys();
+                    let (outcome, runs_completed, failure) = match res {
+                        Ok(n) => (TaskOutcome::Success, n, None),
+                        Err(e) if e.contains("取消") => (TaskOutcome::Cancelled, 0, Some(e)),
+                        Err(e) => (TaskOutcome::Failed, 0, Some(e)),
+                    };
+                    let report = TaskReport {
+                        task_id,
+                        task_name: "自动地脉花".into(),
+                        outcome,
+                        runs_completed,
+                        runs_requested: task_cfg.count.max(1),
+                        current_index: None,
+                        total_points: task_cfg.count.max(1) as usize,
+                        failure,
+                        stage: "auto_ley_line".into(),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    };
+                    let _ = tx.send(PathingEvent::Finished {
+                        task_id,
+                        result: Ok(report),
+                    });
+                })
+                .map_err(|e| e.to_string())?;
+            *active_pathing = Some(ActiveTask::with_input_policy(
+                task_id, cancel, join, true,
+            ));
+            snapshot.task_state = TaskState::Fighting {
+                task_id,
+                task_name: format!("自动地脉花：{} ({})", cfg.country, cfg.ley_line_type),
+            };
+            Ok(())
+        }
+        CoreCommand::RunQuickEnhanceArtifact => {
+            let Some(win) = &snapshot.selected_window else {
+                return Err("请先选择目标游戏窗口".into());
+            };
+            let hwnd = win.hwnd;
+            let delay = snapshot.config.macro_cfg.enhance_wait_delay_ms;
+            let log_pub = core.log_publisher();
+            tokio::task::spawn_blocking(move || {
+                crate::quick_tasks::run_quick_enhance_artifact(hwnd, delay, &log_pub)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        CoreCommand::RunTurnAroundMacro => {
+            let Some(win) = &snapshot.selected_window else {
+                return Err("请先选择目标游戏窗口".into());
+            };
+            let hwnd = win.hwnd;
+            let dx = snapshot.config.macro_cfg.turn_around_mouse_dx;
+            tokio::task::spawn_blocking(move || {
+                crate::quick_tasks::run_turn_around_macro(hwnd, dx)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        cmd @ (CoreCommand::StartQuickSereniteaPot
+        | CoreCommand::StartQuickBuy
+        | CoreCommand::StartQuickForge
+        | CoreCommand::StartArtifactSalvageExecute { .. }) => {
+            if active_pathing.is_some() || snapshot.task_state.is_task_active() {
+                return Err("已有任务正在执行或停止".into());
+            }
+            let Some(win) = &snapshot.selected_window else {
+                return Err("请先选择目标游戏窗口".into());
+            };
+            let task_id = allocate_task_id(next_task_id);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let hwnd = win.hwnd;
+            let mode = snapshot.config.capture_mode;
+            let cap = capturer.clone();
+            let p = pool.clone();
+            let cv = cv_ocr.clone();
+            let tx = pathing_tx.clone();
+            let log_pub = core.log_publisher();
+            let cancel_worker = cancel.clone();
+            let task_name = match &cmd {
+                CoreCommand::StartQuickSereniteaPot => "一键进出尘歌壶",
+                CoreCommand::StartQuickBuy => "快速购买/兑换",
+                CoreCommand::StartQuickForge => "铁匠台快速领取/锻造",
+                CoreCommand::StartArtifactSalvageExecute { .. } => "圣遗物快速自动分解",
+                _ => "快捷任务",
+            }
+            .to_string();
+            let task_name_worker = task_name.clone();
+            trigger_runtime.set_task_mode(true);
+            let join = std::thread::Builder::new()
+                .name("bgi-quick-task".into())
+                .spawn(move || {
+                    let started = Instant::now();
+                    let res = match cmd {
+                        CoreCommand::StartQuickSereniteaPot => {
+                            crate::quick_tasks::run_quick_serenitea_pot(
+                                hwnd, mode, &cap, &p, &cv, &cancel_worker, &log_pub,
+                            )
+                        }
+                        CoreCommand::StartQuickBuy => crate::quick_tasks::run_quick_buy(
+                            hwnd, mode, &cap, &p, &cv, &cancel_worker, &log_pub,
+                        ),
+                        CoreCommand::StartQuickForge => crate::quick_tasks::run_quick_forge(
+                            hwnd, mode, &cap, &p, &cv, &cancel_worker, &log_pub,
+                        ),
+                        CoreCommand::StartArtifactSalvageExecute { max_star } => {
+                            crate::quick_tasks::run_artifact_salvage_execute(
+                                hwnd,
+                                mode,
+                                &cap,
+                                &p,
+                                &cv,
+                                &cancel_worker,
+                                max_star,
+                                &log_pub,
+                            )
+                        }
+                        _ => Ok(()),
+                    };
+                    let outcome = match &res {
+                        Ok(()) => TaskOutcome::Success,
+                        Err(e) if e.contains("取消") => TaskOutcome::Cancelled,
+                        Err(_) => TaskOutcome::Failed,
+                    };
+                    let report = TaskReport {
+                        task_id,
+                        task_name: task_name_worker,
+                        outcome,
+                        runs_completed: if res.is_ok() { 1 } else { 0 },
+                        runs_requested: 1,
+                        current_index: None,
+                        total_points: 1,
+                        failure: res.err(),
+                        stage: "quick_task".into(),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    };
+                    let _ = tx.send(PathingEvent::Finished {
+                        task_id,
+                        result: Ok(report),
+                    });
+                })
+                .map_err(|e| e.to_string())?;
+            *active_pathing = Some(ActiveTask::with_input_policy(
+                task_id, cancel, join, true,
+            ));
+            snapshot.task_state = TaskState::Fighting {
+                task_id,
+                task_name: task_name.clone(),
+            };
+            core.emit_log(LogLevel::Info, "QuickTask", format!("已启动：{task_name}"));
+            Ok(())
+        }
         CoreCommand::StartMining => start_mining_task(
             snapshot,
             capturer,
@@ -3275,6 +3890,22 @@ pub(crate) async fn handle_command(
             next_task_id,
             pathing_tx,
             core,
+        ),
+        CoreCommand::StartAutoFight {
+            strategy,
+            timeout_secs,
+        } => start_auto_fight_task(
+            snapshot,
+            capturer,
+            pool,
+            cv_ocr,
+            trigger_runtime,
+            active_pathing,
+            next_task_id,
+            pathing_tx,
+            core,
+            strategy,
+            timeout_secs,
         ),
         CoreCommand::StopPathing => {
             stop_and_join_active_pathing(snapshot, active_pathing, core, "已请求停止当前任务")
@@ -3305,6 +3936,193 @@ pub(crate) async fn handle_command(
             core.emit_log(LogLevel::Warn, "Core", "已执行急停并释放所有键盘/鼠标按键");
             Ok(())
         }
+        CoreCommand::SetNotificationConfig(cfg) => {
+            snapshot.config.notification = cfg;
+            core.emit_log(LogLevel::Info, "Notifier", "已保存外部通知与网络/时区配置");
+            Ok(())
+        }
+        CoreCommand::SetAutoMusicGameConfig(cfg) => {
+            snapshot.config.auto_music = cfg;
+            core.emit_log(LogLevel::Info, "AutoMusic", "已保存自动音游配置");
+            Ok(())
+        }
+        CoreCommand::StartAutoMusicGame(cfg) => {
+            snapshot.config.auto_music = cfg.clone();
+            spawn_host_task(
+                snapshot,
+                capturer,
+                pool,
+                cv_ocr,
+                trigger_runtime,
+                active_pathing,
+                next_task_id,
+                pathing_tx,
+                "bgi-auto-music",
+                "自动音游",
+                "auto_music",
+                1,
+                move |host| {
+                    crate::daily_suite::run_auto_music_game(host, &cfg)?;
+                    Ok(1)
+                },
+            )
+        }
+        CoreCommand::SetAutoBossConfig(cfg) => {
+            snapshot.config.auto_boss = cfg;
+            core.emit_log(LogLevel::Info, "AutoBoss", "已保存自动首领讨伐配置");
+            Ok(())
+        }
+        CoreCommand::StartAutoBoss(cfg) => {
+            snapshot.config.auto_boss = cfg.clone();
+            let assets_dir = PathBuf::from(&snapshot.config.assets_dir);
+            let rounds = if cfg.specify_run_count {
+                cfg.rounds.max(1)
+            } else {
+                20
+            };
+            let title = format!("首领讨伐：{}", cfg.boss_name);
+            spawn_host_task(
+                snapshot,
+                capturer,
+                pool,
+                cv_ocr,
+                trigger_runtime,
+                active_pathing,
+                next_task_id,
+                pathing_tx,
+                "bgi-auto-boss",
+                &title,
+                "auto_boss",
+                rounds,
+                move |host| crate::daily_suite::run_auto_boss(host, &assets_dir, &cfg),
+            )
+        }
+        CoreCommand::SetAutoStygianConfig(cfg) => {
+            snapshot.config.auto_stygian = cfg;
+            core.emit_log(LogLevel::Info, "AutoStygian", "已保存幽境危战配置");
+            Ok(())
+        }
+        CoreCommand::StartAutoStygian(cfg) => {
+            snapshot.config.auto_stygian = cfg.clone();
+            let rounds = cfg.rounds.max(1);
+            spawn_host_task(
+                snapshot,
+                capturer,
+                pool,
+                cv_ocr,
+                trigger_runtime,
+                active_pathing,
+                next_task_id,
+                pathing_tx,
+                "bgi-auto-stygian",
+                "幽境危战",
+                "auto_stygian",
+                rounds,
+                move |host| crate::daily_suite::run_auto_stygian(host, &cfg),
+            )
+        }
+        CoreCommand::SetUseRedeemCodeConfig(cfg) => {
+            snapshot.config.redeem_codes = cfg;
+            core.emit_log(LogLevel::Info, "UseRedeemCode", "已保存兑换码列表");
+            Ok(())
+        }
+        CoreCommand::StartUseRedeemCode(cfg) => {
+            snapshot.config.redeem_codes = cfg.clone();
+            let total = crate::daily_suite::parse_redeem_codes(&cfg.codes_text)
+                .len()
+                .max(1) as u32;
+            spawn_host_task(
+                snapshot,
+                capturer,
+                pool,
+                cv_ocr,
+                trigger_runtime,
+                active_pathing,
+                next_task_id,
+                pathing_tx,
+                "bgi-redeem-code",
+                "批量使用兑换码",
+                "use_redeem_code",
+                total,
+                move |host| crate::daily_suite::run_use_redeem_code(host, &cfg),
+            )
+        }
+        CoreCommand::SetOneDragonConfig(cfg) => {
+            snapshot.config.one_dragon = cfg;
+            core.emit_log(LogLevel::Info, "OneDragon", "已保存一条龙编排配置");
+            Ok(())
+        }
+        CoreCommand::ProbeCharacterProfile => {
+            let mut details = Vec::new();
+            if let Ok(attr) =
+                run_character_attribute_probe(snapshot, capturer, pool, dbg_seq, cv_ocr, core).await
+                && let Some(txt) = attr.ocr_text.filter(|t| !t.trim().is_empty())
+            {
+                details.push(format!("属性: {txt}"));
+            }
+            if let Ok(wep) =
+                run_weapon_probe(snapshot, capturer, pool, dbg_seq, cv_ocr, core).await
+                && let Some(txt) = wep.ocr_text.filter(|t| !t.trim().is_empty())
+            {
+                details.push(format!("武器: {txt}"));
+            }
+            if let Ok(tal) =
+                run_talent_probe(snapshot, capturer, pool, dbg_seq, cv_ocr, core).await
+                && let Some(txt) = tal.ocr_text.filter(|t| !t.trim().is_empty())
+            {
+                details.push(format!("天赋: {txt}"));
+            }
+            let summary = if details.is_empty() {
+                "当前画面未识别到角色属性/武器/天赋信息（请打开角色界面后重试）".to_string()
+            } else {
+                details.join(" | ")
+            };
+            snapshot.last_character_profile = Some(bgi_control::CharacterProfileSnapshot {
+                captured_at: format!("{:?}", std::time::SystemTime::now()),
+                summary: summary.clone(),
+                details,
+            });
+            core.emit_log(LogLevel::Info, "CharacterDev", summary);
+            Ok(())
+        }
+        CoreCommand::SetMapMaskConfig(cfg) => {
+            if !cfg.enabled {
+                crate::overlay_features::clear_map_mask();
+            }
+            snapshot.config.map_mask = cfg;
+            core.emit_log(LogLevel::Info, "MapMask", "已更新地图点位遮罩配置");
+            Ok(())
+        }
+        CoreCommand::SetHtmlMaskConfig(cfg) => {
+            let size = snapshot
+                .selected_window
+                .as_ref()
+                .map(|w| (w.width.max(1), w.height.max(1)))
+                .unwrap_or((1920, 1080));
+            crate::overlay_features::sync_custom_html_mask(&cfg, size);
+            snapshot.config.html_mask = cfg;
+            core.emit_log(LogLevel::Info, "HtmlMask", "已更新自定义 HUD 遮罩配置");
+            Ok(())
+        }
+        CoreCommand::SetPictureInPictureEnabled(enabled) => {
+            snapshot.config.pip_enabled = enabled;
+            snapshot.pip_active = enabled;
+            core.emit_log(
+                LogLevel::Info,
+                "PiP",
+                if enabled {
+                    "已开启画中画紧凑悬浮预览模式"
+                } else {
+                    "已关闭画中画模式"
+                },
+            );
+            Ok(())
+        }
+        CoreCommand::TestNotification { channel } => {
+            let msg = crate::notifier::send_test(snapshot.config.notification.clone(), channel).await?;
+            core.emit_log(LogLevel::Info, "Notifier", msg);
+            Ok(())
+        }
         CoreCommand::OpenLogDir => {
             let dir = crate::logging::open_log_dir()?;
             core.emit_log(
@@ -3323,15 +4141,108 @@ pub(crate) async fn handle_command(
             core.emit_log(LogLevel::Info, "Core", "正在关闭后台核心...");
             Ok(())
         }
-        // 配置组命令由 core 主循环在调用本函数前拦截处理（需要持有 GroupRunner）。
+        // 配置组 / JS / KeyMouse 命令由 core 主循环在调用本函数前拦截处理。
         CoreCommand::RefreshScriptGroups
         | CoreCommand::StartScriptGroup { .. }
         | CoreCommand::StopScriptGroup
         | CoreCommand::CreateScriptGroup { .. }
         | CoreCommand::DeleteScriptGroup { .. }
         | CoreCommand::AddScriptGroupProject { .. }
-        | CoreCommand::RemoveScriptGroupProject { .. } => Ok(()),
+        | CoreCommand::RemoveScriptGroupProject { .. }
+        | CoreCommand::RefreshJsScripts
+        | CoreCommand::StartJsScript { .. }
+        | CoreCommand::StartKeyMouseScript { .. }
+        | CoreCommand::StartKeyMouseRecording
+        | CoreCommand::StopKeyMouseRecording { .. }
+        | CoreCommand::StartOneDragon(_) => Ok(()),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_host_task<F>(
+    snapshot: &mut UiSnapshot,
+    capturer: &Arc<Mutex<ActiveCapturer>>,
+    pool: &Arc<FrameBufferPool>,
+    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
+    active_pathing: &mut Option<ActiveTask>,
+    next_task_id: &mut u64,
+    pathing_tx: &mpsc::UnboundedSender<PathingEvent>,
+    thread_name: &str,
+    task_name: &str,
+    stage: &str,
+    runs_requested: u32,
+    f: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut CorePathingHost) -> Result<u32, String> + Send + 'static,
+{
+    if active_pathing.is_some() || snapshot.task_state.is_task_active() {
+        return Err("已有任务正在执行或停止".into());
+    }
+    let Some(win) = &snapshot.selected_window else {
+        return Err("请先选择目标游戏窗口".into());
+    };
+    let task_id = allocate_task_id(next_task_id);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut host = CorePathingHost {
+        task_id,
+        hwnd: win.hwnd,
+        process_name: win.process_name.clone(),
+        restore_focus_on_lost: snapshot.config.restore_focus_on_lost,
+        mode: snapshot.config.capture_mode,
+        cancel: cancel.clone(),
+        capturer: capturer.clone(),
+        pool: pool.clone(),
+        cv_ocr: cv_ocr.clone(),
+        events_tx: pathing_tx.clone(),
+        current_index: None,
+        pauses: trigger_runtime.task_pauses(),
+        input_pause: None,
+        held_keys: Default::default(),
+        right_mouse_held: false,
+        mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
+        combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
+    };
+    let tx = pathing_tx.clone();
+    let task_name_owned = task_name.to_string();
+    let stage_owned = stage.to_string();
+    trigger_runtime.set_task_mode(true);
+    let join = std::thread::Builder::new()
+        .name(thread_name.to_string())
+        .spawn(move || {
+            let started = Instant::now();
+            let res = f(&mut host);
+            bgi_input::release_all_keys();
+            let (outcome, runs_completed, failure) = match res {
+                Ok(n) => (TaskOutcome::Success, n, None),
+                Err(e) if e.contains("取消") => (TaskOutcome::Cancelled, 0, Some(e)),
+                Err(e) => (TaskOutcome::Failed, 0, Some(e)),
+            };
+            let report = TaskReport {
+                task_id,
+                task_name: task_name_owned,
+                outcome,
+                runs_completed,
+                runs_requested: runs_requested.max(1),
+                current_index: None,
+                total_points: runs_requested.max(1) as usize,
+                failure,
+                stage: stage_owned,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            };
+            let _ = tx.send(PathingEvent::Finished {
+                task_id,
+                result: Ok(report),
+            });
+        })
+        .map_err(|e| e.to_string())?;
+    *active_pathing = Some(ActiveTask::with_input_policy(task_id, cancel, join, true));
+    snapshot.task_state = TaskState::Fighting {
+        task_id,
+        task_name: task_name.to_string(),
+    };
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

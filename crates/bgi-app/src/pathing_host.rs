@@ -91,7 +91,36 @@ impl CorePathingHost {
             *guard = Some((self.hwnd, self.mode, backend));
         }
         let (_, _, backend) = guard.as_mut().unwrap();
-        match backend.capture(&self.pool) {
+        match backend.capture_ex(&self.pool, true) {
+            Ok(res) => Ok(Some(res)),
+            Err(bgi_capture::CaptureError::FrameNotReady) => Ok(None),
+            Err(e) => {
+                *guard = None;
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub(crate) fn capture_raw_roi(
+        &self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<CapturedFrame>, String> {
+        let mut guard = self.capturer.lock().unwrap();
+        let need_reopen = match &*guard {
+            Some((h, m, _)) => *h != self.hwnd || *m != self.mode,
+            None => true,
+        };
+        if need_reopen {
+            *guard = None;
+            let backend = CapturerBackend::open(self.hwnd, self.mode, 16)
+                .map_err(|e| format!("打开抓图会话失败: {e}"))?;
+            *guard = Some((self.hwnd, self.mode, backend));
+        }
+        let (_, _, backend) = guard.as_mut().unwrap();
+        match backend.capture_roi(&self.pool, x, y, width, height) {
             Ok(res) => Ok(Some(res)),
             Err(bgi_capture::CaptureError::FrameNotReady) => Ok(None),
             Err(e) => {

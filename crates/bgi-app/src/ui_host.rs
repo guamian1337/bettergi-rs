@@ -25,9 +25,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IDC_ARROW,
-    KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SW_SHOW, SetTimer, SetWindowLongPtrW,
-    ShowWindow, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SWP_NOMOVE,
+    SWP_SHOWWINDOW, SW_SHOW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
     WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
@@ -74,6 +75,7 @@ pub struct UiHost {
     app_ui: BgiAppUi,
     start_time: Instant,
     tray_hwnd: HWND,
+    pip_mode_active: bool,
 }
 
 impl UiHost {
@@ -247,6 +249,7 @@ impl UiHost {
             app_ui: BgiAppUi::new(),
             start_time: Instant::now(),
             tray_hwnd: tray.hwnd,
+            pip_mode_active: false,
         })
     }
 
@@ -320,6 +323,27 @@ impl UiHost {
         let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             shell_action = self.app_ui.render(ui, client);
         });
+
+        let want_pip = client.snapshot().pip_active;
+        if want_pip != self.pip_mode_active {
+            self.pip_mode_active = want_pip;
+            let (z_after, w_px, h_px) = if want_pip {
+                (HWND_TOPMOST, 420, 290)
+            } else {
+                (HWND_NOTOPMOST, 1120, 740)
+            };
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(z_after),
+                    0,
+                    0,
+                    w_px,
+                    h_px,
+                    SWP_NOMOVE | SWP_SHOWWINDOW,
+                );
+            }
+        }
 
         for cmd in &full_output.platform_output.commands {
             if let egui::OutputCommand::CopyText(text) = cmd {
@@ -811,7 +835,9 @@ mod ui_preview_tests {
             snap.triggers_active = true;
             snap.config.auto_skip = true;
             snap.config.auto_eat = true;
+            snap.config.quick_teleport = true;
         }
+        snap.fight_strategies = vec!["万达国际.txt".to_string(), "那芙万白.txt".to_string()];
         snap.selected_window = Some(WindowCandidate {
             hwnd: 0x1234,
             title: "原神".to_string(),

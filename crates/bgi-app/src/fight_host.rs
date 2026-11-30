@@ -456,6 +456,64 @@ fn resolve_strategy_root() -> PathBuf {
     PathBuf::from(r"d:\bgiprro\better-genshin-impact\BetterGenshinImpact\User\AutoFight")
 }
 
+/// 枚举当前可用的战斗策略脚本文件名（`.txt`）。
+pub(crate) fn list_fight_strategies() -> Vec<String> {
+    let root = resolve_strategy_root();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+            {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+/// 独立任务入口：支持指定策略脚本文件，或留空由队伍自动匹配策略。
+pub(crate) fn run_standalone_fight(
+    host: &mut CorePathingHost,
+    strategy_name: &str,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let root = resolve_strategy_root();
+    let bag = if !strategy_name.trim().is_empty() {
+        let path = root.join(strategy_name.trim());
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("读取战斗策略 {} 失败: {e}", path.display()))?;
+        let mut script = parse_context(&text, true, None)?;
+        script.name = strategy_name.trim().to_string();
+        bgi_task::fight::parser::CombatScriptBag::single(script)
+    } else {
+        read_and_parse(&root)?
+    };
+    let mut param = FightParam::for_pathing_party();
+    param.timeout_seconds = timeout_secs.clamp(5, 3600);
+    let result = run(host, &param, &bag)?;
+    match result.outcome {
+        FightOutcome::Finished => {
+            host.log(FightLogLevel::Info, "自动战斗已结束".to_string());
+            Ok(())
+        }
+        FightOutcome::Timeout => Err("自动战斗超时结束".to_string()),
+        FightOutcome::Cancelled => Err("自动战斗已取消".to_string()),
+    }
+}
+
 /// fight 动作入口（`AutoFightHandler.StartFight`）：解析策略 → 引擎主循环。
 pub(crate) fn run_fight_action(
     host: &mut CorePathingHost,

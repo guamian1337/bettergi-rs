@@ -1,3 +1,7 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
 use bgi_task::{
     AutoEatAction, AutoEatController, AutoEatObservation, AutoSkipController, Decision,
     DecisionAction, FrameContext, RuntimeError, Trigger, TriggerSpec, UiCategory,
@@ -9,6 +13,40 @@ pub(super) const AUTO_PICK_TRIGGER_NAME: &str = "AutoPick";
 pub(super) const AUTO_PICK_FORCE_ACTION: &str = "AutoPickForce";
 pub(super) const AUTO_SKIP_TRIGGER_NAME: &str = "AutoSkip";
 pub(super) const AUTO_EAT_TRIGGER_NAME: &str = "AutoEat";
+pub(super) const QUICK_TELEPORT_TRIGGER_NAME: &str = "QuickTeleport";
+pub(super) const AUTO_FISHING_TRIGGER_NAME: &str = "AutoFishing";
+
+#[derive(Debug)]
+pub(super) struct AutoSkipRuntimeSettings {
+    pub(super) quick_advance: AtomicBool,
+    pub(super) interval_ms: AtomicU64,
+    pub(super) option_present: AtomicBool,
+}
+
+impl Default for AutoSkipRuntimeSettings {
+    fn default() -> Self {
+        Self {
+            quick_advance: AtomicBool::new(true),
+            interval_ms: AtomicU64::new(200),
+            option_present: AtomicBool::new(false),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct AutoEatRuntimeSettings {
+    pub(super) recover_cooldown_ms: AtomicU64,
+    pub(super) revive_cooldown_ms: AtomicU64,
+}
+
+impl Default for AutoEatRuntimeSettings {
+    fn default() -> Self {
+        Self {
+            recover_cooldown_ms: AtomicU64::new(1000),
+            revive_cooldown_ms: AtomicU64::new(2000),
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct PathRequestTrigger {
@@ -67,6 +105,7 @@ impl Trigger for PathRequestTrigger {
 
 #[derive(Debug, Default)]
 pub(super) struct AutoPickTrigger {
+    enabled: bool,
     request_every_n: Option<u64>,
     force_interaction: bool,
 }
@@ -76,16 +115,20 @@ impl Trigger for AutoPickTrigger {
         TriggerSpec {
             name: AUTO_PICK_TRIGGER_NAME.into(),
             priority: -10,
-            enabled: false,
+            enabled: self.enabled,
             exclusive: false,
             background: false,
             supported_ui: UiCategory::Unknown,
         }
     }
 
+    fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
     fn on_enable(&mut self, options: &Value) -> Result<(), RuntimeError> {
         self.force_interaction = false;
-        self.request_every_n = Some(4);
+        self.request_every_n = Some(1);
         if options.is_null() {
             return Ok(());
         }
@@ -140,7 +183,7 @@ impl Trigger for AutoPickTrigger {
         if !frame.foreground
             || !frame
                 .frame_id
-                .is_multiple_of(self.request_every_n.unwrap_or(4))
+                .is_multiple_of(self.request_every_n.unwrap_or(1))
         {
             return Ok(Vec::new());
         }
@@ -162,13 +205,15 @@ impl Trigger for AutoPickTrigger {
 pub(super) struct AutoSkipTrigger {
     enabled: bool,
     controller: AutoSkipController,
+    settings: Arc<AutoSkipRuntimeSettings>,
 }
 
 impl AutoSkipTrigger {
-    pub(super) fn new(enabled: bool) -> Self {
+    pub(super) fn new(enabled: bool, settings: Arc<AutoSkipRuntimeSettings>) -> Self {
         Self {
             enabled,
             controller: AutoSkipController::default(),
+            settings,
         }
     }
 }
@@ -195,6 +240,13 @@ impl Trigger for AutoSkipTrigger {
     }
 
     fn on_capture(&mut self, frame: &FrameContext<'_>) -> Result<Vec<Decision>, RuntimeError> {
+        if !self.settings.quick_advance.load(Ordering::Relaxed)
+            || self.settings.option_present.load(Ordering::Relaxed)
+        {
+            return Ok(Vec::new());
+        }
+        self.controller
+            .set_advance_interval_ms(self.settings.interval_ms.load(Ordering::Relaxed));
         if self.controller.observe(
             frame.ui == UiCategory::Talk,
             frame.foreground,
@@ -215,12 +267,14 @@ pub(super) struct AutoEatTrigger {
     enabled: bool,
     controller: AutoEatController,
     observation: AutoEatObservation,
+    settings: Arc<AutoEatRuntimeSettings>,
 }
 
 impl AutoEatTrigger {
-    pub(super) fn new(enabled: bool) -> Self {
+    pub(super) fn new(enabled: bool, settings: Arc<AutoEatRuntimeSettings>) -> Self {
         Self {
             enabled,
+            settings,
             ..Self::default()
         }
     }
@@ -253,6 +307,10 @@ impl Trigger for AutoEatTrigger {
     }
 
     fn on_capture(&mut self, frame: &FrameContext<'_>) -> Result<Vec<Decision>, RuntimeError> {
+        self.controller.set_cooldowns(
+            self.settings.recover_cooldown_ms.load(Ordering::Relaxed),
+            self.settings.revive_cooldown_ms.load(Ordering::Relaxed),
+        );
         let Some(action) = self.controller.observe(
             self.observation,
             frame.ui == UiCategory::Gameplay,
@@ -272,6 +330,51 @@ impl Trigger for AutoEatTrigger {
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct QuickTeleportTrigger {
+    enabled: bool,
+    last_probe: Option<Instant>,
+}
+
+impl Trigger for QuickTeleportTrigger {
+    fn spec(&self) -> TriggerSpec {
+        TriggerSpec {
+            name: QUICK_TELEPORT_TRIGGER_NAME.into(),
+            priority: 21,
+            enabled: self.enabled,
+            exclusive: false,
+            background: false,
+            supported_ui: UiCategory::Unknown,
+        }
+    }
+
+    fn on_disable(&mut self) -> Result<(), RuntimeError> {
+        self.last_probe = None;
+        Ok(())
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    fn on_capture(&mut self, frame: &FrameContext<'_>) -> Result<Vec<Decision>, RuntimeError> {
+        if !frame.foreground {
+            return Ok(Vec::new());
+        }
+        if self
+            .last_probe
+            .is_some_and(|last| frame.captured_at.duration_since(last) < Duration::from_millis(300))
+        {
+            return Ok(Vec::new());
+        }
+        self.last_probe = Some(frame.captured_at);
+        Ok(vec![Decision {
+            trigger: QUICK_TELEPORT_TRIGGER_NAME.into(),
+            action: DecisionAction::Custom(QUICK_TELEPORT_TRIGGER_NAME.into()),
+        }])
+    }
+}
+
 fn auto_pick_error(message: impl Into<String>) -> RuntimeError {
     RuntimeError::Trigger {
         name: AUTO_PICK_TRIGGER_NAME.into(),
@@ -280,13 +383,75 @@ fn auto_pick_error(message: impl Into<String>) -> RuntimeError {
     }
 }
 
-pub(super) fn install_builtin_triggers(auto_skip: bool, auto_eat: bool) -> Vec<Box<dyn Trigger>> {
+pub(super) fn install_builtin_triggers_with_settings(
+    auto_skip: bool,
+    auto_eat: bool,
+    auto_skip_settings: Arc<AutoSkipRuntimeSettings>,
+    auto_eat_settings: Arc<AutoEatRuntimeSettings>,
+) -> Vec<Box<dyn Trigger>> {
     vec![
         Box::new(PathRequestTrigger::new()),
         Box::new(AutoPickTrigger::default()),
-        Box::new(AutoSkipTrigger::new(auto_skip)),
-        Box::new(AutoEatTrigger::new(auto_eat)),
+        Box::new(AutoSkipTrigger::new(auto_skip, auto_skip_settings)),
+        Box::new(AutoEatTrigger::new(auto_eat, auto_eat_settings)),
+        Box::new(QuickTeleportTrigger::default()),
+        Box::new(AutoFishingTrigger::default()),
     ]
+}
+
+#[derive(Debug, Default)]
+pub(super) struct AutoFishingTrigger {
+    enabled: bool,
+    last_probe: Option<Instant>,
+}
+
+impl Trigger for AutoFishingTrigger {
+    fn spec(&self) -> TriggerSpec {
+        TriggerSpec {
+            name: AUTO_FISHING_TRIGGER_NAME.into(),
+            priority: 15,
+            enabled: self.enabled,
+            exclusive: false,
+            background: false,
+            supported_ui: UiCategory::Unknown,
+        }
+    }
+
+    fn on_disable(&mut self) -> Result<(), RuntimeError> {
+        self.last_probe = None;
+        Ok(())
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    fn on_capture(&mut self, frame: &FrameContext<'_>) -> Result<Vec<Decision>, RuntimeError> {
+        if !frame.foreground {
+            return Ok(Vec::new());
+        }
+        if self
+            .last_probe
+            .is_some_and(|last| frame.captured_at.duration_since(last) < Duration::from_millis(600))
+        {
+            return Ok(Vec::new());
+        }
+        self.last_probe = Some(frame.captured_at);
+        Ok(vec![Decision {
+            trigger: AUTO_FISHING_TRIGGER_NAME.into(),
+            action: DecisionAction::Custom(AUTO_FISHING_TRIGGER_NAME.into()),
+        }])
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn install_builtin_triggers(auto_skip: bool, auto_eat: bool) -> Vec<Box<dyn Trigger>> {
+    install_builtin_triggers_with_settings(
+        auto_skip,
+        auto_eat,
+        Arc::new(AutoSkipRuntimeSettings::default()),
+        Arc::new(AutoEatRuntimeSettings::default()),
+    )
 }
 
 pub(crate) fn validate_options(options: &Value) -> Result<(), RuntimeError> {

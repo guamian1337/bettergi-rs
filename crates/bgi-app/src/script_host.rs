@@ -4,14 +4,14 @@
 //! - 截图、Mat、识别配置和识别结果都是真实宿主资源，由引擎统一回收。
 //! - 尚未具备底层能力的操作明确报错，不返回假坐标或假成功。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bgi_capture::{CaptureError, CapturedFrame, CapturerBackend, FrameBufferPool};
-use bgi_control::{CaptureMode, LogLevel, LogPublisher};
+use bgi_control::{CaptureMode, LogLevel, LogPublisher, NotificationConfig};
 use bgi_cv::matchers::{frame_to_bgr_mat, match_template_subpix};
 use bgi_pathing::{PathExecutor, PathingTaskFile, TpTask};
 use bgi_script::error::HostError;
@@ -326,6 +326,51 @@ pub struct CoreHostKernel {
     handles: Mutex<HashMap<u64, ResourceEntry>>,
     timers: Mutex<Vec<TriggerLease>>,
     log_calls: AtomicU64,
+    notification_cfg: Mutex<NotificationConfig>,
+    allow_js_notification: bool,
+    http_allowed_urls: Vec<String>,
+    notify_times: Mutex<VecDeque<Instant>>,
+}
+
+fn load_manifest_policy(project_dir: &Path) -> (bool, Vec<String>) {
+    let path = project_dir.join("manifest.json");
+    if let Ok(text) = std::fs::read_to_string(path)
+        && let Ok(manifest) = bgi_script::Manifest::parse(&text)
+    {
+        return (manifest.allow_js_notification, manifest.http_allowed_urls);
+    }
+    (true, Vec::new())
+}
+
+fn check_js_http_permission(url: &str, cfg: &NotificationConfig, allowed_urls: &[String]) -> Result<(), HostError> {
+    if !cfg.allow_js_http {
+        return Err(HostError::Runtime(
+            "http".into(),
+            "当前 JS 脚本不允许使用 HTTP 请求，请在系统设置中开启“JS HTTP 权限”".into(),
+        ));
+    }
+    if allowed_urls.is_empty() {
+        return Err(HostError::Runtime(
+            "http".into(),
+            "当前 JS 脚本未在 manifest.json 中配置 http_allowed_urls".into(),
+        ));
+    }
+    for pattern in allowed_urls {
+        let escaped = regex::escape(pattern).replace("\\*", ".*");
+        let full = format!("^{escaped}$");
+        if let Ok(re) = regex::Regex::new(&full)
+            && re.is_match(url)
+        {
+            return Ok(());
+        }
+    }
+    Err(HostError::Runtime(
+        "http".into(),
+        format!(
+            "当前 JS 脚本不允许请求此 URL: {url}，允许列表: [{}]",
+            allowed_urls.join(", ")
+        ),
+    ))
 }
 
 impl std::fmt::Debug for CoreHostKernel {
@@ -340,6 +385,7 @@ impl std::fmt::Debug for CoreHostKernel {
 
 impl CoreHostKernel {
     pub fn new(log_pub: LogPublisher, project_dir: PathBuf, cancel: Arc<AtomicBool>) -> Self {
+        let (allow_js_notification, http_allowed_urls) = load_manifest_policy(&project_dir);
         Self {
             log_pub,
             project_dir,
@@ -349,7 +395,16 @@ impl CoreHostKernel {
             handles: Mutex::new(HashMap::new()),
             timers: Mutex::new(Vec::new()),
             log_calls: AtomicU64::new(0),
+            notification_cfg: Mutex::new(NotificationConfig::default()),
+            allow_js_notification,
+            http_allowed_urls,
+            notify_times: Mutex::new(VecDeque::new()),
         }
+    }
+
+    pub fn with_notification_config(self, cfg: NotificationConfig) -> Self {
+        *self.notification_cfg.lock().unwrap() = cfg;
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1346,13 +1401,142 @@ impl HostKernel for CoreHostKernel {
                 } else {
                     format!("{title}: {message}")
                 };
-                let level = if name == "notification.error" {
+                let is_err = name == "notification.error";
+                let level = if is_err {
                     LogLevel::Error
                 } else {
                     LogLevel::Info
                 };
-                self.log_pub.emit(level, "Notification", text);
+                self.log_pub.emit(level, "Notification", &text);
+
+                let cfg = self.notification_cfg.lock().unwrap().clone();
+                if cfg.js_notification_enabled && self.allow_js_notification {
+                    let lower = text.to_ascii_lowercase();
+                    let bad_content = text.chars().count() > 500
+                        || lower.contains("<script>")
+                        || lower.contains("http://")
+                        || lower.contains("https://");
+                    if bad_content {
+                        self.log_pub
+                            .emit(LogLevel::Warn, "Notification", format!("JS 通知内容被安全拦截: {text}"));
+                        return Ok(Value::Bool(false));
+                    }
+                    let allowed_rate = {
+                        let now = Instant::now();
+                        let mut q = self.notify_times.lock().unwrap();
+                        while q.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60)) {
+                            q.pop_front();
+                        }
+                        if q.len() >= 5 {
+                            false
+                        } else {
+                            q.push_back(now);
+                            true
+                        }
+                    };
+                    if !allowed_rate {
+                        self.log_pub
+                            .emit(LogLevel::Warn, "Notification", "JS 通知超过每分钟 5 条限流，已拦截");
+                        return Ok(Value::Bool(false));
+                    }
+                    let event = if is_err { "JsError" } else { "JsCustom" };
+                    let result = if is_err { "Error" } else { "Success" };
+                    crate::notifier::notify_async(
+                        cfg,
+                        self.log_pub.clone(),
+                        crate::notifier::NotificationPayload::new(event, result, text),
+                    );
+                }
                 Ok(Value::Bool(true))
+            }
+            "serverTime.getServerTimeZoneOffset" => {
+                let offset_ms = self.notification_cfg.lock().unwrap().server_time_offset_minutes as i64 * 60_000;
+                Ok(json!(offset_ms))
+            }
+            "mask.addText" => {
+                let group = Self::arg_str(&args, 0)?;
+                let x = Self::arg_f64(&args, 1)? as f32;
+                let y = Self::arg_f64(&args, 2)? as f32;
+                let text = Self::arg_str(&args, 3)?;
+                let size = args.get(4).and_then(Value::as_f64).unwrap_or(16.0) as f32;
+                crate::overlay_features::js_mask_add_shape(
+                    &group,
+                    bgi_mask::MaskShape::Text {
+                        text,
+                        origin: bgi_mask::Pt::new(x, y),
+                        style: Some(bgi_mask::TextStyle {
+                            fg: Some(bgi_mask::Rgba::WHITE),
+                            bg: Some(bgi_mask::Rgba::new(15, 23, 42, 180)),
+                            font_size_px: Some(size.max(8.0)),
+                            numeric: false,
+                        }),
+                    },
+                );
+                Ok(Value::Null)
+            }
+            "mask.addRect" => {
+                let group = Self::arg_str(&args, 0)?;
+                let x = Self::arg_f64(&args, 1)? as f32;
+                let y = Self::arg_f64(&args, 2)? as f32;
+                let w = Self::arg_f64(&args, 3)? as f32;
+                let h = Self::arg_f64(&args, 4)? as f32;
+                crate::overlay_features::js_mask_add_shape(
+                    &group,
+                    bgi_mask::MaskShape::Rect {
+                        bounds: bgi_mask::RectPx::new(x, y, w, h),
+                        stroke: Some(bgi_mask::Stroke::new(
+                            bgi_mask::Rgba::new(56, 189, 248, 220),
+                            2.0,
+                        )),
+                    },
+                );
+                Ok(Value::Null)
+            }
+            "mask.addCircle" => {
+                let group = Self::arg_str(&args, 0)?;
+                let x = Self::arg_f64(&args, 1)? as f32;
+                let y = Self::arg_f64(&args, 2)? as f32;
+                let r = args.get(3).and_then(Value::as_f64).unwrap_or(6.0) as f32;
+                crate::overlay_features::js_mask_add_shape(
+                    &group,
+                    bgi_mask::MaskShape::Circle {
+                        center: bgi_mask::Pt::new(x, y),
+                        radius_px: r.max(1.0),
+                        fill: Some(bgi_mask::Rgba::new(245, 158, 11, 140)),
+                        stroke: Some(bgi_mask::Stroke::new(bgi_mask::Rgba::WHITE, 1.5)),
+                    },
+                );
+                Ok(Value::Null)
+            }
+            "mask.addLine" => {
+                let group = Self::arg_str(&args, 0)?;
+                let x1 = Self::arg_f64(&args, 1)? as f32;
+                let y1 = Self::arg_f64(&args, 2)? as f32;
+                let x2 = Self::arg_f64(&args, 3)? as f32;
+                let y2 = Self::arg_f64(&args, 4)? as f32;
+                crate::overlay_features::js_mask_add_shape(
+                    &group,
+                    bgi_mask::MaskShape::Line {
+                        from: bgi_mask::Pt::new(x1, y1),
+                        to: bgi_mask::Pt::new(x2, y2),
+                        stroke: Some(bgi_mask::Stroke::new(
+                            bgi_mask::Rgba::new(74, 222, 128, 220),
+                            2.0,
+                        )),
+                    },
+                );
+                Ok(Value::Null)
+            }
+            "mask.setHtml" => {
+                let group = Self::arg_str(&args, 0)?;
+                let html = Self::arg_str(&args, 1)?;
+                crate::overlay_features::js_mask_set_html(&group, &html);
+                Ok(Value::Null)
+            }
+            "mask.clear" => {
+                let group = Self::arg_str(&args, 0)?;
+                crate::overlay_features::js_mask_clear(&group);
+                Ok(Value::Null)
             }
             "keyDown" | "keyUp" | "keyPress" => {
                 let vk = parse_vk(Self::arg(&args, 0)?)?;
@@ -1625,7 +1809,10 @@ impl HostKernel for CoreHostKernel {
                     .or_else(|| timer.as_str())
                     .unwrap_or("")
                     .to_string();
-                if !matches!(timer_name.as_str(), "AutoPick" | "AutoSkip" | "AutoEat") {
+                if !matches!(
+                    timer_name.as_str(),
+                    "AutoPick" | "AutoSkip" | "AutoEat" | "AutoFishing"
+                ) {
                     return Err(HostError::InvalidArgs(
                         "timer".into(),
                         format!("不支持的 RealtimeTimer: {timer_name}"),
@@ -1710,6 +1897,8 @@ impl HostKernel for CoreHostKernel {
         let runtime = self.runtime.clone();
         let log_pub = self.log_pub.clone();
         let next_task_id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        let notification_cfg = self.notification_cfg.lock().unwrap().clone();
+        let allowed_urls = self.http_allowed_urls.clone();
         Box::pin(async move {
             if cancel.load(Ordering::Acquire) {
                 return Err(HostError::Cancelled);
@@ -1838,8 +2027,294 @@ impl HostKernel for CoreHostKernel {
                     Ok(Value::Null)
                 }
                 "dispatcher.runTask" => {
-                    // C# Dispatcher.RunTask() 本身也是空操作，保留其兼容语义。
-                    Ok(Value::Null)
+                    if args.is_empty() || args[0].is_null() {
+                        // C# 无参 Dispatcher.RunTask() 为兼容空操作
+                        return Ok(Value::Null);
+                    }
+                    let task_obj = &args[0];
+                    let task_name = task_obj
+                        .get("name")
+                        .or_else(|| task_obj.get("Name"))
+                        .and_then(Value::as_str)
+                        .or_else(|| task_obj.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let cfg_val = task_obj
+                        .get("config")
+                        .or_else(|| task_obj.get("Config"))
+                        .or_else(|| args.get(1))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let runtime = required_runtime(runtime)?;
+                    let log_pub_clone = log_pub.clone();
+                    match task_name.as_str() {
+                        "AutoDomain" => {
+                            let cfg = bgi_control::AutoDomainConfig {
+                                domain_name: cfg_val
+                                    .get("DomainName")
+                                    .or_else(|| cfg_val.get("domainName"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                rounds: cfg_val
+                                    .get("DomainRoundNum")
+                                    .or_else(|| cfg_val.get("rounds"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(1) as u32,
+                                party_name: cfg_val
+                                    .get("PartyName")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                strategy: cfg_val
+                                    .get("CombatStrategyPath")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                prefer_condensed: cfg_val
+                                    .get("SpecifyResinUse")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true),
+                                auto_salvage: cfg_val
+                                    .get("AutoArtifactSalvage")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                salvage_max_star: cfg_val
+                                    .get("MaxArtifactStar")
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| s.parse::<u8>().ok())
+                                    .unwrap_or(4),
+                            };
+                            run_blocking(move || {
+                                let assets_dir = runtime.assets_dir.clone();
+                                let mut host = runtime.pathing_host(next_task_id, cancel);
+                                let done = crate::domain_leyline::run_auto_domain(
+                                    &mut host,
+                                    &assets_dir,
+                                    &cfg,
+                                )
+                                .map_err(|e| HostError::Runtime("SoloTask.AutoDomain".into(), e))?;
+                                bgi_input::release_all_keys();
+                                Ok(json!(done))
+                            })
+                            .await
+                        }
+                        "AutoLeyLineOutcrop" => {
+                            let cfg = bgi_control::AutoLeyLineConfig {
+                                country: cfg_val
+                                    .get("Country")
+                                    .or_else(|| cfg_val.get("country"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("蒙德")
+                                    .to_string(),
+                                ley_line_type: cfg_val
+                                    .get("LeyLineOutcropType")
+                                    .or_else(|| cfg_val.get("type"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("启示之花")
+                                    .to_string(),
+                                count: cfg_val
+                                    .get("Count")
+                                    .or_else(|| cfg_val.get("count"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(1) as u32,
+                                strategy: cfg_val
+                                    .get("StrategyName")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                timeout_secs: 120,
+                                prefer_condensed: true,
+                            };
+                            run_blocking(move || {
+                                let assets_dir = runtime.assets_dir.clone();
+                                let mut host = runtime.pathing_host(next_task_id, cancel);
+                                let done = crate::domain_leyline::run_auto_ley_line(
+                                    &mut host,
+                                    &assets_dir,
+                                    &cfg,
+                                )
+                                .map_err(|e| {
+                                    HostError::Runtime("SoloTask.AutoLeyLineOutcrop".into(), e)
+                                })?;
+                                bgi_input::release_all_keys();
+                                Ok(json!(done))
+                            })
+                            .await
+                        }
+                        "AutoBoss" => {
+                            let cfg = bgi_control::AutoBossConfig {
+                                boss_name: cfg_val
+                                    .get("BossName")
+                                    .or_else(|| cfg_val.get("bossName"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("急冻树")
+                                    .to_string(),
+                                strategy: cfg_val
+                                    .get("StrategyName")
+                                    .or_else(|| cfg_val.get("CombatStrategyPath"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                rounds: cfg_val
+                                    .get("RunCount")
+                                    .or_else(|| cfg_val.get("rounds"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(1) as u32,
+                                specify_run_count: cfg_val
+                                    .get("SpecifyRunCount")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true),
+                                return_to_statue_after_each: cfg_val
+                                    .get("ReturnToStatueAfterEachRound")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                ..Default::default()
+                            };
+                            run_blocking(move || {
+                                let assets_dir = runtime.assets_dir.clone();
+                                let mut host = runtime.pathing_host(next_task_id, cancel);
+                                let done = crate::daily_suite::run_auto_boss(
+                                    &mut host,
+                                    &assets_dir,
+                                    &cfg,
+                                )
+                                .map_err(|e| HostError::Runtime("SoloTask.AutoBoss".into(), e))?;
+                                bgi_input::release_all_keys();
+                                Ok(json!(done))
+                            })
+                            .await
+                        }
+                        "AutoStygianOnslaught" => {
+                            let cfg = bgi_control::AutoStygianConfig {
+                                strategy: cfg_val
+                                    .get("CombatStrategyPath")
+                                    .or_else(|| cfg_val.get("strategy"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                rounds: cfg_val
+                                    .get("Rounds")
+                                    .or_else(|| cfg_val.get("rounds"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(1) as u32,
+                                prefer_condensed: cfg_val
+                                    .get("PreferCondensed")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true),
+                            };
+                            run_blocking(move || {
+                                let mut host = runtime.pathing_host(next_task_id, cancel);
+                                let done =
+                                    crate::daily_suite::run_auto_stygian(&mut host, &cfg).map_err(
+                                        |e| HostError::Runtime("SoloTask.AutoStygian".into(), e),
+                                    )?;
+                                bgi_input::release_all_keys();
+                                Ok(json!(done))
+                            })
+                            .await
+                        }
+                        "AutoMusicGame" => {
+                            let cfg = bgi_control::AutoMusicGameConfig::default();
+                            run_blocking(move || {
+                                let mut host = runtime.pathing_host(next_task_id, cancel);
+                                crate::daily_suite::run_auto_music_game(&mut host, &cfg).map_err(
+                                    |e| HostError::Runtime("SoloTask.AutoMusicGame".into(), e),
+                                )?;
+                                Ok(Value::Null)
+                            })
+                            .await
+                        }
+                        "UseRedemptionCode" => {
+                            let codes_text = if let Some(s) = cfg_val.as_str() {
+                                s.to_string()
+                            } else if let Some(arr) = cfg_val.as_array() {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            } else {
+                                cfg_val
+                                    .get("Codes")
+                                    .or_else(|| cfg_val.get("codes"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string()
+                            };
+                            let cfg = bgi_control::UseRedeemCodeConfig { codes_text };
+                            run_blocking(move || {
+                                let mut host = runtime.pathing_host(next_task_id, cancel);
+                                let done =
+                                    crate::daily_suite::run_use_redeem_code(&mut host, &cfg)
+                                        .map_err(|e| {
+                                            HostError::Runtime("SoloTask.UseRedeemCode".into(), e)
+                                        })?;
+                                Ok(json!(done))
+                            })
+                            .await
+                        }
+                        "AutoFight" => {
+                            let strategy = cfg_val
+                                .get("CombatStrategyPath")
+                                .or_else(|| cfg_val.get("strategy"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            run_blocking(move || {
+                                let mut host = runtime.pathing_host(next_task_id, cancel);
+                                crate::fight_host::run_fight_action(&mut host, strategy.as_deref())
+                                    .map_err(|e| {
+                                        HostError::Runtime("SoloTask.AutoFight".into(), e)
+                                    })?;
+                                bgi_input::release_all_keys();
+                                Ok(Value::Null)
+                            })
+                            .await
+                        }
+                        "AutoArtifactSalvage" => {
+                            let max_star = cfg_val
+                                .get("Star")
+                                .or_else(|| cfg_val.get("star"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(4)
+                                .clamp(1, 4) as u8;
+                            run_blocking(move || {
+                                crate::quick_tasks::run_artifact_salvage_execute(
+                                    runtime.hwnd,
+                                    runtime.mode,
+                                    &runtime.capturer,
+                                    &runtime.pool,
+                                    &runtime.cv_ocr,
+                                    &cancel,
+                                    max_star,
+                                    &log_pub_clone,
+                                )
+                                .map_err(|e| {
+                                    HostError::Runtime("SoloTask.AutoArtifactSalvage".into(), e)
+                                })?;
+                                Ok(Value::Null)
+                            })
+                            .await
+                        }
+                        "QuickSereniteaPot" => {
+                            run_blocking(move || {
+                                crate::quick_tasks::run_quick_serenitea_pot(
+                                    runtime.hwnd,
+                                    runtime.mode,
+                                    &runtime.capturer,
+                                    &runtime.pool,
+                                    &runtime.cv_ocr,
+                                    &cancel,
+                                    &log_pub_clone,
+                                )
+                                .map_err(|e| {
+                                    HostError::Runtime("SoloTask.QuickSereniteaPot".into(), e)
+                                })?;
+                                Ok(Value::Null)
+                            })
+                            .await
+                        }
+                        other => Err(HostError::Unimplemented(format!("SoloTask.{other}"))),
+                    }
                 }
                 "pathingScript.run" => {
                     let text = Self::arg_str(args.as_slice(), 0)?;
@@ -1878,6 +2353,35 @@ impl HostKernel for CoreHostKernel {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                     Ok(Value::Null)
+                }
+                "http.request" => {
+                    let method = Self::arg_str(args.as_slice(), 0)?;
+                    let url = Self::arg_str(args.as_slice(), 1)?;
+                    check_js_http_permission(&url, &notification_cfg, &allowed_urls)?;
+                    let body = args.get(2).and_then(Value::as_str).map(str::to_string);
+                    let headers_json = args.get(3).and_then(Value::as_str).map(str::to_string);
+                    let mut headers = BTreeMap::new();
+                    if let Some(raw) = headers_json.as_deref()
+                        && !raw.trim().is_empty()
+                    {
+                        let parsed: BTreeMap<String, Value> = serde_json::from_str(raw)
+                            .map_err(|_| HostError::InvalidArgs("headersJson".into(), "Headers JSON 格式错误".into()))?;
+                        for (k, v) in parsed {
+                            let val = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                            headers.insert(k, val);
+                        }
+                    }
+                    let resp = tokio::task::spawn_blocking(move || {
+                        crate::http_client::send_request(&method, &url, body.as_deref(), &headers, 20_000)
+                    })
+                    .await
+                    .map_err(|e| HostError::Runtime("http".into(), e.to_string()))?
+                    .map_err(|e| HostError::Runtime("http".into(), e))?;
+                    Ok(json!({
+                        "status_code": resp.status_code,
+                        "headers": resp.headers,
+                        "body": resp.body,
+                    }))
                 }
                 _ => Err(HostError::Unimplemented(method_owned)),
             }
@@ -1983,6 +2487,18 @@ fn run_key_mouse_task(
         .map_err(|e| HostError::Runtime("keyMouseScript".into(), e));
     bgi_input::release_all_keys();
     result
+}
+
+pub(crate) fn play_key_mouse_standalone(
+    hwnd: isize,
+    cancel: &AtomicBool,
+    json: &str,
+) -> Result<(), String> {
+    let mut no_camera = || Err("键鼠独立回放未连接小地图视角".to_string());
+    let mut sink = macro_sink(hwnd, &mut no_camera);
+    let res = play_key_mouse(json, cancel, &mut sink);
+    bgi_input::release_all_keys();
+    res
 }
 
 fn run_combat_task(

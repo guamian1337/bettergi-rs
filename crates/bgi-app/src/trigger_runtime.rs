@@ -1,4 +1,6 @@
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Instant, SystemTime};
 
 use bgi_capture::{CapturedFrame, FrameBufferPool, FrameRecorder, FrameReplay};
@@ -15,10 +17,15 @@ use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 #[path = "builtin_triggers.rs"]
 mod builtin_triggers;
 
-use builtin_triggers::install_builtin_triggers;
+use builtin_triggers::{
+    AutoEatRuntimeSettings, AutoSkipRuntimeSettings, install_builtin_triggers_with_settings,
+};
+
+pub(crate) const STANDALONE_AUTO_PICK_TASK_ID: u64 = u64::MAX;
 
 pub(crate) struct AutoPickExecutionContext {
     pub(crate) prompt: AutoPickPrompt,
+    pub(crate) frame_id: u64,
     pub(crate) frame_size: (u32, u32),
     pub(crate) hwnd: isize,
     pub(crate) task_id: u64,
@@ -36,14 +43,25 @@ pub(crate) struct TriggerRuntime {
     auto_pick_config: Option<AutoPickConfig>,
     auto_pick_matcher: AutoPickMatcher,
     auto_pick_gate: AutoPickPromptGate,
+    auto_pick_vk: u16,
+    last_pick_log: Option<(String, u64)>,
+    standalone_auto_pick: bool,
     auto_skip: bool,
     auto_eat: bool,
+    quick_teleport: bool,
+    pending_quick_teleport: bool,
+    auto_fishing_trigger: bool,
+    pending_auto_fishing: bool,
+    auto_skip_settings: Arc<AutoSkipRuntimeSettings>,
+    auto_eat_settings: Arc<AutoEatRuntimeSettings>,
     task_skip_lease: Option<TriggerLease>,
     task_eat_lease: Option<TriggerLease>,
 }
 
 impl TriggerRuntime {
     pub(crate) fn new(auto_skip: bool, auto_eat: bool) -> Self {
+        let auto_skip_settings = Arc::new(AutoSkipRuntimeSettings::default());
+        let auto_eat_settings = Arc::new(AutoEatRuntimeSettings::default());
         let mut runtime = Self {
             dispatcher: TriggerDispatcher::new(TriggerMode::Config),
             pool: FrameBufferPool::new(2),
@@ -55,13 +73,27 @@ impl TriggerRuntime {
             auto_pick_config: None,
             auto_pick_matcher: AutoPickMatcher::new(),
             auto_pick_gate: AutoPickPromptGate::default(),
+            auto_pick_vk: 0x46, // VK_F
+            last_pick_log: None,
+            standalone_auto_pick: false,
             auto_skip,
             auto_eat,
+            quick_teleport: false,
+            pending_quick_teleport: false,
+            auto_fishing_trigger: false,
+            pending_auto_fishing: false,
+            auto_skip_settings: auto_skip_settings.clone(),
+            auto_eat_settings: auto_eat_settings.clone(),
             task_skip_lease: None,
             task_eat_lease: None,
         };
         runtime
-            .install(install_builtin_triggers(auto_skip, auto_eat))
+            .install(install_builtin_triggers_with_settings(
+                auto_skip,
+                auto_eat,
+                auto_skip_settings,
+                auto_eat_settings,
+            ))
             .expect("安装内置触发器失败");
         runtime
     }
@@ -150,6 +182,19 @@ impl TriggerRuntime {
         self.auto_pick_gate.reset();
         self.pending_auto_pick = false;
         self.force_auto_pick = false;
+        self.last_pick_log = None;
+    }
+
+    /// 对齐 C# `AutoPickTrigger.ShouldLogPick`：同一物品名 5 帧内只在 Info 日志输出一次，允许继续补按。
+    fn should_log_pick(&mut self, item_label: &str, frame_id: u64) -> bool {
+        let should_log = match &self.last_pick_log {
+            Some((prev_text, prev_frame)) => {
+                prev_text != item_label || frame_id.saturating_sub(*prev_frame) >= 5
+            }
+            None => true,
+        };
+        self.last_pick_log = Some((item_label.to_string(), frame_id));
+        should_log
     }
 
     pub(crate) fn take_auto_pick_request(&mut self) -> bool {
@@ -216,8 +261,12 @@ impl TriggerRuntime {
     ) -> usize {
         use bgi_task::{AUTO_PICK_MAX_OBSERVATION_AGE, AutoPickGateState};
 
-        if context.task_id == 0
-            || active_task_id != Some(context.task_id)
+        let valid_task = context.task_id != 0
+            && (active_task_id == Some(context.task_id)
+                || (self.standalone_auto_pick
+                    && active_task_id.is_none()
+                    && context.task_id == STANDALONE_AUTO_PICK_TASK_ID));
+        if !valid_task
             || selected_hwnd != Some(context.hwnd)
             || context.frame_size.0 == 0
             || context.frame_size.1 == 0
@@ -232,48 +281,84 @@ impl TriggerRuntime {
         let Some(config) = &self.auto_pick_config else {
             return 0;
         };
-        let accepted = force
-            || hits.into_iter().any(|hit| {
-                self.auto_pick_matcher
-                    .decide(
-                        &OcrCandidate {
-                            text: hit.text,
-                            confidence: f64::from(hit.confidence),
-                            roi_center: RoiCenter {
-                                x: f64::from(hit.center_x) / f64::from(context.frame_size.0),
-                                y: f64::from(hit.center_y) / f64::from(context.frame_size.1),
-                            },
+        let mut matched_item: Option<String> = None;
+        let accepted = if force {
+            true
+        } else {
+            let now = Instant::now();
+            let mut hit_text = None;
+            for hit in hits {
+                let candidate_text = hit.text.clone();
+                let decision = self.auto_pick_matcher.decide(
+                    &OcrCandidate {
+                        text: hit.text,
+                        confidence: f64::from(hit.confidence),
+                        roi_center: RoiCenter {
+                            x: f64::from(hit.center_x) / f64::from(context.frame_size.0),
+                            y: f64::from(hit.center_y) / f64::from(context.frame_size.1),
                         },
-                        config,
-                        Instant::now(),
-                    )
-                    .should_interact()
-            });
+                    },
+                    config,
+                    now,
+                );
+                if decision.should_interact() {
+                    hit_text = Some(candidate_text);
+                    break;
+                }
+            }
+            matched_item = hit_text;
+            matched_item.is_some()
+        };
         if !accepted {
             return 0;
         }
         let Ok(Some(_pause)) = self.dispatcher.pauses().try_pause() else {
             return 0;
         };
-        if bgi_input::key_tap_checked_if(context.hwnd, 0x46, 80, context.frame_size, || {
-            active_task_id == Some(context.task_id)
-                && selected_hwnd == Some(context.hwnd)
-                && !cancelled
-                && context.observed_at.elapsed() <= AUTO_PICK_MAX_OBSERVATION_AGE
-                && _pause.is_active()
-        })
+        if bgi_input::key_tap_checked_if(
+            context.hwnd,
+            self.auto_pick_vk,
+            20,
+            context.frame_size,
+            || {
+                let valid_now = active_task_id == Some(context.task_id)
+                    || (self.standalone_auto_pick
+                        && active_task_id.is_none()
+                        && context.task_id == STANDALONE_AUTO_PICK_TASK_ID);
+                valid_now
+                    && selected_hwnd == Some(context.hwnd)
+                    && !cancelled
+                    && context.observed_at.elapsed() <= AUTO_PICK_MAX_OBSERVATION_AGE
+                    && _pause.is_active()
+            },
+        )
         .is_err()
         {
+            self.auto_pick_matcher.reset_cooldown();
             return 0;
         }
         self.auto_pick_gate.mark_serviced(context.prompt.identity);
+        let item_label = if force {
+            "强制交互".to_string()
+        } else {
+            matched_item.unwrap_or_default()
+        };
+        let level = if self.should_log_pick(&item_label, context.frame_id) {
+            LogLevel::Info
+        } else {
+            LogLevel::Debug
+        };
         core.emit_log(
-            LogLevel::Debug,
+            level,
             "AutoPick",
             if force {
-                "实时触发器完成 1 次强制交互拾取"
+                "自动拾取：强制交互".to_string()
             } else {
-                "实时触发器完成 1 次正例白名单拾取"
+                format!(
+                    "自动拾取：按 {} 拾取「{}」",
+                    char::from(self.auto_pick_vk as u8),
+                    item_label
+                )
             },
         );
         1
@@ -319,6 +404,75 @@ impl TriggerRuntime {
         self.dispatcher.set_auto_eat_observation(observation);
     }
 
+    pub(crate) fn set_auto_skip_option_present(&self, present: bool) {
+        self.auto_skip_settings
+            .option_present
+            .store(present, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_auto_skip_options(&self, quick_advance: bool, interval_ms: u64) {
+        self.auto_skip_settings
+            .quick_advance
+            .store(quick_advance, Ordering::Relaxed);
+        self.auto_skip_settings
+            .interval_ms
+            .store(interval_ms.clamp(50, 5000), Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_auto_eat_options(&self, recover_ms: u64, revive_ms: u64) {
+        self.auto_eat_settings
+            .recover_cooldown_ms
+            .store(recover_ms.clamp(200, 30_000), Ordering::Relaxed);
+        self.auto_eat_settings
+            .revive_cooldown_ms
+            .store(revive_ms.clamp(200, 30_000), Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_quick_teleport_enabled(&mut self, enabled: bool) {
+        self.quick_teleport = enabled;
+        self.dispatcher
+            .set_enabled(&[builtin_triggers::QUICK_TELEPORT_TRIGGER_NAME], enabled);
+        if !enabled {
+            self.pending_quick_teleport = false;
+        }
+    }
+
+    pub(crate) fn take_quick_teleport_request(&mut self) -> bool {
+        std::mem::take(&mut self.pending_quick_teleport)
+    }
+
+    pub(crate) fn set_auto_fishing_trigger(&mut self, enabled: bool) {
+        self.auto_fishing_trigger = enabled;
+        self.dispatcher
+            .set_enabled(&[builtin_triggers::AUTO_FISHING_TRIGGER_NAME], enabled);
+        if !enabled {
+            self.pending_auto_fishing = false;
+        }
+    }
+
+    pub(crate) fn take_auto_fishing_request(&mut self) -> bool {
+        std::mem::take(&mut self.pending_auto_fishing)
+    }
+
+    pub(crate) fn set_auto_pick_vk(&mut self, key_vk: u16) {
+        self.auto_pick_vk = key_vk;
+    }
+
+    pub(crate) fn set_standalone_auto_pick(
+        &mut self,
+        enabled: bool,
+        config: Option<AutoPickConfig>,
+        key_vk: u16,
+    ) {
+        self.standalone_auto_pick = enabled;
+        self.auto_pick_vk = key_vk;
+        self.dispatcher
+            .set_enabled(&[builtin_triggers::AUTO_PICK_TRIGGER_NAME], enabled);
+        if self.dispatcher.mode() == TriggerMode::Config {
+            self.set_auto_pick_config(if enabled { config } else { None });
+        }
+    }
+
     pub(crate) fn set_task_mode(&mut self, enabled: bool) {
         let mode = if enabled {
             TriggerMode::Task
@@ -329,6 +483,10 @@ impl TriggerRuntime {
             return;
         }
         self.dispatcher.set_mode(mode);
+        self.dispatcher.set_enabled(
+            &[builtin_triggers::AUTO_PICK_TRIGGER_NAME],
+            !enabled && self.standalone_auto_pick,
+        );
         self.set_task_builtin_lease(
             builtin_triggers::AUTO_SKIP_TRIGGER_NAME,
             enabled && self.auto_skip,
@@ -522,6 +680,16 @@ impl TriggerRuntime {
                 {
                     self.pending_auto_pick = true;
                     self.force_auto_pick = false;
+                }
+                DecisionAction::Custom(name)
+                    if name == builtin_triggers::QUICK_TELEPORT_TRIGGER_NAME =>
+                {
+                    self.pending_quick_teleport = true;
+                }
+                DecisionAction::Custom(name)
+                    if name == builtin_triggers::AUTO_FISHING_TRIGGER_NAME =>
+                {
+                    self.pending_auto_fishing = true;
                 }
                 DecisionAction::Custom(name) => core.emit_log(
                     LogLevel::Debug,
@@ -932,6 +1100,7 @@ mod tests {
                     y1: 0.2,
                 },
             },
+            frame_id: 1,
             frame_size: (1920, 1080),
             hwnd: 0,
             task_id: 9,
@@ -964,7 +1133,6 @@ mod tests {
             "cancelled",
             "stale",
             "paused",
-            "serviced",
             "no-config",
             "no-hits",
             "rejected-hits",
@@ -988,27 +1156,13 @@ mod tests {
                 "paused" => {
                     _pause = Some(runtime.task_pauses().pause().unwrap());
                 }
-                "serviced" => {
-                    for _ in 0..2 {
-                        runtime.observe_auto_pick_prompt(Some(context.prompt.identity));
-                    }
-                    assert_eq!(
-                        runtime.observe_auto_pick_prompt(Some(context.prompt.identity)),
-                        AutoPickGateState::Ready(context.prompt.identity)
-                    );
-                    runtime
-                        .auto_pick_gate
-                        .mark_serviced(context.prompt.identity);
-                }
                 "no-config" => runtime.set_auto_pick_config(None),
                 "no-hits" => hits.clear(),
                 "rejected-hits" => hits[0].text = "聊天".into(),
                 _ => unreachable!(),
             }
-            if !matches!(case, "unstable" | "serviced") {
-                for _ in 0..2 {
-                    runtime.observe_auto_pick_prompt(Some(context.prompt.identity));
-                }
+            for _ in 0..2 {
+                runtime.observe_auto_pick_prompt(Some(context.prompt.identity));
             }
             assert_eq!(
                 runtime.apply_auto_pick_hits(
@@ -1023,9 +1177,8 @@ mod tests {
                 "case={case}"
             );
             assert_eq!(
-                runtime.observe_auto_pick_prompt(Some(context.prompt.identity))
-                    == AutoPickGateState::Serviced(context.prompt.identity),
-                case == "serviced",
+                runtime.observe_auto_pick_prompt(Some(context.prompt.identity)),
+                AutoPickGateState::Ready(context.prompt.identity),
                 "case={case}"
             );
         }
@@ -1057,20 +1210,14 @@ mod tests {
     }
 
     #[test]
-    fn auto_pick_config_reset_rearms_only_at_task_boundary() {
+    fn auto_pick_prompt_stays_ready_after_mark_serviced_without_cooldown() {
         let mut runtime = auto_pick_runtime();
         let identity = 7;
-        for _ in 0..2 {
-            runtime.observe_auto_pick_prompt(Some(identity));
-        }
-        runtime.auto_pick_gate.mark_serviced(identity);
         assert_eq!(
             runtime.observe_auto_pick_prompt(Some(identity)),
-            AutoPickGateState::Serviced(identity)
+            AutoPickGateState::Ready(identity)
         );
-        runtime.set_auto_pick_config(runtime.auto_pick_config.clone());
-        // A single matching frame is enough (C# presses on the first hit), so the gate
-        // comes back Ready rather than waiting for a second sample.
+        runtime.auto_pick_gate.mark_serviced(identity);
         assert_eq!(
             runtime.observe_auto_pick_prompt(Some(identity)),
             AutoPickGateState::Ready(identity)
@@ -1174,5 +1321,46 @@ mod tests {
             runtime.take_pathing_request(),
             Some(("Daily route".into(), r"D:\paths\daily.json".into()))
         );
+    }
+
+    #[test]
+    fn standalone_auto_pick_enables_trigger_and_emits_request() {
+        let mut runtime = TriggerRuntime::new(false, false);
+        assert!(!runtime.has_triggers());
+        runtime.set_standalone_auto_pick(true, Some(AutoPickConfig::default()), 0x46);
+        assert!(runtime.has_triggers());
+        let decisions = tick(&mut runtime, 4, true);
+        assert!(decisions.iter().any(|d| d.trigger == builtin_triggers::AUTO_PICK_TRIGGER_NAME));
+        runtime.set_standalone_auto_pick(false, None, 0x46);
+        assert!(!runtime.has_triggers());
+    }
+
+    #[test]
+    fn standalone_auto_pick_keeps_firing_after_ui_grace_expires() {
+        let mut runtime = TriggerRuntime::new(false, false);
+        runtime.set_standalone_auto_pick(true, Some(AutoPickConfig::default()), 0x46);
+        let now = Instant::now();
+        let first = runtime
+            .dispatcher
+            .tick(&frame(1, true), now)
+            .unwrap();
+        assert!(first.iter().any(|d| d.trigger == builtin_triggers::AUTO_PICK_TRIGGER_NAME));
+
+        let after_grace = runtime
+            .dispatcher
+            .tick(&frame(2, true), now + Duration::from_secs(31))
+            .unwrap();
+        assert!(after_grace.iter().any(|d| d.trigger == builtin_triggers::AUTO_PICK_TRIGGER_NAME));
+    }
+
+    #[test]
+    fn should_log_pick_deduplicates_within_five_frames() {
+        let mut runtime = TriggerRuntime::new(false, false);
+        assert!(runtime.should_log_pick("日落果", 10));
+        assert!(!runtime.should_log_pick("日落果", 11));
+        assert!(!runtime.should_log_pick("日落果", 14));
+        assert!(!runtime.should_log_pick("日落果", 15));
+        assert!(runtime.should_log_pick("日落果", 20));
+        assert!(runtime.should_log_pick("树莓", 21));
     }
 }

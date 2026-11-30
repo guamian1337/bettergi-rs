@@ -4,15 +4,22 @@ mod commands;
 mod config_store;
 mod core;
 mod cv_service;
+mod daily_suite;
+mod domain_leyline;
 mod fight_host;
 mod fishing_host;
 mod logging;
+mod http_client;
 mod mask_overlay;
 mod mining_host;
+mod notifier;
+mod overlay_features;
 mod pathing_actions;
 mod pathing_host;
+mod quick_tasks;
 mod script_group;
 mod script_macro;
+mod skill_cd;
 mod task_runtime;
 mod tray;
 mod trigger_runtime;
@@ -230,7 +237,8 @@ fn format_task_status_suffix(task_state: &bgi_control::TaskState) -> Option<Stri
         | TaskState::OneKeyExpedition { task_name, .. }
         | TaskState::SalvagePreview { task_name, .. }
         | TaskState::Fishing { task_name, .. }
-        | TaskState::Mining { task_name, .. } => Some(task_name.clone()),
+        | TaskState::Mining { task_name, .. }
+        | TaskState::Fighting { task_name, .. } => Some(task_name.clone()),
         TaskState::Idle | TaskState::Previewing | TaskState::Error(_) => None,
     }
 }

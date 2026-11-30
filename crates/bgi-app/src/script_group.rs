@@ -984,7 +984,51 @@ impl GroupRunner {
                 let path = self.resolve_pathing(&relative)?;
                 Ok(Step::RunPath(path))
             }
-            _ => Ok(Step::Unsupported {
+            ProjectType::KeyMouse => {
+                let user_root = self.store.dir().parent().unwrap_or(Path::new("."));
+                let km_root = user_root.join("KeyMouseScript");
+                let mut candidate = km_root.join(&project.name);
+                if !candidate.is_file() && !project.name.to_ascii_lowercase().ends_with(".json") {
+                    candidate = km_root.join(format!("{}.json", project.name));
+                }
+                if !candidate.is_file() {
+                    return Err(format!(
+                        "找不到键鼠脚本 {}: {}",
+                        project.name,
+                        candidate.display()
+                    ));
+                }
+                Ok(Step::RunKeyMouse {
+                    name: project.name.clone(),
+                    path: candidate,
+                })
+            }
+            ProjectType::Shell => {
+                let shell_cfg = if group.config.enable_shell_config {
+                    &group.config.shell_config
+                } else {
+                    &Value::Null
+                };
+                let disable = shell_cfg
+                    .get("disable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let timeout_secs = shell_cfg
+                    .get("timeout")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(60);
+                let output = shell_cfg
+                    .get("output")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                Ok(Step::RunShell {
+                    command: project.name.clone(),
+                    disable,
+                    timeout_secs,
+                    output,
+                })
+            }
+            ProjectType::Unknown(_) => Ok(Step::Unsupported {
                 project_type: self.current_type.clone(),
             }),
         }
@@ -1103,10 +1147,109 @@ pub enum Step {
         main: String,
         settings: Value,
     },
-    /// 类型一期不支持，core 记日志后推进。
+    /// 回放一个键鼠录制脚本（`User/KeyMouseScript/<name>`）。
+    RunKeyMouse { name: String, path: PathBuf },
+    /// 执行一条 Shell 命令。
+    RunShell {
+        command: String,
+        disable: bool,
+        timeout_secs: i64,
+        output: bool,
+    },
+    /// 类型不支持时记日志后推进。
+    #[allow(dead_code)]
     Unsupported { project_type: String },
     /// 组已跑完。
     Done,
+}
+
+/// 扫描 `User/JsScript` 下的独立 JS 脚本项目列表。
+pub fn list_js_scripts(user_dir: &Path) -> Vec<bgi_control::JsScriptSummary> {
+    let root = user_dir.join("JsScript");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let manifest_path = dir.join("manifest.json");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let Ok(manifest) = bgi_script::Manifest::parse(&text) else {
+            continue;
+        };
+        let folder_name = entry.file_name().to_string_lossy().to_string();
+        let name = if manifest.name.trim().is_empty() {
+            folder_name.clone()
+        } else {
+            manifest.name
+        };
+        out.push(bgi_control::JsScriptSummary {
+            folder_name,
+            name,
+            version: manifest.version,
+            description: manifest.description,
+            has_settings: manifest
+                .settings_ui
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// 加载单个独立 JS 脚本的入口与默认设置。
+pub fn load_standalone_js(user_dir: &Path, folder_name: &str) -> Result<(PathBuf, String, Value), String> {
+    let project_dir = user_dir.join("JsScript").join(folder_name);
+    let manifest_path = project_dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Err(format!("找不到 JS 脚本项目: {}", project_dir.display()));
+    }
+    let manifest_text =
+        fs::read_to_string(&manifest_path).map_err(|e| format!("读取 manifest 失败: {e}"))?;
+    let manifest = bgi_script::Manifest::parse(&manifest_text)
+        .map_err(|e| format!("解析 manifest 失败: {e}"))?;
+    let mut defaults = std::collections::BTreeMap::new();
+    if let Some(settings_ui) = manifest.settings_ui.as_deref() {
+        let settings_path = bgi_script::safe_join(&project_dir, settings_ui)
+            .ok_or_else(|| format!("settings_ui 路径非法: {settings_ui}"))?;
+        let settings_text = fs::read_to_string(&settings_path)
+            .map_err(|e| format!("读取 settings_ui 失败: {e}"))?;
+        let controls = bgi_script::parse_settings_ui(&settings_text)
+            .map_err(|e| format!("解析 settings_ui 失败: {e}"))?;
+        defaults = bgi_script::settings_defaults(&controls);
+    }
+    let settings = bgi_script::merge_settings(&defaults, None);
+    Ok((
+        project_dir,
+        manifest.main,
+        serde_json::to_value(settings).map_err(|e| e.to_string())?,
+    ))
+}
+
+/// 扫描 `User/KeyMouseScript` 下的键鼠宏 JSON 文件列表。
+pub fn list_key_mouse_scripts(user_dir: &Path) -> Vec<String> {
+    let root = user_dir.join("KeyMouseScript");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            out.push(entry.file_name().to_string_lossy().to_string());
+        }
+    }
+    out.sort();
+    out
 }
 
 /// 解析 UI 传入的项目类型字符串（大小写不敏感），未知类型拒绝。

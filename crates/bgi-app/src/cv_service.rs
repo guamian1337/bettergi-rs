@@ -16,6 +16,7 @@ use bgi_cv::expedition::{ExpeditionMatcher, ExpeditionObservation};
 use bgi_cv::fishing_templates::FishingMatcher;
 use bgi_cv::matchers::{extract_minimap_bgr, frame_to_bgr_mat};
 use bgi_cv::orientation::{MiniMapPreprocessor, compute_character_orientation};
+use bgi_cv::quick_triggers::{AutoSkipTemplateMatcher, QuickTeleportMatcher, QuickTeleportProbe};
 use bgi_cv::reward_cards::{
     REWARD_BAND_ROI_1080P, RewardCountPreparation, detect_reward_card_rects, prepare_reward_card,
 };
@@ -87,10 +88,13 @@ pub(crate) struct CvOcrServices {
     reward_matcher: Option<RewardTemplateMatcher>,
     chest_matcher: Option<ChestMatcher>,
     auto_pick_matcher: Option<AutoPickPromptMatcher>,
+    auto_pick_shared: std::sync::Arc<std::sync::Mutex<Option<AutoPickPromptMatcher>>>,
     fishing_matcher: Option<FishingMatcher>,
     expedition_matcher: Option<ExpeditionMatcher>,
     auto_wood_matcher: Option<AutoWoodMatcher>,
     artifact_salvage_matcher: Option<ArtifactSalvageMatcher>,
+    auto_skip_matcher: Option<AutoSkipTemplateMatcher>,
+    quick_teleport_matcher: Option<QuickTeleportMatcher>,
     item_icon_recognizer: Option<ItemIconRecognizer>,
     mining_detector: Option<MiningDetector>,
     weapon_name_catalog: Option<WeaponNameCatalog>,
@@ -130,10 +134,13 @@ impl CvOcrServices {
             reward_matcher: None,
             chest_matcher: None,
             auto_pick_matcher: None,
+            auto_pick_shared: std::sync::Arc::new(std::sync::Mutex::new(None)),
             fishing_matcher: None,
             expedition_matcher: None,
             auto_wood_matcher: None,
             artifact_salvage_matcher: None,
+            auto_skip_matcher: None,
+            quick_teleport_matcher: None,
             item_icon_recognizer: None,
             mining_detector: None,
             weapon_name_catalog: None,
@@ -283,8 +290,19 @@ impl CvOcrServices {
                 Err(_) => PaddleOcrPaths::from_model_root(&paddle_dir, None),
             }
             .ok_or_else(|| {
-                format!("在 {paddle_dir:?} 下未找到 PP-OCRv5/V4 Det/Rec 模型与 inference.yml")
+                format!(
+                    "在 {paddle_dir:?} 下未找到 PP-OCRv6/V5/V4 Det/Rec 模型与 inference.yml"
+                )
             })?;
+            self.log_pub.emit(
+                LogLevel::Info,
+                "OCR",
+                format!(
+                    "已配置 PaddleOCR 模型: det={}, rec={}",
+                    paths.det_model_path.display(),
+                    paths.rec_model_path.display()
+                ),
+            );
             self.ocr = Some(PaddleOcrEngine::new(
                 paths,
                 IdleUnloadPolicy {
@@ -1125,6 +1143,16 @@ impl CvOcrServices {
         ))
     }
 
+    pub(crate) fn auto_pick_matcher_cache(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<Option<AutoPickPromptMatcher>>> {
+        self.auto_pick_shared.clone()
+    }
+
+    pub(crate) fn clone_auto_pick_matcher(&mut self) -> Result<AutoPickPromptMatcher, String> {
+        Ok(self.ensure_auto_pick_matcher()?.clone())
+    }
+
     pub(crate) fn detect_auto_pick_prompt(
         &mut self,
         bytes: &[u8],
@@ -1132,10 +1160,8 @@ impl CvOcrServices {
         height: u32,
         is_bgr24: bool,
     ) -> Result<AutoPickObservation, String> {
-        let full_bgr =
-            frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|error| error.to_string())?;
         self.ensure_auto_pick_matcher()?
-            .observe(&full_bgr)
+            .observe_frame(bytes, width, height, is_bgr24)
             .map_err(|error| error.to_string())
     }
 
@@ -1156,6 +1182,39 @@ impl CvOcrServices {
             Vec::new()
         };
         Ok((observation, hits))
+    }
+
+    /// C# `TextRectExtractor + OcrWithoutDetector` 口径：仅运行 rec 模型识别裁剪后的拾取文字条。
+    pub(crate) fn ocr_rec_only_auto_pick_step(
+        &mut self,
+        bgr_crop: &opencv::core::Mat,
+        center_x: i32,
+        center_y: i32,
+    ) -> Result<Vec<OcrHit>, String> {
+        let started = Instant::now();
+        let res = self.ocr_rec_only_mat(bgr_crop)?;
+        let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let hits: Vec<OcrHit> = res
+            .regions
+            .into_iter()
+            .map(|r| OcrHit {
+                text: r.text,
+                center_x,
+                center_y,
+                confidence: r.score,
+            })
+            .collect();
+        if let Some(first) = hits.first() {
+            self.log_pub.emit(
+                LogLevel::Debug,
+                "OCR",
+                format!(
+                    "[AutoPick rec-only] '{}' ({:.2}) ({elapsed_ms:.1}ms)",
+                    first.text, first.confidence
+                ),
+            );
+        }
+        Ok(hits)
     }
 
     /// rec-only OCR（小面积白字裁剪，如 E 技能 CD 数字）。
@@ -1354,6 +1413,11 @@ impl CvOcrServices {
                 return category;
             }
         }
+        // 未加载小地图引擎时（独立截图器 / 纯实时触发）不再因 UI 分类去加载 288 层地图模板，
+        // 避免空闲态每 250ms 触发重匹配卡顿并常驻 ~500MB 地图缓存。
+        if self.minimap.is_none() {
+            return UiCategory::Unknown;
+        }
         let previous = self.last_minimap_pos;
         let result = self.locate_minimap_step(bytes, width, height, is_bgr24, None);
         self.last_minimap_pos = previous;
@@ -1382,6 +1446,132 @@ impl CvOcrServices {
             },
             None => bgi_task::AutoEatObservation::default(),
         }
+    }
+
+    fn ensure_auto_skip_matcher(&mut self) -> Result<&AutoSkipTemplateMatcher, String> {
+        if self.auto_skip_matcher.is_none() {
+            self.auto_skip_matcher = Some(
+                AutoSkipTemplateMatcher::new().map_err(|e| format!("加载自动剧情模板失败: {e}"))?,
+            );
+        }
+        Ok(self.auto_skip_matcher.as_ref().unwrap())
+    }
+
+    fn ensure_quick_teleport_matcher(&mut self) -> Result<&QuickTeleportMatcher, String> {
+        if self.quick_teleport_matcher.is_none() {
+            self.quick_teleport_matcher = Some(
+                QuickTeleportMatcher::new().map_err(|e| format!("加载快速传送模板失败: {e}"))?,
+            );
+        }
+        Ok(self.quick_teleport_matcher.as_ref().unwrap())
+    }
+
+    /// 识别自动剧情对话选项点击坐标：同时返回 OCR 识别到的选项文本，供日志和界面调试展示。
+    pub(crate) fn detect_auto_skip_option_target(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        option_mode: bgi_control::AutoSkipOptionMode,
+        custom_keywords: &[String],
+    ) -> Option<(i32, i32, String, Vec<String>)> {
+        let frame = frame_to_bgr_mat(bytes, width, height, is_bgr24).ok()?;
+        let (excl, rows) = {
+            let matcher = self.ensure_auto_skip_matcher().ok()?;
+            let excl = matcher.detect_exclamation(&frame).ok().flatten();
+            let rows = if excl.is_none() {
+                matcher.detect_option_rows(&frame).ok()?
+            } else {
+                Vec::new()
+            };
+            (excl, rows)
+        };
+        if let Some((x, y)) = excl {
+            return Some((x, y, "感叹号选项".to_string(), Vec::new()));
+        }
+        if rows.is_empty() {
+            return None;
+        }
+        let mut row_texts: Vec<String> = Vec::with_capacity(rows.len());
+        for row in rows.iter().take(5) {
+            let roi = opencv::core::Rect::new(row.ocr_x, row.ocr_y, row.ocr_w, row.ocr_h);
+            let text = opencv::core::Mat::roi(&frame, roi)
+                .ok()
+                .and_then(|sub| sub.try_clone().ok())
+                .and_then(|sub_owned| self.ocr_rec_only_mat(&sub_owned).ok())
+                .map(|ocr_res| ocr_res.text.trim().to_string())
+                .unwrap_or_default();
+            row_texts.push(text);
+        }
+        let non_empty_texts: Vec<String> = row_texts
+            .iter()
+            .filter(|t| !t.is_empty())
+            .cloned()
+            .collect();
+
+        if !custom_keywords.is_empty() {
+            for (idx, row) in rows.iter().enumerate() {
+                if let Some(text) = row_texts.get(idx)
+                    && let Some(matched) = custom_keywords
+                        .iter()
+                        .find(|kw| text.contains(kw.as_str()))
+                {
+                    return Some((
+                        row.click_x,
+                        row.click_y,
+                        format!("自定义「{matched}」"),
+                        non_empty_texts,
+                    ));
+                }
+            }
+        }
+        match option_mode {
+            bgi_control::AutoSkipOptionMode::Disabled => None,
+            bgi_control::AutoSkipOptionMode::First => rows.first().map(|r| {
+                let first_text = row_texts
+                    .first()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("第一项: {s}"))
+                    .unwrap_or_else(|| "第一项".to_string());
+                (r.click_x, r.click_y, first_text, non_empty_texts)
+            }),
+            bgi_control::AutoSkipOptionMode::Last => rows.last().map(|r| {
+                let last_text = row_texts
+                    .get(rows.len().saturating_sub(1))
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("最后一项: {s}"))
+                    .unwrap_or_else(|| "最后一项".to_string());
+                (r.click_x, r.click_y, last_text, non_empty_texts)
+            }),
+        }
+    }
+
+    pub(crate) fn detect_auto_skip_black_screen(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Option<(i32, i32)> {
+        let frame = frame_to_bgr_mat(bytes, width, height, is_bgr24).ok()?;
+        self.ensure_auto_skip_matcher()
+            .ok()?
+            .black_screen_click_target(&frame)
+            .ok()?
+    }
+
+    pub(crate) fn detect_quick_teleport_step(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<QuickTeleportProbe, String> {
+        let frame = frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
+        self.ensure_quick_teleport_matcher()?
+            .detect(&frame)
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn reset_cooking_ui_cache(&mut self) {
@@ -1601,6 +1791,32 @@ impl CvOcrServices {
         norm_x1: f32,
         norm_y1: f32,
     ) -> Result<Vec<OcrHit>, String> {
+        self.ocr_roi_step_with_level(
+            bytes,
+            width,
+            height,
+            is_bgr24,
+            norm_x0,
+            norm_y0,
+            norm_x1,
+            norm_y1,
+            LogLevel::Info,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ocr_roi_step_with_level(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        norm_x0: f32,
+        norm_y0: f32,
+        norm_x1: f32,
+        norm_y1: f32,
+        log_level: LogLevel,
+    ) -> Result<Vec<OcrHit>, String> {
         let started = Instant::now();
         let (ox, oy, res) = self
             .ensure_ocr()?
@@ -1633,7 +1849,7 @@ impl CvOcrServices {
             .map(|h| format!("'{}'@({},{})", h.text, h.center_x, h.center_y))
             .collect();
         self.log_pub.emit(
-            LogLevel::Info,
+            log_level,
             "OCR",
             format!(
                 "[OCR ROI] rect=({norm_x0:.2},{norm_y0:.2})->({norm_x1:.2},{norm_y1:.2}) src={width}x{height} 命中 {} 条: [{}] ({elapsed_ms:.1}ms)",
@@ -1655,6 +1871,7 @@ impl CvOcrServices {
         self.ui_matcher = None;
         self.chest_matcher = None;
         self.auto_pick_matcher = None;
+        *self.auto_pick_shared.lock().unwrap() = None;
         self.fishing_matcher = None;
         self.expedition_matcher = None;
         self.auto_wood_matcher = None;

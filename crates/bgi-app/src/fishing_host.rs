@@ -32,6 +32,87 @@ pub(crate) struct FishingHost {
 }
 
 impl FishingHost {
+    pub(crate) fn run_continuous_fishing(
+        &mut self,
+        dry_run: bool,
+        config: FishingConfig,
+        max_rounds: u32,
+    ) -> Result<TaskReport, String> {
+        let started = Instant::now();
+        let rounds = max_rounds.max(1);
+        let mut completed = 0u32;
+        for round in 1..=rounds {
+            if self.cancel.load(Ordering::Acquire) {
+                return Ok(TaskReport {
+                    task_id: self.task_id,
+                    task_name: "连续自动钓鱼".into(),
+                    outcome: TaskOutcome::Cancelled,
+                    runs_completed: completed,
+                    runs_requested: rounds,
+                    current_index: Some(round as usize),
+                    total_points: rounds as usize,
+                    failure: Some("已取消".into()),
+                    stage: "cancelled".into(),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                });
+            }
+            if !dry_run {
+                bgi_input::focus_window(self.hwnd);
+                let frame = self.capture_raw_frame()?;
+                if let Some(f) = frame {
+                    let cx = (f.width / 2) as i32;
+                    let cy = (f.height / 2) as i32;
+                    if bgi_input::is_foreground_window(self.hwnd) {
+                        bgi_input::mouse_move_to_client(self.hwnd, cx, cy);
+                        std::thread::sleep(Duration::from_millis(60));
+                        bgi_input::mouse_left_down();
+                        std::thread::sleep(Duration::from_millis(450));
+                        bgi_input::mouse_left_up();
+                        std::thread::sleep(Duration::from_millis(700));
+                    }
+                }
+            }
+            self.log(
+                LogLevel::Info,
+                format!("连续自动钓鱼：开始第 {round}/{rounds} 竿"),
+            );
+            let sub = self.run_fishing_attempt(dry_run, config)?;
+            if sub.outcome == TaskOutcome::Success {
+                completed += 1;
+                std::thread::sleep(Duration::from_millis(1400));
+            } else {
+                return Ok(TaskReport {
+                    task_id: self.task_id,
+                    task_name: "连续自动钓鱼".into(),
+                    outcome: if completed > 0 {
+                        TaskOutcome::Partial
+                    } else {
+                        sub.outcome
+                    },
+                    runs_completed: completed,
+                    runs_requested: rounds,
+                    current_index: Some(round as usize),
+                    total_points: rounds as usize,
+                    failure: sub.failure,
+                    stage: sub.stage,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                });
+            }
+        }
+        Ok(TaskReport {
+            task_id: self.task_id,
+            task_name: "连续自动钓鱼".into(),
+            outcome: TaskOutcome::Success,
+            runs_completed: completed,
+            runs_requested: rounds,
+            current_index: Some(rounds as usize),
+            total_points: rounds as usize,
+            failure: None,
+            stage: "completed".into(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
     pub(crate) fn run_fishing_attempt(
         &mut self,
         dry_run: bool,
@@ -679,6 +760,7 @@ mod tests {
                         height: FRAME.1,
                         format: PixelFormat::Bgr24,
                         data: pool.checkout(1),
+                        reused: false,
                     }))
                 },
                 |host, _frame| {

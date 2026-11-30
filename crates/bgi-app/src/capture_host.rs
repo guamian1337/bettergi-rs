@@ -51,6 +51,33 @@ pub(crate) fn release_idle_capturer(
     }
 }
 
+pub(crate) fn desired_wgc_interval_ms(snapshot: &UiSnapshot) -> u32 {
+    let preview_ms = (1000 / snapshot.config.preview_fps.clamp(1, 60)).max(16);
+    if snapshot.task_state.is_task_active() {
+        16
+    } else if snapshot.triggers_active && snapshot.capturer_active {
+        preview_ms.min(50)
+    } else {
+        preview_ms
+    }
+}
+
+pub(crate) fn sync_capturer_interval(
+    snapshot: &UiSnapshot,
+    capturer: &mut ActiveCapturer,
+    core: &CoreEndpoint,
+) {
+    let interval_ms = desired_wgc_interval_ms(snapshot);
+    let reopen = capturer
+        .as_ref()
+        .is_some_and(|(_, _, backend)| backend.needs_reopen_for_interval(interval_ms));
+    if reopen {
+        close_capturer(capturer, core);
+    } else if let Some((_, _, backend)) = capturer.as_ref() {
+        backend.set_min_update_interval_ms(interval_ms);
+    }
+}
+
 fn ensure_capturer<'a>(
     snapshot: &UiSnapshot,
     capturer: &'a mut ActiveCapturer,
@@ -68,7 +95,7 @@ fn ensure_capturer<'a>(
 
     if need_reopen {
         close_capturer(capturer, core);
-        let interval_ms = (1000 / snapshot.config.preview_fps.clamp(1, 60)).max(16);
+        let interval_ms = desired_wgc_interval_ms(snapshot);
         let backend =
             CapturerBackend::open(win.hwnd, mode, interval_ms).map_err(|e| e.to_string())?;
         if let Some(diag) = backend.diagnostics() {
@@ -86,8 +113,9 @@ pub(crate) fn capture_raw_frame(
     pool: &FrameBufferPool,
     core: &CoreEndpoint,
 ) -> Result<Option<CapturedFrame>, String> {
+    let bypass = snapshot.task_state.is_task_active();
     let backend = ensure_capturer(snapshot, capturer, core)?;
-    match backend.capture(pool) {
+    match backend.capture_ex(pool, bypass) {
         Ok(res) => Ok(Some(res)),
         Err(bgi_capture::CaptureError::FrameNotReady) => Ok(None),
         Err(e) => {
@@ -129,9 +157,11 @@ pub(crate) fn capture_frame(
     let Some(frame) = capture_raw_frame(snapshot, capturer, pool, core)? else {
         return Ok(None);
     };
-    let capture_ms = started.elapsed().as_secs_f32() * 1000.0;
-    record_capture_stats(snapshot, pace, frame.width, frame.height, capture_ms);
-    *frame_seq += 1;
+    if !frame.reused {
+        let capture_ms = started.elapsed().as_secs_f32() * 1000.0;
+        record_capture_stats(snapshot, pace, frame.width, frame.height, capture_ms);
+        *frame_seq += 1;
+    }
     Ok(Some((*frame_seq, frame)))
 }
 
