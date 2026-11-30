@@ -4,8 +4,11 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bgi_control::{
-    CaptureMode, ControlClient, CoreCommand, CoreEvent, LogEntry, LogLevel, MAX_LOG_HISTORY,
-    PathSummary, TaskLimitsConfig, TaskState, UiSnapshot,
+    AutoBossConfig, AutoDomainConfig, AutoLeyLineConfig, AutoMusicGameConfig, AutoPickListMode,
+    AutoSkipOptionMode, AutoStygianConfig, CaptureMode, ControlClient, CoreCommand, CoreEvent,
+    HtmlMaskConfig, LogEntry, LogLevel, MAX_LOG_HISTORY, MacroConfig, MapMaskConfig,
+    NotificationConfig, OneDragonConfig, OneDragonStepItem, OneDragonStepKind, PathSummary,
+    SkillCdConfig, TaskLimitsConfig, TaskState, UiSnapshot, UseRedeemCodeConfig,
 };
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, TextureHandle, TextureOptions, Vec2};
 use tokio::sync::oneshot;
@@ -15,9 +18,80 @@ const MAX_LOGS: usize = MAX_LOG_HISTORY;
 const MAX_EVENTS_PER_FRAME: usize = 64;
 const MAX_RAW_KEY_HISTORY: usize = 32;
 
+const BOSS_GROUPS: &[(&str, &[&str])] = &[
+    ("蒙德", &["急冻树", "无相之雷", "守望者·堕天"]),
+    (
+        "璃月",
+        &[
+            "爆炎树",
+            "纯水精灵",
+            "古岩龙蜥",
+            "无相之岩",
+            "遗迹巨蛇",
+            "隐山猊兽",
+        ],
+    ),
+    (
+        "稻妻",
+        &["无相之火", "恒常机关阵列", "雷音权现", "魔偶剑鬼", "无相之水"],
+    ),
+    (
+        "须弥",
+        &[
+            "掣电树",
+            "半永恒统辖矩阵",
+            "翠翎恐蕈",
+            "风蚀沙虫",
+            "无相之草",
+            "深罪浸礼者",
+            "兆载永劫龙兽",
+        ],
+    ),
+    (
+        "枫丹",
+        &[
+            "歌裴莉娅的葬送",
+            "科培琉司的劫罚",
+            "实验性场力发生装置",
+            "魔像督军",
+            "千年珍珠骏麟",
+            "水形幻人",
+            "铁甲熔火帝皇",
+        ],
+    ),
+    (
+        "纳塔",
+        &[
+            "金焰绒翼龙暴君",
+            "灵觉隐修的迷者",
+            "秘源机兵·构型械",
+            "秘源机兵·统御械",
+            "熔岩辉龙像",
+            "深邃摹结株",
+            "贪食匿叶龙山王",
+        ],
+    ),
+    (
+        "挪德卡莱",
+        &[
+            "蕴光月守宫",
+            "深黯魇语之主",
+            "超重型陆巡舰·机动战垒",
+            "霜夜巡天灵主",
+            "蕴光月幻蝶",
+            "重拳出击鸭",
+        ],
+    ),
+    (
+        "至冬",
+        &["不灭衍生造物", "嵌合翼骏狮", "游雪的护刃", "浪涛锚定者"],
+    ),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
     Home,
+    OneDragon,
     Triggers,
     Tasks,
     ScriptGroup,
@@ -78,6 +152,44 @@ pub struct BgiAppUi {
     trigger_pick_expanded: bool,
     trigger_skip_expanded: bool,
     trigger_eat_expanded: bool,
+    trigger_tp_expanded: bool,
+    trigger_cd_expanded: bool,
+    skill_cd_draft: SkillCdConfig,
+    auto_fishing_trigger_draft: bool,
+    auto_pick_mode_draft: AutoPickListMode,
+    auto_pick_fuzzy_draft: bool,
+    auto_pick_key_draft: String,
+    auto_pick_custom_words_draft: String,
+    auto_pick_rec_only_draft: bool,
+    auto_skip_quick_advance_draft: bool,
+    auto_skip_interval_ms_draft: u64,
+    auto_skip_option_mode_draft: AutoSkipOptionMode,
+    auto_skip_option_delay_ms_draft: u64,
+    auto_skip_custom_options_draft: String,
+    auto_skip_submit_goods_draft: bool,
+    auto_eat_recover_cooldown_ms_draft: u64,
+    auto_eat_revive_cooldown_ms_draft: u64,
+    quick_teleport_draft: bool,
+    quick_teleport_list_click_delay_ms_draft: u64,
+    quick_teleport_wait_panel_delay_ms_draft: u64,
+    quick_teleport_require_alt_draft: bool,
+    auto_fight_strategy_draft: String,
+    auto_fight_timeout_secs_draft: u64,
+    macro_cfg_draft: MacroConfig,
+    auto_domain_draft: AutoDomainConfig,
+    auto_ley_line_draft: AutoLeyLineConfig,
+    auto_music_draft: AutoMusicGameConfig,
+    auto_boss_draft: AutoBossConfig,
+    auto_stygian_draft: AutoStygianConfig,
+    redeem_codes_draft: UseRedeemCodeConfig,
+    one_dragon_draft: OneDragonConfig,
+    one_dragon_group_pick: String,
+    map_mask_draft: MapMaskConfig,
+    html_mask_draft: HtmlMaskConfig,
+    trigger_map_expanded: bool,
+    trigger_html_expanded: bool,
+    km_record_name_draft: String,
+    notification_draft: NotificationConfig,
 }
 
 impl Default for BgiAppUi {
@@ -130,6 +242,44 @@ impl BgiAppUi {
             trigger_pick_expanded: false,
             trigger_skip_expanded: false,
             trigger_eat_expanded: false,
+            trigger_tp_expanded: false,
+            trigger_cd_expanded: false,
+            skill_cd_draft: SkillCdConfig::default(),
+            auto_fishing_trigger_draft: false,
+            auto_pick_mode_draft: AutoPickListMode::Whitelist,
+            auto_pick_fuzzy_draft: false,
+            auto_pick_key_draft: "F".to_string(),
+            auto_pick_custom_words_draft: String::new(),
+            auto_pick_rec_only_draft: true,
+            auto_skip_quick_advance_draft: true,
+            auto_skip_interval_ms_draft: 200,
+            auto_skip_option_mode_draft: AutoSkipOptionMode::First,
+            auto_skip_option_delay_ms_draft: 300,
+            auto_skip_custom_options_draft: String::new(),
+            auto_skip_submit_goods_draft: true,
+            auto_eat_recover_cooldown_ms_draft: 1000,
+            auto_eat_revive_cooldown_ms_draft: 2000,
+            quick_teleport_draft: false,
+            quick_teleport_list_click_delay_ms_draft: 150,
+            quick_teleport_wait_panel_delay_ms_draft: 120,
+            quick_teleport_require_alt_draft: false,
+            auto_fight_strategy_draft: String::new(),
+            auto_fight_timeout_secs_draft: 120,
+            macro_cfg_draft: MacroConfig::default(),
+            auto_domain_draft: AutoDomainConfig::default(),
+            auto_ley_line_draft: AutoLeyLineConfig::default(),
+            auto_music_draft: AutoMusicGameConfig::default(),
+            auto_boss_draft: AutoBossConfig::default(),
+            auto_stygian_draft: AutoStygianConfig::default(),
+            redeem_codes_draft: UseRedeemCodeConfig::default(),
+            one_dragon_draft: OneDragonConfig::default(),
+            one_dragon_group_pick: String::new(),
+            map_mask_draft: MapMaskConfig::default(),
+            html_mask_draft: HtmlMaskConfig::default(),
+            trigger_map_expanded: false,
+            trigger_html_expanded: false,
+            km_record_name_draft: String::new(),
+            notification_draft: NotificationConfig::default(),
         }
     }
 
@@ -172,6 +322,11 @@ impl BgiAppUi {
 
         let mut shell_action = UiShellAction::None;
 
+        if snapshot.pip_active {
+            self.render_pip_view(ui, client, &snapshot);
+            return shell_action;
+        }
+
         self.render_top_bar(ui, client, &snapshot, &mut shell_action);
         self.render_sidebar(ui, &snapshot);
         self.render_status_footer(ui);
@@ -184,6 +339,7 @@ impl BgiAppUi {
             )
             .show(ui, |ui| match self.active_tab {
                 NavTab::Home => self.render_home_tab(ui, client, &snapshot),
+                NavTab::OneDragon => self.render_one_dragon_tab(ui, client, &snapshot),
                 NavTab::Triggers => self.render_triggers_tab(ui, client, &snapshot),
                 NavTab::Tasks => self.render_tasks_tab(ui, client, &snapshot),
                 NavTab::ScriptGroup => self.render_script_group_tab(ui, client, &snapshot),
@@ -207,12 +363,46 @@ impl BgiAppUi {
         self.pathing_loop_delay_ms_draft = snapshot.config.pathing_loop_delay_ms;
         self.pathing_wait_for_loading_draft = snapshot.config.pathing_wait_for_loading;
         self.pathing_auto_pick_draft = snapshot.config.pathing_auto_pick;
+        self.auto_pick_mode_draft = snapshot.config.auto_pick_mode;
+        self.auto_pick_fuzzy_draft = snapshot.config.auto_pick_fuzzy;
+        self.auto_pick_key_draft = snapshot.config.auto_pick_key.clone();
+        self.auto_pick_custom_words_draft = snapshot.config.auto_pick_custom_words.clone();
+        self.auto_pick_rec_only_draft = snapshot.config.auto_pick_rec_only;
         self.auto_skip_draft = snapshot.config.auto_skip;
+        self.auto_skip_quick_advance_draft = snapshot.config.auto_skip_quick_advance;
+        self.auto_skip_interval_ms_draft = snapshot.config.auto_skip_interval_ms;
+        self.auto_skip_option_mode_draft = snapshot.config.auto_skip_option_mode;
+        self.auto_skip_option_delay_ms_draft = snapshot.config.auto_skip_option_delay_ms;
+        self.auto_skip_custom_options_draft = snapshot.config.auto_skip_custom_options.clone();
+        self.auto_skip_submit_goods_draft = snapshot.config.auto_skip_submit_goods;
         self.auto_eat_draft = snapshot.config.auto_eat;
+        self.auto_eat_recover_cooldown_ms_draft = snapshot.config.auto_eat_recover_cooldown_ms;
+        self.auto_eat_revive_cooldown_ms_draft = snapshot.config.auto_eat_revive_cooldown_ms;
+        self.quick_teleport_draft = snapshot.config.quick_teleport;
+        self.quick_teleport_list_click_delay_ms_draft =
+            snapshot.config.quick_teleport_list_click_delay_ms;
+        self.quick_teleport_wait_panel_delay_ms_draft =
+            snapshot.config.quick_teleport_wait_panel_delay_ms;
+        self.quick_teleport_require_alt_draft = snapshot.config.quick_teleport_require_alt;
+        self.auto_fight_strategy_draft = snapshot.config.auto_fight_strategy.clone();
+        self.auto_fight_timeout_secs_draft = snapshot.config.auto_fight_timeout_secs;
         self.auto_cook_interval_ms_draft = snapshot.config.auto_cook_interval_ms;
         self.auto_cook_stop_on_recover_draft = snapshot.config.auto_cook_stop_on_recover;
         self.auto_cook_timeout_ms_draft = snapshot.config.auto_cook_timeout_ms;
         self.task_limits_draft = snapshot.config.task_limits.clone();
+        self.notification_draft = snapshot.config.notification.clone();
+        self.skill_cd_draft = snapshot.config.skill_cd.clone();
+        self.auto_fishing_trigger_draft = snapshot.config.auto_fishing_trigger;
+        self.macro_cfg_draft = snapshot.config.macro_cfg.clone();
+        self.auto_domain_draft = snapshot.config.auto_domain.clone();
+        self.auto_ley_line_draft = snapshot.config.auto_ley_line.clone();
+        self.auto_music_draft = snapshot.config.auto_music.clone();
+        self.auto_boss_draft = snapshot.config.auto_boss.clone();
+        self.auto_stygian_draft = snapshot.config.auto_stygian.clone();
+        self.redeem_codes_draft = snapshot.config.redeem_codes.clone();
+        self.one_dragon_draft = snapshot.config.one_dragon.clone();
+        self.map_mask_draft = snapshot.config.map_mask.clone();
+        self.html_mask_draft = snapshot.config.html_mask.clone();
         self.fishing_dry_run_draft = snapshot.config.fishing_dry_run;
         self.assets_dir_draft = snapshot.config.assets_dir.clone();
         self.preferred_proc_draft = snapshot.config.preferred_process.clone();
@@ -259,7 +449,8 @@ impl BgiAppUi {
             | TaskState::AutoWood { task_name, .. }
             | TaskState::OneKeyExpedition { task_name, .. }
             | TaskState::Fishing { task_name, .. }
-            | TaskState::Mining { task_name, .. } => (theme::ACCENT_AMBER, task_name.clone()),
+            | TaskState::Mining { task_name, .. }
+            | TaskState::Fighting { task_name, .. } => (theme::ACCENT_AMBER, task_name.clone()),
             TaskState::SalvagePreview { task_name, .. } => (theme::ACCENT_SKY, task_name.clone()),
             TaskState::Stopping {
                 task_name,
@@ -310,6 +501,22 @@ impl BgiAppUi {
                         }
                         if ui.button("退回托盘").clicked() {
                             *shell_action = UiShellAction::HideToTray;
+                        }
+                        let pip_label = if snapshot.pip_active {
+                            "退出画中画"
+                        } else {
+                            "画中画"
+                        };
+                        if ui
+                            .button(pip_label)
+                            .on_hover_text("切换置顶紧凑预览与状态小窗")
+                            .clicked()
+                        {
+                            self.send_cmd(
+                                client,
+                                "切换画中画",
+                                CoreCommand::SetPictureInPictureEnabled(!snapshot.pip_active),
+                            );
                         }
                         if ui
                             .add(theme::danger_button("急停"))
@@ -397,6 +604,7 @@ impl BgiAppUi {
                 ui.add_space(2.0);
                 for (tab, label) in [
                     (NavTab::Home, "启动"),
+                    (NavTab::OneDragon, "一条龙"),
                     (NavTab::Triggers, "实时触发"),
                     (NavTab::Tasks, "独立任务"),
                     (NavTab::ScriptGroup, "配置组"),
@@ -743,8 +951,10 @@ impl BgiAppUi {
                                 if !resp.dragged() && !resp.has_focus() {
                                     this.fps_draft = this.fps_draft.clamp(1, 60);
                                 }
-                                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                                    let target_fps = this.fps_draft.clamp(1, 60) as u32;
+                                let target_fps = this.fps_draft.clamp(1, 60) as u32;
+                                if target_fps != snapshot.config.preview_fps
+                                    && (resp.changed() || resp.drag_stopped() || resp.lost_focus())
+                                {
                                     this.send_cmd(
                                         client,
                                         "设置抓图 FPS",
@@ -801,6 +1011,7 @@ impl BgiAppUi {
                     self.pathing_auto_pick_draft,
                     self.auto_skip_draft,
                     self.auto_eat_draft,
+                    self.quick_teleport_draft,
                 ]
                 .into_iter()
                 .filter(|v| *v)
@@ -811,7 +1022,7 @@ impl BgiAppUi {
                         theme::card_title(ui, "实时触发");
                         ui.label(
                             RichText::new(format!(
-                                "自动拾取 · 自动剧情 · 自动吃药\n当前已启用 {enabled_triggers}/3 项"
+                                "拾取 · 剧情 · 吃药 · 快速传送\n当前已启用 {enabled_triggers}/4 项"
                             ))
                             .size(12.0)
                             .color(theme::TEXT_SECONDARY),
@@ -869,10 +1080,10 @@ impl BgiAppUi {
         ui: &mut egui::Ui,
         title: &str,
         subtitle: &str,
-        detail: &str,
         enabled: bool,
         value: &mut bool,
         expanded: &mut bool,
+        details: impl FnOnce(&mut egui::Ui),
     ) -> bool {
         let mut changed = false;
         theme::card(ui, |ui| {
@@ -900,7 +1111,7 @@ impl BgiAppUi {
                         changed = true;
                     }
                     ui.add_space(8.0);
-                    let exp_text = if *expanded { "收起" } else { "说明" };
+                    let exp_text = if *expanded { "收起设置" } else { "展开设置" };
                     if ui.button(exp_text).clicked() {
                         *expanded = !*expanded;
                     }
@@ -908,14 +1119,10 @@ impl BgiAppUi {
             });
 
             if *expanded {
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 theme::hairline_divider(ui);
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(detail)
-                        .size(12.0)
-                        .color(theme::TEXT_MUTED),
-                );
+                ui.add_space(10.0);
+                details(ui);
             }
         });
         changed
@@ -930,7 +1137,7 @@ impl BgiAppUi {
         theme::page_header(
             ui,
             "实时触发设置",
-            "截图器启动后实时监控游戏画面并自动触发交互；可随时开关对应功能",
+            "截图器启动后实时监控游戏画面并自动触发交互；点击「展开设置」调节详细参数",
         );
 
         let task_active = snapshot.task_state.is_task_active();
@@ -938,7 +1145,7 @@ impl BgiAppUi {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // 1. 截图器联动状态条（对应 C# 提示在启动页开启截图器，或直接此处一键启动）
+                // 1. 截图器联动状态条
                 if snapshot.capturer_active {
                     theme::accent_card(ui, theme::ACCENT_GREEN, |ui| {
                         ui.horizontal(|ui| {
@@ -977,7 +1184,7 @@ impl BgiAppUi {
                                         .color(theme::ACCENT_SKY),
                                 );
                                 ui.label(
-                                    RichText::new("自动剧情与自动吃药可即时切换，自动拾取需在任务空闲时调整。")
+                                    RichText::new("自动剧情、自动吃药与快速传送可即时切换；自动拾取需在任务空闲时调整。")
                                         .size(12.0)
                                         .color(theme::TEXT_SECONDARY),
                                 );
@@ -995,7 +1202,7 @@ impl BgiAppUi {
                                         .color(theme::ACCENT_AMBER),
                                 );
                                 ui.label(
-                                    RichText::new("下方开关已可随时配置；启动截图器后实时触发与游戏遮罩才会工作。")
+                                    RichText::new("下方开关与参数可随时配置；启动截图器后实时触发与游戏遮罩才会工作。")
                                         .size(12.0)
                                         .color(theme::TEXT_SECONDARY),
                                 );
@@ -1018,16 +1225,117 @@ impl BgiAppUi {
 
                 ui.add_space(10.0);
 
-                // 2. 实时触发 CardExpander 列表（对应 C# TriggerSettingsPage）
+                // 2. 自动拾取
                 let mut auto_pick = self.pathing_auto_pick_draft;
+                let mut pick_opts_changed = false;
+                let mut expanded = self.trigger_pick_expanded;
                 if Self::render_trigger_expander(
                     ui,
                     "自动拾取",
-                    "识别游戏内拾取图标与物品列表并自动按 F（命中白名单后触发）",
-                    "开启后会在连续帧确认拾取图标且处于白名单命中状态时发送 F 键。为避免与寻路任务状态冲突，任务运行期间锁定只读。",
+                    "根据白名单或黑名单模式识别拾取文本，并自动按拾取键（独立截图器与寻路期间均生效）",
                     !task_active,
                     &mut auto_pick,
-                    &mut self.trigger_pick_expanded,
+                    &mut expanded,
+                    |ui| {
+                        ui.add_enabled_ui(!task_active, |ui| {
+                            theme::setting_row(
+                                ui,
+                                "黑白名单模式",
+                                "白名单模式仅拾取命中条目；黑名单模式除屏蔽词外全部拾取",
+                                |ui| {
+                                    for mode in [
+                                        AutoPickListMode::Whitelist,
+                                        AutoPickListMode::Blacklist,
+                                    ] {
+                                        if ui
+                                            .selectable_label(
+                                                self.auto_pick_mode_draft == mode,
+                                                mode.label(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.auto_pick_mode_draft = mode;
+                                            pick_opts_changed = true;
+                                        }
+                                    }
+                                },
+                            );
+
+                            ui.add_space(6.0);
+                            theme::hairline_divider(ui);
+                            ui.add_space(6.0);
+
+                            theme::setting_row(
+                                ui,
+                                "拾取按键与模糊匹配",
+                                "自定义触发拾取/交互的键盘按键；模糊匹配可容忍少量 OCR 错字",
+                                |ui| {
+                                    if ui
+                                        .checkbox(&mut self.auto_pick_fuzzy_draft, "模糊匹配")
+                                        .changed()
+                                    {
+                                        pick_opts_changed = true;
+                                    }
+                                    ui.add_space(8.0);
+                                    for key in ["F", "E", "G"] {
+                                        if ui
+                                            .selectable_label(
+                                                self.auto_pick_key_draft.eq_ignore_ascii_case(key),
+                                                key,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.auto_pick_key_draft = key.to_string();
+                                            pick_opts_changed = true;
+                                        }
+                                    }
+                                },
+                            );
+
+                            ui.add_space(6.0);
+                            theme::hairline_divider(ui);
+                            ui.add_space(6.0);
+
+                            theme::setting_row(
+                                ui,
+                                "快速识别模式 (rec-only)",
+                                "直接裁剪交互白字行并跳过文字检测以降低延迟；若遇错字或误识别可关闭并回退经典 det+rec",
+                                |ui| {
+                                    if ui
+                                        .checkbox(
+                                            &mut self.auto_pick_rec_only_draft,
+                                            "启用 rec-only 直识",
+                                        )
+                                        .changed()
+                                    {
+                                        pick_opts_changed = true;
+                                    }
+                                },
+                            );
+
+                            ui.add_space(6.0);
+                            theme::hairline_divider(ui);
+                            ui.add_space(6.0);
+
+                            theme::setting_row(
+                                ui,
+                                "附加词条（白名单追加 / 黑名单屏蔽）",
+                                "使用分号或逗号分隔多个词条，将与默认名单和 User/*.txt 合并",
+                                |ui| {
+                                    if ui.button("应用规则").clicked() {
+                                        pick_opts_changed = true;
+                                    }
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.auto_pick_custom_words_draft,
+                                        )
+                                        .desired_width(220.0)
+                                        .hint_text("例如: 调查;晶蝶"),
+                                    );
+                                },
+                            );
+                        });
+                    },
                 ) {
                     self.pathing_auto_pick_draft = auto_pick;
                     self.send_cmd(
@@ -1036,18 +1344,128 @@ impl BgiAppUi {
                         CoreCommand::SetPathingAutoPick(auto_pick),
                     );
                 }
+                self.trigger_pick_expanded = expanded;
+                if pick_opts_changed {
+                    self.send_cmd(
+                        client,
+                        "更新自动拾取设置",
+                        CoreCommand::SetAutoPickOptions {
+                            mode: self.auto_pick_mode_draft,
+                            fuzzy: self.auto_pick_fuzzy_draft,
+                            key: self.auto_pick_key_draft.clone(),
+                            custom_words: self.auto_pick_custom_words_draft.clone(),
+                            rec_only: self.auto_pick_rec_only_draft,
+                        },
+                    );
+                }
 
                 ui.add_space(8.0);
 
+                // 3. 自动剧情
                 let mut auto_skip = self.auto_skip_draft;
+                let mut skip_opts_changed = false;
+                let mut skip_expanded = self.trigger_skip_expanded;
                 if Self::render_trigger_expander(
                     ui,
                     "自动剧情",
-                    "检测到剧情对话界面且游戏位于前台时自动按空格推进对话",
-                    "仅在识别到典型对话 UI 且游戏窗口处于前台时按空格快进，内置冷却防抖，切换到其他窗口或菜单会自动停用。",
+                    "快速跳过对话文本、自动选择对话选项并点击黑屏过场（仅游戏位于前台时触发）",
                     true,
                     &mut auto_skip,
-                    &mut self.trigger_skip_expanded,
+                    &mut skip_expanded,
+                    |ui| {
+                        theme::setting_row(
+                            ui,
+                            "快速跳过对话文本",
+                            "对话播放期间按设定间隔自动按空格推进；关闭后仅保留自动选选项",
+                            |ui| {
+                                ui.label(RichText::new("ms").size(12.0).color(theme::TEXT_MUTED));
+                                let resp = ui.add(
+                                    egui::DragValue::new(&mut self.auto_skip_interval_ms_draft)
+                                        .range(80..=2000)
+                                        .speed(10),
+                                );
+                                if resp.changed() && !resp.has_focus() {
+                                    skip_opts_changed = true;
+                                }
+                                ui.label(
+                                    RichText::new("推进间隔").size(12.0).color(theme::TEXT_MUTED),
+                                );
+                                ui.add_space(8.0);
+                                if ui
+                                    .checkbox(
+                                        &mut self.auto_skip_quick_advance_draft,
+                                        "快速跳过对话",
+                                    )
+                                    .changed()
+                                {
+                                    skip_opts_changed = true;
+                                }
+                            },
+                        );
+
+                        ui.add_space(6.0);
+                        theme::hairline_divider(ui);
+                        ui.add_space(6.0);
+
+                        theme::setting_row(
+                            ui,
+                            "对话选项选择策略",
+                            "识别气泡/感叹号选项后等待延迟并点击；有自定义优先文本时优先匹配",
+                            |ui| {
+                                for mode in [
+                                    AutoSkipOptionMode::First,
+                                    AutoSkipOptionMode::Last,
+                                    AutoSkipOptionMode::Disabled,
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            self.auto_skip_option_mode_draft == mode,
+                                            mode.label(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.auto_skip_option_mode_draft = mode;
+                                        skip_opts_changed = true;
+                                    }
+                                }
+                            },
+                        );
+
+                        ui.add_space(6.0);
+                        theme::hairline_divider(ui);
+                        ui.add_space(6.0);
+
+                        theme::setting_row(
+                            ui,
+                            "选项延迟与自定义优先选项",
+                            "延迟点击避免错过台词；优先文本可用分号分隔（如: 每日委托;探索派遣）",
+                            |ui| {
+                                if ui.button("应用设置").clicked() {
+                                    skip_opts_changed = true;
+                                }
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.auto_skip_custom_options_draft,
+                                    )
+                                    .desired_width(180.0)
+                                    .hint_text("优先关键词(分号分隔)"),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("ms").size(12.0).color(theme::TEXT_MUTED));
+                                let resp = ui.add(
+                                    egui::DragValue::new(&mut self.auto_skip_option_delay_ms_draft)
+                                        .range(0..=3000)
+                                        .speed(20),
+                                );
+                                if resp.changed() && !resp.has_focus() {
+                                    skip_opts_changed = true;
+                                }
+                                ui.label(
+                                    RichText::new("选前延迟").size(12.0).color(theme::TEXT_MUTED),
+                                );
+                            },
+                        );
+                    },
                 ) {
                     self.auto_skip_draft = auto_skip;
                     self.send_cmd(
@@ -1056,24 +1474,370 @@ impl BgiAppUi {
                         CoreCommand::SetAutoSkipEnabled(auto_skip),
                     );
                 }
+                self.trigger_skip_expanded = skip_expanded;
+                if skip_opts_changed {
+                    self.send_cmd(
+                        client,
+                        "更新自动剧情设置",
+                        CoreCommand::SetAutoSkipOptions {
+                            quick_advance: self.auto_skip_quick_advance_draft,
+                            interval_ms: self.auto_skip_interval_ms_draft,
+                            option_mode: self.auto_skip_option_mode_draft,
+                            option_delay_ms: self.auto_skip_option_delay_ms_draft,
+                            custom_options: self.auto_skip_custom_options_draft.clone(),
+                            submit_goods: self.auto_skip_submit_goods_draft,
+                        },
+                    );
+                }
 
                 ui.add_space(8.0);
 
+                // 4. 自动吃药 / 复活
                 let mut auto_eat = self.auto_eat_draft;
+                let mut eat_opts_changed = false;
+                let mut eat_expanded = self.trigger_eat_expanded;
                 if Self::render_trigger_expander(
                     ui,
                     "自动吃药 / 复活",
                     "检测到角色低血量或倒下且游戏位于前台时按 Z 使用便携营养袋",
-                    "请先在游戏中装备小道具「便携营养袋」并配置回复/复活料理；触发条件基于画面主界面状态识别，不占用菜单操作。",
                     true,
                     &mut auto_eat,
-                    &mut self.trigger_eat_expanded,
+                    &mut eat_expanded,
+                    |ui| {
+                        theme::setting_row(
+                            ui,
+                            "吃药与复活冷却间隔",
+                            "防止连续误触浪费料理；请提前在游戏内装备小道具「便携营养袋」",
+                            |ui| {
+                                if ui.button("应用设置").clicked() {
+                                    eat_opts_changed = true;
+                                }
+                                ui.label(RichText::new("ms").size(12.0).color(theme::TEXT_MUTED));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.auto_eat_revive_cooldown_ms_draft)
+                                        .range(500..=15_000)
+                                        .speed(50),
+                                );
+                                ui.label(
+                                    RichText::new("复活冷却").size(12.0).color(theme::TEXT_MUTED),
+                                );
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("ms").size(12.0).color(theme::TEXT_MUTED));
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut self.auto_eat_recover_cooldown_ms_draft,
+                                    )
+                                    .range(300..=10_000)
+                                    .speed(50),
+                                );
+                                ui.label(
+                                    RichText::new("吃药冷却").size(12.0).color(theme::TEXT_MUTED),
+                                );
+                            },
+                        );
+                    },
                 ) {
                     self.auto_eat_draft = auto_eat;
                     self.send_cmd(
                         client,
                         "自动吃药",
                         CoreCommand::SetAutoEatEnabled(auto_eat),
+                    );
+                }
+                self.trigger_eat_expanded = eat_expanded;
+                if eat_opts_changed {
+                    self.send_cmd(
+                        client,
+                        "更新自动吃药设置",
+                        CoreCommand::SetAutoEatOptions {
+                            recover_cooldown_ms: self.auto_eat_recover_cooldown_ms_draft,
+                            revive_cooldown_ms: self.auto_eat_revive_cooldown_ms_draft,
+                        },
+                    );
+                }
+
+                ui.add_space(8.0);
+
+                // 5. 快速传送
+                let mut quick_tp = self.quick_teleport_draft;
+                let mut tp_opts_changed = false;
+                let mut tp_expanded = self.trigger_tp_expanded;
+                if Self::render_trigger_expander(
+                    ui,
+                    "快速传送",
+                    "在大地图点击传送点或弹出候选列表时，自动点击右侧「传送」按钮",
+                    true,
+                    &mut quick_tp,
+                    &mut tp_expanded,
+                    |ui| {
+                        theme::setting_row(
+                            ui,
+                            "按住 Alt 才触发快速传送",
+                            "开启后平时查看地图不会自动传送，按住 Alt 点击图标才一键确认传送",
+                            |ui| {
+                                if ui
+                                    .checkbox(
+                                        &mut self.quick_teleport_require_alt_draft,
+                                        "仅按住 Alt 时触发",
+                                    )
+                                    .changed()
+                                {
+                                    tp_opts_changed = true;
+                                }
+                            },
+                        );
+
+                        ui.add_space(6.0);
+                        theme::hairline_divider(ui);
+                        ui.add_space(6.0);
+
+                        theme::setting_row(
+                            ui,
+                            "候选列表与弹出等待延迟",
+                            "适当延后点击可避免列表未展开导致漏点传送按钮",
+                            |ui| {
+                                if ui.button("应用设置").clicked() {
+                                    tp_opts_changed = true;
+                                }
+                                ui.label(RichText::new("ms").size(12.0).color(theme::TEXT_MUTED));
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut self.quick_teleport_wait_panel_delay_ms_draft,
+                                    )
+                                    .range(40..=1500)
+                                    .speed(10),
+                                );
+                                ui.label(
+                                    RichText::new("弹出等待").size(12.0).color(theme::TEXT_MUTED),
+                                );
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("ms").size(12.0).color(theme::TEXT_MUTED));
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut self.quick_teleport_list_click_delay_ms_draft,
+                                    )
+                                    .range(0..=1500)
+                                    .speed(10),
+                                );
+                                ui.label(
+                                    RichText::new("列表延迟").size(12.0).color(theme::TEXT_MUTED),
+                                );
+                            },
+                        );
+                    },
+                ) {
+                    self.quick_teleport_draft = quick_tp;
+                    self.send_cmd(
+                        client,
+                        "快速传送",
+                        CoreCommand::SetQuickTeleportEnabled(quick_tp),
+                    );
+                }
+                self.trigger_tp_expanded = tp_expanded;
+                if tp_opts_changed {
+                    self.send_cmd(
+                        client,
+                        "更新快速传送设置",
+                        CoreCommand::SetQuickTeleportOptions {
+                            list_click_delay_ms: self.quick_teleport_list_click_delay_ms_draft,
+                            wait_panel_delay_ms: self.quick_teleport_wait_panel_delay_ms_draft,
+                            require_alt: self.quick_teleport_require_alt_draft,
+                        },
+                    );
+                }
+
+                ui.add_space(10.0);
+
+                // 5. 后台技能 CD 悬浮提示 (SkillCdTrigger)
+                let mut cd_enabled = self.skill_cd_draft.enabled;
+                let mut cd_expanded = self.trigger_cd_expanded;
+                let mut cd_opts_changed = false;
+                if Self::render_trigger_expander(
+                    ui,
+                    "后台技能 CD 悬浮提示",
+                    "切出后台时在透明遮罩上显示 1~4 号位角色 E 技能剩余冷却时间",
+                    true,
+                    &mut cd_enabled,
+                    &mut cd_expanded,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.skill_cd_draft.trigger_on_skill_use,
+                                    "按 E 放技能立即记录",
+                                )
+                                .changed()
+                            {
+                                cd_opts_changed = true;
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.skill_cd_draft.hide_when_zero,
+                                    "冷却为 0 秒时隐藏",
+                                )
+                                .changed()
+                            {
+                                cd_opts_changed = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("X:");
+                            ui.add(egui::DragValue::new(&mut self.skill_cd_draft.px).range(0.0..=1920.0).speed(2.0));
+                            ui.label("Y:");
+                            ui.add(egui::DragValue::new(&mut self.skill_cd_draft.py).range(0.0..=1080.0).speed(2.0));
+                            ui.label("间距:");
+                            ui.add(egui::DragValue::new(&mut self.skill_cd_draft.gap).range(0.0..=200.0).speed(0.5));
+                            ui.label("缩放:");
+                            ui.add(egui::DragValue::new(&mut self.skill_cd_draft.scale).range(0.4..=3.0).speed(0.05));
+                            if ui.button("应用坐标/样式").clicked() {
+                                cd_opts_changed = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("自定义 CD 覆盖:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.skill_cd_draft.custom_cd_rules)
+                                    .hint_text("如 钟离:12,纳西妲:5")
+                                    .desired_width(260.0),
+                            );
+                            if ui.button("应用规则").clicked() {
+                                cd_opts_changed = true;
+                            }
+                        });
+                    },
+                ) {
+                    self.skill_cd_draft.enabled = cd_enabled;
+                    cd_opts_changed = true;
+                }
+                self.trigger_cd_expanded = cd_expanded;
+                if cd_opts_changed {
+                    self.send_cmd(
+                        client,
+                        "更新技能 CD 配置",
+                        CoreCommand::SetSkillCdConfig(self.skill_cd_draft.clone()),
+                    );
+                }
+
+                ui.add_space(10.0);
+
+                // 6. 自动钓鱼实时触发器
+                let mut fish_trigger = self.auto_fishing_trigger_draft;
+                let mut fish_dummy_exp = false;
+                if Self::render_trigger_expander(
+                    ui,
+                    "自动钓鱼实时触发器",
+                    "捕获开启期间检测到游戏进入钓鱼界面后自动接管提竿与张力条控制",
+                    false,
+                    &mut fish_trigger,
+                    &mut fish_dummy_exp,
+                    |_| {},
+                ) {
+                    self.auto_fishing_trigger_draft = fish_trigger;
+                    self.send_cmd(
+                        client,
+                        "自动钓鱼触发器",
+                        CoreCommand::SetAutoFishingTriggerEnabled(fish_trigger),
+                    );
+                }
+
+                ui.add_space(10.0);
+
+                // 7. 大地图点位遮罩 (MapMask)
+                let mut map_enabled = self.map_mask_draft.enabled;
+                let mut map_exp = self.trigger_map_expanded;
+                let mut map_changed = false;
+                if Self::render_trigger_expander(
+                    ui,
+                    "地图点位遮罩 (MapMask)",
+                    "在大地图画面实时计算视口并投射锚点、秘境与自定义标记到透明遮罩层",
+                    true,
+                    &mut map_enabled,
+                    &mut map_exp,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .checkbox(&mut self.map_mask_draft.show_waypoints, "显示传送锚点")
+                                .changed()
+                            {
+                                map_changed = true;
+                            }
+                            if ui
+                                .checkbox(&mut self.map_mask_draft.show_domains, "显示秘境图标")
+                                .changed()
+                            {
+                                map_changed = true;
+                            }
+                        });
+                        ui.label(
+                            RichText::new("自定义标记 JSON（可选数组：[{\"name\":\"晶蝶\",\"x\":120,\"y\":-340}]）：")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.map_mask_draft.custom_markers_json)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if ui.button("应用地图遮罩设置").clicked() {
+                            map_changed = true;
+                        }
+                    },
+                ) {
+                    self.map_mask_draft.enabled = map_enabled;
+                    map_changed = true;
+                }
+                self.trigger_map_expanded = map_exp;
+                if map_changed {
+                    self.send_cmd(
+                        client,
+                        "更新地图遮罩",
+                        CoreCommand::SetMapMaskConfig(self.map_mask_draft.clone()),
+                    );
+                }
+
+                ui.add_space(10.0);
+
+                // 8. 自定义 HUD 文本/HTML 遮罩 (CustomHtmlMask)
+                let mut html_enabled = self.html_mask_draft.enabled;
+                let mut html_exp = self.trigger_html_expanded;
+                let mut html_changed = false;
+                if Self::render_trigger_expander(
+                    ui,
+                    "自定义悬浮文本遮罩 (HtmlMask)",
+                    "在透明置顶遮罩渲染自定义提示面板（自动剥离 HTML 标签或渲染文本）与 JS 脚本图层",
+                    true,
+                    &mut html_enabled,
+                    &mut html_exp,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(&mut self.html_mask_draft.click_through, "鼠标穿透")
+                                .changed()
+                            {
+                                html_changed = true;
+                            }
+                            if ui.button("应用遮罩内容").clicked() {
+                                html_changed = true;
+                            }
+                        });
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.html_mask_draft.template_text)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY),
+                        );
+                    },
+                ) {
+                    self.html_mask_draft.enabled = html_enabled;
+                    html_changed = true;
+                }
+                self.trigger_html_expanded = html_exp;
+                if html_changed {
+                    self.send_cmd(
+                        client,
+                        "更新自定义遮罩",
+                        CoreCommand::SetHtmlMaskConfig(self.html_mask_draft.clone()),
                     );
                 }
 
@@ -1160,7 +1924,72 @@ impl BgiAppUi {
                 self.render_active_task_banner(ui, client, snapshot);
 
                 ui.columns(2, |cols| {
-                    // 左列：领取、烹饪、砍树、钓鱼
+                    // 左列：自动战斗、领取、烹饪、砍树、钓鱼
+                    theme::card(&mut cols[0], |ui| {
+                        theme::card_title(ui, "自动战斗");
+                        ui.label(
+                            RichText::new("自动识别队伍角色并执行对应战斗策略，支持结束检测与战后拾取。")
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let selected_label = if self.auto_fight_strategy_draft.trim().is_empty()
+                            {
+                                "自动匹配队伍策略".to_string()
+                            } else {
+                                self.auto_fight_strategy_draft.clone()
+                            };
+                            egui::ComboBox::from_id_salt("tasks_fight_strategy")
+                                .width(170.0)
+                                .selected_text(selected_label)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.auto_fight_strategy_draft,
+                                        String::new(),
+                                        "自动匹配队伍策略",
+                                    );
+                                    for name in &snapshot.fight_strategies {
+                                        ui.selectable_value(
+                                            &mut self.auto_fight_strategy_draft,
+                                            name.clone(),
+                                            name,
+                                        );
+                                    }
+                                });
+                            if ui.button("刷新").clicked() {
+                                self.send_cmd(
+                                    client,
+                                    "刷新战斗策略",
+                                    CoreCommand::RefreshFightStrategies,
+                                );
+                            }
+                            ui.label(RichText::new("超时(s):").size(12.0).color(theme::TEXT_MUTED));
+                            ui.add(
+                                egui::DragValue::new(&mut self.auto_fight_timeout_secs_draft)
+                                    .range(10..=1800)
+                                    .speed(5),
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!task_active, theme::primary_button("开始战斗"))
+                                .clicked()
+                            {
+                                self.send_cmd(
+                                    client,
+                                    "开始自动战斗",
+                                    CoreCommand::StartAutoFight {
+                                        strategy: self.auto_fight_strategy_draft.clone(),
+                                        timeout_secs: self.auto_fight_timeout_secs_draft,
+                                    },
+                                );
+                            }
+                        });
+                    });
+                    cols[0].add_space(6.0);
+
                     theme::card(&mut cols[0], |ui| {
                         theme::card_title(ui, "一键领取奖励");
                         ui.label(
@@ -1269,22 +2098,34 @@ impl BgiAppUi {
                     cols[0].add_space(6.0);
 
                     theme::card(&mut cols[0], |ui| {
-                        theme::card_title(ui, "自动钓鱼（手动入竿）");
+                        theme::card_title(ui, "自动钓鱼（单竿 / 连续抛竿）");
                         ui.label(
-                            RichText::new("游戏内手动抛竿后使用；自动识别咬钩并控制张力条。")
+                            RichText::new("单次适合手动抛竿后接管；连续钓鱼支持自动长按抛竿并循环多条鱼。")
                                 .size(12.0)
                                 .color(theme::TEXT_SECONDARY),
                         );
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui
-                                .add_enabled(!task_active, theme::primary_button("尝试一次钓鱼"))
+                                .add_enabled(!task_active, theme::primary_button("单次钓鱼"))
                                 .clicked()
                             {
                                 self.send_cmd(
                                     client,
                                     "自动钓鱼",
                                     CoreCommand::StartFishing {
+                                        dry_run: self.fishing_dry_run_draft,
+                                    },
+                                );
+                            }
+                            if ui
+                                .add_enabled(!task_active, egui::Button::new("连续自动钓鱼"))
+                                .clicked()
+                            {
+                                self.send_cmd(
+                                    client,
+                                    "连续自动钓鱼",
+                                    CoreCommand::StartContinuousFishing {
                                         dry_run: self.fishing_dry_run_draft,
                                     },
                                 );
@@ -1401,14 +2242,14 @@ impl BgiAppUi {
                     cols[1].add_space(6.0);
 
                     theme::card(&mut cols[1], |ui| {
-                        theme::card_title(ui, "圣遗物分解预览");
+                        theme::card_title(ui, "圣遗物分解（预览与执行）");
                         ui.label(
-                            RichText::new("打开分解界面后只读扫描并统计候选，不会点击分解。")
+                            RichText::new("支持只读统计预览，或按 1~4 星上限自动快速选择并点击分解。")
                                 .size(12.0)
                                 .color(theme::TEXT_SECONDARY),
                         );
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui
                                 .add_enabled(!task_active, theme::primary_button("开始分解预览"))
                                 .clicked()
@@ -1419,8 +2260,526 @@ impl BgiAppUi {
                                     CoreCommand::StartArtifactSalvagePreview,
                                 );
                             }
+                            ui.label("最高星级:");
+                            for star in 1..=4u8 {
+                                if ui
+                                    .selectable_label(
+                                        self.macro_cfg_draft.salvage_max_star == star,
+                                        format!("{star}★"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.macro_cfg_draft.salvage_max_star = star;
+                                    self.send_cmd(
+                                        client,
+                                        "保存分解星级",
+                                        CoreCommand::SetMacroConfig(self.macro_cfg_draft.clone()),
+                                    );
+                                }
+                            }
+                            if ui
+                                .add_enabled(!task_active, theme::danger_button("执行自动分解"))
+                                .clicked()
+                            {
+                                self.send_cmd(
+                                    client,
+                                    "执行圣遗物分解",
+                                    CoreCommand::StartArtifactSalvageExecute {
+                                        max_star: self.macro_cfg_draft.salvage_max_star.clamp(1, 4),
+                                    },
+                                );
+                            }
                         });
                     });
+                });
+
+                ui.add_space(8.0);
+
+                // 高频日常：自动秘境 & 自动地脉花
+                ui.columns(2, |cols| {
+                    theme::card(&mut cols[0], |ui| {
+                        theme::card_title(ui, "自动秘境（AutoDomain）");
+                        ui.label(
+                            RichText::new("自动传送到秘境门口进本、清怪、领石化古树（支持浓缩/原粹）并连续刷取。")
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("秘境:");
+                            let dom_label = if self.auto_domain_draft.domain_name.trim().is_empty() {
+                                "原地直接开刷".to_string()
+                            } else {
+                                self.auto_domain_draft.domain_name.clone()
+                            };
+                            egui::ComboBox::from_id_salt("tasks_auto_domain_name")
+                                .width(170.0)
+                                .selected_text(dom_label)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.auto_domain_draft.domain_name,
+                                        String::new(),
+                                        "原地直接开刷",
+                                    );
+                                    for name in &snapshot.domain_names {
+                                        ui.selectable_value(
+                                            &mut self.auto_domain_draft.domain_name,
+                                            name.clone(),
+                                            name,
+                                        );
+                                    }
+                                });
+                            ui.label("轮数:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.auto_domain_draft.rounds)
+                                    .range(1..=99)
+                                    .speed(0.2),
+                            );
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut self.auto_domain_draft.prefer_condensed, "优先浓缩树脂");
+                            ui.label("策略:");
+                            egui::ComboBox::from_id_salt("tasks_auto_domain_strat")
+                                .width(130.0)
+                                .selected_text(if self.auto_domain_draft.strategy.is_empty() {
+                                    "自动匹配队伍"
+                                } else {
+                                    &self.auto_domain_draft.strategy
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.auto_domain_draft.strategy,
+                                        String::new(),
+                                        "自动匹配队伍",
+                                    );
+                                    for s in &snapshot.fight_strategies {
+                                        ui.selectable_value(
+                                            &mut self.auto_domain_draft.strategy,
+                                            s.clone(),
+                                            s,
+                                        );
+                                    }
+                                });
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!task_active, theme::primary_button("开始自动秘境"))
+                                .clicked()
+                            {
+                                self.send_cmd(
+                                    client,
+                                    "启动自动秘境",
+                                    CoreCommand::StartAutoDomain(self.auto_domain_draft.clone()),
+                                );
+                            }
+                            if ui.button("保存配置").clicked() {
+                                self.send_cmd(
+                                    client,
+                                    "保存自动秘境配置",
+                                    CoreCommand::SetAutoDomainConfig(self.auto_domain_draft.clone()),
+                                );
+                            }
+                        });
+                    });
+
+                    theme::card(&mut cols[1], |ui| {
+                        theme::card_title(ui, "自动地脉花（AutoLeyLine）");
+                        ui.label(
+                            RichText::new("按国家与花型自动跑地脉路线、清怪开树领取奖励。")
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("国家:");
+                            egui::ComboBox::from_id_salt("tasks_leyline_country")
+                                .width(90.0)
+                                .selected_text(&self.auto_ley_line_draft.country)
+                                .show_ui(ui, |ui| {
+                                    for c in ["蒙德", "璃月", "稻妻", "须弥", "枫丹", "纳塔", "挪德卡莱"] {
+                                        ui.selectable_value(
+                                            &mut self.auto_ley_line_draft.country,
+                                            c.to_string(),
+                                            c,
+                                        );
+                                    }
+                                });
+                            ui.label("类型:");
+                            egui::ComboBox::from_id_salt("tasks_leyline_type")
+                                .width(100.0)
+                                .selected_text(&self.auto_ley_line_draft.ley_line_type)
+                                .show_ui(ui, |ui| {
+                                    for t in ["启示之花", "藏金之花"] {
+                                        ui.selectable_value(
+                                            &mut self.auto_ley_line_draft.ley_line_type,
+                                            t.to_string(),
+                                            t,
+                                        );
+                                    }
+                                });
+                            ui.label("次数:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.auto_ley_line_draft.count)
+                                    .range(1..=40)
+                                    .speed(0.2),
+                            );
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut self.auto_ley_line_draft.prefer_condensed, "优先浓缩树脂");
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!task_active, theme::primary_button("开始地脉花"))
+                                .clicked()
+                            {
+                                self.send_cmd(
+                                    client,
+                                    "启动自动地脉花",
+                                    CoreCommand::StartAutoLeyLineOutcrop(
+                                        self.auto_ley_line_draft.clone(),
+                                    ),
+                                );
+                            }
+                            if ui.button("保存配置").clicked() {
+                                self.send_cmd(
+                                    client,
+                                    "保存地脉花配置",
+                                    CoreCommand::SetAutoLeyLineConfig(
+                                        self.auto_ley_line_draft.clone(),
+                                    ),
+                                );
+                            }
+                        });
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // 快速生活辅助与快捷操作宏
+                theme::card(ui, |ui| {
+                    theme::card_title(ui, "快捷生活辅助与操作宏");
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(!task_active, theme::primary_button("一键进出尘歌壶"))
+                            .clicked()
+                        {
+                            self.send_cmd(
+                                client,
+                                "一键进出尘歌壶",
+                                CoreCommand::StartQuickSereniteaPot,
+                            );
+                        }
+                        if ui
+                            .add_enabled(!task_active, egui::Button::new("快速购买/买空"))
+                            .clicked()
+                        {
+                            self.send_cmd(client, "快速购买", CoreCommand::StartQuickBuy);
+                        }
+                        if ui
+                            .add_enabled(!task_active, egui::Button::new("快速锻造领取"))
+                            .clicked()
+                        {
+                            self.send_cmd(client, "快速锻造", CoreCommand::StartQuickForge);
+                        }
+                        if ui
+                            .add_enabled(!task_active, egui::Button::new("圣遗物快捷强化"))
+                            .clicked()
+                        {
+                            self.send_cmd(
+                                client,
+                                "圣遗物快捷强化",
+                                CoreCommand::RunQuickEnhanceArtifact,
+                            );
+                        }
+                        if ui
+                            .add_enabled(!task_active, egui::Button::new("一键转身"))
+                            .clicked()
+                        {
+                            self.send_cmd(client, "一键转身", CoreCommand::RunTurnAroundMacro);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("强化等待(ms):");
+                        let d_resp = ui.add(
+                            egui::DragValue::new(&mut self.macro_cfg_draft.enhance_wait_delay_ms)
+                                .range(0..=2000)
+                                .speed(10),
+                        );
+                        ui.label("转身偏移(dx):");
+                        let t_resp = ui.add(
+                            egui::DragValue::new(&mut self.macro_cfg_draft.turn_around_mouse_dx)
+                                .range(-2000..=2000)
+                                .speed(10),
+                        );
+                        if d_resp.drag_stopped() || t_resp.drag_stopped() || ui.button("保存宏参数").clicked() {
+                            self.send_cmd(
+                                client,
+                                "保存宏参数",
+                                CoreCommand::SetMacroConfig(self.macro_cfg_draft.clone()),
+                            );
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // 自动首领讨伐 & 幽境危战
+                ui.columns(2, |cols| {
+                    theme::card(&mut cols[0], |ui| {
+                        theme::card_title(ui, "自动首领讨伐 (AutoBoss)");
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("地区:");
+                            egui::ComboBox::from_id_salt("boss_country_combo")
+                                .width(85.0)
+                                .selected_text(&self.auto_boss_draft.country)
+                                .show_ui(ui, |ui| {
+                                    for (c, bosses) in BOSS_GROUPS {
+                                        if ui
+                                            .selectable_label(self.auto_boss_draft.country == *c, *c)
+                                            .clicked()
+                                        {
+                                            self.auto_boss_draft.country = (*c).to_string();
+                                            if let Some(first) = bosses.first() {
+                                                self.auto_boss_draft.boss_name = (*first).to_string();
+                                            }
+                                        }
+                                    }
+                                });
+                            ui.label("Boss:");
+                            let bosses = BOSS_GROUPS
+                                .iter()
+                                .find(|(c, _)| *c == self.auto_boss_draft.country)
+                                .map(|(_, b)| *b)
+                                .unwrap_or(BOSS_GROUPS[0].1);
+                            egui::ComboBox::from_id_salt("boss_name_combo")
+                                .width(135.0)
+                                .selected_text(&self.auto_boss_draft.boss_name)
+                                .show_ui(ui, |ui| {
+                                    for b in bosses {
+                                        if ui
+                                            .selectable_label(self.auto_boss_draft.boss_name == *b, *b)
+                                            .clicked()
+                                        {
+                                            self.auto_boss_draft.boss_name = (*b).to_string();
+                                        }
+                                    }
+                                });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.auto_boss_draft.specify_run_count, "限次数");
+                            ui.add(
+                                egui::DragValue::new(&mut self.auto_boss_draft.rounds)
+                                    .range(1..=40)
+                                    .speed(0.5),
+                            );
+                            ui.checkbox(
+                                &mut self.auto_boss_draft.return_to_statue_after_each,
+                                "回神像等待",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!task_active, theme::primary_button("开始讨伐"))
+                                .clicked()
+                            {
+                                self.send_cmd(
+                                    client,
+                                    "启动首领讨伐",
+                                    CoreCommand::StartAutoBoss(self.auto_boss_draft.clone()),
+                                );
+                            }
+                            if ui.button("保存").clicked() {
+                                self.send_cmd(
+                                    client,
+                                    "保存首领配置",
+                                    CoreCommand::SetAutoBossConfig(self.auto_boss_draft.clone()),
+                                );
+                            }
+                        });
+                    });
+
+                    theme::card(&mut cols[1], |ui| {
+                        theme::card_title(ui, "幽境危战 (AutoStygian)");
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("轮数:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.auto_stygian_draft.rounds)
+                                    .range(1..=30)
+                                    .speed(0.5),
+                            );
+                            ui.checkbox(
+                                &mut self.auto_stygian_draft.prefer_condensed,
+                                "优先浓缩树脂",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("战斗策略:");
+                            egui::ComboBox::from_id_salt("stygian_strat_combo")
+                                .width(150.0)
+                                .selected_text(if self.auto_stygian_draft.strategy.is_empty() {
+                                    "自动默认策略"
+                                } else {
+                                    &self.auto_stygian_draft.strategy
+                                })
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            self.auto_stygian_draft.strategy.is_empty(),
+                                            "自动默认策略",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.auto_stygian_draft.strategy.clear();
+                                    }
+                                    for s in &snapshot.fight_strategies {
+                                        if ui
+                                            .selectable_label(
+                                                self.auto_stygian_draft.strategy == *s,
+                                                s,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.auto_stygian_draft.strategy = s.clone();
+                                        }
+                                    }
+                                });
+                        });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!task_active, theme::primary_button("开始幽境危战"))
+                                .clicked()
+                            {
+                                self.send_cmd(
+                                    client,
+                                    "启动幽境危战",
+                                    CoreCommand::StartAutoStygian(self.auto_stygian_draft.clone()),
+                                );
+                            }
+                            if ui.button("保存").clicked() {
+                                self.send_cmd(
+                                    client,
+                                    "保存幽境危战配置",
+                                    CoreCommand::SetAutoStygianConfig(
+                                        self.auto_stygian_draft.clone(),
+                                    ),
+                                );
+                            }
+                        });
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // 自动音游 & 批量使用兑换码
+                ui.columns(2, |cols| {
+                    theme::card(&mut cols[0], |ui| {
+                        theme::card_title(ui, "自动音游 (AutoMusicGame)");
+                        ui.label(
+                            RichText::new("检测 6 轨音符按键区域（A/S/D/J/K/L）蓝色通道实现点按/长按")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("最短按住(ms):");
+                            ui.add(
+                                egui::DragValue::new(&mut self.auto_music_draft.hold_min_ms)
+                                    .range(40..=300)
+                                    .speed(5),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!task_active, theme::primary_button("启动自动演奏"))
+                                .clicked()
+                            {
+                                self.send_cmd(
+                                    client,
+                                    "启动自动音游",
+                                    CoreCommand::StartAutoMusicGame(self.auto_music_draft.clone()),
+                                );
+                            }
+                            if ui.button("保存参数").clicked() {
+                                self.send_cmd(
+                                    client,
+                                    "保存音游配置",
+                                    CoreCommand::SetAutoMusicGameConfig(
+                                        self.auto_music_draft.clone(),
+                                    ),
+                                );
+                            }
+                        });
+                    });
+
+                    theme::card(&mut cols[1], |ui| {
+                        theme::card_title(ui, "批量使用兑换码 (UseRedeemCode)");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.redeem_codes_draft.codes_text)
+                                .hint_text("每行或逗号分隔输入多个兑换码，如 GENSHINGIFT")
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!task_active, theme::primary_button("开始批量兑换"))
+                                .clicked()
+                            {
+                                self.send_cmd(
+                                    client,
+                                    "使用兑换码",
+                                    CoreCommand::StartUseRedeemCode(
+                                        self.redeem_codes_draft.clone(),
+                                    ),
+                                );
+                            }
+                            if ui.button("保存列表").clicked() {
+                                self.send_cmd(
+                                    client,
+                                    "保存兑换码",
+                                    CoreCommand::SetUseRedeemCodeConfig(
+                                        self.redeem_codes_draft.clone(),
+                                    ),
+                                );
+                            }
+                        });
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // 角色养成快照 & 刷本规划精简视图
+                theme::card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        theme::card_title(ui, "角色养成识别与每日刷本规划");
+                        if ui
+                            .add_enabled(!task_active, theme::primary_button("识别当前角色面板"))
+                            .clicked()
+                        {
+                            self.send_cmd(
+                                client,
+                                "识别角色养成信息",
+                                CoreCommand::ProbeCharacterProfile,
+                            );
+                        }
+                    });
+                    if let Some(profile) = &snapshot.last_character_profile {
+                        ui.label(
+                            RichText::new(&profile.summary)
+                                .size(12.5)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("打开游戏角色属性/武器/天赋界面后点击“识别当前角色面板”汇总属性、武器与天赋；秘境与周本刷取可直接在一键一条龙中编排。")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
                 });
 
                 if let Some(report) = &snapshot.last_task_report {
@@ -1948,6 +3307,88 @@ impl BgiAppUi {
                             }
                         });
                     });
+
+                    ui.add_space(8.0);
+
+                    // 独立 JS 脚本与键鼠宏仓库直达卡片
+                    theme::card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            theme::card_title(ui, "JS 脚本与键鼠宏库（支持单独执行）");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("刷新库").clicked() {
+                                    self.send_cmd(client, "刷新脚本库", CoreCommand::RefreshJsScripts);
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        let task_active = snapshot.task_state.is_task_active() || snapshot.script_group_progress.is_some();
+                        egui::CollapsingHeader::new(format!(
+                            "独立 JS 脚本 ({}) · 键鼠脚本 ({})",
+                            snapshot.js_scripts.len(),
+                            snapshot.key_mouse_scripts.len()
+                        ))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for js in &snapshot.js_scripts {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&js.name).strong());
+                                    ui.label(RichText::new(format!("v{} ({})", js.version, js.folder_name)).size(11.5).color(theme::TEXT_MUTED));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.add_enabled(!task_active, egui::Button::new("单独运行")).clicked() {
+                                            self.send_cmd(
+                                                client,
+                                                &format!("运行 JS「{}」", js.name),
+                                                CoreCommand::StartJsScript {
+                                                    folder_name: js.folder_name.clone(),
+                                                },
+                                            );
+                                        }
+                                        if ui.button("加入当前组").clicked() {
+                                            self.send_cmd(
+                                                client,
+                                                "添加 JS 项目",
+                                                CoreCommand::AddScriptGroupProject {
+                                                    group: group.name.clone(),
+                                                    project_type: "Javascript".to_string(),
+                                                    folder_name: js.folder_name.clone(),
+                                                    name: js.name.clone(),
+                                                },
+                                            );
+                                        }
+                                    });
+                                });
+                            }
+                            for km in &snapshot.key_mouse_scripts {
+                                ui.horizontal(|ui| {
+                                    theme::badge(ui, "KeyMouse", theme::ACCENT_PURPLE, Color32::from_rgba_unmultiplied(168, 85, 247, 30));
+                                    ui.label(km);
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.add_enabled(!task_active, egui::Button::new("回放")).clicked() {
+                                            self.send_cmd(
+                                                client,
+                                                &format!("回放键鼠「{km}」"),
+                                                CoreCommand::StartKeyMouseScript {
+                                                    name: km.clone(),
+                                                },
+                                            );
+                                        }
+                                        if ui.button("加入当前组").clicked() {
+                                            self.send_cmd(
+                                                client,
+                                                "添加键鼠项目",
+                                                CoreCommand::AddScriptGroupProject {
+                                                    group: group.name.clone(),
+                                                    project_type: "KeyMouse".to_string(),
+                                                    folder_name: km.clone(),
+                                                    name: km.clone(),
+                                                },
+                                            );
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                    });
                 },
             );
         });
@@ -2303,8 +3744,10 @@ impl BgiAppUi {
                 if !resp.dragged() && !resp.has_focus() {
                     self.fps_draft = self.fps_draft.clamp(1, 60);
                 }
-                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                    let target_fps = self.fps_draft.clamp(1, 60) as u32;
+                let target_fps = self.fps_draft.clamp(1, 60) as u32;
+                if target_fps != snapshot.config.preview_fps
+                    && (resp.changed() || resp.drag_stopped() || resp.lost_focus())
+                {
                     self.send_cmd(
                         client,
                         "设置抓图 FPS",
@@ -2333,8 +3776,10 @@ impl BgiAppUi {
             } else if let Some(frame) = client.latest_preview() {
                 ui.label(
                     RichText::new(format!(
-                        "帧 #{} | 原图 {}x{} -> 预览 {}x{} | 抓图耗时 {:.2} ms",
+                        "帧 #{} | 实测 {:.1} FPS (目标 {} FPS) | 原图 {}x{} -> 预览 {}x{} | 抓图耗时 {:.2} ms",
                         frame.seq,
+                        snapshot.capture_stats.measured_fps,
+                        snapshot.config.preview_fps,
                         frame.source_width,
                         frame.source_height,
                         frame.width,
@@ -2446,6 +3891,60 @@ impl BgiAppUi {
                         ui.end_row();
                     }
                 });
+        });
+
+        ui.add_space(10.0);
+        theme::card(ui, |ui| {
+            theme::card_title(ui, "键鼠宏录制与回放（KeyMouseScript）");
+            ui.label(
+                RichText::new("录制全局键盘与游戏内鼠标操作，自动保存到 User/KeyMouseScript/*.json，可在配置组或此处直接回放。")
+                    .size(12.0)
+                    .color(theme::TEXT_SECONDARY),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.km_record_name_draft)
+                        .hint_text("录制文件名(留空自动命名)")
+                        .desired_width(220.0),
+                );
+                if snapshot.key_mouse_recording {
+                    if ui.add(theme::danger_button("停止并保存录制")).clicked() {
+                        let name = if self.km_record_name_draft.trim().is_empty() {
+                            None
+                        } else {
+                            Some(self.km_record_name_draft.trim().to_string())
+                        };
+                        self.send_cmd(
+                            client,
+                            "保存键鼠录制",
+                            CoreCommand::StopKeyMouseRecording { name },
+                        );
+                    }
+                } else if ui.add(theme::primary_button("开始录制键鼠")).clicked() {
+                    self.send_cmd(
+                        client,
+                        "开始录制键鼠",
+                        CoreCommand::StartKeyMouseRecording,
+                    );
+                }
+            });
+            if !snapshot.key_mouse_scripts.is_empty() {
+                ui.add_space(6.0);
+                let task_active = snapshot.task_state.is_task_active();
+                for km in &snapshot.key_mouse_scripts {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(km).monospace().size(12.0));
+                        if ui.add_enabled(!task_active, egui::Button::new("回放")).clicked() {
+                            self.send_cmd(
+                                client,
+                                &format!("回放「{km}」"),
+                                CoreCommand::StartKeyMouseScript { name: km.clone() },
+                            );
+                        }
+                    });
+                }
+            }
         });
 
         ui.add_space(10.0);
@@ -2652,8 +4151,10 @@ impl BgiAppUi {
                     ui.horizontal(|ui| {
                         ui.label("抓图预览帧率 (FPS):");
                         let resp = ui.add(egui::Slider::new(&mut self.fps_draft, 1..=60));
-                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                            let target_fps = self.fps_draft.clamp(1, 60) as u32;
+                        let target_fps = self.fps_draft.clamp(1, 60) as u32;
+                        if target_fps != snapshot.config.preview_fps
+                            && (resp.changed() || resp.drag_stopped() || resp.lost_focus())
+                        {
                             self.send_cmd(
                                 client,
                                 "设置预览 FPS",
@@ -2786,6 +4287,129 @@ impl BgiAppUi {
                                 }
                             });
                         });
+                });
+
+                ui.add_space(10.0);
+
+                // 3.5. JS 网络权限、服务器时区与外部通知推送
+                theme::card(ui, |ui| {
+                    theme::card_title(ui, "JS 网络 / 服务器时区与外部通知推送");
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut self.notification_draft.allow_js_http, "允许 JS HTTP 请求");
+                        ui.checkbox(&mut self.notification_draft.js_notification_enabled, "允许 JS 发送外部通知");
+                        ui.checkbox(&mut self.notification_draft.include_task_events, "配置组完成时发送通知");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("服务器时区偏移:");
+                        ui.add(
+                            egui::DragValue::new(&mut self.notification_draft.server_time_offset_minutes)
+                                .range(-720..=840)
+                                .speed(60)
+                                .suffix(" 分钟"),
+                        );
+                        if ui.small_button("亚/国/台服 UTC+8").clicked() {
+                            self.notification_draft.server_time_offset_minutes = 480;
+                        }
+                        if ui.small_button("美服 UTC-5").clicked() {
+                            self.notification_draft.server_time_offset_minutes = -300;
+                        }
+                        if ui.small_button("欧服 UTC+1").clicked() {
+                            self.notification_draft.server_time_offset_minutes = 60;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new("展开配置推送渠道（Webhook / Discord / TG / 飞书 / 企微 / 钉钉 / Server酱 / Bark / OneBot / Gotify / MeoW / xxtui）")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            egui::Grid::new("notify_channels_grid").spacing([10.0, 6.0]).show(ui, |ui| {
+                                ui.checkbox(&mut self.notification_draft.webhook_enabled, "Webhook");
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.webhook_endpoint).hint_text("Endpoint URL").desired_width(240.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.webhook_send_to).hint_text("send_to(可选)").desired_width(120.0));
+                                ui.end_row();
+
+                                ui.checkbox(&mut self.notification_draft.discord_enabled, "Discord");
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.discord_webhook_url).hint_text("Webhook URL").desired_width(240.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.discord_username).hint_text("用户名").desired_width(120.0));
+                                ui.end_row();
+
+                                ui.checkbox(&mut self.notification_draft.telegram_enabled, "Telegram");
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.telegram_bot_token).hint_text("Bot Token").desired_width(180.0));
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut self.notification_draft.telegram_chat_id).hint_text("Chat ID").desired_width(90.0));
+                                    ui.add(egui::TextEdit::singleline(&mut self.notification_draft.telegram_api_base_url).hint_text("反代URL(可选)").desired_width(130.0));
+                                });
+                                ui.end_row();
+
+                                ui.checkbox(&mut self.notification_draft.feishu_enabled, "飞书");
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.feishu_webhook_url).hint_text("Webhook URL").desired_width(240.0));
+                                ui.label("");
+                                ui.end_row();
+
+                                ui.checkbox(&mut self.notification_draft.workweixin_enabled, "企业微信");
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.workweixin_webhook_url).hint_text("Webhook URL").desired_width(240.0));
+                                ui.label("");
+                                ui.end_row();
+
+                                ui.checkbox(&mut self.notification_draft.dingding_enabled, "钉钉");
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.dingding_webhook_url).hint_text("Webhook URL").desired_width(240.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.dingding_secret).hint_text("加签 Secret(可选)").desired_width(140.0));
+                                ui.end_row();
+
+                                ui.checkbox(&mut self.notification_draft.serverchan_enabled, "Server 酱");
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.serverchan_send_key).hint_text("SendKey").desired_width(240.0));
+                                ui.label("");
+                                ui.end_row();
+
+                                ui.checkbox(&mut self.notification_draft.bark_enabled, "Bark");
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.bark_device_keys).hint_text("Device Keys(逗号分隔)").desired_width(240.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.bark_api_endpoint).hint_text("服务器(空=官方)").desired_width(140.0));
+                                ui.end_row();
+
+                                ui.checkbox(&mut self.notification_draft.onebot_enabled, "OneBot");
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.onebot_endpoint).hint_text("http://127.0.0.1:3000").desired_width(200.0));
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut self.notification_draft.onebot_user_id).hint_text("QQ").desired_width(80.0));
+                                    ui.add(egui::TextEdit::singleline(&mut self.notification_draft.onebot_group_id).hint_text("群号").desired_width(80.0));
+                                    ui.add(egui::TextEdit::singleline(&mut self.notification_draft.onebot_token).hint_text("Token").desired_width(80.0));
+                                });
+                                ui.end_row();
+
+                                ui.checkbox(&mut self.notification_draft.gotify_enabled, "Gotify");
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.gotify_url).hint_text("服务地址").desired_width(200.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.gotify_app_token).hint_text("App Token").desired_width(140.0));
+                                ui.end_row();
+
+                                ui.checkbox(&mut self.notification_draft.meow_enabled, "MeoW");
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.meow_nickname).hint_text("昵称").desired_width(160.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.meow_title).hint_text("标题(可选)").desired_width(140.0));
+                                ui.end_row();
+
+                                ui.checkbox(&mut self.notification_draft.xxtui_enabled, "xxtui");
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.xxtui_api_key).hint_text("API Key").desired_width(180.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.notification_draft.xxtui_channels).hint_text("WX_MP,...").desired_width(140.0));
+                                ui.end_row();
+                            });
+                        });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::primary_button("保存通知与网络设置")).clicked() {
+                            self.send_cmd(
+                                client,
+                                "保存通知配置",
+                                CoreCommand::SetNotificationConfig(self.notification_draft.clone()),
+                            );
+                        }
+                        if ui.button("发送测试通知").clicked() {
+                            self.send_cmd(
+                                client,
+                                "测试外部通知",
+                                CoreCommand::TestNotification {
+                                    channel: "all".to_string(),
+                                },
+                            );
+                        }
+                    });
                 });
 
                 ui.add_space(10.0);
@@ -3110,5 +4734,232 @@ impl BgiAppUi {
             Ok(rx) => self.pending_replies.push((label.to_string(), rx)),
             Err(e) => self.status_toast = Some((format!("{label}: {e}"), true)),
         }
+    }
+
+    fn render_pip_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        client: &ControlClient,
+        snapshot: &UiSnapshot,
+    ) {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_CANVAS)
+                    .inner_margin(Margin::same(8)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (dot_color, status_text) = Self::status_summary(snapshot);
+                    theme::status_pill(ui, dot_color, &status_text);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("还原窗口").clicked() {
+                            self.send_cmd(
+                                client,
+                                "退出画中画",
+                                CoreCommand::SetPictureInPictureEnabled(false),
+                            );
+                        }
+                        if ui.add(theme::danger_button("急停")).clicked() {
+                            self.send_cmd(client, "急停", CoreCommand::EmergencyStop);
+                        }
+                        let cap_label = if snapshot.capturer_active {
+                            "停捕"
+                        } else {
+                            "开捕"
+                        };
+                        if ui.button(cap_label).clicked() {
+                            self.send_cmd(
+                                client,
+                                "切换捕获",
+                                CoreCommand::SetCapturerActive(!snapshot.capturer_active),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                let avail = ui.available_size();
+                if let Some(tex) = &self.preview_texture {
+                    let aspect = 16.0 / 9.0;
+                    let w = avail.x.max(120.0);
+                    let h = (w / aspect).min(avail.y.max(80.0));
+                    ui.centered_and_justified(|ui| {
+                        ui.image((tex.id(), Vec2::new(h * aspect, h)));
+                    });
+                } else {
+                    theme::card(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(28.0);
+                            ui.label(
+                                RichText::new(if snapshot.capturer_active {
+                                    "等待画面预览帧（请在设置或主页启用实时预览）"
+                                } else {
+                                    "点击右上角“开捕”开启游戏画面捕获与置顶监控"
+                                })
+                                .size(12.5)
+                                .color(theme::TEXT_MUTED),
+                            );
+                        });
+                    });
+                }
+            });
+    }
+
+    fn render_one_dragon_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        client: &ControlClient,
+        snapshot: &UiSnapshot,
+    ) {
+        theme::page_header(
+            ui,
+            "一键一条龙 (OneDragon)",
+            "自定义日常任务编排顺序、启停、断点续跑，并可穿插配置组与结束后消息推送",
+        );
+
+        let task_active = snapshot.task_state.is_task_active();
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                theme::card(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("配置名称:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.one_dragon_draft.profile_name)
+                                .desired_width(140.0),
+                        );
+                        ui.checkbox(&mut self.one_dragon_draft.notify_on_complete, "完成后推送通知");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(!task_active, theme::primary_button("立即启动一条龙"))
+                                .clicked()
+                            {
+                                self.send_cmd(
+                                    client,
+                                    "启动一条龙",
+                                    CoreCommand::StartOneDragon(self.one_dragon_draft.clone()),
+                                );
+                            }
+                            if ui.button("保存一条龙配置").clicked() {
+                                self.send_cmd(
+                                    client,
+                                    "保存一条龙配置",
+                                    CoreCommand::SetOneDragonConfig(self.one_dragon_draft.clone()),
+                                );
+                            }
+                            if ui.button("重置默认列表").clicked() {
+                                self.one_dragon_draft = OneDragonConfig::default();
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("追加配置组步骤:");
+                        if self.one_dragon_group_pick.is_empty()
+                            && let Some(first) = snapshot.script_groups.first()
+                        {
+                            self.one_dragon_group_pick = first.name.clone();
+                        }
+                        egui::ComboBox::from_id_salt("onedragon_add_group_combo")
+                            .width(180.0)
+                            .selected_text(if self.one_dragon_group_pick.is_empty() {
+                                "（无可用配置组）"
+                            } else {
+                                &self.one_dragon_group_pick
+                            })
+                            .show_ui(ui, |ui| {
+                                for g in &snapshot.script_groups {
+                                    if ui
+                                        .selectable_label(self.one_dragon_group_pick == g.name, &g.name)
+                                        .clicked()
+                                    {
+                                        self.one_dragon_group_pick = g.name.clone();
+                                    }
+                                }
+                            });
+                        if ui
+                            .add_enabled(
+                                !self.one_dragon_group_pick.is_empty(),
+                                egui::Button::new("+ 加入任务流"),
+                            )
+                            .clicked()
+                        {
+                            let g = self.one_dragon_group_pick.clone();
+                            let id = format!("group_{}_{}", g, self.one_dragon_draft.steps.len());
+                            self.one_dragon_draft.steps.push(OneDragonStepItem {
+                                id,
+                                name: format!("配置组：{g}"),
+                                kind: OneDragonStepKind::ScriptGroup(g),
+                                enabled: true,
+                            });
+                        }
+                        if !self.one_dragon_draft.resume_from_id.is_empty()
+                            && ui.button("清除续跑断点").clicked()
+                        {
+                            self.one_dragon_draft.resume_from_id.clear();
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                theme::card(ui, |ui| {
+                    theme::card_title(ui, "执行步骤队列");
+                    ui.add_space(4.0);
+                    let len = self.one_dragon_draft.steps.len();
+                    let mut move_up: Option<usize> = None;
+                    let mut move_down: Option<usize> = None;
+                    let mut remove_idx: Option<usize> = None;
+
+                    for (idx, step) in self.one_dragon_draft.steps.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{:>2}.", idx + 1))
+                                    .size(12.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            ui.checkbox(&mut step.enabled, &step.name);
+                            if self.one_dragon_draft.resume_from_id == step.id {
+                                theme::badge(
+                                    ui,
+                                    "从此处开始",
+                                    theme::ACCENT_AMBER,
+                                    Color32::from_rgba_unmultiplied(245, 158, 11, 28),
+                                );
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if matches!(step.kind, OneDragonStepKind::ScriptGroup(_))
+                                    && ui.button("删").clicked()
+                                {
+                                    remove_idx = Some(idx);
+                                }
+                                if ui
+                                    .add_enabled(idx + 1 < len, egui::Button::new("↓"))
+                                    .clicked()
+                                {
+                                    move_down = Some(idx);
+                                }
+                                if ui.add_enabled(idx > 0, egui::Button::new("↑")).clicked() {
+                                    move_up = Some(idx);
+                                }
+                                if ui.button("设为起点").clicked() {
+                                    self.one_dragon_draft.resume_from_id = step.id.clone();
+                                }
+                            });
+                        });
+                    }
+                    if let Some(i) = move_up {
+                        self.one_dragon_draft.steps.swap(i, i - 1);
+                    }
+                    if let Some(i) = move_down {
+                        self.one_dragon_draft.steps.swap(i, i + 1);
+                    }
+                    if let Some(i) = remove_idx {
+                        self.one_dragon_draft.steps.remove(i);
+                    }
+                });
+            });
     }
 }
