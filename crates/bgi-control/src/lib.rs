@@ -91,6 +91,10 @@ pub enum TaskState {
         task_id: u64,
         task_name: String,
     },
+    Fighting {
+        task_id: u64,
+        task_name: String,
+    },
     Stopping {
         task_id: u64,
         task_name: String,
@@ -113,6 +117,7 @@ impl TaskState {
                 | Self::SalvagePreview { .. }
                 | Self::Fishing { .. }
                 | Self::Mining { .. }
+                | Self::Fighting { .. }
                 | Self::Stopping { .. }
         )
     }
@@ -367,6 +372,40 @@ impl TaskLimitsConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AutoPickListMode {
+    #[default]
+    Whitelist,
+    Blacklist,
+}
+
+impl AutoPickListMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Whitelist => "白名单模式",
+            Self::Blacklist => "黑名单模式",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AutoSkipOptionMode {
+    Disabled,
+    #[default]
+    First,
+    Last,
+}
+
+impl AutoSkipOptionMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "不自动选择",
+            Self::First => "优先第一项",
+            Self::Last => "优先最后一项",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreConfig {
     pub capture_mode: CaptureMode,
@@ -385,9 +424,47 @@ pub struct CoreConfig {
     #[serde(default)]
     pub pathing_auto_pick: bool,
     #[serde(default)]
+    pub auto_pick_mode: AutoPickListMode,
+    #[serde(default)]
+    pub auto_pick_fuzzy: bool,
+    #[serde(default = "default_auto_pick_key")]
+    pub auto_pick_key: String,
+    #[serde(default)]
+    pub auto_pick_custom_words: String,
+    #[serde(default = "default_true")]
+    pub auto_pick_rec_only: bool,
+    #[serde(default)]
     pub auto_skip: bool,
+    #[serde(default = "default_true")]
+    pub auto_skip_quick_advance: bool,
+    #[serde(default = "default_auto_skip_interval")]
+    pub auto_skip_interval_ms: u64,
+    #[serde(default)]
+    pub auto_skip_option_mode: AutoSkipOptionMode,
+    #[serde(default = "default_auto_skip_option_delay")]
+    pub auto_skip_option_delay_ms: u64,
+    #[serde(default)]
+    pub auto_skip_custom_options: String,
+    #[serde(default = "default_true")]
+    pub auto_skip_submit_goods: bool,
     #[serde(default)]
     pub auto_eat: bool,
+    #[serde(default = "default_auto_eat_recover_cooldown")]
+    pub auto_eat_recover_cooldown_ms: u64,
+    #[serde(default = "default_auto_eat_revive_cooldown")]
+    pub auto_eat_revive_cooldown_ms: u64,
+    #[serde(default)]
+    pub quick_teleport: bool,
+    #[serde(default = "default_quick_teleport_list_delay")]
+    pub quick_teleport_list_click_delay_ms: u64,
+    #[serde(default = "default_quick_teleport_panel_delay")]
+    pub quick_teleport_wait_panel_delay_ms: u64,
+    #[serde(default)]
+    pub quick_teleport_require_alt: bool,
+    #[serde(default = "default_auto_fight_timeout")]
+    pub auto_fight_timeout_secs: u64,
+    #[serde(default)]
+    pub auto_fight_strategy: String,
     /// 失去焦点时自动激活游戏窗口（对齐 C# OtherConfig.RestoreFocusOnLostEnabled，
     /// 默认 false = 软暂停等待切回）。
     #[serde(default)]
@@ -408,11 +485,485 @@ pub struct CoreConfig {
     pub task_limits: TaskLimitsConfig,
     #[serde(default = "default_true")]
     pub fishing_dry_run: bool,
+    #[serde(default)]
+    pub auto_fishing_trigger: bool,
+    #[serde(default)]
+    pub skill_cd: SkillCdConfig,
+    #[serde(default)]
+    pub macro_cfg: MacroConfig,
+    #[serde(default)]
+    pub auto_domain: AutoDomainConfig,
+    #[serde(default)]
+    pub auto_ley_line: AutoLeyLineConfig,
+    #[serde(default)]
+    pub auto_music: AutoMusicGameConfig,
+    #[serde(default)]
+    pub auto_boss: AutoBossConfig,
+    #[serde(default)]
+    pub auto_stygian: AutoStygianConfig,
+    #[serde(default)]
+    pub redeem_codes: UseRedeemCodeConfig,
+    #[serde(default)]
+    pub one_dragon: OneDragonConfig,
+    #[serde(default)]
+    pub map_mask: MapMaskConfig,
+    #[serde(default)]
+    pub html_mask: HtmlMaskConfig,
+    #[serde(default)]
+    pub pip_enabled: bool,
+    #[serde(default)]
+    pub notification: NotificationConfig,
     pub hotkeys: Vec<HotkeyBinding>,
+}
+
+/// 自动秘境配置（对齐 C# `AutoDomainConfig` / `AutoDomainParam`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoDomainConfig {
+    pub domain_name: String,
+    pub rounds: u32,
+    pub party_name: String,
+    pub strategy: String,
+    pub prefer_condensed: bool,
+    pub auto_salvage: bool,
+    pub salvage_max_star: u8,
+}
+
+impl Default for AutoDomainConfig {
+    fn default() -> Self {
+        Self {
+            domain_name: String::new(),
+            rounds: 5,
+            party_name: String::new(),
+            strategy: String::new(),
+            prefer_condensed: true,
+            auto_salvage: false,
+            salvage_max_star: 4,
+        }
+    }
+}
+
+/// 自动地脉花配置（对齐 C# `AutoLeyLineOutcropConfig`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoLeyLineConfig {
+    pub country: String,
+    pub ley_line_type: String,
+    pub count: u32,
+    pub strategy: String,
+    pub timeout_secs: u64,
+    pub prefer_condensed: bool,
+}
+
+impl Default for AutoLeyLineConfig {
+    fn default() -> Self {
+        Self {
+            country: "蒙德".to_string(),
+            ley_line_type: "启示之花".to_string(),
+            count: 4,
+            strategy: String::new(),
+            timeout_secs: 120,
+            prefer_condensed: true,
+        }
+    }
+}
+
+/// 自动音游配置（对齐 C# `AutoMusicGameConfig`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoMusicGameConfig {
+    pub use_capture_pipeline: bool,
+    pub hold_min_ms: u64,
+}
+
+impl Default for AutoMusicGameConfig {
+    fn default() -> Self {
+        Self {
+            use_capture_pipeline: true,
+            hold_min_ms: 80,
+        }
+    }
+}
+
+/// 自动首领讨伐配置（对齐 C# `AutoBossConfig`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoBossConfig {
+    pub country: String,
+    pub boss_name: String,
+    pub strategy: String,
+    pub rounds: u32,
+    pub specify_run_count: bool,
+    pub return_to_statue_after_each: bool,
+}
+
+impl Default for AutoBossConfig {
+    fn default() -> Self {
+        Self {
+            country: "蒙德".to_string(),
+            boss_name: "急冻树".to_string(),
+            strategy: String::new(),
+            rounds: 2,
+            specify_run_count: true,
+            return_to_statue_after_each: false,
+        }
+    }
+}
+
+/// 幽境危战配置（对齐 C# `AutoStygianOnslaughtConfig`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoStygianConfig {
+    pub strategy: String,
+    pub rounds: u32,
+    pub prefer_condensed: bool,
+}
+
+impl Default for AutoStygianConfig {
+    fn default() -> Self {
+        Self {
+            strategy: String::new(),
+            rounds: 3,
+            prefer_condensed: true,
+        }
+    }
+}
+
+/// 兑换码批量使用配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct UseRedeemCodeConfig {
+    pub codes_text: String,
+}
+
+/// 一条龙内置步骤种类。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OneDragonStepKind {
+    ClaimMail,
+    CraftCondensedResin,
+    Expedition,
+    AutoDomain,
+    AutoBoss,
+    AutoStygian,
+    AutoLeyLine,
+    ClaimDailyRewards,
+    SereniteaPot,
+    ScriptGroup(String),
+}
+
+impl OneDragonStepKind {
+    pub fn default_name(&self) -> String {
+        match self {
+            Self::ClaimMail => "领取邮件".to_string(),
+            Self::CraftCondensedResin => "合成浓缩树脂".to_string(),
+            Self::Expedition => "探索派遣".to_string(),
+            Self::AutoDomain => "自动秘境".to_string(),
+            Self::AutoBoss => "自动首领讨伐".to_string(),
+            Self::AutoStygian => "幽境危战".to_string(),
+            Self::AutoLeyLine => "自动地脉花".to_string(),
+            Self::ClaimDailyRewards => "领取每日奖励".to_string(),
+            Self::SereniteaPot => "尘歌壶领宝钱".to_string(),
+            Self::ScriptGroup(group) => format!("配置组：{group}"),
+        }
+    }
+}
+
+/// 一条龙单个步骤配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneDragonStepItem {
+    pub id: String,
+    pub name: String,
+    pub kind: OneDragonStepKind,
+    pub enabled: bool,
+}
+
+/// 一条龙调度总配置（对齐 C# `OneDragonFlowConfig`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OneDragonConfig {
+    pub profile_name: String,
+    pub steps: Vec<OneDragonStepItem>,
+    pub resume_from_id: String,
+    pub notify_on_complete: bool,
+}
+
+impl Default for OneDragonConfig {
+    fn default() -> Self {
+        let defaults = [
+            ("mail", OneDragonStepKind::ClaimMail, true),
+            ("condensed", OneDragonStepKind::CraftCondensedResin, true),
+            ("expedition", OneDragonStepKind::Expedition, true),
+            ("domain", OneDragonStepKind::AutoDomain, false),
+            ("boss", OneDragonStepKind::AutoBoss, false),
+            ("stygian", OneDragonStepKind::AutoStygian, false),
+            ("leyline", OneDragonStepKind::AutoLeyLine, false),
+            ("daily", OneDragonStepKind::ClaimDailyRewards, true),
+            ("pot", OneDragonStepKind::SereniteaPot, true),
+        ];
+        Self {
+            profile_name: "默认日常".to_string(),
+            steps: defaults
+                .into_iter()
+                .map(|(id, kind, enabled)| OneDragonStepItem {
+                    id: id.to_string(),
+                    name: kind.default_name(),
+                    kind,
+                    enabled,
+                })
+                .collect(),
+            resume_from_id: String::new(),
+            notify_on_complete: true,
+        }
+    }
+}
+
+/// 地图点位遮罩配置（对齐 C# `MapMaskConfig`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MapMaskConfig {
+    pub enabled: bool,
+    pub show_waypoints: bool,
+    pub show_domains: bool,
+    pub custom_markers_json: String,
+}
+
+impl Default for MapMaskConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            show_waypoints: true,
+            show_domains: true,
+            custom_markers_json: String::new(),
+        }
+    }
+}
+
+/// 自定义 HTML/文本 HUD 遮罩配置（对齐 C# `MaskWindowConfig.CustomHtmlMask*`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HtmlMaskConfig {
+    pub enabled: bool,
+    pub click_through: bool,
+    pub template_text: String,
+}
+
+impl Default for HtmlMaskConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            click_through: true,
+            template_text: "<div class=\"panel\">BetterGI 遮罩就绪</div>".to_string(),
+        }
+    }
+}
+
+/// 角色养成面板 OCR 快照（CharacterDevelopment / FarmingPlan）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CharacterProfileSnapshot {
+    pub captured_at: String,
+    pub summary: String,
+    pub details: Vec<String>,
+}
+
+/// 快捷宏与分解参数配置（对齐 C# `MacroConfig` / `AutoArtifactSalvageConfig`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MacroConfig {
+    pub enhance_wait_delay_ms: u64,
+    pub turn_around_mouse_dx: i32,
+    pub salvage_max_star: u8,
+}
+
+impl Default for MacroConfig {
+    fn default() -> Self {
+        Self {
+            enhance_wait_delay_ms: 100,
+            turn_around_mouse_dx: 200,
+            salvage_max_star: 4,
+        }
+    }
+}
+
+/// 后台角色技能 CD 悬浮提示配置（对齐 C# `SkillCdConfig`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkillCdConfig {
+    pub enabled: bool,
+    pub trigger_on_skill_use: bool,
+    pub hide_when_zero: bool,
+    pub px: f32,
+    pub py: f32,
+    pub gap: f32,
+    pub scale: f32,
+    /// 自定义角色 CD 覆盖（每行或逗号分隔，如 `钟离:12,纳西妲:5`）。
+    pub custom_cd_rules: String,
+}
+
+impl Default for SkillCdConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            trigger_on_skill_use: false,
+            hide_when_zero: false,
+            px: 1520.0,
+            py: 245.0,
+            gap: 91.2,
+            scale: 1.0,
+            custom_cd_rules: String::new(),
+        }
+    }
+}
+
+impl Eq for SkillCdConfig {}
+
+/// 外部消息推送、JS HTTP 权限与服务器时区配置（对齐 C# `NotificationConfig` / `OtherConfig`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationConfig {
+    pub allow_js_http: bool,
+    pub js_notification_enabled: bool,
+    /// 服务器相对 UTC 偏移（分钟）；默认 480（UTC+8 亚/国服），美服 -300，欧服 +60。
+    pub server_time_offset_minutes: i32,
+    pub include_task_events: bool,
+
+    pub webhook_enabled: bool,
+    pub webhook_endpoint: String,
+    pub webhook_send_to: String,
+
+    pub discord_enabled: bool,
+    pub discord_webhook_url: String,
+    pub discord_username: String,
+
+    pub telegram_enabled: bool,
+    pub telegram_bot_token: String,
+    pub telegram_chat_id: String,
+    pub telegram_api_base_url: String,
+
+    pub feishu_enabled: bool,
+    pub feishu_webhook_url: String,
+
+    pub workweixin_enabled: bool,
+    pub workweixin_webhook_url: String,
+
+    pub dingding_enabled: bool,
+    pub dingding_webhook_url: String,
+    pub dingding_secret: String,
+
+    pub serverchan_enabled: bool,
+    pub serverchan_send_key: String,
+
+    pub bark_enabled: bool,
+    pub bark_api_endpoint: String,
+    pub bark_device_keys: String,
+    pub bark_group: String,
+    pub bark_sound: String,
+
+    pub onebot_enabled: bool,
+    pub onebot_endpoint: String,
+    pub onebot_user_id: String,
+    pub onebot_group_id: String,
+    pub onebot_token: String,
+
+    pub gotify_enabled: bool,
+    pub gotify_url: String,
+    pub gotify_app_token: String,
+    pub gotify_priority: i32,
+
+    pub meow_enabled: bool,
+    pub meow_nickname: String,
+    pub meow_title: String,
+
+    pub xxtui_enabled: bool,
+    pub xxtui_api_key: String,
+    pub xxtui_channels: String,
+    pub xxtui_from: String,
+}
+
+impl Default for NotificationConfig {
+    fn default() -> Self {
+        Self {
+            allow_js_http: false,
+            js_notification_enabled: false,
+            server_time_offset_minutes: 480,
+            include_task_events: true,
+            webhook_enabled: false,
+            webhook_endpoint: String::new(),
+            webhook_send_to: String::new(),
+            discord_enabled: false,
+            discord_webhook_url: String::new(),
+            discord_username: "BetterGI·更好的原神".to_string(),
+            telegram_enabled: false,
+            telegram_bot_token: String::new(),
+            telegram_chat_id: String::new(),
+            telegram_api_base_url: String::new(),
+            feishu_enabled: false,
+            feishu_webhook_url: String::new(),
+            workweixin_enabled: false,
+            workweixin_webhook_url: String::new(),
+            dingding_enabled: false,
+            dingding_webhook_url: String::new(),
+            dingding_secret: String::new(),
+            serverchan_enabled: false,
+            serverchan_send_key: String::new(),
+            bark_enabled: false,
+            bark_api_endpoint: String::new(),
+            bark_device_keys: String::new(),
+            bark_group: "default".to_string(),
+            bark_sound: "minuet".to_string(),
+            onebot_enabled: false,
+            onebot_endpoint: String::new(),
+            onebot_user_id: String::new(),
+            onebot_group_id: String::new(),
+            onebot_token: String::new(),
+            gotify_enabled: false,
+            gotify_url: String::new(),
+            gotify_app_token: String::new(),
+            gotify_priority: 3,
+            meow_enabled: false,
+            meow_nickname: String::new(),
+            meow_title: String::new(),
+            xxtui_enabled: false,
+            xxtui_api_key: String::new(),
+            xxtui_channels: "WX_MP".to_string(),
+            xxtui_from: "Better原神".to_string(),
+        }
+    }
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_auto_pick_key() -> String {
+    "F".to_string()
+}
+
+fn default_auto_skip_interval() -> u64 {
+    200
+}
+
+fn default_auto_skip_option_delay() -> u64 {
+    300
+}
+
+fn default_auto_eat_recover_cooldown() -> u64 {
+    1000
+}
+
+fn default_auto_eat_revive_cooldown() -> u64 {
+    2000
+}
+
+fn default_quick_teleport_list_delay() -> u64 {
+    150
+}
+
+fn default_quick_teleport_panel_delay() -> u64 {
+    120
+}
+
+fn default_auto_fight_timeout() -> u64 {
+    120
 }
 
 fn default_fishing_timeout() -> u64 {
@@ -461,8 +1012,27 @@ impl Default for CoreConfig {
             pathing_loop_delay_ms: 1000,
             pathing_wait_for_loading: false,
             pathing_auto_pick: false,
+            auto_pick_mode: AutoPickListMode::Whitelist,
+            auto_pick_fuzzy: false,
+            auto_pick_key: default_auto_pick_key(),
+            auto_pick_custom_words: String::new(),
+            auto_pick_rec_only: true,
             auto_skip: false,
+            auto_skip_quick_advance: true,
+            auto_skip_interval_ms: default_auto_skip_interval(),
+            auto_skip_option_mode: AutoSkipOptionMode::First,
+            auto_skip_option_delay_ms: default_auto_skip_option_delay(),
+            auto_skip_custom_options: String::new(),
+            auto_skip_submit_goods: true,
             auto_eat: false,
+            auto_eat_recover_cooldown_ms: default_auto_eat_recover_cooldown(),
+            auto_eat_revive_cooldown_ms: default_auto_eat_revive_cooldown(),
+            quick_teleport: false,
+            quick_teleport_list_click_delay_ms: default_quick_teleport_list_delay(),
+            quick_teleport_wait_panel_delay_ms: default_quick_teleport_panel_delay(),
+            quick_teleport_require_alt: false,
+            auto_fight_timeout_secs: default_auto_fight_timeout(),
+            auto_fight_strategy: String::new(),
             restore_focus_on_lost: false,
             auto_cook_interval_ms: default_auto_cook_interval(),
             auto_cook_stop_on_recover: true,
@@ -471,6 +1041,20 @@ impl Default for CoreConfig {
             enable_e_skill_classify: false,
             task_limits: TaskLimitsConfig::default(),
             fishing_dry_run: true,
+            auto_fishing_trigger: false,
+            skill_cd: SkillCdConfig::default(),
+            macro_cfg: MacroConfig::default(),
+            auto_domain: AutoDomainConfig::default(),
+            auto_ley_line: AutoLeyLineConfig::default(),
+            auto_music: AutoMusicGameConfig::default(),
+            auto_boss: AutoBossConfig::default(),
+            auto_stygian: AutoStygianConfig::default(),
+            redeem_codes: UseRedeemCodeConfig::default(),
+            one_dragon: OneDragonConfig::default(),
+            map_mask: MapMaskConfig::default(),
+            html_mask: HtmlMaskConfig::default(),
+            pip_enabled: false,
+            notification: NotificationConfig::default(),
             hotkeys: vec![
                 HotkeyBinding {
                     action: HotkeyAction::StartStopPathing,
@@ -677,6 +1261,30 @@ pub struct UiSnapshot {
     pub script_groups: Vec<ScriptGroupSummary>,
     #[serde(default)]
     pub script_group_progress: Option<ScriptGroupProgress>,
+    #[serde(default)]
+    pub fight_strategies: Vec<String>,
+    #[serde(default)]
+    pub js_scripts: Vec<JsScriptSummary>,
+    #[serde(default)]
+    pub key_mouse_scripts: Vec<String>,
+    #[serde(default)]
+    pub key_mouse_recording: bool,
+    #[serde(default)]
+    pub domain_names: Vec<String>,
+    #[serde(default)]
+    pub last_character_profile: Option<CharacterProfileSnapshot>,
+    #[serde(default)]
+    pub pip_active: bool,
+}
+
+/// 独立 JS 脚本摘要（来自 `User/JsScript/<folder>/manifest.json`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct JsScriptSummary {
+    pub folder_name: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub has_settings: bool,
 }
 
 /// Separate image data plane (`ArcSwap` single-slot, newest frame wins).
@@ -769,8 +1377,39 @@ pub enum CoreCommand {
     SetPathingLoopDelayMs(u64),
     SetPathingWaitForLoading(bool),
     SetPathingAutoPick(bool),
+    SetAutoPickOptions {
+        mode: AutoPickListMode,
+        fuzzy: bool,
+        key: String,
+        custom_words: String,
+        #[serde(default = "default_true")]
+        rec_only: bool,
+    },
     SetAutoSkipEnabled(bool),
+    SetAutoSkipOptions {
+        quick_advance: bool,
+        interval_ms: u64,
+        option_mode: AutoSkipOptionMode,
+        option_delay_ms: u64,
+        custom_options: String,
+        submit_goods: bool,
+    },
     SetAutoEatEnabled(bool),
+    SetAutoEatOptions {
+        recover_cooldown_ms: u64,
+        revive_cooldown_ms: u64,
+    },
+    SetQuickTeleportEnabled(bool),
+    SetQuickTeleportOptions {
+        list_click_delay_ms: u64,
+        wait_panel_delay_ms: u64,
+        require_alt: bool,
+    },
+    RefreshFightStrategies,
+    StartAutoFight {
+        strategy: String,
+        timeout_secs: u64,
+    },
     SetAutoCookIntervalMs(u64),
     SetAutoCookStopOnRecover(bool),
     SetAutoCookTimeoutMs(u64),
@@ -809,6 +1448,49 @@ pub enum CoreCommand {
         dry_run: bool,
     },
     SetFishingDryRun(bool),
+    SetAutoFishingTriggerEnabled(bool),
+    SetSkillCdConfig(SkillCdConfig),
+    RefreshJsScripts,
+    StartJsScript {
+        folder_name: String,
+    },
+    StartKeyMouseScript {
+        name: String,
+    },
+    StartQuickSereniteaPot,
+    StartQuickBuy,
+    StartQuickForge,
+    RunQuickEnhanceArtifact,
+    RunTurnAroundMacro,
+    StartArtifactSalvageExecute {
+        max_star: u8,
+    },
+    StartContinuousFishing {
+        dry_run: bool,
+    },
+    StartKeyMouseRecording,
+    StopKeyMouseRecording {
+        name: Option<String>,
+    },
+    SetMacroConfig(MacroConfig),
+    SetAutoDomainConfig(AutoDomainConfig),
+    StartAutoDomain(AutoDomainConfig),
+    SetAutoLeyLineConfig(AutoLeyLineConfig),
+    StartAutoLeyLineOutcrop(AutoLeyLineConfig),
+    SetAutoMusicGameConfig(AutoMusicGameConfig),
+    StartAutoMusicGame(AutoMusicGameConfig),
+    SetAutoBossConfig(AutoBossConfig),
+    StartAutoBoss(AutoBossConfig),
+    SetAutoStygianConfig(AutoStygianConfig),
+    StartAutoStygian(AutoStygianConfig),
+    SetUseRedeemCodeConfig(UseRedeemCodeConfig),
+    StartUseRedeemCode(UseRedeemCodeConfig),
+    SetOneDragonConfig(OneDragonConfig),
+    StartOneDragon(OneDragonConfig),
+    ProbeCharacterProfile,
+    SetMapMaskConfig(MapMaskConfig),
+    SetHtmlMaskConfig(HtmlMaskConfig),
+    SetPictureInPictureEnabled(bool),
     /// 配置组：刷新列表（从 User/ScriptGroup 重新加载）。
     RefreshScriptGroups,
     /// 配置组：按名称启动，可选从断点项目索引开始。
@@ -839,6 +1521,10 @@ pub enum CoreCommand {
         index: i32,
     },
     StopPathing,
+    SetNotificationConfig(NotificationConfig),
+    TestNotification {
+        channel: String,
+    },
     OpenLogDir,
     EmergencyStop,
     ShutdownCore,
@@ -1314,5 +2000,14 @@ mod tests {
             0x77,
         );
         assert_eq!(combo, "Ctrl+Shift+F8");
+    }
+
+    #[test]
+    fn auto_pick_rec_only_defaults_to_true_even_when_missing_in_json() {
+        assert!(CoreConfig::default().auto_pick_rec_only);
+        let mut value = serde_json::to_value(CoreConfig::default()).unwrap();
+        value.as_object_mut().unwrap().remove("auto_pick_rec_only");
+        let parsed: CoreConfig = serde_json::from_value(value).unwrap();
+        assert!(parsed.auto_pick_rec_only);
     }
 }

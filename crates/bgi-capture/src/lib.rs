@@ -33,6 +33,8 @@ pub struct CapturedFrame {
     pub height: u32,
     pub format: PixelFormat,
     pub data: PooledBuffer,
+    /// True if this buffer reuses the previous cached frame without a fresh GPU copy.
+    pub reused: bool,
 }
 
 #[derive(Debug, Error)]
@@ -88,6 +90,14 @@ impl CapturerBackend {
     }
 
     pub fn capture(&mut self, pool: &FrameBufferPool) -> Result<CapturedFrame, CaptureError> {
+        self.capture_ex(pool, false)
+    }
+
+    pub fn capture_ex(
+        &mut self,
+        pool: &FrameBufferPool,
+        bypass_soft_throttle: bool,
+    ) -> Result<CapturedFrame, CaptureError> {
         match self {
             Self::BitBlt(c) => {
                 let (width, height, data) = c.capture(pool)?;
@@ -96,15 +106,17 @@ impl CapturerBackend {
                     height,
                     format: PixelFormat::Bgra32,
                     data,
+                    reused: false,
                 })
             }
             Self::Wgc(c) => {
-                let (width, height, data) = c.capture_bgr(pool)?;
+                let (width, height, data, reused) = c.capture_bgr_ex(pool, bypass_soft_throttle)?;
                 Ok(CapturedFrame {
                     width,
                     height,
                     format: PixelFormat::Bgr24,
                     data,
+                    reused,
                 })
             }
             Self::DwmShared(d) => {
@@ -114,6 +126,7 @@ impl CapturerBackend {
                     height,
                     format: PixelFormat::Bgr24,
                     data,
+                    reused: false,
                 })
             }
         }
@@ -135,6 +148,7 @@ impl CapturerBackend {
                     height: rh,
                     format: PixelFormat::Bgr24,
                     data,
+                    reused: false,
                 })
             }
             Self::DwmShared(d) => {
@@ -144,6 +158,7 @@ impl CapturerBackend {
                     height: rh,
                     format: PixelFormat::Bgr24,
                     data,
+                    reused: false,
                 })
             }
             Self::BitBlt(c) => {
@@ -170,6 +185,7 @@ impl CapturerBackend {
                     height: rh,
                     format: PixelFormat::Bgra32,
                     data: out,
+                    reused: false,
                 })
             }
         }
@@ -327,6 +343,7 @@ mod tests {
             height: 2,
             format: PixelFormat::Bgr24,
             data: buf,
+            reused: false,
         };
         let preview = frame_to_preview(3, &frame, 2, 2, 0.5);
         assert_eq!(&preview.rgba[0..4], &[30, 20, 10, 255]);

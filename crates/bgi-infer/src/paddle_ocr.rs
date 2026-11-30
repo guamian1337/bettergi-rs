@@ -36,13 +36,18 @@ pub struct PaddleOcrPaths {
 }
 
 impl PaddleOcrPaths {
-    /// Resolves PP-OCRv5 (falling back to V4 if V5 absent) under an `Assets/Model/PaddleOCR` folder.
+    /// Resolves PP-OCRv6 (falling back to V5, then V4 if absent) under an `Assets/Model/PaddleOCR` folder.
     pub fn from_model_root(
         paddle_dir: impl AsRef<Path>,
         ort_dll_path: Option<PathBuf>,
     ) -> Option<Self> {
         let root = paddle_dir.as_ref();
         let candidates = [
+            (
+                root.join(r"Det\V6\PP-OCRv6_small_det_infer\slim.onnx"),
+                root.join(r"Rec\V6\PP-OCRv6_small_rec_infer\slim.onnx"),
+                root.join(r"Rec\V6\PP-OCRv6_small_rec_infer\inference.yml"),
+            ),
             (
                 root.join(r"Det\V5\PP-OCRv5_mobile_det_infer\slim.onnx"),
                 root.join(r"Rec\V5\PP-OCRv5_mobile_rec_infer\slim.onnx"),
@@ -844,5 +849,97 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         engine.unload_if_idle();
         assert!(!engine.is_loaded());
+    }
+
+    #[test]
+    fn from_model_root_prefers_v6_over_v5_and_v4() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!("bgi_ocr_ver_{nonce}"));
+        let create_triplet = |det: &str, rec: &str, yml: &str| {
+            for rel in [det, rec, yml] {
+                let path = temp_root.join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"stub").unwrap();
+            }
+        };
+
+        create_triplet(
+            r"Det\V4\PP-OCRv4_mobile_det_infer\slim.onnx",
+            r"Rec\V4\PP-OCRv4_mobile_rec_infer\slim.onnx",
+            r"Rec\V4\PP-OCRv4_mobile_rec_infer\inference.yml",
+        );
+        let p4 = PaddleOcrPaths::from_model_root(&temp_root, None).unwrap();
+        assert!(p4.det_model_path.to_string_lossy().contains("PP-OCRv4"));
+
+        create_triplet(
+            r"Det\V5\PP-OCRv5_mobile_det_infer\slim.onnx",
+            r"Rec\V5\PP-OCRv5_mobile_rec_infer\slim.onnx",
+            r"Rec\V5\PP-OCRv5_mobile_rec_infer\inference.yml",
+        );
+        let p5 = PaddleOcrPaths::from_model_root(&temp_root, None).unwrap();
+        assert!(p5.det_model_path.to_string_lossy().contains("PP-OCRv5"));
+
+        create_triplet(
+            r"Det\V6\PP-OCRv6_small_det_infer\slim.onnx",
+            r"Rec\V6\PP-OCRv6_small_rec_infer\slim.onnx",
+            r"Rec\V6\PP-OCRv6_small_rec_infer\inference.yml",
+        );
+        let p6 = PaddleOcrPaths::from_model_root(&temp_root, None).unwrap();
+        assert!(p6.det_model_path.to_string_lossy().contains("PP-OCRv6"));
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn recognizes_paddle_ocr_v6_model_and_rec_only() {
+        let root = Path::new(
+            r"d:\bgiprro\better-genshin-impact\BetterGenshinImpact\bin\Debug\net8.0-windows10.0.22621.0\Assets\Model\PaddleOCR",
+        );
+        let Some(paths) = PaddleOcrPaths::from_model_root(root, None) else {
+            return;
+        };
+        assert!(
+            paths.det_model_path.to_string_lossy().contains("PP-OCRv6"),
+            "expected V6 det model, got {:?}",
+            paths.det_model_path
+        );
+        let test_img = root.join("test_pp_ocr.png");
+        if !test_img.exists() {
+            return;
+        }
+
+        let mat = imread(&*test_img.to_string_lossy(), IMREAD_COLOR).unwrap();
+        let mut engine = PaddleOcrEngine::new(
+            paths,
+            IdleUnloadPolicy {
+                idle_timeout: Duration::from_secs(30),
+            },
+        );
+        let res = engine.recognize_bgr_mat(&mat).unwrap();
+        println!("V6 det+rec output: {:?}", res.text);
+        assert!(
+            !res.text.trim().is_empty(),
+            "V6 OCR output should not be empty"
+        );
+        let first_box = res
+            .regions
+            .first()
+            .expect("V6 det should detect at least one region");
+        let x0 = (first_box.x.floor() as i32).clamp(0, mat.cols() - 1);
+        let y0 = (first_box.y.floor() as i32).clamp(0, mat.rows() - 1);
+        let w = (first_box.width.ceil() as i32).clamp(1, mat.cols() - x0);
+        let h = (first_box.height.ceil() as i32).clamp(1, mat.rows() - y0);
+        let roi_mat = opencv::core::Mat::roi(&mat, opencv::core::Rect::new(x0, y0, w, h))
+            .unwrap()
+            .clone_pointee();
+        let rec_res = engine.recognize_cropped_bgr_mat(&roi_mat).unwrap();
+        println!("V6 rec-only output: {:?}", rec_res.text);
+        assert!(
+            !rec_res.text.trim().is_empty(),
+            "V6 rec-only output should not be empty"
+        );
     }
 }

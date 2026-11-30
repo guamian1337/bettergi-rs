@@ -169,7 +169,15 @@ struct WgcInitPayload {
 
 unsafe impl Send for WgcInitPayload {}
 
-/// Self-written WGC backend: FFmpeg lifecycle/thread-affinity + Sunshine 2-slot zero-D3D arrival + GPU BGR24 packing.
+struct PendingGpuSlot {
+    slot: usize,
+    used_cs: bool,
+    out_w: u32,
+    out_h: u32,
+    frame_ts: i64,
+}
+
+/// Self-written WGC backend: FFmpeg lifecycle/thread-affinity + Sunshine 2-slot zero-D3D arrival + double-buffered non-blocking GPU BGR24 packing.
 pub struct WgcCapturer {
     hwnd: HWND,
     d3d_device: ID3D11Device,
@@ -183,6 +191,9 @@ pub struct WgcCapturer {
     client_offsets: ClientAreaOffsets,
     current_gen: u64,
     packer: GpuBgr24Packer,
+    roi_packer: GpuBgr24Packer,
+    next_slot: usize,
+    pending_gpu: Option<PendingGpuSlot>,
     scratch_roi: Vec<u8>,
     cached_bgr: Vec<u8>,
     cached_w: u32,
@@ -250,6 +261,7 @@ impl WgcCapturer {
         };
 
         let packer = GpuBgr24Packer::new(&init.d3d_device);
+        let roi_packer = GpuBgr24Packer::new(&init.d3d_device);
         shared
             .telemetry
             .gpu_bgr_cs
@@ -279,6 +291,9 @@ impl WgcCapturer {
             client_offsets: init.client_offsets,
             current_gen: 1,
             packer,
+            roi_packer,
+            next_slot: 0,
+            pending_gpu: None,
             scratch_roi: Vec::new(),
             cached_bgr: Vec::new(),
             cached_w: 0,
@@ -336,7 +351,7 @@ impl WgcCapturer {
             "CPU-BGR24"
         };
         format!(
-            "self-wgc(Pool=2, {bgr_mode}), adapter={}, min_interval={} (soft={}ms), arrivals={}, copied={}, recreates={}, throttled_skips={}",
+            "self-wgc(Pool=2, PingPong, {bgr_mode}), adapter={}, min_interval={} (soft={}ms), arrivals={}, copied={}, recreates={}, throttled_skips={}",
             adapter,
             self.os_interval_desc,
             self.shared.telemetry.interval_ms.load(Ordering::Relaxed),
@@ -355,10 +370,188 @@ impl WgcCapturer {
         &mut self,
         pool: &FrameBufferPool,
     ) -> Result<(u32, u32, PooledBuffer), CaptureError> {
-        self.capture_region_bgr(pool, None)
+        let (w, h, buf, _) = self.capture_bgr_ex(pool, false)?;
+        Ok((w, h, buf))
     }
 
-    /// Captures a cropped client sub-rectangle `(x, y, width, height)` packed directly as `BGR24`.
+    /// Captures full frame in BGR24 using double-buffered non-blocking GPU readback (`DO_NOT_WAIT`),
+    /// returning `(width, height, buffer, reused)`.
+    pub fn capture_bgr_ex(
+        &mut self,
+        pool: &FrameBufferPool,
+        bypass_soft_throttle: bool,
+    ) -> Result<(u32, u32, PooledBuffer, bool), CaptureError> {
+        if unsafe { !IsWindow(Some(self.hwnd)).as_bool() } {
+            return Err(CaptureError::InvalidWindow);
+        }
+        if unsafe { IsIconic(self.hwnd).as_bool() } {
+            return Err(CaptureError::WindowMinimized);
+        }
+
+        let now = Instant::now();
+        let mut got_fresh_frame = false;
+
+        // 1. Complete any previously submitted GPU pack/readback slot non-blockingly (`DO_NOT_WAIT`).
+        if let Some(pending) = self.pending_gpu.take() {
+            let wait_first = self.cached_w == 0;
+            if self.packer.try_map_staged_bgr24(
+                &self.d3d_context,
+                pending.used_cs,
+                pending.slot,
+                wait_first,
+                pending.out_w,
+                pending.out_h,
+                &mut self.cached_bgr,
+            )? {
+                self.cached_w = pending.out_w;
+                self.cached_h = pending.out_h;
+                self.last_ts = pending.frame_ts;
+                self.shared
+                    .telemetry
+                    .copied_frames
+                    .fetch_add(1, Ordering::Relaxed);
+                got_fresh_frame = true;
+            } else {
+                // GPU is still busy rendering/copying; never block the game's frame!
+                self.pending_gpu = Some(pending);
+                if self.cached_w > 0 {
+                    let (w, h, buf) = self.checkout_cached_full(pool);
+                    return Ok((w, h, buf, true));
+                }
+                return Err(CaptureError::FrameNotReady);
+            }
+        }
+
+        let soft_interval = self.shared.telemetry.interval_ms.load(Ordering::Relaxed);
+        let stage_interval_ms = effective_stage_interval_ms(soft_interval);
+        if !bypass_soft_throttle
+            && self.cached_w > 0
+            && should_throttle_capture(self.last_capture_at, true, stage_interval_ms, now)
+        {
+            self.shared
+                .telemetry
+                .throttled_skips
+                .fetch_add(1, Ordering::Relaxed);
+            let (w, h, buf) = self.checkout_cached_full(pool);
+            return Ok((w, h, buf, !got_fresh_frame));
+        }
+
+        // 2. Pull newest frame from mailbox (only block up to FRAME_WAIT_TIMEOUT on cold-start `cached_w == 0`).
+        let deadline = Instant::now() + FRAME_WAIT_TIMEOUT;
+        let need_wait = self.cached_w == 0;
+        if let Some((frame, frame_gen)) = self.take_produced_frame(need_wait, deadline)? {
+            if frame_gen != self.current_gen {
+                let _ = frame.Close();
+                if self.cached_w > 0 {
+                    let (w, h, buf) = self.checkout_cached_full(pool);
+                    return Ok((w, h, buf, !got_fresh_frame));
+                }
+                return Err(CaptureError::FrameNotReady);
+            }
+            let Ok(content_size) = frame.ContentSize() else {
+                let _ = frame.Close();
+                return Err(CaptureError::FrameNotReady);
+            };
+            if content_size.Width <= 0 || content_size.Height <= 0 {
+                let _ = frame.Close();
+                return Err(CaptureError::FrameNotReady);
+            }
+            if content_size.Width != self.cap_size.Width
+                || content_size.Height != self.cap_size.Height
+            {
+                let _ = frame.Close();
+                if unsafe { IsIconic(self.hwnd).as_bool() } {
+                    return Err(CaptureError::WindowMinimized);
+                }
+                self.recreate_pool_for_size(content_size)?;
+                return Err(CaptureError::FrameNotReady);
+            }
+
+            let frame_ts = frame.SystemRelativeTime().map(|t| t.Duration).unwrap_or(0);
+            if frame_ts != 0 && frame_ts == self.last_ts && self.cached_w > 0 {
+                let _ = frame.Close();
+                let (w, h, buf) = self.checkout_cached_full(pool);
+                return Ok((w, h, buf, !got_fresh_frame));
+            }
+
+            let slot = self.next_slot;
+            let staged = match extract_frame_texture(&frame) {
+                Ok(src_tex) => {
+                    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { src_tex.GetDesc(&mut src_desc) };
+                    if src_desc.Width == 0 || src_desc.Height == 0 {
+                        Err(CaptureError::FrameNotReady)
+                    } else {
+                        let (left, top, out_w, out_h) =
+                            clamp_client_crop(self.client_offsets, src_desc.Width, src_desc.Height);
+                        self.packer
+                            .stage_cropped_bgr24_slot(
+                                &self.d3d_device,
+                                &self.d3d_context,
+                                &src_tex,
+                                src_desc.Format,
+                                Bgr24Crop {
+                                    x: left,
+                                    y: top,
+                                    width: out_w,
+                                    height: out_h,
+                                },
+                                slot,
+                            )
+                            .map(|used_cs| (used_cs, out_w, out_h))
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            let _ = frame.Close();
+            drop(frame);
+
+            let (used_cs, out_w, out_h) = staged?;
+            self.next_slot ^= 1;
+
+            if self.cached_w == 0 {
+                // Cold-start first frame: read immediately so initial preview/detection has pixels.
+                self.packer.try_map_staged_bgr24(
+                    &self.d3d_context,
+                    used_cs,
+                    slot,
+                    true,
+                    out_w,
+                    out_h,
+                    &mut self.cached_bgr,
+                )?;
+                self.cached_w = out_w;
+                self.cached_h = out_h;
+                self.last_ts = frame_ts;
+                self.last_capture_at = Some(now);
+                self.shared
+                    .telemetry
+                    .copied_frames
+                    .fetch_add(1, Ordering::Relaxed);
+                let (w, h, buf) = self.checkout_cached_full(pool);
+                return Ok((w, h, buf, false));
+            }
+
+            self.pending_gpu = Some(PendingGpuSlot {
+                slot,
+                used_cs,
+                out_w,
+                out_h,
+                frame_ts,
+            });
+            self.last_capture_at = Some(now);
+        }
+
+        if self.cached_w > 0 {
+            let (w, h, buf) = self.checkout_cached_full(pool);
+            Ok((w, h, buf, !got_fresh_frame))
+        } else {
+            Err(CaptureError::FrameNotReady)
+        }
+    }
+
+    /// Captures a cropped client sub-rectangle `(x, y, width, height)` packed directly as `BGR24`,
+    /// bypassing soft throttling via a dedicated small ROI staging buffer.
     pub fn capture_bgr_roi(
         &mut self,
         pool: &FrameBufferPool,
@@ -370,14 +563,6 @@ impl WgcCapturer {
         if width == 0 || height == 0 {
             return Err(CaptureError::Api("ROI 宽高不能为 0".into()));
         }
-        self.capture_region_bgr(pool, Some((x, y, width, height)))
-    }
-
-    fn capture_region_bgr(
-        &mut self,
-        pool: &FrameBufferPool,
-        roi: Option<(u32, u32, u32, u32)>,
-    ) -> Result<(u32, u32, PooledBuffer), CaptureError> {
         if unsafe { !IsWindow(Some(self.hwnd)).as_bool() } {
             return Err(CaptureError::InvalidWindow);
         }
@@ -385,156 +570,88 @@ impl WgcCapturer {
             return Err(CaptureError::WindowMinimized);
         }
 
-        let soft_interval = self.shared.telemetry.interval_ms.load(Ordering::Relaxed);
-        let now = Instant::now();
-        if roi.is_none()
-            && self.cached_w > 0
-            && should_throttle_capture(self.last_capture_at, true, soft_interval, now)
-        {
-            self.shared
-                .telemetry
-                .throttled_skips
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(self.checkout_cached_full(pool));
-        }
-
         let deadline = Instant::now() + FRAME_WAIT_TIMEOUT;
-        let mut waited_recreate = false;
-
-        loop {
-            let need_wait = (roi.is_none() && self.cached_w == 0) || waited_recreate;
-            let frame_opt = self
-                .take_produced_frame(need_wait || roi.is_some() && self.cached_w == 0, deadline)?;
-
-            let Some((frame, frame_gen)) = frame_opt else {
-                if let Some((rx, ry, rw, rh)) = roi {
-                    if self.cached_w > 0 {
-                        return Ok(self.checkout_cached_roi(pool, rx, ry, rw, rh));
-                    }
-                    return Err(CaptureError::FrameNotReady);
-                }
-                if self.cached_w > 0 {
-                    self.last_capture_at = Some(now);
-                    return Ok(self.checkout_cached_full(pool));
-                }
-                return Err(CaptureError::FrameNotReady);
-            };
-
-            if frame_gen != self.current_gen {
-                let _ = frame.Close();
-                if Instant::now() < deadline {
-                    waited_recreate = true;
-                    continue;
-                }
-                return Err(CaptureError::FrameNotReady);
+        let need_wait = self.cached_w == 0;
+        let Some((frame, frame_gen)) = self.take_produced_frame(need_wait, deadline)? else {
+            if self.cached_w > 0 {
+                return Ok(self.checkout_cached_roi(pool, x, y, width, height));
             }
+            return Err(CaptureError::FrameNotReady);
+        };
 
-            let Ok(content_size) = frame.ContentSize() else {
-                let _ = frame.Close();
-                return Err(CaptureError::FrameNotReady);
-            };
-            if content_size.Width <= 0 || content_size.Height <= 0 {
-                let _ = frame.Close();
-                return Err(CaptureError::FrameNotReady);
-            }
-
-            if content_size.Width != self.cap_size.Width
-                || content_size.Height != self.cap_size.Height
-            {
-                let _ = frame.Close();
-                if unsafe { IsIconic(self.hwnd).as_bool() } {
-                    return Err(CaptureError::WindowMinimized);
-                }
-                self.recreate_pool_for_size(content_size)?;
-                waited_recreate = true;
-                if Instant::now() < deadline {
-                    continue;
-                }
-                return Err(CaptureError::FrameNotReady);
-            }
-
-            let frame_ts = frame.SystemRelativeTime().map(|t| t.Duration).unwrap_or(0);
-            if frame_ts != 0 && frame_ts == self.last_ts && self.cached_w > 0 {
-                let _ = frame.Close();
-                if let Some((rx, ry, rw, rh)) = roi {
-                    return Ok(self.checkout_cached_roi(pool, rx, ry, rw, rh));
-                }
-                self.last_capture_at = Some(now);
-                return Ok(self.checkout_cached_full(pool));
-            }
-
-            // Stage 1: GPU compute pack `src_tex -> staging`, flush queue, then CLOSE WGC frame immediately!
-            let staged = match extract_frame_texture(&frame) {
-                Ok(src_tex) => {
-                    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-                    unsafe { src_tex.GetDesc(&mut src_desc) };
-                    if src_desc.Width == 0 || src_desc.Height == 0 {
-                        Err(CaptureError::FrameNotReady)
-                    } else {
-                        let (left, top, client_w, client_h) =
-                            clamp_client_crop(self.client_offsets, src_desc.Width, src_desc.Height);
-                        let (crop_x, crop_y, out_w, out_h) = if let Some((rx, ry, rw, rh)) = roi {
-                            let cx = left + rx.min(client_w.saturating_sub(1));
-                            let cy = top + ry.min(client_h.saturating_sub(1));
-                            let cw = rw.min(left + client_w - cx).max(1);
-                            let ch = rh.min(top + client_h - cy).max(1);
-                            (cx, cy, cw, ch)
-                        } else {
-                            (left, top, client_w, client_h)
-                        };
-                        self.packer
-                            .stage_cropped_bgr24(
-                                &self.d3d_device,
-                                &self.d3d_context,
-                                &src_tex,
-                                src_desc.Format,
-                                Bgr24Crop {
-                                    x: crop_x,
-                                    y: crop_y,
-                                    width: out_w,
-                                    height: out_h,
-                                },
-                            )
-                            .map(|used_cs| (used_cs, out_w, out_h))
-                    }
-                }
-                Err(e) => Err(e),
-            };
+        if frame_gen != self.current_gen {
             let _ = frame.Close();
-            drop(frame);
-
-            let (used_cs, out_w, out_h) = staged?;
-            self.last_capture_at = Some(now);
-            self.shared
-                .telemetry
-                .copied_frames
-                .fetch_add(1, Ordering::Relaxed);
-
-            if roi.is_some() {
-                self.packer.map_staged_bgr24(
-                    &self.d3d_context,
-                    used_cs,
-                    out_w,
-                    out_h,
-                    &mut self.scratch_roi,
-                )?;
-                let mut out = pool.checkout(self.scratch_roi.len());
-                out.as_mut_slice().copy_from_slice(&self.scratch_roi);
-                return Ok((out_w, out_h, out));
+            if self.cached_w > 0 {
+                return Ok(self.checkout_cached_roi(pool, x, y, width, height));
             }
-
-            self.packer.map_staged_bgr24(
-                &self.d3d_context,
-                used_cs,
-                out_w,
-                out_h,
-                &mut self.cached_bgr,
-            )?;
-            self.cached_w = out_w;
-            self.cached_h = out_h;
-            self.last_ts = frame_ts;
-            return Ok(self.checkout_cached_full(pool));
+            return Err(CaptureError::FrameNotReady);
         }
+
+        let Ok(content_size) = frame.ContentSize() else {
+            let _ = frame.Close();
+            return Err(CaptureError::FrameNotReady);
+        };
+        if content_size.Width <= 0 || content_size.Height <= 0 {
+            let _ = frame.Close();
+            return Err(CaptureError::FrameNotReady);
+        }
+        if content_size.Width != self.cap_size.Width
+            || content_size.Height != self.cap_size.Height
+        {
+            let _ = frame.Close();
+            self.recreate_pool_for_size(content_size)?;
+            return Err(CaptureError::FrameNotReady);
+        }
+
+        let staged = match extract_frame_texture(&frame) {
+            Ok(src_tex) => {
+                let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { src_tex.GetDesc(&mut src_desc) };
+                if src_desc.Width == 0 || src_desc.Height == 0 {
+                    Err(CaptureError::FrameNotReady)
+                } else {
+                    let (left, top, client_w, client_h) =
+                        clamp_client_crop(self.client_offsets, src_desc.Width, src_desc.Height);
+                    let cx = left + x.min(client_w.saturating_sub(1));
+                    let cy = top + y.min(client_h.saturating_sub(1));
+                    let cw = width.min(left + client_w - cx).max(1);
+                    let ch = height.min(top + client_h - cy).max(1);
+                    self.roi_packer
+                        .stage_cropped_bgr24(
+                            &self.d3d_device,
+                            &self.d3d_context,
+                            &src_tex,
+                            src_desc.Format,
+                            Bgr24Crop {
+                                x: cx,
+                                y: cy,
+                                width: cw,
+                                height: ch,
+                            },
+                        )
+                        .map(|used_cs| (used_cs, cw, ch))
+                }
+            }
+            Err(e) => Err(e),
+        };
+        let _ = frame.Close();
+        drop(frame);
+
+        let (used_cs, out_w, out_h) = staged?;
+        self.roi_packer.map_staged_bgr24(
+            &self.d3d_context,
+            used_cs,
+            out_w,
+            out_h,
+            &mut self.scratch_roi,
+        )?;
+        self.shared
+            .telemetry
+            .copied_frames
+            .fetch_add(1, Ordering::Relaxed);
+        let mut out = pool.checkout(self.scratch_roi.len());
+        out.as_mut_slice().copy_from_slice(&self.scratch_roi);
+        Ok((out_w, out_h, out))
     }
 
     fn take_produced_frame(
@@ -609,7 +726,10 @@ impl WgcCapturer {
         self.cap_size = cap_size;
         self.client_offsets = offsets;
         self.current_gen = new_gen;
+        self.pending_gpu = None;
+        self.next_slot = 0;
         self.packer.reset_buffers();
+        self.roi_packer.reset_buffers();
         self.cached_bgr.clear();
         self.cached_w = 0;
         self.cached_h = 0;
@@ -685,7 +805,9 @@ impl Drop for WgcCapturer {
         if let Some(handle) = self.thread_handle.take() {
             let _ = handle.join();
         }
+        self.pending_gpu = None;
         self.packer.reset_buffers();
+        self.roi_packer.reset_buffers();
     }
 }
 
@@ -1048,6 +1170,14 @@ fn effective_min_interval_ms(requested_ms: u32) -> u32 {
     if requested_ms == 0 { 16 } else { requested_ms }
 }
 
+fn effective_stage_interval_ms(soft_interval_ms: u32) -> u32 {
+    if soft_interval_ms >= 20 {
+        soft_interval_ms - 2
+    } else {
+        soft_interval_ms
+    }
+}
+
 fn should_throttle_capture(
     last_at: Option<Instant>,
     has_frame: bool,
@@ -1115,6 +1245,8 @@ mod tests {
             100,
             t0 + Duration::from_millis(100)
         ));
+        assert_eq!(effective_stage_interval_ms(50), 48);
+        assert_eq!(effective_stage_interval_ms(16), 16);
     }
 
     #[test]

@@ -77,6 +77,7 @@ impl FrameRecord {
             height: self.height,
             format: self.format,
             data,
+            reused: false,
         }
     }
 }

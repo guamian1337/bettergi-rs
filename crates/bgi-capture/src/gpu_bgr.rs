@@ -4,10 +4,11 @@ use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D11_SRV_DIMENSION_TEXTURE2D, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_UNORDERED_ACCESS, D3D11_BOX, D3D11_BUFFER_DESC,
-    D3D11_BUFFER_UAV, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_READ,
-    D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
-    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
-    D3D11_TEXTURE2D_DESC, D3D11_UAV_DIMENSION_BUFFER, D3D11_UNORDERED_ACCESS_VIEW_DESC,
+    D3D11_BUFFER_UAV, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_FLAG_DO_NOT_WAIT,
+    D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SHADER_RESOURCE_VIEW_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC,
+    D3D11_UAV_DIMENSION_BUFFER, D3D11_UNORDERED_ACCESS_VIEW_DESC,
     D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
     D3D11_USAGE_STAGING, ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext,
     ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
@@ -15,7 +16,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAIT_TIMEOUT;
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_WAIT_TIMEOUT, DXGI_ERROR_WAS_STILL_DRAWING};
 use windows::core::s;
 
 use crate::CaptureError;
@@ -68,9 +69,9 @@ pub(crate) struct GpuBgr24Packer {
     cs: Option<(ID3D11ComputeShader, ID3D11Buffer)>,
     pack_gpu: Option<ID3D11Buffer>,
     pack_uav: Option<ID3D11UnorderedAccessView>,
-    pack_staging: Option<ID3D11Buffer>,
+    pack_staging: [Option<ID3D11Buffer>; 2],
     pack_bytes: u32,
-    fallback_staging: Option<(u32, u32, ID3D11Texture2D)>,
+    fallback_staging: [Option<(u32, u32, ID3D11Texture2D)>; 2],
 }
 
 impl GpuBgr24Packer {
@@ -80,9 +81,9 @@ impl GpuBgr24Packer {
             cs,
             pack_gpu: None,
             pack_uav: None,
-            pack_staging: None,
+            pack_staging: [None, None],
             pack_bytes: 0,
-            fallback_staging: None,
+            fallback_staging: [None, None],
         }
     }
 
@@ -93,13 +94,12 @@ impl GpuBgr24Packer {
     pub fn reset_buffers(&mut self) {
         self.pack_uav = None;
         self.pack_gpu = None;
-        self.pack_staging = None;
+        self.pack_staging = [None, None];
         self.pack_bytes = 0;
-        self.fallback_staging = None;
+        self.fallback_staging = [None, None];
     }
 
-    /// Stage 1 (GPU side): encodes `(crop_x, crop_y, out_w, out_h)` from `src_tex` to a staging buffer
-    /// and flushes the D3D11 queue so the caller can immediately release/close `src_tex`.
+    /// Stage 1 (GPU side): encodes `(crop_x, crop_y, out_w, out_h)` into staging slot 0.
     pub fn stage_cropped_bgr24(
         &mut self,
         device: &ID3D11Device,
@@ -108,6 +108,21 @@ impl GpuBgr24Packer {
         src_format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
         crop: Bgr24Crop,
     ) -> Result<bool, CaptureError> {
+        self.stage_cropped_bgr24_slot(device, context, src_tex, src_format, crop, 0)
+    }
+
+    /// Stage 1 (GPU side, ping-pong slot `0 | 1`): submits Compute Shader + `CopyResource` + `Flush`,
+    /// returning immediately without waiting for GPU completion.
+    pub fn stage_cropped_bgr24_slot(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src_tex: &ID3D11Texture2D,
+        src_format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        crop: Bgr24Crop,
+        slot: usize,
+    ) -> Result<bool, CaptureError> {
+        let slot_idx = slot & 1;
         let Bgr24Crop {
             x: crop_x,
             y: crop_y,
@@ -157,7 +172,7 @@ impl GpuBgr24Packer {
             let thread_groups = pixel_groups.div_ceil(64);
             let gpu_buf = self.pack_gpu.as_ref().unwrap();
             let uav = self.pack_uav.as_ref().unwrap();
-            let staging_buf = self.pack_staging.as_ref().unwrap();
+            let staging_buf = self.pack_staging[slot_idx].as_ref().unwrap();
 
             unsafe {
                 context.CSSetShader(&cs, None);
@@ -175,8 +190,8 @@ impl GpuBgr24Packer {
         }
 
         // Fallback: CopySubresourceRegion BGRA to staging texture, then Flush before closing frame.
-        ensure_bgra_staging(device, &mut self.fallback_staging, out_w, out_h)?;
-        let staging_tex = &self.fallback_staging.as_ref().unwrap().2;
+        ensure_bgra_staging(device, &mut self.fallback_staging[slot_idx], out_w, out_h)?;
+        let staging_tex = &self.fallback_staging[slot_idx].as_ref().unwrap().2;
         let src_box = D3D11_BOX {
             left: crop_x,
             top: crop_y,
@@ -192,7 +207,7 @@ impl GpuBgr24Packer {
         Ok(false)
     }
 
-    /// Stage 2 (CPU side): maps the staging resource after `src_tex` has already been released.
+    /// Stage 2 (CPU side): blocking readback from slot 0.
     pub fn map_staged_bgr24(
         &self,
         context: &ID3D11DeviceContext,
@@ -201,36 +216,67 @@ impl GpuBgr24Packer {
         out_h: u32,
         dst: &mut Vec<u8>,
     ) -> Result<(), CaptureError> {
+        let _ = self.try_map_staged_bgr24(context, used_cs, 0, true, out_w, out_h, dst)?;
+        Ok(())
+    }
+
+    /// Stage 2 (CPU side, ping-pong slot `0 | 1`): when `wait == false`, uses
+    /// `D3D11_MAP_FLAG_DO_NOT_WAIT` and returns `Ok(false)` if GPU work is still in flight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_map_staged_bgr24(
+        &self,
+        context: &ID3D11DeviceContext,
+        used_cs: bool,
+        slot: usize,
+        wait: bool,
+        out_w: u32,
+        out_h: u32,
+        dst: &mut Vec<u8>,
+    ) -> Result<bool, CaptureError> {
+        let slot_idx = slot & 1;
         let exact_bytes = (out_w as usize) * (out_h as usize) * 3;
-        dst.resize(exact_bytes, 0);
+        let map_flags = if wait {
+            0
+        } else {
+            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
+        };
 
         if used_cs {
-            let staging_buf = self
-                .pack_staging
+            let staging_buf = self.pack_staging[slot_idx]
                 .as_ref()
                 .ok_or_else(|| CaptureError::Api("BGR24 staging buffer 未初始化".into()))?;
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            let map_res = unsafe {
+                context.Map(staging_buf, 0, D3D11_MAP_READ, map_flags, Some(&mut mapped))
+            };
+            if let Err(e) = map_res {
+                if !wait && is_still_drawing_err(&e) {
+                    return Ok(false);
+                }
+                return Err(map_err_to_capture(e));
+            }
+            dst.resize(exact_bytes, 0);
             unsafe {
-                context
-                    .Map(staging_buf, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    .map_err(map_err_to_capture)?;
                 copy_nonoverlapping(mapped.pData as *const u8, dst.as_mut_ptr(), exact_bytes);
                 context.Unmap(staging_buf, 0);
             }
-            return Ok(());
+            return Ok(true);
         }
 
-        let staging_tex = &self
-            .fallback_staging
+        let staging_tex = &self.fallback_staging[slot_idx]
             .as_ref()
             .ok_or_else(|| CaptureError::Api("BGRA fallback staging 未初始化".into()))?
             .2;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe {
-            context
-                .Map(staging_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(map_err_to_capture)?;
+        let map_res =
+            unsafe { context.Map(staging_tex, 0, D3D11_MAP_READ, map_flags, Some(&mut mapped)) };
+        if let Err(e) = map_res {
+            if !wait && is_still_drawing_err(&e) {
+                return Ok(false);
+            }
+            return Err(map_err_to_capture(e));
         }
+        dst.resize(exact_bytes, 0);
         let src_pitch = mapped.RowPitch as usize;
         let src_base = mapped.pData as *const u8;
         let row_bgr_bytes = (out_w as usize) * 3;
@@ -250,7 +296,7 @@ impl GpuBgr24Packer {
         unsafe {
             context.Unmap(staging_tex, 0);
         }
-        Ok(())
+        Ok(true)
     }
 
     fn ensure_pack_buffers(
@@ -258,12 +304,16 @@ impl GpuBgr24Packer {
         device: &ID3D11Device,
         bytes: u32,
     ) -> Result<(), CaptureError> {
-        if self.pack_gpu.is_some() && self.pack_bytes == bytes {
+        if self.pack_gpu.is_some()
+            && self.pack_staging[0].is_some()
+            && self.pack_staging[1].is_some()
+            && self.pack_bytes == bytes
+        {
             return Ok(());
         }
         self.pack_uav = None;
         self.pack_gpu = None;
-        self.pack_staging = None;
+        self.pack_staging = [None, None];
 
         let gpu_desc = D3D11_BUFFER_DESC {
             ByteWidth: bytes,
@@ -309,16 +359,20 @@ impl GpuBgr24Packer {
             MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
             StructureByteStride: 4,
         };
-        let mut staging_buf: Option<ID3D11Buffer> = None;
+        let mut staging_0: Option<ID3D11Buffer> = None;
+        let mut staging_1: Option<ID3D11Buffer> = None;
         unsafe {
             device
-                .CreateBuffer(&staging_desc, None, Some(&mut staging_buf))
-                .map_err(|e| CaptureError::Api(format!("CreateBuffer(BGR24 Staging) 失败: {e}")))?;
+                .CreateBuffer(&staging_desc, None, Some(&mut staging_0))
+                .map_err(|e| CaptureError::Api(format!("CreateBuffer(BGR24 Staging0) 失败: {e}")))?;
+            device
+                .CreateBuffer(&staging_desc, None, Some(&mut staging_1))
+                .map_err(|e| CaptureError::Api(format!("CreateBuffer(BGR24 Staging1) 失败: {e}")))?;
         }
 
         self.pack_gpu = Some(gpu_buf);
         self.pack_uav = uav;
-        self.pack_staging = staging_buf;
+        self.pack_staging = [staging_0, staging_1];
         self.pack_bytes = bytes;
         Ok(())
     }
@@ -409,8 +463,12 @@ fn ensure_bgra_staging(
     Ok(())
 }
 
+fn is_still_drawing_err(e: &windows::core::Error) -> bool {
+    e.code() == DXGI_ERROR_WAS_STILL_DRAWING || e.code() == DXGI_ERROR_WAIT_TIMEOUT
+}
+
 fn map_err_to_capture(e: windows::core::Error) -> CaptureError {
-    if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
+    if is_still_drawing_err(&e) {
         CaptureError::FrameNotReady
     } else {
         CaptureError::Api(format!("Map staging 失败: {e}"))
@@ -522,5 +580,36 @@ mod tests {
             }
         }
         assert_eq!(out_bgr, expected);
+
+        // Also exercise ping-pong slot 1 + non-blocking DO_NOT_WAIT retry until GPU finishes.
+        let used_cs_1 = packer
+            .stage_cropped_bgr24_slot(
+                &dev,
+                &ctx,
+                &tex,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                Bgr24Crop {
+                    x: 1,
+                    y: 1,
+                    width: 3,
+                    height: 2,
+                },
+                1,
+            )
+            .unwrap();
+        let mut out_bgr_1 = Vec::new();
+        let mut got = false;
+        for _ in 0..200 {
+            if packer
+                .try_map_staged_bgr24(&ctx, used_cs_1, 1, false, 3, 2, &mut out_bgr_1)
+                .unwrap()
+            {
+                got = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(got, "slot 1 non-blocking readback should complete promptly");
+        assert_eq!(out_bgr_1, expected);
     }
 }
