@@ -114,6 +114,7 @@ dependencies = [
  "bgi-cv",
  "bgi-infer",
  "bgi-input",
+ "bgi-mask",
  "bgi-pathing",
  "bgi-script",
  "bgi-task",
@@ -181,6 +182,19 @@ dependencies = [
  "bgi-control",
  "thiserror",
  "windows",
+]
+
+[[package]]
+name = "bgi-mask"
+version = "0.67.0"
+dependencies = [
+ "egui",
+ "egui-wgpu",
+ "image",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

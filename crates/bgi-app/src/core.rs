@@ -298,9 +298,14 @@ async fn run_core_loop(
             snapshot.trigger_leases = trigger_leases;
             core.publish_snapshot(Arc::new(snapshot.clone()));
         }
-        let capture_needed =
-            snapshot.preview_enabled || snapshot.triggers_active || trigger_runtime.is_replaying();
-        let preview_interval = if snapshot.triggers_active || trigger_runtime.is_replaying() {
+        let capture_needed = snapshot.preview_enabled
+            || snapshot.capturer_active
+            || (snapshot.triggers_active && snapshot.task_state.is_task_active())
+            || trigger_runtime.is_replaying();
+        let preview_interval = if snapshot.capturer_active
+            || (snapshot.triggers_active && snapshot.task_state.is_task_active())
+            || trigger_runtime.is_replaying()
+        {
             Duration::from_millis(50)
         } else {
             Duration::from_millis((1000 / snapshot.config.preview_fps.clamp(1, 60)).max(16) as u64)
@@ -316,6 +321,7 @@ async fn run_core_loop(
                     break;
                 };
                 let was_preview = snapshot.preview_enabled;
+                let was_capturing = snapshot.capturer_active;
                 let is_shutdown = matches!(env.cmd, CoreCommand::ShutdownCore);
                 let previous_config = snapshot.config.clone();
 
@@ -493,7 +499,9 @@ async fn run_core_loop(
                         &core,
                     );
                 }
-                if !was_preview && snapshot.preview_enabled {
+                if (!was_preview && snapshot.preview_enabled)
+                    || (!was_capturing && snapshot.capturer_active)
+                {
                     pace.reset();
                     next_capture_at = tokio::time::Instant::now();
                 }
@@ -508,6 +516,7 @@ async fn run_core_loop(
             }
             Some(sig) = raw_rx.recv() => {
                 let was_preview = snapshot.preview_enabled;
+                let was_capturing = snapshot.capturer_active;
                 let previous_config = snapshot.config.clone();
                 handle_raw_signal(
                     sig,
@@ -528,7 +537,9 @@ async fn run_core_loop(
                     &snapshot.config,
                     &core,
                 );
-                if !was_preview && snapshot.preview_enabled {
+                if (!was_preview && snapshot.preview_enabled)
+                    || (!was_capturing && snapshot.capturer_active)
+                {
                     pace.reset();
                     next_capture_at = tokio::time::Instant::now();
                 }
@@ -938,7 +949,9 @@ async fn run_core_loop(
                                 snapshot.capture_stats.last_capture_ms,
                             ));
                         }
-                        if snapshot.triggers_active {
+                        if snapshot.triggers_active
+                            && (snapshot.capturer_active || snapshot.task_state.is_task_active())
+                        {
                             let enqueued_at = std::time::Instant::now();
                             let deadline = enqueued_at + scheduler.interval();
                             if let Err(error) = scheduler.submit(seq, deadline, enqueued_at) {
@@ -957,6 +970,7 @@ async fn run_core_loop(
                     Err(err) => {
                         core.emit_log(LogLevel::Warn, "Capture", format!("抓图停止: {err}"));
                         snapshot.preview_enabled = false;
+                        snapshot.capturer_active = false;
                         if trigger_runtime.is_replaying() {
                             trigger_runtime.clear_replay();
                         } else if let Ok(mut cap_guard) = capturer.try_lock() {

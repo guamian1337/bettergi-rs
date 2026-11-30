@@ -659,6 +659,8 @@ pub struct UiSnapshot {
     pub config: CoreConfig,
     pub preview_enabled: bool,
     #[serde(default)]
+    pub capturer_active: bool,
+    #[serde(default)]
     pub triggers_active: bool,
     #[serde(default)]
     pub trigger_leases: Vec<TriggerLeaseStatus>,
@@ -753,6 +755,7 @@ pub enum CoreCommand {
         hwnd: Option<isize>,
     },
     SetCaptureMode(CaptureMode),
+    SetCapturerActive(bool),
     SetPreviewEnabled(bool),
     SetCaptureNoRender(bool),
     SetPreviewFps(u32),

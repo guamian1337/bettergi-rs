@@ -44,7 +44,7 @@ pub(crate) fn release_idle_capturer(
     core: &CoreEndpoint,
 ) {
     if !snapshot.preview_enabled
-        && !snapshot.triggers_active
+        && !snapshot.capturer_active
         && !snapshot.task_state.is_task_active()
     {
         close_capturer(capturer, core);

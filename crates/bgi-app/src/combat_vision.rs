@@ -55,6 +55,15 @@ impl FailureDumpState {
     }
 }
 
+/// 进程级共享 `MaskDrawingBoard`（方案 A；业务线程 `set`，`MaskOverlay` 渲染）。
+pub fn global_mask_board() -> std::sync::Arc<bgi_mask::MaskDrawingBoard> {
+    static BOARD: std::sync::OnceLock<std::sync::Arc<bgi_mask::MaskDrawingBoard>> =
+        std::sync::OnceLock::new();
+    BOARD
+        .get_or_init(|| std::sync::Arc::new(bgi_mask::MaskDrawingBoard::new()))
+        .clone()
+}
+
 /// Long-lived visual context owned by one `CorePathingHost` instance.
 #[derive(Debug)]
 pub(crate) struct CombatVisionState {
@@ -63,6 +72,8 @@ pub(crate) struct CombatVisionState {
     pub(crate) active_context: AvatarActiveCheckContext,
     pub(crate) last_team: Option<TeamRecognition>,
     pub(crate) enable_e_skill_classify: bool,
+    /// 方案 A `MaskSink`：把 `Index*`/`arrow`/`avatar_roi`/`ocr_roi`/标签/出战/编号框刷新等写成 `MaskShape`。
+    pub(crate) mask: Option<std::sync::Arc<bgi_mask::MaskDrawingBoard>>,
     failure_dumps: FailureDumpState,
 }
 
@@ -74,10 +85,29 @@ impl CombatVisionState {
             active_context: AvatarActiveCheckContext::default(),
             last_team: None,
             enable_e_skill_classify,
+            mask: Some(global_mask_board()),
             failure_dumps: FailureDumpState::default(),
         }
     }
+
+    /// 注入遮罩 sink（`Arc<MaskDrawingBoard>`）。业务线程 `set` 只写不等待 UI。
+    pub(crate) fn set_mask(&mut self, mask: Option<std::sync::Arc<bgi_mask::MaskDrawingBoard>>) {
+        self.mask = mask;
+    }
 }
+
+use bgi_mask::MaskSink as _;
+
+/// `opencv::Rect` → `MaskShape::Rect`.
+fn mask_rect(r: Rect, stroke: Option<bgi_mask::Stroke>) -> bgi_mask::MaskShape {
+    bgi_mask::MaskShape::Rect {
+        bounds: bgi_mask::RectPx::new(r.x as f32, r.y as f32, r.width as f32, r.height as f32),
+        stroke,
+    }
+}
+
+const MASK_RED: bgi_mask::Stroke = bgi_mask::Stroke::new(bgi_mask::Rgba::RED, 2.0);
+const MASK_GREEN: bgi_mask::Stroke = bgi_mask::Stroke::new(bgi_mask::Rgba::LIME_GREEN, 2.0);
 
 fn avatar_identity_from_label(
     classification: &CombatClassification,
@@ -546,7 +576,48 @@ fn recognize_team_once(
         is_host: status.is_host,
         identities_complete,
     };
+    // 方案 A：写 `MaskShape` 到 `MaskSink`（Recognition 组；`show_recognition`/`OverrideRecognitionStroke` 控制）
     host.combat_vision.layout = Some(layout);
+    {
+        let mask = host.combat_vision.mask.clone();
+        if let Some(m) = mask {
+            if let Some(layout) = host.combat_vision.layout.as_ref() {
+                let mut layout_shapes: Vec<bgi_mask::MaskShape> = Vec::new();
+                for r in &layout.index_rects {
+                    layout_shapes.push(mask_rect(*r, Some(MASK_RED)));
+                }
+                for r in &layout.avatar_rois {
+                    layout_shapes.push(mask_rect(*r, Some(MASK_GREEN)));
+                }
+                for r in &layout.ocr_rois {
+                    layout_shapes.push(mask_rect(*r, Some(MASK_GREEN)));
+                }
+                if let Some(arrow) = &layout.arrow {
+                    layout_shapes.push(mask_rect(arrow.rect, Some(MASK_GREEN)));
+                }
+                m.set(
+                    bgi_mask::MaskGroup::recognition("combat.layout"),
+                    layout_shapes,
+                );
+
+                let team_shapes: Vec<bgi_mask::MaskShape> = team
+                    .slots
+                    .iter()
+                    .map(|slot| bgi_mask::MaskShape::Text {
+                        text: format!(
+                            "{}:{}:{:?}",
+                            slot.position,
+                            slot.name.as_deref().unwrap_or("Unknown"),
+                            slot.method
+                        ),
+                        origin: bgi_mask::Pt::new(8.0, 8.0 + (slot.position as f32 - 1.0) * 28.0),
+                        style: None,
+                    })
+                    .collect();
+                m.set(bgi_mask::MaskGroup::recognition("combat.team"), team_shapes);
+            }
+        }
+    }
     FightIo::log(
         host,
         FightLogLevel::Info,
@@ -649,6 +720,19 @@ pub(crate) fn active_avatar_index(host: &mut CorePathingHost) -> i32 {
             return -1;
         }
     };
+    // 方案 A：`[当前角色]` shapes（出战槽位 + 箭头）
+    if let Some(m) = host.combat_vision.mask.clone() {
+        let mut shapes = Vec::new();
+        if let Some(idx) = result.detection.index {
+            if let Some(r) = layout.index_rects.get(usize::from(idx) - 1) {
+                shapes.push(mask_rect(*r, Some(MASK_GREEN)));
+            }
+        }
+        if let Some(arrow) = result.detection.arrow {
+            shapes.push(mask_rect(arrow.rect, Some(MASK_GREEN)));
+        }
+        m.set(bgi_mask::MaskGroup::recognition("combat.active"), shapes);
+    }
     FightIo::log(
         host,
         FightLogLevel::Debug,

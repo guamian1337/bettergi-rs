@@ -113,7 +113,7 @@ impl UiHost {
             CreateWindowExW(
                 Default::default(),
                 class_name,
-                w!("BetterGI-RS（基础寻路 MVP · 关窗退托盘释放渲染上下文）"),
+                w!("BetterGI-RS"),
                 WS_OVERLAPPEDWINDOW,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -787,5 +787,221 @@ fn read_clipboard_text(hwnd: HWND) -> Option<String> {
         })();
         let _ = CloseClipboard();
         text
+    }
+}
+
+#[cfg(test)]
+mod ui_preview_tests {
+    use super::*;
+    use bgi_control::{
+        PathSummary, ScriptGroupProjectSummary, ScriptGroupSummary, WindowCandidate,
+        create_control_bus,
+    };
+
+    #[test]
+    #[ignore = "renders offscreen main UI preview PNG"]
+    fn render_main_ui_preview_png() {
+        let out_path = std::env::var("BGI_MAIN_UI_SHOT").expect("BGI_MAIN_UI_SHOT must be set");
+        let (w, h) = (1120u32, 740u32);
+
+        let mut snap = bgi_control::UiSnapshot::default();
+        let preview_tab = std::env::var("BGI_MAIN_UI_TAB").unwrap_or_else(|_| "home".to_string());
+        if preview_tab == "triggers" {
+            snap.capturer_active = true;
+            snap.triggers_active = true;
+            snap.config.auto_skip = true;
+            snap.config.auto_eat = true;
+        }
+        snap.selected_window = Some(WindowCandidate {
+            hwnd: 0x1234,
+            title: "原神".to_string(),
+            process_name: "YuanShen.exe".to_string(),
+            width: 1920,
+            height: 1080,
+        });
+        snap.available_windows = vec![snap.selected_window.clone().unwrap()];
+        snap.raw_input_active = true;
+        snap.script_groups = vec![ScriptGroupSummary {
+            index: 0,
+            name: "日常一条龙".to_string(),
+            project_count: 2,
+            enabled_count: 2,
+            projects: vec![
+                ScriptGroupProjectSummary {
+                    index: 0,
+                    name: "202璃月-渌华池3.json".to_string(),
+                    project_type: "Pathing".to_string(),
+                    folder_name: "璃月".to_string(),
+                    enabled: true,
+                },
+                ScriptGroupProjectSummary {
+                    index: 1,
+                    name: "自动领取".to_string(),
+                    project_type: "Javascript".to_string(),
+                    folder_name: String::new(),
+                    enabled: true,
+                },
+            ],
+        }];
+        snap.paths = vec![PathSummary {
+            name: "202璃月-渌华池3".to_string(),
+            file_path: "璃月/202璃月-渌华池3.json".to_string(),
+            waypoint_count: 6,
+            supported_count: 6,
+            skipped_actions: vec![],
+        }];
+
+        let (mut client, _dispatcher, _core_endpoint) = create_control_bus(snap);
+        let mut app_ui = BgiAppUi::new();
+        match preview_tab.as_str() {
+            "triggers" => app_ui.set_active_tab(bgi_ui::NavTab::Triggers),
+            "tasks" => app_ui.set_active_tab(bgi_ui::NavTab::Tasks),
+            _ => app_ui.set_active_tab(bgi_ui::NavTab::Home),
+        }
+        let egui_ctx = egui::Context::default();
+        BgiAppUi::configure_context(&egui_ctx);
+
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = rt
+            .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                compatible_surface: None,
+                ..Default::default()
+            }))
+            .unwrap();
+        let (device, queue) = rt
+            .block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            .unwrap();
+        let tex_format = wgpu::TextureFormat::Rgba8Unorm;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("main_ui_preview"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: tex_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut renderer = Renderer::new(&device, tex_format, RendererOptions::default());
+
+        let raw = RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(w as f32, h as f32),
+            )),
+            ..Default::default()
+        };
+        // 运行 2 帧使布局与宽度计算收敛，并保留第 1 帧的字体纹理上传
+        let mut out = egui_ctx.run_ui(raw.clone(), |ui| {
+            let _ = app_ui.render(ui, &mut client);
+        });
+        for (id, deltas) in &out.textures_delta.set {
+            for delta in deltas {
+                renderer.update_texture(&device, &queue, *id, delta);
+            }
+        }
+        for id in &out.textures_delta.free {
+            renderer.free_texture(id);
+        }
+        out.textures_delta.clear();
+        out = egui_ctx.run_ui(raw, |ui| {
+            let _ = app_ui.render(ui, &mut client);
+        });
+        let clipped = egui_ctx.tessellate(out.shapes, 1.0);
+        let screen = ScreenDescriptor {
+            size_in_pixels: [w, h],
+            pixels_per_point: 1.0,
+        };
+        for (id, deltas) in &out.textures_delta.set {
+            for delta in deltas {
+                renderer.update_texture(&device, &queue, *id, delta);
+            }
+        }
+        for id in &out.textures_delta.free {
+            renderer.free_texture(id);
+        }
+        out.textures_delta.clear();
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let cmds = renderer.update_buffers(&device, &queue, &mut enc, &clipped, &screen);
+        {
+            let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("main_ui_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let mut pass = pass.forget_lifetime();
+            renderer.render(&mut pass, &clipped, &screen);
+        }
+        queue.submit(cmds.into_iter().chain(std::iter::once(enc.finish())));
+
+        let padded = (w * 4).div_ceil(256) * 256;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("main_ui_readback"),
+            size: (padded * h) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc2.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(enc2.finish()));
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let src = (y * padded) as usize;
+            let dst = (y * w * 4) as usize;
+            rgba[dst..dst + (w * 4) as usize].copy_from_slice(&data[src..src + (w * 4) as usize]);
+        }
+        drop(data);
+        buf.unmap();
+        let img = image::RgbaImage::from_raw(w, h, rgba).unwrap();
+        img.save(&out_path).unwrap();
     }
 }

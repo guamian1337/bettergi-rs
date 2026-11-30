@@ -2739,6 +2739,42 @@ pub(crate) async fn handle_command(
                     "Capture",
                     format!("已绑定窗口: {} ({}x{})", w.title, w.width, w.height),
                 );
+            } else {
+                snapshot.capturer_active = false;
+            }
+            Ok(())
+        }
+        CoreCommand::SetCapturerActive(enabled) => {
+            if enabled {
+                if snapshot.selected_window.is_none() {
+                    let pref = snapshot.config.preferred_process.clone();
+                    let list =
+                        tokio::task::spawn_blocking(move || enumerate_candidate_windows(&pref))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    snapshot.selected_window = list
+                        .iter()
+                        .find(|w| {
+                            w.process_name
+                                .eq_ignore_ascii_case(&snapshot.config.preferred_process)
+                        })
+                        .cloned();
+                    snapshot.available_windows = list;
+                }
+                let Some(win) = &snapshot.selected_window else {
+                    return Err("未找到目标游戏窗口，请先启动游戏或手动选择窗口".to_string());
+                };
+                snapshot.capturer_active = true;
+                core.emit_log(
+                    LogLevel::Info,
+                    "Capture",
+                    format!("截图器已启动 -> {} ({}x{})", win.title, win.width, win.height),
+                );
+            } else {
+                snapshot.capturer_active = false;
+                let mut cap_guard = capturer.lock().unwrap();
+                release_idle_capturer(snapshot, &mut cap_guard, core);
+                core.emit_log(LogLevel::Info, "Capture", "截图器已停止");
             }
             Ok(())
         }
@@ -3250,6 +3286,7 @@ pub(crate) async fn handle_command(
         }
         CoreCommand::EmergencyStop => {
             snapshot.preview_enabled = false;
+            snapshot.capturer_active = false;
             stop_and_join_active_pathing(
                 snapshot,
                 active_pathing,
@@ -3279,6 +3316,7 @@ pub(crate) async fn handle_command(
         }
         CoreCommand::ShutdownCore => {
             snapshot.preview_enabled = false;
+            snapshot.capturer_active = false;
             stop_and_join_active_pathing(snapshot, active_pathing, core, "核心退出，终止寻路任务")
                 .await?;
             trigger_runtime.set_task_mode(false);
