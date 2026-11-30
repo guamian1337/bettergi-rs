@@ -109,7 +109,7 @@ fn mask_rect(r: Rect, stroke: Option<bgi_mask::Stroke>) -> bgi_mask::MaskShape {
 const MASK_RED: bgi_mask::Stroke = bgi_mask::Stroke::new(bgi_mask::Rgba::RED, 2.0);
 const MASK_GREEN: bgi_mask::Stroke = bgi_mask::Stroke::new(bgi_mask::Rgba::LIME_GREEN, 2.0);
 
-fn avatar_identity_from_label(
+pub(crate) fn avatar_identity_from_label(
     classification: &CombatClassification,
 ) -> Result<(String, f32), String> {
     let label = classification.label.as_str();

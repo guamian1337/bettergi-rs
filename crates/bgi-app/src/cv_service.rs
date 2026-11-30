@@ -12,6 +12,9 @@ use bgi_cv::attribute_page::attribute_tab_ocr_image;
 use bgi_cv::auto_pick_templates::{AutoPickObservation, AutoPickPromptMatcher};
 use bgi_cv::auto_wood_templates::{AutoWoodMatcher, AutoWoodObservation, AutoWoodProbes};
 use bgi_cv::chest_templates::{ChestMatcher, ChestObservation};
+use bgi_cv::combat_templates::{
+    AvatarActiveCheckContext, CombatTemplateMatcher, asset_scale, to_gray,
+};
 use bgi_cv::expedition::{ExpeditionMatcher, ExpeditionObservation};
 use bgi_cv::fishing_templates::FishingMatcher;
 use bgi_cv::matchers::{extract_minimap_bgr, frame_to_bgr_mat};
@@ -21,7 +24,7 @@ use bgi_cv::reward_cards::{
     REWARD_BAND_ROI_1080P, RewardCountPreparation, detect_reward_card_rects, prepare_reward_card,
 };
 use bgi_cv::reward_templates::RewardTemplateMatcher;
-use bgi_cv::sift_map::BigMapSiftMatcher;
+use bgi_cv::sift_map::{BigMapSiftMatcher, MiniMapSiftLocalizer};
 use bgi_cv::teyvat_minimap::{FineGrayMode, LayerLoadScope, TeyvatMiniMapLocalizer};
 use bgi_cv::ui_templates::{
     MotionStatus as CvMotionStatus, ScreenProbe, UiScreenMatcher, UiScreenProbes, UiTemplateMatcher,
@@ -77,11 +80,19 @@ fn screen_text(label: &str, probe: &ScreenProbe) -> String {
     probe_text(label, probe.best, probe.hit)
 }
 
+pub(crate) struct SkillCdTeamSnapshot {
+    pub names: [String; 4],
+    pub active_slot: Option<usize>,
+    pub complete: bool,
+}
+
 /// Manages lazy-loaded CV/OCR engines, pathing localization steps, debug probes, and failure dumps.
 pub(crate) struct CvOcrServices {
     assets: AssetCatalog,
     sift: Option<BigMapSiftMatcher>,
     minimap: Option<TeyvatMiniMapLocalizer>,
+    minimap_sift: Option<MiniMapSiftLocalizer>,
+    minimap_match_method: Option<String>,
     orient: Option<MiniMapPreprocessor>,
     ui_matcher: Option<UiTemplateMatcher>,
     ui_screens: Option<UiScreenMatcher>,
@@ -101,6 +112,7 @@ pub(crate) struct CvOcrServices {
     combat_classifier: Option<CombatClassifier>,
     combat_load_e: Option<bool>,
     combat_classifier_last_used: Option<Instant>,
+    combat_matcher: Option<CombatTemplateMatcher>,
     ocr: Option<PaddleOcrEngine>,
     map_gray_mode: FineGrayMode,
     last_minimap_pos: Option<(f32, f32)>,
@@ -128,6 +140,8 @@ impl CvOcrServices {
             assets,
             sift: None,
             minimap: None,
+            minimap_sift: None,
+            minimap_match_method: None,
             orient: None,
             ui_matcher: None,
             ui_screens: None,
@@ -147,6 +161,7 @@ impl CvOcrServices {
             combat_classifier: None,
             combat_load_e: None,
             combat_classifier_last_used: None,
+            combat_matcher: None,
             ocr: None,
             last_minimap_pos: None,
             cooking_ui_checked: None,
@@ -206,6 +221,18 @@ impl CvOcrServices {
         self.last_minimap_pos = pos;
     }
 
+    pub(crate) fn set_minimap_match_method(&mut self, method: Option<String>) {
+        self.minimap_match_method = method
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    fn uses_sift_minimap(&self) -> bool {
+        self.minimap_match_method
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("SIFT"))
+    }
+
     /// Dumps one frame under `log/failed` without throttling and without logging, so the
     /// caller can attach the path to its own failure message instead of emitting a
     /// second, nearly identical line.
@@ -253,6 +280,29 @@ impl CvOcrServices {
             self.minimap = Some(localizer);
         }
         Ok(self.minimap.as_mut().unwrap())
+    }
+
+    fn ensure_minimap_sift(&mut self) -> Result<&mut MiniMapSiftLocalizer, String> {
+        if self.minimap_sift.is_none() {
+            let teyvat_dir = self.teyvat_map_dir();
+            let started = Instant::now();
+            let mut localizer =
+                MiniMapSiftLocalizer::new(&teyvat_dir, Duration::from_secs(180))
+                    .map_err(|e| e.to_string())?;
+            localizer.ensure_loaded().map_err(|e| e.to_string())?;
+            self.log_pub.emit(
+                LogLevel::Info,
+                "CV",
+                format!(
+                    "[小地图 SIFT] 已加载 2048 特征库 ({} 层, {:.0}ms, dir={})",
+                    localizer.loaded_layer_count(),
+                    started.elapsed().as_secs_f32() * 1000.0,
+                    teyvat_dir.display(),
+                ),
+            );
+            self.minimap_sift = Some(localizer);
+        }
+        Ok(self.minimap_sift.as_mut().unwrap())
     }
 
     fn ensure_sift(&mut self) -> Result<&mut BigMapSiftMatcher, String> {
@@ -366,6 +416,88 @@ impl CvOcrServices {
         }
         self.combat_classifier_last_used = Some(Instant::now());
         Ok(self.combat_classifier.as_mut().expect("just loaded"))
+    }
+
+    fn ensure_combat_matcher(&mut self) -> Result<&CombatTemplateMatcher, String> {
+        if self.combat_matcher.is_none() {
+            let matcher = CombatTemplateMatcher::new().map_err(|e| e.to_string())?;
+            self.combat_matcher = Some(matcher);
+        }
+        Ok(self.combat_matcher.as_ref().expect("just initialized"))
+    }
+
+    /// 静默识别当前出战队伍角色名（1~4 号位）及当前场上槽位，供后台技能 CD 兜底与初始激活槽同步。
+    pub(crate) fn detect_skill_cd_team_step(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<SkillCdTeamSnapshot, String> {
+        let bgr = frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
+        let matcher = self.ensure_combat_matcher()?.clone();
+        let scale = asset_scale(bgr.cols(), bgr.rows());
+        let multiplayer = matcher.detect_multiplayer(&bgr).map_err(|e| e.to_string())?;
+        let layout = matcher
+            .discover_layout_or_fixed(&bgr, multiplayer.status, scale)
+            .map_err(|e| e.to_string())?;
+
+        let slot_count = layout.avatar_rois.len().min(4);
+        let mut names: [String; 4] = Default::default();
+        if slot_count > 0 {
+            let load_e = self.combat_load_e.unwrap_or(false);
+            let _ = self.ensure_combat_classifier(load_e)?;
+            let table = bgi_task::fight::avatar::CombatAvatarTable::global();
+
+            for (idx, (&avatar_roi, &ocr_roi)) in layout
+                .avatar_rois
+                .iter()
+                .zip(&layout.ocr_rois)
+                .take(4)
+                .enumerate()
+            {
+                let mut resolved: Option<String> = None;
+                if let Ok(view) = opencv::core::Mat::roi(&bgr, avatar_roi)
+                    && let Ok(crop) = view.try_clone()
+                    && let Some(classifier) = self.combat_classifier.as_mut()
+                    && let Ok(classification) = classifier.classify_avatar(&crop)
+                    && let Ok((name, _)) =
+                        crate::combat_vision::avatar_identity_from_label(&classification)
+                {
+                    resolved = Some(name);
+                }
+                if resolved.is_none()
+                    && let Ok(ocr) = self.ocr_script_mat(&bgr, Some(ocr_roi))
+                {
+                    let chinese = crate::fight_host::extract_chinese(&ocr.text);
+                    if let Some(name) = table
+                        .standardize_name(&chinese)
+                        .filter(|n| table.is_known_avatar_name(n) && *n != "未知角色")
+                    {
+                        resolved = Some(name.to_string());
+                    }
+                }
+                if let Some(name) = resolved {
+                    names[idx] = name;
+                }
+            }
+        }
+
+        let active_slot = to_gray(&bgr).ok().and_then(|gray| {
+            let mut active_ctx = AvatarActiveCheckContext::default();
+            matcher
+                .detect_active_avatar(&gray, &layout.index_rects, scale, &mut active_ctx)
+                .ok()
+                .and_then(|res| res.detection.index)
+                .and_then(|idx| usize::from(idx).checked_sub(1))
+                .filter(|slot| *slot < 4)
+        });
+        let complete = slot_count > 0 && names[..slot_count].iter().all(|s| !s.is_empty());
+        Ok(SkillCdTeamSnapshot {
+            names,
+            active_slot,
+            complete,
+        })
     }
 
     fn ensure_ui_matcher(&mut self) -> Result<&UiTemplateMatcher, String> {
@@ -1415,7 +1547,7 @@ impl CvOcrServices {
         }
         // 未加载小地图引擎时（独立截图器 / 纯实时触发）不再因 UI 分类去加载 288 层地图模板，
         // 避免空闲态每 250ms 触发重匹配卡顿并常驻 ~500MB 地图缓存。
-        if self.minimap.is_none() {
+        if self.minimap.is_none() && (!self.uses_sift_minimap() || self.minimap_sift.is_none()) {
             return UiCategory::Unknown;
         }
         let previous = self.last_minimap_pos;
@@ -1569,9 +1701,33 @@ impl CvOcrServices {
         is_bgr24: bool,
     ) -> Result<QuickTeleportProbe, String> {
         let frame = frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
-        self.ensure_quick_teleport_matcher()?
+        let mut probe = self
+            .ensure_quick_teleport_matcher()?
             .detect(&frame)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if probe.in_big_map && probe.teleport_button.is_none() && probe.has_map_close {
+            let cw = frame.cols();
+            let ch = frame.rows();
+            let scale = (cw as f64 / 1920.0).min(ch as f64 / 1080.0);
+            let roi_x = (1440.0 * scale).round().max(0.0) as i32;
+            let roi_y = (ch as f64 - 120.0 * scale).round().max(0.0) as i32;
+            let roi_w = (cw - roi_x - (20.0 * scale).round() as i32).max(1);
+            let roi_h = (ch - roi_y - (10.0 * scale).round() as i32).max(1);
+            let roi = opencv::core::Rect::new(roi_x, roi_y, roi_w, roi_h);
+            if let Ok(ocr) = self.ocr_script_mat(&frame, Some(roi))
+                && let Some(hit) = ocr.regions.iter().find(|r| {
+                    let t = r.text.trim();
+                    (t.contains("传送") && !t.contains("锚点") && !t.contains("传送点"))
+                        || t.eq_ignore_ascii_case("Teleport")
+                })
+            {
+                let cx = (hit.x + hit.width * 0.5).round() as i32;
+                let cy = (hit.y + hit.height * 0.5).round() as i32;
+                probe.teleport_button = Some((cx.clamp(0, cw - 1), cy.clamp(0, ch - 1)));
+                probe.has_map_close = false;
+            }
+        }
+        Ok(probe)
     }
 
     pub(crate) fn reset_cooking_ui_cache(&mut self) {
@@ -1637,20 +1793,30 @@ impl CvOcrServices {
             frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
         let minimap_bgr = extract_minimap_bgr(&full_bgr).map_err(|e| e.to_string())?;
         let hint = prev_override.or(self.last_minimap_pos);
-        let mut located = self
-            .ensure_minimap()?
-            .locate(&minimap_bgr, hint, 2)
-            .map_err(|e| e.to_string())?;
+        let mut located = if self.uses_sift_minimap() {
+            self.ensure_minimap_sift()?
+                .locate(&minimap_bgr, hint)
+                .map_err(|e| e.to_string())?
+        } else {
+            self.ensure_minimap()?
+                .locate(&minimap_bgr, hint, 2)
+                .map_err(|e| e.to_string())?
+        };
         if located.is_none() && hint.is_some() && prev_override.is_some() {
             self.log_pub.emit(
                 LogLevel::Debug,
                 "CV",
                 format!("[小地图] 局部提示 {hint:?} 未命中，回退全图匹配"),
             );
-            located = self
-                .ensure_minimap()?
-                .locate(&minimap_bgr, None, 2)
-                .map_err(|e| e.to_string())?;
+            located = if self.uses_sift_minimap() {
+                self.ensure_minimap_sift()?
+                    .locate(&minimap_bgr, None)
+                    .map_err(|e| e.to_string())?
+            } else {
+                self.ensure_minimap()?
+                    .locate(&minimap_bgr, None, 2)
+                    .map_err(|e| e.to_string())?
+            };
         }
         if let Some(m) = located {
             let motion = self
@@ -1868,6 +2034,7 @@ impl CvOcrServices {
             });
         self.sift = None;
         self.minimap = None;
+        self.minimap_sift = None;
         self.ui_matcher = None;
         self.chest_matcher = None;
         self.auto_pick_matcher = None;
@@ -1892,6 +2059,11 @@ impl CvOcrServices {
             && mm.unload_if_idle()
         {
             unloaded.push("TeyvatMiniMap");
+        }
+        if let Some(mm_sift) = self.minimap_sift.as_mut()
+            && mm_sift.unload_if_idle()
+        {
+            unloaded.push("TeyvatMiniMapSift");
         }
         if let Some(ocr) = self.ocr.as_mut() {
             let was_loaded = ocr.is_loaded();

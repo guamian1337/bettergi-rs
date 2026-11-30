@@ -886,7 +886,6 @@ fn start_basic_pathing_task(
         events_tx: pathing_tx.clone(),
         current_index: None,
         pauses: trigger_runtime.task_pauses(),
-        input_pause: None,
         held_keys: Default::default(),
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
@@ -1145,7 +1144,6 @@ fn start_auto_cook_task(
         events_tx: pathing_tx.clone(),
         current_index: None,
         pauses: trigger_runtime.task_pauses(),
-        input_pause: None,
         held_keys: Default::default(),
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
@@ -1386,7 +1384,6 @@ fn start_reward_claim_task(
         events_tx: pathing_tx.clone(),
         current_index: None,
         pauses: trigger_runtime.task_pauses(),
-        input_pause: None,
         held_keys: Default::default(),
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
@@ -1615,7 +1612,6 @@ fn start_one_key_expedition_task(
         events_tx: pathing_tx.clone(),
         current_index: None,
         pauses: trigger_runtime.task_pauses(),
-        input_pause: None,
         held_keys: Default::default(),
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
@@ -2092,7 +2088,6 @@ fn start_auto_wood_task(
         events_tx: pathing_tx.clone(),
         current_index: None,
         pauses: trigger_runtime.task_pauses(),
-        input_pause: None,
         held_keys: Default::default(),
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
@@ -2178,7 +2173,6 @@ fn start_open_current_chest_task(
         events_tx: pathing_tx.clone(),
         current_index: None,
         pauses: trigger_runtime.task_pauses(),
-        input_pause: None,
         held_keys: Default::default(),
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
@@ -2485,7 +2479,6 @@ fn start_auto_fight_task(
         events_tx: pathing_tx.clone(),
         current_index: None,
         pauses: trigger_runtime.task_pauses(),
-        input_pause: None,
         held_keys: Default::default(),
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
@@ -2809,7 +2802,6 @@ fn start_artifact_salvage_preview_task(
         events_tx: pathing_tx.clone(),
         current_index: None,
         pauses: trigger_runtime.task_pauses(),
-        input_pause: None,
         held_keys: Default::default(),
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
@@ -3046,10 +3038,11 @@ pub(crate) async fn handle_command(
         }
         CoreCommand::SetPathingDir(dir) => {
             snapshot.config.pathing_dir = dir.clone();
-            let paths =
-                tokio::task::spawn_blocking(move || bgi_pathing::scan_path_directory(dir, 500))
-                    .await
-                    .map_err(|e| e.to_string())?;
+            let paths = tokio::task::spawn_blocking(move || {
+                bgi_pathing::scan_path_directory(dir, usize::MAX)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
             snapshot.paths = paths;
             snapshot.active_path_file = snapshot.paths.first().map(|p| p.file_path.clone());
             core.emit_log(
@@ -3238,12 +3231,13 @@ pub(crate) async fn handle_command(
         CoreCommand::RefreshPaths => {
             let dir = snapshot.config.pathing_dir.clone();
             if dir.trim().is_empty() {
-                return Err("请先填写路径目录".to_string());
+                return Err("请先选择或填写路径目录".to_string());
             }
-            let paths =
-                tokio::task::spawn_blocking(move || bgi_pathing::scan_path_directory(dir, 500))
-                    .await
-                    .map_err(|e| e.to_string())?;
+            let paths = tokio::task::spawn_blocking(move || {
+                bgi_pathing::scan_path_directory(dir, usize::MAX)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
             snapshot.paths = paths;
             Ok(())
         }
@@ -3628,7 +3622,6 @@ pub(crate) async fn handle_command(
                 events_tx: pathing_tx.clone(),
                 current_index: None,
                 pauses: trigger_runtime.task_pauses(),
-                input_pause: None,
                 held_keys: Default::default(),
                 right_mouse_held: false,
                 mining_limits: crate::mining_host::MiningActionLimits::from(
@@ -3710,7 +3703,6 @@ pub(crate) async fn handle_command(
                 events_tx: pathing_tx.clone(),
                 current_index: None,
                 pauses: trigger_runtime.task_pauses(),
-                input_pause: None,
                 held_keys: Default::default(),
                 right_mouse_held: false,
                 mining_limits: crate::mining_host::MiningActionLimits::from(
@@ -4147,10 +4139,25 @@ pub(crate) async fn handle_command(
         | CoreCommand::StopScriptGroup
         | CoreCommand::CreateScriptGroup { .. }
         | CoreCommand::DeleteScriptGroup { .. }
+        | CoreCommand::RenameScriptGroup { .. }
+        | CoreCommand::DuplicateScriptGroup { .. }
         | CoreCommand::AddScriptGroupProject { .. }
+        | CoreCommand::BatchAddScriptGroupProjects { .. }
+        | CoreCommand::ToggleScriptGroupProject { .. }
+        | CoreCommand::MoveScriptGroupProject { .. }
+        | CoreCommand::UpdateScriptGroupProject { .. }
         | CoreCommand::RemoveScriptGroupProject { .. }
+        | CoreCommand::BrowsePathingDir
+        | CoreCommand::OpenPathingDir
+        | CoreCommand::BrowseImportPathingFiles
+        | CoreCommand::ImportPathingFiles { .. }
         | CoreCommand::RefreshJsScripts
+        | CoreCommand::OpenJsScriptDir
+        | CoreCommand::BrowseImportJsScriptDir
+        | CoreCommand::ImportJsScriptDirs { .. }
+        | CoreCommand::SaveJsStandaloneSettings { .. }
         | CoreCommand::StartJsScript { .. }
+        | CoreCommand::StopActiveScript
         | CoreCommand::StartKeyMouseScript { .. }
         | CoreCommand::StartKeyMouseRecording
         | CoreCommand::StopKeyMouseRecording { .. }
@@ -4198,7 +4205,6 @@ where
         events_tx: pathing_tx.clone(),
         current_index: None,
         pauses: trigger_runtime.task_pauses(),
-        input_pause: None,
         held_keys: Default::default(),
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),

@@ -29,7 +29,9 @@ const CATS_TAIL_PNG: &[u8] = include_bytes!("../assets/ui/TheCatsTail.png");
 const TRAIN_PNG: &[u8] = include_bytes!("../assets/ui/Train.png");
 
 const OPTION_THRESHOLD: f64 = 0.80;
-const TELEPORT_BUTTON_THRESHOLD: f64 = 0.80;
+const TELEPORT_BUTTON_THRESHOLD: f64 = 0.76;
+const TELEPORT_CORE_THRESHOLD: f64 = 0.80;
+const MAP_SETTINGS_THRESHOLD: f64 = 0.74;
 const MAP_CHROME_THRESHOLD: f64 = 0.78;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +181,8 @@ pub struct QuickTeleportProbe {
 
 pub struct QuickTeleportMatcher {
     go_teleport_gray: Mat,
+    /// Inner core (`x: 7..34, y: 7..35`) inside the dark circular icon, immune to dark vs cream button background corners.
+    go_teleport_core_gray: Mat,
     map_settings_gray: Mat,
     map_close_gray: Mat,
     map_choose_gray: Mat,
@@ -187,8 +191,12 @@ pub struct QuickTeleportMatcher {
 
 impl QuickTeleportMatcher {
     pub fn new() -> Result<Self, CvError> {
+        let go_teleport_gray = decode_png(GO_TELEPORT_PNG, IMREAD_GRAYSCALE)?;
+        let go_teleport_core_gray =
+            Mat::roi(&go_teleport_gray, Rect::new(7, 7, 27, 28))?.try_clone()?;
         Ok(Self {
-            go_teleport_gray: decode_png(GO_TELEPORT_PNG, IMREAD_GRAYSCALE)?,
+            go_teleport_gray,
+            go_teleport_core_gray,
             map_settings_gray: decode_png(MAP_SETTINGS_PNG, IMREAD_GRAYSCALE)?,
             map_close_gray: decode_png(MAP_CLOSE_PNG, IMREAD_GRAYSCALE)?,
             map_choose_gray: decode_png(MAP_CHOOSE_PNG, IMREAD_GRAYSCALE)?,
@@ -275,10 +283,10 @@ impl QuickTeleportMatcher {
 
         // 先确认在大地图界面（左下角设置按钮），避免在主界面/菜单/加载动画误触。
         let in_big_map = clamp_roi(
-            (15.0 * scale).round() as i32,
-            ch - (100.0 * scale).round() as i32,
-            (80.0 * scale).round() as i32,
-            (85.0 * scale).round() as i32,
+            (10.0 * scale).round() as i32,
+            ch - (110.0 * scale).round() as i32,
+            (95.0 * scale).round() as i32,
+            (100.0 * scale).round() as i32,
             cw,
             ch,
         )
@@ -289,7 +297,7 @@ impl QuickTeleportMatcher {
                 &self.map_settings_gray,
                 roi,
                 scale,
-                MAP_CHROME_THRESHOLD,
+                MAP_SETTINGS_THRESHOLD,
             )
             .ok()?
         })
@@ -300,16 +308,16 @@ impl QuickTeleportMatcher {
         }
 
         let teleport_button = clamp_roi(
-            (1440.0 * scale).round() as i32,
-            ch - (120.0 * scale).round() as i32,
-            (115.0 * scale).round() as i32,
-            (120.0 * scale).round() as i32,
+            (1430.0 * scale).round() as i32,
+            ch - (125.0 * scale).round() as i32,
+            ((cw as f64) - 1600.0 * scale).max(200.0 * scale).round() as i32,
+            (125.0 * scale).round() as i32,
             cw,
             ch,
         )
         .and_then(|roi| {
             let sub = Mat::roi(&gray_full, roi).ok()?;
-            match_scaled_template(
+            if let Some((x, y, _)) = match_scaled_template(
                 &sub,
                 &self.go_teleport_gray,
                 roi,
@@ -317,7 +325,21 @@ impl QuickTeleportMatcher {
                 TELEPORT_BUTTON_THRESHOLD,
             )
             .ok()?
-            .map(|(x, y, _)| (x, y))
+            {
+                return Some((x, y));
+            }
+            let (cx, cy, _) = match_scaled_template(
+                &sub,
+                &self.go_teleport_core_gray,
+                roi,
+                scale,
+                TELEPORT_CORE_THRESHOLD,
+            )
+            .ok()??;
+            let half_w = (14.0 * scale).round() as i32;
+            let half_h = (14.0 * scale).round() as i32;
+            let patch_roi = clamp_roi(cx - half_w, cy - half_h, half_w * 2, half_h * 2, cw, ch)?;
+            region_has_yellow_teleport_pin(full_bgr, patch_roi).then_some((cx, cy))
         });
 
         if teleport_button.is_some() {
@@ -332,10 +354,10 @@ impl QuickTeleportMatcher {
         }
 
         let has_map_close = clamp_roi(
-            cw - (107.0 * scale).round() as i32,
-            (19.0 * scale).round() as i32,
-            (58.0 * scale).round() as i32,
-            (58.0 * scale).round() as i32,
+            cw - (125.0 * scale).round() as i32,
+            (10.0 * scale).round() as i32,
+            (115.0 * scale).round() as i32,
+            (80.0 * scale).round() as i32,
             cw,
             ch,
         )
@@ -354,10 +376,10 @@ impl QuickTeleportMatcher {
         }
 
         let has_map_choose = clamp_roi(
-            cw - (480.0 * scale).round() as i32,
+            cw - (490.0 * scale).round() as i32,
             0,
-            (100.0 * scale).round() as i32,
-            (70.0 * scale).round() as i32,
+            (120.0 * scale).round() as i32,
+            (75.0 * scale).round() as i32,
             cw,
             ch,
         )
@@ -454,6 +476,30 @@ fn region_has_white_candidate_text(full_bgr: &Mat, roi: Rect) -> bool {
     white_count >= 15 && (white_count * 100) <= total * 45
 }
 
+fn region_has_yellow_teleport_pin(full_bgr: &Mat, roi: Rect) -> bool {
+    let Ok(view) = Mat::roi(full_bgr, roi) else {
+        return false;
+    };
+    let mut yellow_count = 0usize;
+    let rows = view.rows();
+    let cols = view.cols();
+    for r in 0..rows {
+        for c in 0..cols {
+            let Ok(px) = view.at_2d::<core::Vec3b>(r, c) else {
+                continue;
+            };
+            let [b, g, r_ch] = px.0;
+            if r_ch >= 180 && g >= 135 && b <= 125 && r_ch > b.saturating_add(70) {
+                yellow_count += 1;
+                if yellow_count >= 12 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn match_scaled_multi(
     roi_gray: &impl core::ToInputArray,
     tpl: &Mat,
@@ -532,6 +578,66 @@ mod tests {
     fn matchers_initialize_embedded_templates() {
         AutoSkipTemplateMatcher::new().expect("AutoSkip templates decode");
         QuickTeleportMatcher::new().expect("QuickTeleport templates decode");
+    }
+
+    #[test]
+    fn teleport_core_matches_cream_background_and_shifted_close_button() {
+        use opencv::imgcodecs::{IMREAD_COLOR, imdecode};
+        let matcher = QuickTeleportMatcher::new().unwrap();
+        let settings_bgr = imdecode(
+            &opencv::core::Vector::<u8>::from_slice(MAP_SETTINGS_PNG),
+            IMREAD_COLOR,
+        )
+        .unwrap();
+        let teleport_bgr = imdecode(
+            &opencv::core::Vector::<u8>::from_slice(GO_TELEPORT_PNG),
+            IMREAD_COLOR,
+        )
+        .unwrap();
+        let close_bgr = imdecode(
+            &opencv::core::Vector::<u8>::from_slice(MAP_CLOSE_PNG),
+            IMREAD_COLOR,
+        )
+        .unwrap();
+
+        let mut canvas = Mat::new_rows_cols_with_default(
+            1080,
+            1920,
+            opencv::core::CV_8UC3,
+            Scalar::new(216.0, 229.0, 236.0, 0.0), // #ECE5D8 cream button background
+        )
+        .unwrap();
+        settings_bgr
+            .copy_to(&mut Mat::roi_mut(&mut canvas, Rect::new(35, 1000, settings_bgr.cols(), settings_bgr.rows())).unwrap())
+            .unwrap();
+        // Copy only the inner circular portion of GoTeleport onto the cream canvas (cream outer corners).
+        let core_src = Mat::roi(&teleport_bgr, Rect::new(4, 4, 33, 34)).unwrap();
+        core_src
+            .copy_to(&mut Mat::roi_mut(&mut canvas, Rect::new(1485, 986, 33, 34)).unwrap())
+            .unwrap();
+
+        let probe = matcher.detect(&canvas).unwrap();
+        assert!(probe.in_big_map, "expected big map detection");
+        assert!(
+            probe.teleport_button.is_some(),
+            "expected core teleport button match on cream background: {probe:?}"
+        );
+
+        // Remove teleport button and place MapCloseButton at x=1877 center (shifted right).
+        Mat::roi_mut(&mut canvas, Rect::new(1480, 980, 50, 50))
+            .unwrap()
+            .set_to(&Scalar::new(216.0, 229.0, 236.0, 0.0), &core::no_array())
+            .unwrap();
+        close_bgr
+            .copy_to(&mut Mat::roi_mut(&mut canvas, Rect::new(1858, 18, close_bgr.cols(), close_bgr.rows())).unwrap())
+            .unwrap();
+        let probe_close = matcher.detect(&canvas).unwrap();
+        assert!(probe_close.in_big_map);
+        assert_eq!(probe_close.teleport_button, None);
+        assert!(
+            probe_close.has_map_close,
+            "expected shifted MapCloseButton detection near x=1877: {probe_close:?}"
+        );
     }
 
     #[test]

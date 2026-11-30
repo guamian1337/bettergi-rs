@@ -10,15 +10,25 @@ const CONTROL_FILE: &str = "control.json5";
 const MAX_REF_DEPTH: usize = 32;
 
 pub fn merge_pathing_json(path: &Path) -> Result<Value, PathingError> {
-    let original = read_json5(path)?;
-    match merge_pathing_json_strict(path) {
+    let original = read_json_or_json5(path)?;
+    if !path
+        .parent()
+        .is_some_and(|parent| parent.join(CONTROL_FILE).is_file())
+    {
+        return Ok(original);
+    }
+    match merge_with_original(path, original.clone()) {
         Ok(merged) => Ok(merged),
         Err(_) => Ok(original),
     }
 }
 
 pub fn merge_pathing_json_strict(path: &Path) -> Result<Value, PathingError> {
-    let original = read_json5(path)?;
+    let original = read_json_or_json5(path)?;
+    merge_with_original(path, original)
+}
+
+fn merge_with_original(path: &Path, original: Value) -> Result<Value, PathingError> {
     let Some(parent) = path.parent() else {
         return Ok(original);
     };
@@ -34,8 +44,13 @@ pub fn merge_pathing_json_strict(path: &Path) -> Result<Value, PathingError> {
     Ok(apply_control(&control, original, &name))
 }
 
-fn read_json5(path: &Path) -> Result<Value, PathingError> {
-    let content = fs::read_to_string(path)?;
+fn read_json_or_json5(path: &Path) -> Result<Value, PathingError> {
+    let bytes = fs::read(path)?;
+    let trimmed = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    if let Ok(value) = serde_json::from_slice::<Value>(trimmed) {
+        return Ok(value);
+    }
+    let content = String::from_utf8_lossy(trimmed);
     Ok(json5::from_str(&content)?)
 }
 
@@ -61,7 +76,7 @@ fn resolve_control(
             canonical.display()
         )));
     }
-    let value = read_json5(&canonical)?;
+    let value = read_json_or_json5(&canonical)?;
     let Some(object) = value.as_object() else {
         return Err(PathingError::Merge("控制文件根节点必须是对象".into()));
     };

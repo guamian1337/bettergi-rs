@@ -33,3 +33,4 @@ tokio = { workspace = true, features = ["fs", "process"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 windows.workspace = true
+wry.workspace = true

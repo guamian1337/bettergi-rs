@@ -1,14 +1,15 @@
 mod theme;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use bgi_control::{
     AutoBossConfig, AutoDomainConfig, AutoLeyLineConfig, AutoMusicGameConfig, AutoPickListMode,
-    AutoSkipOptionMode, AutoStygianConfig, CaptureMode, ControlClient, CoreCommand, CoreEvent,
-    HtmlMaskConfig, LogEntry, LogLevel, MAX_LOG_HISTORY, MacroConfig, MapMaskConfig,
-    NotificationConfig, OneDragonConfig, OneDragonStepItem, OneDragonStepKind, PathSummary,
-    SkillCdConfig, TaskLimitsConfig, TaskState, UiSnapshot, UseRedeemCodeConfig,
+    AutoSkipOptionMode, AutoStygianConfig, BatchScriptGroupProject, CaptureMode, ControlClient,
+    CoreCommand, CoreEvent, HtmlMaskConfig, JsScriptSummary, JsSettingControlSummary, LogEntry,
+    LogLevel, MAX_LOG_HISTORY, MacroConfig, MapMaskConfig, NotificationConfig, OneDragonConfig,
+    OneDragonStepItem, OneDragonStepKind, PathSummary, ScriptGroupProjectSummary, SkillCdConfig,
+    TaskLimitsConfig, TaskState, UiSnapshot, UseRedeemCodeConfig,
 };
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, TextureHandle, TextureOptions, Vec2};
 use tokio::sync::oneshot;
@@ -95,12 +96,79 @@ pub enum NavTab {
     Triggers,
     Tasks,
     ScriptGroup,
+    Scripts,
     Pathing,
     Capture,
     Input,
     Logs,
     Settings,
     CvDebug,
+}
+
+#[derive(Debug, Clone)]
+enum SettingsModalTarget {
+    StandaloneJs {
+        folder_name: String,
+    },
+    GroupProject {
+        group: String,
+        index: i32,
+        is_js: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct SettingsEditModal {
+    title: String,
+    target: SettingsModalTarget,
+    controls: Vec<JsSettingControlSummary>,
+    values: serde_json::Value,
+    run_num: i32,
+}
+
+const PATH_ROW_HEIGHT: f32 = 52.0;
+const PICKER_PATH_ROW_HEIGHT: f32 = 26.0;
+
+#[derive(Debug, Clone)]
+struct IndexedPathEntry {
+    folder: String,
+    file_name: String,
+    search_lower: String,
+}
+
+#[derive(Debug, Clone)]
+struct PathFolderNode {
+    name: String,
+    full_path: String,
+    total_count: usize,
+    children: Vec<PathFolderNode>,
+}
+
+#[derive(Debug, Clone)]
+struct PickerFolderOption {
+    full_path: String,
+    label: String,
+}
+
+#[derive(Debug, Default)]
+struct PathingUiCache {
+    last_snapshot_ptr: usize,
+    last_fingerprint: (usize, u64),
+    revision: u64,
+    entries: Vec<IndexedPathEntry>,
+    tree_roots: Vec<PathFolderNode>,
+    root_direct_count: usize,
+    folder_count: usize,
+    picker_folder_options: Vec<PickerFolderOption>,
+    main_filter_revision: u64,
+    main_filter_text: String,
+    main_filter_folder: String,
+    main_filter_direct_only: bool,
+    main_filtered: Vec<usize>,
+    picker_filter_revision: u64,
+    picker_filter_text: String,
+    picker_filter_folder: String,
+    picker_filtered: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +192,14 @@ pub struct BgiAppUi {
     preview_texture: Option<TextureHandle>,
     last_preview_seq: u64,
     path_filter: String,
+    path_folder_filter: String,
+    path_folder_direct_only: bool,
+    expanded_path_folders: BTreeSet<String>,
+    path_cache: PathingUiCache,
+    selected_path_files: BTreeSet<String>,
+    path_target_group: String,
     pathing_dir_draft: String,
+    last_pathing_dir_snapshot: String,
     pathing_runs_draft: u32,
     pathing_loop_delay_ms_draft: u64,
     pathing_wait_for_loading_draft: bool,
@@ -140,9 +215,22 @@ pub struct BgiAppUi {
     selected_script_group: String,
     script_group_from_index: String,
     new_group_name: String,
+    sg_rename_draft: String,
+    sg_rename_open: bool,
+    sg_duplicate_draft: String,
+    sg_duplicate_open: bool,
+    sg_picker_open: bool,
+    sg_picker_tab: usize,
+    sg_picker_filter: String,
+    sg_picker_folder: String,
+    sg_picker_selected_paths: BTreeSet<String>,
+    sg_picker_selected_js: BTreeSet<String>,
+    sg_picker_selected_km: BTreeSet<String>,
     new_project_name: String,
     new_project_folder: String,
     new_project_type: String,
+    script_filter: String,
+    settings_modal: Option<SettingsEditModal>,
     assets_dir_draft: String,
     preferred_proc_draft: String,
     fps_draft: i32,
@@ -214,11 +302,18 @@ impl BgiAppUi {
             preview_texture: None,
             last_preview_seq: 0,
             path_filter: String::new(),
+            path_folder_filter: String::new(),
+            path_folder_direct_only: false,
+            expanded_path_folders: BTreeSet::new(),
+            path_cache: PathingUiCache::default(),
+            selected_path_files: BTreeSet::new(),
+            path_target_group: String::new(),
             pathing_dir_draft: String::new(),
+            last_pathing_dir_snapshot: String::new(),
             pathing_runs_draft: 1,
             pathing_loop_delay_ms_draft: 1000,
             pathing_wait_for_loading_draft: false,
-            pathing_auto_pick_draft: false,
+            pathing_auto_pick_draft: true,
             auto_skip_draft: false,
             auto_eat_draft: false,
             auto_cook_interval_ms_draft: 10,
@@ -230,9 +325,22 @@ impl BgiAppUi {
             selected_script_group: String::new(),
             script_group_from_index: String::new(),
             new_group_name: String::new(),
+            sg_rename_draft: String::new(),
+            sg_rename_open: false,
+            sg_duplicate_draft: String::new(),
+            sg_duplicate_open: false,
+            sg_picker_open: false,
+            sg_picker_tab: 0,
+            sg_picker_filter: String::new(),
+            sg_picker_folder: String::new(),
+            sg_picker_selected_paths: BTreeSet::new(),
+            sg_picker_selected_js: BTreeSet::new(),
+            sg_picker_selected_km: BTreeSet::new(),
             new_project_name: String::new(),
             new_project_folder: String::new(),
             new_project_type: "Pathing".to_string(),
+            script_filter: String::new(),
+            settings_modal: None,
             assets_dir_draft: String::new(),
             preferred_proc_draft: String::new(),
             fps_draft: 10,
@@ -310,10 +418,53 @@ impl BgiAppUi {
 
         let snapshot = client.snapshot();
         self.sync_drafts_if_needed(&snapshot);
+        if self.active_tab == NavTab::Pathing || self.sg_picker_open {
+            self.path_cache.sync(&snapshot);
+        }
         if self.selected_script_group.is_empty()
             && let Some(first) = snapshot.script_groups.first()
         {
             self.selected_script_group = first.name.clone();
+        }
+        if self.path_target_group.is_empty()
+            && let Some(first) = snapshot.script_groups.first()
+        {
+            self.path_target_group = first.name.clone();
+        }
+        if snapshot.config.pathing_dir != self.last_pathing_dir_snapshot {
+            self.last_pathing_dir_snapshot = snapshot.config.pathing_dir.clone();
+            self.pathing_dir_draft = snapshot.config.pathing_dir.clone();
+        }
+
+        let dropped_paths: Vec<String> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_string_lossy().into_owned())
+                .filter(|p| !p.is_empty())
+                .collect()
+        });
+        if !dropped_paths.is_empty() {
+            match self.active_tab {
+                NavTab::Scripts => {
+                    self.send_cmd(
+                        client,
+                        "拖拽导入 JS 脚本",
+                        CoreCommand::ImportJsScriptDirs {
+                            paths: dropped_paths,
+                        },
+                    );
+                }
+                _ => {
+                    self.send_cmd(
+                        client,
+                        "拖拽导入地图路线",
+                        CoreCommand::ImportPathingFiles {
+                            paths: dropped_paths,
+                        },
+                    );
+                }
+            }
         }
 
         self.drain_events(client);
@@ -343,6 +494,7 @@ impl BgiAppUi {
                 NavTab::Triggers => self.render_triggers_tab(ui, client, &snapshot),
                 NavTab::Tasks => self.render_tasks_tab(ui, client, &snapshot),
                 NavTab::ScriptGroup => self.render_script_group_tab(ui, client, &snapshot),
+                NavTab::Scripts => self.render_scripts_tab(ui, client, &snapshot),
                 NavTab::Pathing => self.render_pathing_tab(ui, client, &snapshot),
                 NavTab::Capture => self.render_capture_tab(ui, client, &snapshot),
                 NavTab::Input => self.render_input_tab(ui, client, &snapshot),
@@ -350,6 +502,9 @@ impl BgiAppUi {
                 NavTab::Settings => self.render_settings_tab(ui, client, &snapshot),
                 NavTab::CvDebug => self.render_cv_debug_tab(ui, client, &snapshot),
             });
+
+        self.render_sg_picker_modal(&ctx, client, &snapshot);
+        self.render_settings_modal(&ctx, client);
 
         shell_action
     }
@@ -417,6 +572,9 @@ impl BgiAppUi {
                 theme::ACCENT_AMBER,
                 format!("配置组「{}」({idx}/{})", p.group_name, p.project_total),
             );
+        }
+        if let Some(script) = &snapshot.active_script_name {
+            return (theme::ACCENT_AMBER, format!("运行脚本：{script}"));
         }
         match &snapshot.task_state {
             TaskState::Idle => {
@@ -608,6 +766,7 @@ impl BgiAppUi {
                     (NavTab::Triggers, "实时触发"),
                     (NavTab::Tasks, "独立任务"),
                     (NavTab::ScriptGroup, "配置组"),
+                    (NavTab::Scripts, "JS / 键鼠脚本"),
                     (NavTab::Pathing, "地图追踪"),
                 ] {
                     if theme::nav_button(ui, self.active_tab == tab, label).clicked() {
@@ -717,7 +876,10 @@ impl BgiAppUi {
         client: &ControlClient,
         snapshot: &UiSnapshot,
     ) {
-        if !(snapshot.task_state.is_task_active() || snapshot.script_group_progress.is_some()) {
+        if !(snapshot.task_state.is_task_active()
+            || snapshot.script_group_progress.is_some()
+            || snapshot.active_script_name.is_some())
+        {
             return;
         }
         theme::accent_card(ui, theme::ACCENT_SKY, |ui| {
@@ -736,6 +898,14 @@ impl BgiAppUi {
                                 client,
                                 "停止配置组",
                                 CoreCommand::StopScriptGroup,
+                            );
+                        }
+                    } else if snapshot.active_script_name.is_some() {
+                        if ui.add(theme::danger_button("停止脚本")).clicked() {
+                            self.send_cmd(
+                                client,
+                                "停止脚本",
+                                CoreCommand::StopActiveScript,
                             );
                         }
                     } else if ui.add(theme::danger_button("停止任务")).clicked() {
@@ -2883,7 +3053,7 @@ impl BgiAppUi {
         });
     }
 
-    /// 配置组页：左列表 + 右详情（支持一键启停、行内断点续跑与添加/移除项目）。
+    /// 配置组页：左列表 + 右详情（支持分组管理、行内编排、JS 参数弹窗与仓库批量添加）。
     fn render_script_group_tab(
         &mut self,
         ui: &mut egui::Ui,
@@ -2893,7 +3063,7 @@ impl BgiAppUi {
         theme::page_header(
             ui,
             "配置组管理",
-            "读取 User/ScriptGroup/*.json，支持多路线串联执行、断点续跑与项目管理（当前支持 Pathing 路线执行）",
+            "管理 User/ScriptGroup/*.json，支持多类型项目串联、仓库多选批量添加、排序与 JS 动态配置",
         );
 
         let avail = ui.available_size();
@@ -3013,6 +3183,8 @@ impl BgiAppUi {
                                         .interact(egui::Sense::click());
                                     if resp.clicked() {
                                         self.selected_script_group = group.name.clone();
+                                        self.sg_rename_open = false;
+                                        self.sg_duplicate_open = false;
                                     }
                                     ui.add_space(4.0);
                                 }
@@ -3081,6 +3253,19 @@ impl BgiAppUi {
                                         );
                                         self.selected_script_group.clear();
                                     }
+                                    if ui
+                                        .add_enabled(!is_running, egui::Button::new("重命名"))
+                                        .clicked()
+                                    {
+                                        self.sg_rename_open = !self.sg_rename_open;
+                                        self.sg_duplicate_open = false;
+                                        self.sg_rename_draft = group.name.clone();
+                                    }
+                                    if ui.button("复制").clicked() {
+                                        self.sg_duplicate_open = !self.sg_duplicate_open;
+                                        self.sg_rename_open = false;
+                                        self.sg_duplicate_draft = format!("{}_副本", group.name);
+                                    }
                                     if is_running {
                                         if ui.add(theme::danger_button("停止配置组")).clicked() {
                                             self.send_cmd(
@@ -3113,7 +3298,7 @@ impl BgiAppUi {
                                             egui::TextEdit::singleline(
                                                 &mut self.script_group_from_index,
                                             )
-                                            .desired_width(56.0)
+                                            .desired_width(52.0)
                                             .hint_text("序号"),
                                         )
                                         .on_hover_text("可选：输入起始项目序号用于断点续跑，留空从头执行");
@@ -3121,6 +3306,64 @@ impl BgiAppUi {
                                 },
                             );
                         });
+
+                        if self.sg_rename_open && !is_running {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label("重命名为:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.sg_rename_draft)
+                                        .desired_width(200.0),
+                                );
+                                if ui.add(theme::primary_button("确认重命名")).clicked() {
+                                    let new_name = self.sg_rename_draft.trim().to_string();
+                                    if !new_name.is_empty() {
+                                        self.send_cmd(
+                                            client,
+                                            "重命名配置组",
+                                            CoreCommand::RenameScriptGroup {
+                                                old_name: group.name.clone(),
+                                                new_name: new_name.clone(),
+                                            },
+                                        );
+                                        self.selected_script_group = new_name;
+                                        self.sg_rename_open = false;
+                                    }
+                                }
+                                if ui.button("取消").clicked() {
+                                    self.sg_rename_open = false;
+                                }
+                            });
+                        }
+
+                        if self.sg_duplicate_open {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label("复制为新组名:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.sg_duplicate_draft)
+                                        .desired_width(200.0),
+                                );
+                                if ui.add(theme::primary_button("确认复制")).clicked() {
+                                    let new_name = self.sg_duplicate_draft.trim().to_string();
+                                    if !new_name.is_empty() {
+                                        self.send_cmd(
+                                            client,
+                                            "复制配置组",
+                                            CoreCommand::DuplicateScriptGroup {
+                                                source_name: group.name.clone(),
+                                                new_name: new_name.clone(),
+                                            },
+                                        );
+                                        self.selected_script_group = new_name;
+                                        self.sg_duplicate_open = false;
+                                    }
+                                }
+                                if ui.button("取消").clicked() {
+                                    self.sg_duplicate_open = false;
+                                }
+                            });
+                        }
 
                         if let Some(progress) = &snapshot.script_group_progress {
                             ui.add_space(6.0);
@@ -3140,23 +3383,49 @@ impl BgiAppUi {
 
                     ui.add_space(8.0);
 
+                    // 添加项目入口栏
+                    theme::card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !is_running,
+                                    theme::primary_button("+ 从仓库批量添加项目"),
+                                )
+                                .clicked()
+                            {
+                                self.sg_picker_open = true;
+                            }
+                            if ui.button("去地图追踪库选路线").clicked() {
+                                self.path_target_group = group.name.clone();
+                                self.active_tab = NavTab::Pathing;
+                            }
+                            if ui.button("去 JS / 键鼠库").clicked() {
+                                self.path_target_group = group.name.clone();
+                                self.active_tab = NavTab::Scripts;
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+
                     // 项目列表
                     theme::card(ui, |ui| {
                         theme::card_title(ui, "包含项目");
                         ui.add_space(4.0);
-                        let list_h = (avail.y - 265.0).max(160.0);
+                        let list_h = (avail.y - 255.0).max(180.0);
                         egui::ScrollArea::vertical()
                             .id_salt("sg_projects_scroll")
                             .max_height(list_h)
                             .show(ui, |ui| {
                                 if group.projects.is_empty() {
                                     ui.label(
-                                        RichText::new("此配置组还没有项目，可在下方添加。")
+                                        RichText::new("此配置组还没有项目，可点击上方“+ 从仓库批量添加项目”。")
                                             .size(12.5)
                                             .color(theme::TEXT_MUTED),
                                     );
                                 }
-                                for project in &group.projects {
+                                let proj_count = group.projects.len();
+                                for (pos, project) in group.projects.iter().enumerate() {
                                     let (type_fg, type_bg) = match project.project_type.as_str() {
                                         "Pathing" => (
                                             theme::ACCENT_SKY,
@@ -3178,6 +3447,25 @@ impl BgiAppUi {
                                         .inner_margin(Margin::symmetric(10, 6))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
+                                                let mut enabled = project.enabled;
+                                                if ui
+                                                    .add_enabled(
+                                                        !is_running,
+                                                        egui::Checkbox::new(&mut enabled, ""),
+                                                    )
+                                                    .on_hover_text("启用 / 禁用此项目")
+                                                    .changed()
+                                                {
+                                                    self.send_cmd(
+                                                        client,
+                                                        "切换项目启用状态",
+                                                        CoreCommand::ToggleScriptGroupProject {
+                                                            group: group.name.clone(),
+                                                            index: project.index,
+                                                            enabled,
+                                                        },
+                                                    );
+                                                }
                                                 ui.label(
                                                     RichText::new(format!("#{}", project.index))
                                                         .monospace()
@@ -3208,12 +3496,24 @@ impl BgiAppUi {
                                                         .color(theme::TEXT_MUTED),
                                                     );
                                                 }
-                                                if !project.enabled {
+                                                if project.run_num > 1 {
                                                     theme::badge(
                                                         ui,
-                                                        "禁用",
-                                                        theme::TEXT_MUTED,
-                                                        theme::BG_INPUT,
+                                                        &format!("×{}", project.run_num),
+                                                        theme::ACCENT_GREEN,
+                                                        Color32::from_rgba_unmultiplied(
+                                                            34, 197, 94, 28,
+                                                        ),
+                                                    );
+                                                }
+                                                if project.js_script_settings.is_some() {
+                                                    theme::badge(
+                                                        ui,
+                                                        "已配参",
+                                                        theme::ACCENT_AMBER,
+                                                        Color32::from_rgba_unmultiplied(
+                                                            245, 158, 11, 25,
+                                                        ),
                                                     );
                                                 }
 
@@ -3252,6 +3552,59 @@ impl BgiAppUi {
                                                                 },
                                                             );
                                                         }
+                                                        if ui
+                                                            .add_enabled(
+                                                                !is_running,
+                                                                egui::Button::new("⚙ 参数"),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.open_group_project_settings(
+                                                                &group.name,
+                                                                project,
+                                                                snapshot,
+                                                            );
+                                                        }
+                                                        if pos + 1 < proj_count
+                                                            && ui
+                                                                .add_enabled(
+                                                                    !is_running,
+                                                                    egui::Button::new("↓"),
+                                                                )
+                                                                .clicked()
+                                                        {
+                                                            let target_index =
+                                                                group.projects[pos + 1].index;
+                                                            self.send_cmd(
+                                                                client,
+                                                                "下移项目",
+                                                                CoreCommand::MoveScriptGroupProject {
+                                                                    group: group.name.clone(),
+                                                                    index: project.index,
+                                                                    target_index,
+                                                                },
+                                                            );
+                                                        }
+                                                        if pos > 0
+                                                            && ui
+                                                                .add_enabled(
+                                                                    !is_running,
+                                                                    egui::Button::new("↑"),
+                                                                )
+                                                                .clicked()
+                                                        {
+                                                            let target_index =
+                                                                group.projects[pos - 1].index;
+                                                            self.send_cmd(
+                                                                client,
+                                                                "上移项目",
+                                                                CoreCommand::MoveScriptGroupProject {
+                                                                    group: group.name.clone(),
+                                                                    index: project.index,
+                                                                    target_index,
+                                                                },
+                                                            );
+                                                        }
                                                     },
                                                 );
                                             });
@@ -3260,18 +3613,383 @@ impl BgiAppUi {
                                 }
                             });
                     });
+                },
+            );
+        });
+    }
 
-                    ui.add_space(8.0);
+    fn render_sg_picker_modal(
+        &mut self,
+        ctx: &egui::Context,
+        client: &ControlClient,
+        snapshot: &UiSnapshot,
+    ) {
+        if !self.sg_picker_open {
+            return;
+        }
+        let target_group = self.selected_script_group.clone();
+        if target_group.is_empty() {
+            self.sg_picker_open = false;
+            return;
+        }
+        let mut open = true;
+        egui::Window::new(format!("从仓库批量添加项目 -> 「{target_group}」"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(Vec2::new(660.0, 500.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for (tab_idx, label) in [
+                        (0usize, format!("地图路线 ({})", snapshot.paths.len())),
+                        (1usize, format!("JS 脚本 ({})", snapshot.js_scripts.len())),
+                        (2usize, format!("键鼠宏 ({})", snapshot.key_mouse_scripts.len())),
+                        (3usize, "Shell / 手动".to_string()),
+                    ] {
+                        if ui
+                            .selectable_label(self.sg_picker_tab == tab_idx, label)
+                            .clicked()
+                        {
+                            self.sg_picker_tab = tab_idx;
+                        }
+                    }
+                });
+                ui.separator();
 
-                    // 添加项目表单
-                    theme::card(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("添加项目:").strong());
-                            egui::ComboBox::from_id_salt("sg_new_proj_type")
-                                .width(105.0)
+                let filter_lower = self.sg_picker_filter.trim().to_ascii_lowercase();
+                match self.sg_picker_tab {
+                    0 => {
+                        self.path_cache
+                            .ensure_picker_filtered(&self.sg_picker_filter, &self.sg_picker_folder);
+                        let picker_count = self.path_cache.picker_filtered.len();
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("sg_picker_path_folder")
+                                .width(200.0)
+                                .selected_text(match self.sg_picker_folder.as_str() {
+                                    "" => format!("全部分类 ({})", snapshot.paths.len()),
+                                    "__ROOT__" => "根目录".to_string(),
+                                    other => other.to_string(),
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.sg_picker_folder,
+                                        String::new(),
+                                        format!("全部分类 ({})", snapshot.paths.len()),
+                                    );
+                                    for opt in &self.path_cache.picker_folder_options {
+                                        ui.selectable_value(
+                                            &mut self.sg_picker_folder,
+                                            opt.full_path.clone(),
+                                            &opt.label,
+                                        );
+                                    }
+                                });
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.sg_picker_filter)
+                                    .desired_width(210.0)
+                                    .hint_text("搜索路线名或路径..."),
+                            );
+                            if ui.button("全选当前").clicked() {
+                                for &idx in &self.path_cache.picker_filtered {
+                                    if let Some(p) = snapshot.paths.get(idx) {
+                                        self.sg_picker_selected_paths.insert(p.file_path.clone());
+                                    }
+                                }
+                            }
+                            if ui.button("清空").clicked() {
+                                self.sg_picker_selected_paths.clear();
+                            }
+                        });
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("sg_picker_paths_scroll")
+                            .max_height(320.0)
+                            .auto_shrink([false, false])
+                            .show_rows(ui, PICKER_PATH_ROW_HEIGHT, picker_count, |ui, row_range| {
+                                ui.set_width(ui.available_width());
+                                if snapshot.paths.is_empty() {
+                                    ui.label("尚未扫描到路线，请先在「地图追踪」页选择路径目录。");
+                                    return;
+                                }
+                                let row_w = ui.available_width();
+                                for filtered_pos in row_range {
+                                    let Some(&idx) = self.path_cache.picker_filtered.get(filtered_pos)
+                                    else {
+                                        continue;
+                                    };
+                                    let Some(p) = snapshot.paths.get(idx) else {
+                                        continue;
+                                    };
+                                    let entry = self.path_cache.entries.get(idx);
+                                    let folder_label = entry
+                                        .map(|e| {
+                                            if e.folder.is_empty() {
+                                                "根目录"
+                                            } else {
+                                                e.folder.as_str()
+                                            }
+                                        })
+                                        .unwrap_or("");
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(row_w, PICKER_PATH_ROW_HEIGHT),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let mut checked =
+                                                self.sg_picker_selected_paths.contains(&p.file_path);
+                                            if ui.checkbox(&mut checked, "").changed() {
+                                                if checked {
+                                                    self.sg_picker_selected_paths
+                                                        .insert(p.file_path.clone());
+                                                } else {
+                                                    self.sg_picker_selected_paths
+                                                        .remove(&p.file_path);
+                                                }
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{folder_label} · {} 点位",
+                                                            p.waypoint_count
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(theme::TEXT_MUTED),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&p.name)
+                                                                .color(theme::TEXT_PRIMARY),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(&p.file_path);
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
+                            });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            let count = self.sg_picker_selected_paths.len();
+                            if ui
+                                .add_enabled(
+                                    count > 0,
+                                    theme::primary_button(&format!("批量加入配置组 ({count})")),
+                                )
+                                .clicked()
+                            {
+                                let items: Vec<BatchScriptGroupProject> = self
+                                    .sg_picker_selected_paths
+                                    .iter()
+                                    .map(|fp| {
+                                        let (folder_name, name) =
+                                            split_pathing_folder_and_name(fp);
+                                        BatchScriptGroupProject {
+                                            project_type: "Pathing".to_string(),
+                                            folder_name,
+                                            name,
+                                            js_script_settings: None,
+                                        }
+                                    })
+                                    .collect();
+                                self.send_cmd(
+                                    client,
+                                    "批量添加路线到配置组",
+                                    CoreCommand::BatchAddScriptGroupProjects {
+                                        group: target_group.clone(),
+                                        items,
+                                    },
+                                );
+                                self.sg_picker_selected_paths.clear();
+                                self.sg_picker_open = false;
+                            }
+                        });
+                    }
+                    1 => {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.sg_picker_filter)
+                                    .desired_width(260.0)
+                                    .hint_text("搜索 JS 脚本名称/目录/简介..."),
+                            );
+                            if ui.button("全选").clicked() {
+                                for js in &snapshot.js_scripts {
+                                    self.sg_picker_selected_js.insert(js.folder_name.clone());
+                                }
+                            }
+                            if ui.button("清空").clicked() {
+                                self.sg_picker_selected_js.clear();
+                            }
+                        });
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("sg_picker_js_scroll")
+                            .max_height(330.0)
+                            .show(ui, |ui| {
+                                for js in &snapshot.js_scripts {
+                                    if !filter_lower.is_empty()
+                                        && !js.name.to_ascii_lowercase().contains(&filter_lower)
+                                        && !js
+                                            .folder_name
+                                            .to_ascii_lowercase()
+                                            .contains(&filter_lower)
+                                        && !js
+                                            .description
+                                            .to_ascii_lowercase()
+                                            .contains(&filter_lower)
+                                    {
+                                        continue;
+                                    }
+                                    let mut checked =
+                                        self.sg_picker_selected_js.contains(&js.folder_name);
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut checked, &js.name).changed() {
+                                            if checked {
+                                                self.sg_picker_selected_js
+                                                    .insert(js.folder_name.clone());
+                                            } else {
+                                                self.sg_picker_selected_js.remove(&js.folder_name);
+                                            }
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "v{} ({})",
+                                                js.version, js.folder_name
+                                            ))
+                                            .size(11.5)
+                                            .color(theme::TEXT_MUTED),
+                                        );
+                                        if js.has_settings {
+                                            theme::badge(
+                                                ui,
+                                                "可配参",
+                                                theme::ACCENT_AMBER,
+                                                Color32::from_rgba_unmultiplied(245, 158, 11, 25),
+                                            );
+                                        }
+                                    });
+                                }
+                            });
+                        ui.separator();
+                        let count = self.sg_picker_selected_js.len();
+                        if ui
+                            .add_enabled(
+                                count > 0,
+                                theme::primary_button(&format!("批量加入配置组 ({count})")),
+                            )
+                            .clicked()
+                        {
+                            let items: Vec<BatchScriptGroupProject> = snapshot
+                                .js_scripts
+                                .iter()
+                                .filter(|js| self.sg_picker_selected_js.contains(&js.folder_name))
+                                .map(|js| BatchScriptGroupProject {
+                                    project_type: "Javascript".to_string(),
+                                    folder_name: js.folder_name.clone(),
+                                    name: js.name.clone(),
+                                    js_script_settings: if js.has_settings {
+                                        Some(js.user_settings.clone())
+                                    } else {
+                                        None
+                                    },
+                                })
+                                .collect();
+                            self.send_cmd(
+                                client,
+                                "批量添加 JS 到配置组",
+                                CoreCommand::BatchAddScriptGroupProjects {
+                                    group: target_group.clone(),
+                                    items,
+                                },
+                            );
+                            self.sg_picker_selected_js.clear();
+                            self.sg_picker_open = false;
+                        }
+                    }
+                    2 => {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.sg_picker_filter)
+                                    .desired_width(260.0)
+                                    .hint_text("搜索键鼠宏名称..."),
+                            );
+                            if ui.button("全选").clicked() {
+                                for km in &snapshot.key_mouse_scripts {
+                                    self.sg_picker_selected_km.insert(km.clone());
+                                }
+                            }
+                            if ui.button("清空").clicked() {
+                                self.sg_picker_selected_km.clear();
+                            }
+                        });
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("sg_picker_km_scroll")
+                            .max_height(330.0)
+                            .show(ui, |ui| {
+                                for km in &snapshot.key_mouse_scripts {
+                                    if !filter_lower.is_empty()
+                                        && !km.to_ascii_lowercase().contains(&filter_lower)
+                                    {
+                                        continue;
+                                    }
+                                    let mut checked = self.sg_picker_selected_km.contains(km);
+                                    if ui.checkbox(&mut checked, km).changed() {
+                                        if checked {
+                                            self.sg_picker_selected_km.insert(km.clone());
+                                        } else {
+                                            self.sg_picker_selected_km.remove(km);
+                                        }
+                                    }
+                                }
+                            });
+                        ui.separator();
+                        let count = self.sg_picker_selected_km.len();
+                        if ui
+                            .add_enabled(
+                                count > 0,
+                                theme::primary_button(&format!("批量加入配置组 ({count})")),
+                            )
+                            .clicked()
+                        {
+                            let items: Vec<BatchScriptGroupProject> = self
+                                .sg_picker_selected_km
+                                .iter()
+                                .map(|km| BatchScriptGroupProject {
+                                    project_type: "KeyMouse".to_string(),
+                                    folder_name: km.clone(),
+                                    name: km.clone(),
+                                    js_script_settings: None,
+                                })
+                                .collect();
+                            self.send_cmd(
+                                client,
+                                "批量添加键鼠宏到配置组",
+                                CoreCommand::BatchAddScriptGroupProjects {
+                                    group: target_group.clone(),
+                                    items,
+                                },
+                            );
+                            self.sg_picker_selected_km.clear();
+                            self.sg_picker_open = false;
+                        }
+                    }
+                    _ => {
+                        ui.label(
+                            RichText::new("适用于 Shell 命令或手动指定相对路径：")
+                                .size(12.5)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("类型:");
+                            egui::ComboBox::from_id_salt("sg_manual_proj_type")
+                                .width(115.0)
                                 .selected_text(&self.new_project_type)
                                 .show_ui(ui, |ui| {
-                                    for kind in ["Pathing", "Javascript", "KeyMouse", "Shell"] {
+                                    for kind in ["Shell", "Pathing", "Javascript", "KeyMouse"] {
                                         ui.selectable_value(
                                             &mut self.new_project_type,
                                             kind.to_string(),
@@ -3279,119 +3997,463 @@ impl BgiAppUi {
                                         );
                                     }
                                 });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("目录(可选):");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.new_project_folder)
-                                    .desired_width(140.0)
-                                    .hint_text("相对文件夹（可选）"),
+                                    .desired_width(320.0)
+                                    .hint_text("相对文件夹（Shell 留空）"),
                             );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("名称/命令:");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.new_project_name)
-                                    .desired_width(170.0)
-                                    .hint_text("脚本 / 路线文件名"),
+                                    .desired_width(320.0)
+                                    .hint_text("脚本名 / 文件名 / cmd 命令"),
                             );
-                            if ui.add(theme::primary_button("添加")).clicked() {
-                                let pname = self.new_project_name.trim().to_string();
-                                if !pname.is_empty() {
-                                    self.send_cmd(
-                                        client,
-                                        "添加项目",
-                                        CoreCommand::AddScriptGroupProject {
-                                            group: group.name.clone(),
-                                            project_type: self.new_project_type.trim().to_string(),
-                                            folder_name: self.new_project_folder.trim().to_string(),
-                                            name: pname,
-                                        },
-                                    );
-                                    self.new_project_name.clear();
-                                }
-                            }
                         });
+                        ui.add_space(8.0);
+                        if ui.add(theme::primary_button("添加到配置组")).clicked() {
+                            let pname = self.new_project_name.trim().to_string();
+                            if !pname.is_empty() {
+                                self.send_cmd(
+                                    client,
+                                    "添加项目",
+                                    CoreCommand::AddScriptGroupProject {
+                                        group: target_group.clone(),
+                                        project_type: self.new_project_type.trim().to_string(),
+                                        folder_name: self.new_project_folder.trim().to_string(),
+                                        name: pname,
+                                    },
+                                );
+                                self.new_project_name.clear();
+                                self.sg_picker_open = false;
+                            }
+                        }
+                    }
+                }
+            });
+        if !open {
+            self.sg_picker_open = false;
+        }
+    }
+
+    fn open_standalone_js_settings(&mut self, js: &JsScriptSummary) {
+        self.settings_modal = Some(SettingsEditModal {
+            title: format!("JS 参数设置 - {}", js.name),
+            target: SettingsModalTarget::StandaloneJs {
+                folder_name: js.folder_name.clone(),
+            },
+            controls: js.controls.clone(),
+            values: js.user_settings.clone(),
+            run_num: 1,
+        });
+    }
+
+    fn open_group_project_settings(
+        &mut self,
+        group: &str,
+        project: &ScriptGroupProjectSummary,
+        snapshot: &UiSnapshot,
+    ) {
+        let matched_js = if project.project_type == "Javascript" {
+            snapshot.js_scripts.iter().find(|js| {
+                (!project.folder_name.is_empty() && js.folder_name == project.folder_name)
+                    || js.name == project.name
+            })
+        } else {
+            None
+        };
+        let controls = matched_js
+            .map(|js| js.controls.clone())
+            .unwrap_or_default();
+        let mut merged_values = matched_js
+            .map(|js| js.user_settings.clone())
+            .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+        if let (Some(base), Some(serde_json::Value::Object(saved))) = (
+            merged_values.as_object_mut(),
+            project.js_script_settings.as_ref(),
+        ) {
+            for (k, v) in saved {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+        self.settings_modal = Some(SettingsEditModal {
+            title: format!("项目参数 - {}", project.name),
+            target: SettingsModalTarget::GroupProject {
+                group: group.to_string(),
+                index: project.index,
+                is_js: project.project_type == "Javascript",
+            },
+            controls,
+            values: merged_values,
+            run_num: project.run_num.max(1),
+        });
+    }
+
+    fn render_settings_modal(&mut self, ctx: &egui::Context, client: &ControlClient) {
+        let Some(mut modal) = self.settings_modal.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut keep_open = true;
+        egui::Window::new(&modal.title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(Vec2::new(500.0, 440.0))
+            .show(ctx, |ui| {
+                if let SettingsModalTarget::GroupProject { .. } = &modal.target {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("执行次数:").strong());
+                        ui.add(
+                            egui::DragValue::new(&mut modal.run_num)
+                                .range(1..=999)
+                                .speed(0.2)
+                                .suffix(" 次"),
+                        );
+                    });
+                    ui.separator();
+                }
+
+                egui::ScrollArea::vertical()
+                    .id_salt("js_settings_modal_scroll")
+                    .max_height(330.0)
+                    .show(ui, |ui| {
+                        if modal.controls.is_empty() {
+                            ui.label(
+                                RichText::new("此项目未定义 settings.json 参数控件。")
+                                    .size(12.5)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        } else {
+                            render_settings_ui_controls(ui, &modal.controls, &mut modal.values);
+                        }
                     });
 
-                    ui.add_space(8.0);
-
-                    // 独立 JS 脚本与键鼠宏仓库直达卡片
-                    theme::card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            theme::card_title(ui, "JS 脚本与键鼠宏库（支持单独执行）");
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("刷新库").clicked() {
-                                    self.send_cmd(client, "刷新脚本库", CoreCommand::RefreshJsScripts);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if !modal.controls.is_empty() && ui.button("恢复默认").clicked() {
+                        modal.values = default_values_from_controls(&modal.controls);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("取消").clicked() {
+                            keep_open = false;
+                        }
+                        if ui.add(theme::primary_button("保存配置")).clicked() {
+                            match &modal.target {
+                                SettingsModalTarget::StandaloneJs { folder_name } => {
+                                    self.send_cmd(
+                                        client,
+                                        "保存 JS 参数配置",
+                                        CoreCommand::SaveJsStandaloneSettings {
+                                            folder_name: folder_name.clone(),
+                                            settings: modal.values.clone(),
+                                        },
+                                    );
                                 }
-                            });
-                        });
-                        ui.add_space(4.0);
-                        let task_active = snapshot.task_state.is_task_active() || snapshot.script_group_progress.is_some();
-                        egui::CollapsingHeader::new(format!(
-                            "独立 JS 脚本 ({}) · 键鼠脚本 ({})",
-                            snapshot.js_scripts.len(),
-                            snapshot.key_mouse_scripts.len()
-                        ))
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            for js in &snapshot.js_scripts {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&js.name).strong());
-                                    ui.label(RichText::new(format!("v{} ({})", js.version, js.folder_name)).size(11.5).color(theme::TEXT_MUTED));
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.add_enabled(!task_active, egui::Button::new("单独运行")).clicked() {
-                                            self.send_cmd(
-                                                client,
-                                                &format!("运行 JS「{}」", js.name),
-                                                CoreCommand::StartJsScript {
-                                                    folder_name: js.folder_name.clone(),
-                                                },
-                                            );
-                                        }
-                                        if ui.button("加入当前组").clicked() {
-                                            self.send_cmd(
-                                                client,
-                                                "添加 JS 项目",
-                                                CoreCommand::AddScriptGroupProject {
-                                                    group: group.name.clone(),
-                                                    project_type: "Javascript".to_string(),
-                                                    folder_name: js.folder_name.clone(),
-                                                    name: js.name.clone(),
-                                                },
-                                            );
-                                        }
-                                    });
-                                });
+                                SettingsModalTarget::GroupProject {
+                                    group,
+                                    index,
+                                    is_js,
+                                } => {
+                                    let js_settings = if *is_js && !modal.controls.is_empty() {
+                                        Some(modal.values.clone())
+                                    } else {
+                                        None
+                                    };
+                                    self.send_cmd(
+                                        client,
+                                        "更新项目参数",
+                                        CoreCommand::UpdateScriptGroupProject {
+                                            group: group.clone(),
+                                            index: *index,
+                                            run_num: modal.run_num.max(1),
+                                            js_script_settings: js_settings,
+                                        },
+                                    );
+                                }
                             }
-                            for km in &snapshot.key_mouse_scripts {
+                            keep_open = false;
+                        }
+                    });
+                });
+            });
+        if open && keep_open {
+            self.settings_modal = Some(modal);
+        }
+    }
+
+    fn render_scripts_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        client: &ControlClient,
+        snapshot: &UiSnapshot,
+    ) {
+        theme::page_header(
+            ui,
+            "JS 脚本与键鼠宏库",
+            "浏览 User/JsScript 与 User/KeyMouseScript；支持动态参数表单、目录导入、拖拽导入与一键入组",
+        );
+
+        let busy = snapshot.task_state.is_task_active()
+            || snapshot.script_group_progress.is_some()
+            || snapshot.active_script_name.is_some();
+
+        theme::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.script_filter)
+                        .desired_width(220.0)
+                        .hint_text("搜索 JS 脚本 / 键鼠宏..."),
+                );
+                if ui.button("导入 JS 文件夹").clicked() {
+                    self.send_cmd(
+                        client,
+                        "导入 JS 脚本目录",
+                        CoreCommand::BrowseImportJsScriptDir,
+                    );
+                }
+                if ui.button("打开 JsScript 目录").clicked() {
+                    self.send_cmd(
+                        client,
+                        "打开 JS 目录",
+                        CoreCommand::OpenJsScriptDir,
+                    );
+                }
+                if ui.button("刷新库").clicked() {
+                    self.send_cmd(client, "刷新脚本库", CoreCommand::RefreshJsScripts);
+                }
+                ui.separator();
+                ui.label("加入目标组:");
+                egui::ComboBox::from_id_salt("scripts_target_group")
+                    .width(135.0)
+                    .selected_text(if self.path_target_group.is_empty() {
+                        "无配置组".to_string()
+                    } else {
+                        self.path_target_group.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        for g in &snapshot.script_groups {
+                            ui.selectable_value(
+                                &mut self.path_target_group,
+                                g.name.clone(),
+                                &g.name,
+                            );
+                        }
+                    });
+            });
+            ui.label(
+                RichText::new("提示：可直接把包含 manifest.json 的 JS 文件夹拖拽到窗口中导入。")
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+        });
+
+        if !snapshot.invalid_js_scripts.is_empty() {
+            ui.add_space(6.0);
+            theme::accent_card(ui, theme::ACCENT_AMBER, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "发现 {} 个无法加载的 JS 脚本目录：",
+                        snapshot.invalid_js_scripts.len()
+                    ))
+                    .strong()
+                    .color(theme::ACCENT_AMBER),
+                );
+                for bad in &snapshot.invalid_js_scripts {
+                    ui.label(
+                        RichText::new(format!("• {} — {}", bad.folder_name, bad.error))
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                }
+            });
+        }
+
+        ui.add_space(8.0);
+        let filter_lower = self.script_filter.trim().to_ascii_lowercase();
+        let avail_h = ui.available_height();
+
+        egui::ScrollArea::vertical()
+            .id_salt("scripts_tab_scroll")
+            .max_height(avail_h.max(220.0))
+            .show(ui, |ui| {
+                theme::card(ui, |ui| {
+                    theme::card_title(
+                        ui,
+                        &format!("独立 JS 脚本 ({})", snapshot.js_scripts.len()),
+                    );
+                    ui.add_space(6.0);
+                    if snapshot.js_scripts.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "User/JsScript 下暂无有效脚本，可点击“导入 JS 文件夹”或直接拖入。",
+                            )
+                            .size(12.5)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    }
+                    for js in &snapshot.js_scripts {
+                        if !filter_lower.is_empty()
+                            && !js.name.to_ascii_lowercase().contains(&filter_lower)
+                            && !js.folder_name.to_ascii_lowercase().contains(&filter_lower)
+                            && !js.description.to_ascii_lowercase().contains(&filter_lower)
+                        {
+                            continue;
+                        }
+                        egui::Frame::new()
+                            .fill(theme::BG_CARD_ALT)
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    theme::badge(ui, "KeyMouse", theme::ACCENT_PURPLE, Color32::from_rgba_unmultiplied(168, 85, 247, 30));
-                                    ui.label(km);
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.add_enabled(!task_active, egui::Button::new("回放")).clicked() {
-                                            self.send_cmd(
-                                                client,
-                                                &format!("回放键鼠「{km}」"),
-                                                CoreCommand::StartKeyMouseScript {
-                                                    name: km.clone(),
-                                                },
-                                            );
-                                        }
-                                        if ui.button("加入当前组").clicked() {
-                                            self.send_cmd(
-                                                client,
-                                                "添加键鼠项目",
-                                                CoreCommand::AddScriptGroupProject {
-                                                    group: group.name.clone(),
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(&js.name).strong().size(14.0));
+                                            if !js.version.is_empty() {
+                                                theme::badge(
+                                                    ui,
+                                                    &format!("v{}", js.version),
+                                                    theme::ACCENT_SKY,
+                                                    Color32::from_rgba_unmultiplied(
+                                                        56, 189, 248, 25,
+                                                    ),
+                                                );
+                                            }
+                                            if js.has_settings {
+                                                theme::badge(
+                                                    ui,
+                                                    &format!("{} 项参数", js.controls.len()),
+                                                    theme::ACCENT_AMBER,
+                                                    Color32::from_rgba_unmultiplied(
+                                                        245, 158, 11, 25,
+                                                    ),
+                                                );
+                                            }
+                                        });
+                                        let desc = if js.description.trim().is_empty() {
+                                            format!("目录: {}", js.folder_name)
+                                        } else {
+                                            format!("{} · 目录: {}", js.description, js.folder_name)
+                                        };
+                                        ui.label(
+                                            RichText::new(desc)
+                                                .size(12.0)
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !busy,
+                                                    theme::success_button("▶ 运行"),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.send_cmd(
+                                                    client,
+                                                    &format!("运行 JS「{}」", js.name),
+                                                    CoreCommand::StartJsScript {
+                                                        folder_name: js.folder_name.clone(),
+                                                    },
+                                                );
+                                            }
+                                            if !self.path_target_group.is_empty()
+                                                && ui.button("+ 配置组").clicked()
+                                            {
+                                                self.send_cmd(
+                                                    client,
+                                                    "添加 JS 到配置组",
+                                                    CoreCommand::BatchAddScriptGroupProjects {
+                                                        group: self.path_target_group.clone(),
+                                                        items: vec![BatchScriptGroupProject {
+                                                            project_type: "Javascript".to_string(),
+                                                            folder_name: js.folder_name.clone(),
+                                                            name: js.name.clone(),
+                                                            js_script_settings: if js.has_settings {
+                                                                Some(js.user_settings.clone())
+                                                            } else {
+                                                                None
+                                                            },
+                                                        }],
+                                                    },
+                                                );
+                                            }
+                                            if js.has_settings && ui.button("⚙ 参数").clicked() {
+                                                self.open_standalone_js_settings(js);
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+
+                ui.add_space(8.0);
+
+                theme::card(ui, |ui| {
+                    theme::card_title(
+                        ui,
+                        &format!("键鼠脚本 ({})", snapshot.key_mouse_scripts.len()),
+                    );
+                    ui.add_space(6.0);
+                    for km in &snapshot.key_mouse_scripts {
+                        if !filter_lower.is_empty()
+                            && !km.to_ascii_lowercase().contains(&filter_lower)
+                        {
+                            continue;
+                        }
+                        ui.horizontal(|ui| {
+                            theme::badge(
+                                ui,
+                                "KeyMouse",
+                                theme::ACCENT_PURPLE,
+                                Color32::from_rgba_unmultiplied(168, 85, 247, 30),
+                            );
+                            ui.label(km);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_enabled(!busy, egui::Button::new("▶ 回放"))
+                                        .clicked()
+                                    {
+                                        self.send_cmd(
+                                            client,
+                                            &format!("回放键鼠「{km}」"),
+                                            CoreCommand::StartKeyMouseScript { name: km.clone() },
+                                        );
+                                    }
+                                    if !self.path_target_group.is_empty()
+                                        && ui.button("+ 配置组").clicked()
+                                    {
+                                        self.send_cmd(
+                                            client,
+                                            "添加键鼠宏到配置组",
+                                            CoreCommand::BatchAddScriptGroupProjects {
+                                                group: self.path_target_group.clone(),
+                                                items: vec![BatchScriptGroupProject {
                                                     project_type: "KeyMouse".to_string(),
                                                     folder_name: km.clone(),
                                                     name: km.clone(),
-                                                },
-                                            );
-                                        }
-                                    });
-                                });
-                            }
+                                                    js_script_settings: None,
+                                                }],
+                                            },
+                                        );
+                                    }
+                                },
+                            );
                         });
-                    });
-                },
-            );
-        });
+                        ui.add_space(3.0);
+                    }
+                });
+            });
     }
 
     fn render_pathing_tab(
@@ -3403,7 +4465,7 @@ impl BgiAppUi {
         theme::page_header(
             ui,
             "地图追踪 / 自动寻路",
-            "选择一条路径脚本并一键启动；支持大地图自动传送、小地图移动纠偏与常见交互动作",
+            "按目录浏览、搜索并启动路线，支持原生选目录、拖拽导入 .json 与多选批量加入配置组",
         );
 
         let task_active = snapshot.task_state.is_task_active();
@@ -3439,7 +4501,7 @@ impl BgiAppUi {
                                 .color(theme::TEXT_SECONDARY),
                         );
                         ui.label(
-                            RichText::new("请在下方列表中点击任意一条路径脚本。")
+                            RichText::new("请先选择路线目录或在下方列表中点击任意路线。")
                                 .size(12.0)
                                 .color(theme::TEXT_MUTED),
                         );
@@ -3558,62 +4620,354 @@ impl BgiAppUi {
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
 
-        // 路线列表卡片
+        // 目录快捷操作条
         theme::card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("路线列表").strong());
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.path_filter)
-                        .desired_width(260.0)
-                        .hint_text("搜索路线名称或目录关键字..."),
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("路线目录:").strong());
+                let dir_text = if snapshot.config.pathing_dir.is_empty() {
+                    "未设置（点击右侧“选择目录”或直接拖入 .json）"
+                } else {
+                    snapshot.config.pathing_dir.as_str()
+                };
+                ui.label(
+                    RichText::new(dir_text)
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
                 );
-                if ui.button("刷新路线").clicked() {
-                    self.send_cmd(client, "刷新路径", CoreCommand::RefreshPaths);
-                }
-                if ui.button("目录设置").clicked() {
-                    self.active_tab = NavTab::Settings;
-                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("共 {} 条", snapshot.paths.len()))
-                            .size(12.0)
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                });
-            });
-
-            ui.add_space(6.0);
-            let filter_lower = self.path_filter.to_ascii_lowercase();
-            egui::ScrollArea::vertical()
-                .id_salt("path_list_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for path in &snapshot.paths {
-                        if !filter_lower.is_empty()
-                            && !path.name.to_ascii_lowercase().contains(&filter_lower)
-                            && !path.file_path.to_ascii_lowercase().contains(&filter_lower)
-                        {
-                            continue;
-                        }
-                        self.render_path_row(ui, client, snapshot, path);
+                    if ui.button("刷新路线").clicked() {
+                        self.send_cmd(client, "刷新路径", CoreCommand::RefreshPaths);
+                    }
+                    if ui.button("打开目录").clicked() {
+                        self.send_cmd(client, "打开路径目录", CoreCommand::OpenPathingDir);
+                    }
+                    if ui.button("导入路线 (.json)").clicked() {
+                        self.send_cmd(
+                            client,
+                            "导入地图路线",
+                            CoreCommand::BrowseImportPathingFiles,
+                        );
+                    }
+                    if ui.add(theme::primary_button("选择目录")).clicked() {
+                        self.send_cmd(client, "选择路径目录", CoreCommand::BrowsePathingDir);
                     }
                 });
+            });
         });
+
+        ui.add_space(8.0);
+
+        // 左目录树 + 右路线多选列表（缓存过滤 + 虚拟滚动，支持 5000+ 路线流畅浏览）
+        self.path_cache.ensure_main_filtered(
+            &self.path_filter,
+            &self.path_folder_filter,
+            self.path_folder_direct_only,
+        );
+        let total_filtered = self.path_cache.main_filtered.len();
+        let avail = ui.available_size();
+        let tree_w = 240.0;
+        let list_w = (avail.x - tree_w - 14.0).max(320.0);
+        let mut pending_cmd: Option<(&'static str, CoreCommand)> = None;
+
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(tree_w, avail.y),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    theme::card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            theme::card_title(
+                                ui,
+                                &format!("目录分类 ({})", self.path_cache.folder_count),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if !self.expanded_path_folders.is_empty()
+                                        && ui
+                                            .small_button("全部收起")
+                                            .on_hover_text("折叠所有子目录节点")
+                                            .clicked()
+                                    {
+                                        self.expanded_path_folders.clear();
+                                    }
+                                },
+                            );
+                        });
+                        ui.checkbox(&mut self.path_folder_direct_only, "仅显示本级路线（不含子目录）");
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("path_folder_tree_scroll")
+                            .max_height((avail.y - 84.0).max(160.0))
+                            .show(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.path_folder_filter.is_empty(),
+                                        format!("全部路线 ({})", snapshot.paths.len()),
+                                    )
+                                    .clicked()
+                                {
+                                    self.path_folder_filter.clear();
+                                }
+                                if self.path_cache.root_direct_count > 0
+                                    && ui
+                                        .selectable_label(
+                                            self.path_folder_filter == "__ROOT__",
+                                            format!(
+                                                "根目录 ({})",
+                                                self.path_cache.root_direct_count
+                                            ),
+                                        )
+                                        .clicked()
+                                {
+                                    self.path_folder_filter = "__ROOT__".to_string();
+                                }
+                                Self::render_path_folder_nodes(
+                                    ui,
+                                    &self.path_cache.tree_roots,
+                                    0,
+                                    &mut self.path_folder_filter,
+                                    &mut self.expanded_path_folders,
+                                );
+                            });
+                    });
+                },
+            );
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(list_w, avail.y),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    theme::card(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.path_filter)
+                                    .desired_width(210.0)
+                                    .hint_text("搜索路线名称或目录关键字..."),
+                            );
+                            if !self.path_filter.is_empty() && ui.small_button("×").clicked() {
+                                self.path_filter.clear();
+                            }
+                            if ui.button("全选当前").clicked() {
+                                for &idx in &self.path_cache.main_filtered {
+                                    if let Some(p) = snapshot.paths.get(idx) {
+                                        self.selected_path_files.insert(p.file_path.clone());
+                                    }
+                                }
+                            }
+                            if ui.button("清空选择").clicked() {
+                                self.selected_path_files.clear();
+                            }
+                            ui.separator();
+                            egui::ComboBox::from_id_salt("path_target_group_combo")
+                                .width(120.0)
+                                .selected_text(if self.path_target_group.is_empty() {
+                                    "目标配置组".to_string()
+                                } else {
+                                    self.path_target_group.clone()
+                                })
+                                .show_ui(ui, |ui| {
+                                    for g in &snapshot.script_groups {
+                                        ui.selectable_value(
+                                            &mut self.path_target_group,
+                                            g.name.clone(),
+                                            &g.name,
+                                        );
+                                    }
+                                });
+                            let sel_count = self.selected_path_files.len();
+                            if ui
+                                .add_enabled(
+                                    sel_count > 0 && !self.path_target_group.is_empty(),
+                                    theme::primary_button(&format!(
+                                        "+ 批量加入配置组 ({sel_count})"
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                let items: Vec<BatchScriptGroupProject> = self
+                                    .selected_path_files
+                                    .iter()
+                                    .map(|fp| {
+                                        let (folder_name, name) =
+                                            split_pathing_folder_and_name(fp);
+                                        BatchScriptGroupProject {
+                                            project_type: "Pathing".to_string(),
+                                            folder_name,
+                                            name,
+                                            js_script_settings: None,
+                                        }
+                                    })
+                                    .collect();
+                                pending_cmd = Some((
+                                    "批量加入配置组",
+                                    CoreCommand::BatchAddScriptGroupProjects {
+                                        group: self.path_target_group.clone(),
+                                        items,
+                                    },
+                                ));
+                                self.selected_path_files.clear();
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "显示 {} / 共 {} 条",
+                                            total_filtered,
+                                            snapshot.paths.len()
+                                        ))
+                                        .size(12.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                    );
+                                },
+                            );
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let scope_text = match self.path_folder_filter.as_str() {
+                                "" => "全部路线".to_string(),
+                                "__ROOT__" => "根目录".to_string(),
+                                other => other.replace('/', " › "),
+                            };
+                            ui.label(
+                                RichText::new(format!("当前分类: {scope_text}"))
+                                    .size(11.5)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            if !self.path_folder_filter.is_empty()
+                                && ui.small_button("查看全部").clicked()
+                            {
+                                self.path_folder_filter.clear();
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        let list_max_h = (avail.y - 98.0).max(160.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("path_list_scroll")
+                            .max_height(list_max_h)
+                            .auto_shrink([false, false])
+                            .show_rows(ui, PATH_ROW_HEIGHT, total_filtered, |ui, row_range| {
+                                ui.set_width(ui.available_width());
+                                if total_filtered == 0 {
+                                    ui.label(
+                                        RichText::new("当前筛选下没有路线，可调整搜索词或拖拽 .json 到窗口导入。")
+                                            .size(12.5)
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                    return;
+                                }
+                                let active_path_file = snapshot.active_path_file.as_deref();
+                                let row_w = ui.available_width();
+                                for filtered_pos in row_range {
+                                    let Some(&idx) =
+                                        self.path_cache.main_filtered.get(filtered_pos)
+                                    else {
+                                        continue;
+                                    };
+                                    let Some(path) = snapshot.paths.get(idx) else {
+                                        continue;
+                                    };
+                                    let Some(entry) = self.path_cache.entries.get(idx) else {
+                                        continue;
+                                    };
+                                    Self::render_path_row_fixed(
+                                        ui,
+                                        row_w,
+                                        path,
+                                        entry,
+                                        active_path_file,
+                                        &mut self.selected_path_files,
+                                        &self.path_target_group,
+                                        &mut pending_cmd,
+                                    );
+                                }
+                            });
+                    });
+                },
+            );
+        });
+
+        if let Some((label, cmd)) = pending_cmd {
+            self.send_cmd(client, label, cmd);
+        }
     }
 
-    fn render_path_row(
-        &mut self,
+    fn render_path_folder_nodes(
         ui: &mut egui::Ui,
-        client: &ControlClient,
-        snapshot: &UiSnapshot,
-        path: &PathSummary,
+        nodes: &[PathFolderNode],
+        depth: usize,
+        selected_folder: &mut String,
+        expanded: &mut BTreeSet<String>,
     ) {
-        let selected = snapshot
-            .active_path_file
-            .as_deref()
-            .is_some_and(|p| p == path.file_path);
+        for node in nodes {
+            let has_children = !node.children.is_empty();
+            let is_expanded = has_children && expanded.contains(&node.full_path);
+            let is_selected = *selected_folder == node.full_path;
+            ui.horizontal(|ui| {
+                if depth > 0 {
+                    ui.add_space((depth as f32) * 12.0);
+                }
+                if has_children {
+                    let glyph = if is_expanded { "▾" } else { "▸" };
+                    if ui
+                        .add_sized([18.0, 18.0], egui::Button::new(glyph).frame(false))
+                        .clicked()
+                    {
+                        if is_expanded {
+                            expanded.remove(&node.full_path);
+                        } else {
+                            expanded.insert(node.full_path.clone());
+                        }
+                    }
+                } else {
+                    ui.add_space(18.0);
+                }
+                let resp = ui
+                    .selectable_label(
+                        is_selected,
+                        format!("{} ({})", node.name, node.total_count),
+                    )
+                    .on_hover_text(&node.full_path);
+                if resp.clicked() {
+                    *selected_folder = node.full_path.clone();
+                }
+                if has_children && resp.double_clicked() {
+                    if is_expanded {
+                        expanded.remove(&node.full_path);
+                    } else {
+                        expanded.insert(node.full_path.clone());
+                    }
+                }
+            });
+            if is_expanded {
+                Self::render_path_folder_nodes(
+                    ui,
+                    &node.children,
+                    depth + 1,
+                    selected_folder,
+                    expanded,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_path_row_fixed(
+        ui: &mut egui::Ui,
+        row_w: f32,
+        path: &PathSummary,
+        entry: &IndexedPathEntry,
+        active_path_file: Option<&str>,
+        selected_path_files: &mut BTreeSet<String>,
+        path_target_group: &str,
+        pending_cmd: &mut Option<(&'static str, CoreCommand)>,
+    ) {
+        let selected = active_path_file.is_some_and(|p| p == path.file_path);
         let fill = if selected {
             Color32::from_rgba_unmultiplied(59, 130, 246, 42)
         } else {
@@ -3624,51 +4978,137 @@ impl BgiAppUi {
         } else {
             Stroke::new(1.0, theme::BORDER_SUBTLE)
         };
-        let resp = egui::Frame::new()
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&path.name)
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
-                    );
-                    theme::badge(
-                        ui,
-                        &format!("{} 点位", path.waypoint_count),
-                        theme::ACCENT_SKY,
-                        Color32::from_rgba_unmultiplied(56, 189, 248, 25),
-                    );
-                    if !path.skipped_actions.is_empty() {
-                        theme::badge(
-                            ui,
-                            &format!("跳过: {}", path.skipped_actions.join(", ")),
-                            theme::ACCENT_AMBER,
-                            Color32::from_rgba_unmultiplied(245, 158, 11, 25),
-                        );
-                    }
-                });
-                ui.label(
-                    RichText::new(&path.file_path)
-                        .size(11.5)
-                        .color(theme::TEXT_MUTED),
-                );
-            })
-            .response
-            .interact(egui::Sense::click());
-        if resp.clicked() {
-            self.send_cmd(
-                client,
-                "选择路径",
-                CoreCommand::SelectPath {
-                    file_path: path.file_path.clone(),
-                },
-            );
-        }
-        ui.add_space(4.0);
+        let subtitle = if entry.folder.is_empty() {
+            entry.file_name.clone()
+        } else {
+            format!("{}  ·  {}", entry.folder, entry.file_name)
+        };
+        let hover_text = if path.skipped_actions.is_empty() {
+            path.file_path.clone()
+        } else {
+            format!("{}\n跳过动作: {}", path.file_path, path.skipped_actions.join(", "))
+        };
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, PATH_ROW_HEIGHT),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                egui::Frame::new()
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.set_width((row_w - 22.0).max(160.0));
+                        ui.horizontal(|ui| {
+                            let mut checked = selected_path_files.contains(&path.file_path);
+                            if ui.checkbox(&mut checked, "").changed() {
+                                if checked {
+                                    selected_path_files.insert(path.file_path.clone());
+                                } else {
+                                    selected_path_files.remove(&path.file_path);
+                                }
+                            }
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if !path_target_group.is_empty()
+                                        && ui.button("+ 配置组").clicked()
+                                    {
+                                        *pending_cmd = Some((
+                                            "加入配置组",
+                                            CoreCommand::BatchAddScriptGroupProjects {
+                                                group: path_target_group.to_string(),
+                                                items: vec![BatchScriptGroupProject {
+                                                    project_type: "Pathing".to_string(),
+                                                    folder_name: entry.folder.clone(),
+                                                    name: entry.file_name.clone(),
+                                                    js_script_settings: None,
+                                                }],
+                                            },
+                                        ));
+                                    }
+                                    if ui.button("选中").clicked() {
+                                        *pending_cmd = Some((
+                                            "选择路径",
+                                            CoreCommand::SelectPath {
+                                                file_path: path.file_path.clone(),
+                                            },
+                                        ));
+                                    }
+
+                                    let text_w = ui.available_width().max(120.0);
+                                    let title_resp = ui
+                                        .allocate_ui_with_layout(
+                                            Vec2::new(text_w, 38.0),
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if !path.skipped_actions.is_empty() {
+                                                                theme::badge(
+                                                                    ui,
+                                                                    &format!(
+                                                                        "跳过 {}",
+                                                                        path.skipped_actions.len()
+                                                                    ),
+                                                                    theme::ACCENT_AMBER,
+                                                                    Color32::from_rgba_unmultiplied(
+                                                                        245, 158, 11, 25,
+                                                                    ),
+                                                                );
+                                                            }
+                                                            theme::badge(
+                                                                ui,
+                                                                &format!("{} 点位", path.waypoint_count),
+                                                                theme::ACCENT_SKY,
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    56, 189, 248, 25,
+                                                                ),
+                                                            );
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&path.name)
+                                                                        .strong()
+                                                                        .color(theme::TEXT_PRIMARY),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&subtitle)
+                                                            .size(11.5)
+                                                            .color(theme::TEXT_MUTED),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        )
+                                        .response
+                                        .interact(egui::Sense::click())
+                                        .on_hover_text(&hover_text);
+                                    if title_resp.clicked() {
+                                        *pending_cmd = Some((
+                                            "选择路径",
+                                            CoreCommand::SelectPath {
+                                                file_path: path.file_path.clone(),
+                                            },
+                                        ));
+                                    }
+                                },
+                            );
+                        });
+                    });
+            },
+        );
     }
 
     fn render_capture_tab(
@@ -4106,16 +5546,32 @@ impl BgiAppUi {
                             ui.label("路径脚本目录:");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.pathing_dir_draft)
-                                    .desired_width(420.0),
+                                    .desired_width(360.0),
                             );
-                            if ui.add(theme::primary_button("应用并扫描")).clicked() {
-                                let dir = self.pathing_dir_draft.clone();
-                                self.send_cmd(
-                                    client,
-                                    "设置路径目录",
-                                    CoreCommand::SetPathingDir(dir),
-                                );
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("浏览...").clicked() {
+                                    self.send_cmd(
+                                        client,
+                                        "选择路径目录",
+                                        CoreCommand::BrowsePathingDir,
+                                    );
+                                }
+                                if ui.button("打开").clicked() {
+                                    self.send_cmd(
+                                        client,
+                                        "打开路径目录",
+                                        CoreCommand::OpenPathingDir,
+                                    );
+                                }
+                                if ui.add(theme::primary_button("应用并扫描")).clicked() {
+                                    let dir = self.pathing_dir_draft.clone();
+                                    self.send_cmd(
+                                        client,
+                                        "设置路径目录",
+                                        CoreCommand::SetPathingDir(dir),
+                                    );
+                                }
+                            });
                             ui.end_row();
 
                             ui.label("Assets 资源目录:");
@@ -4961,5 +6417,501 @@ impl BgiAppUi {
                     }
                 });
             });
+    }
+}
+
+fn split_pathing_folder_and_name(file_path: &str) -> (String, String) {
+    let normalized = file_path.replace('\\', "/");
+    let trimmed = normalized.trim_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some((folder, name)) => (folder.to_string(), name.to_string()),
+        None => (String::new(), trimmed.to_string()),
+    }
+}
+
+fn paths_fingerprint(paths: &[PathSummary]) -> (usize, u64) {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for p in paths {
+        for &b in p.file_path.as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= (p.waypoint_count as u64).wrapping_mul(0x9e3779b97f4a7c15);
+        hash = hash.rotate_left(7);
+    }
+    (paths.len(), hash)
+}
+
+fn folder_matches_filter(entry_folder: &str, filter: &str, direct_only: bool) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    if filter == "__ROOT__" {
+        return entry_folder.is_empty();
+    }
+    if direct_only {
+        return entry_folder == filter;
+    }
+    entry_folder == filter
+        || (entry_folder.starts_with(filter) && entry_folder.as_bytes().get(filter.len()) == Some(&b'/'))
+}
+
+#[derive(Default)]
+struct TempFolderNode {
+    direct_count: usize,
+    children: BTreeMap<String, TempFolderNode>,
+}
+
+fn finalize_folder_nodes(
+    map: BTreeMap<String, TempFolderNode>,
+    prefix: &str,
+    depth: usize,
+    folder_count: &mut usize,
+    picker_options: &mut Vec<PickerFolderOption>,
+) -> Vec<PathFolderNode> {
+    let mut out = Vec::with_capacity(map.len());
+    for (name, temp) in map {
+        let full_path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        *folder_count += 1;
+        let picker_idx = picker_options.len();
+        picker_options.push(PickerFolderOption {
+            full_path: full_path.clone(),
+            label: String::new(),
+        });
+        let children = finalize_folder_nodes(
+            temp.children,
+            &full_path,
+            depth + 1,
+            folder_count,
+            picker_options,
+        );
+        let children_sum: usize = children.iter().map(|c| c.total_count).sum();
+        let total_count = temp.direct_count + children_sum;
+        let indent = "  ".repeat(depth);
+        picker_options[picker_idx].label = format!("{indent}{name} ({total_count})");
+        out.push(PathFolderNode {
+            name,
+            full_path,
+            total_count,
+            children,
+        });
+    }
+    out
+}
+
+fn insert_folder_segments(
+    children: &mut BTreeMap<String, TempFolderNode>,
+    mut segments: std::str::Split<'_, char>,
+    count: usize,
+) {
+    while let Some(seg) = segments.next() {
+        if seg.is_empty() {
+            continue;
+        }
+        let child = children.entry(seg.to_string()).or_default();
+        if segments.clone().all(|s| s.is_empty()) {
+            child.direct_count += count;
+        } else {
+            insert_folder_segments(&mut child.children, segments, count);
+        }
+        return;
+    }
+}
+
+fn build_path_folder_tree(
+    entries: &[IndexedPathEntry],
+) -> (Vec<PathFolderNode>, usize, usize, Vec<PickerFolderOption>) {
+    let mut direct_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut root_direct_count = 0usize;
+    for entry in entries {
+        if entry.folder.is_empty() {
+            root_direct_count += 1;
+        } else {
+            *direct_counts.entry(entry.folder.as_str()).or_insert(0) += 1;
+        }
+    }
+
+    let mut root_map: BTreeMap<String, TempFolderNode> = BTreeMap::new();
+    for (folder, count) in direct_counts {
+        insert_folder_segments(&mut root_map, folder.split('/'), count);
+    }
+
+    let mut folder_count = 0usize;
+    let mut picker_options = Vec::new();
+    if root_direct_count > 0 {
+        picker_options.push(PickerFolderOption {
+            full_path: "__ROOT__".to_string(),
+            label: format!("根目录 ({root_direct_count})"),
+        });
+    }
+    let tree_roots = finalize_folder_nodes(
+        root_map,
+        "",
+        0,
+        &mut folder_count,
+        &mut picker_options,
+    );
+    (tree_roots, root_direct_count, folder_count, picker_options)
+}
+
+impl PathingUiCache {
+    fn sync(&mut self, snapshot: &Arc<UiSnapshot>) {
+        let ptr = Arc::as_ptr(snapshot) as usize;
+        if ptr == self.last_snapshot_ptr && self.revision > 0 {
+            return;
+        }
+        let fp = paths_fingerprint(&snapshot.paths);
+        if fp == self.last_fingerprint && self.revision > 0 {
+            self.last_snapshot_ptr = ptr;
+            return;
+        }
+
+        self.last_snapshot_ptr = ptr;
+        self.last_fingerprint = fp;
+        self.revision = self.revision.wrapping_add(1).max(1);
+        self.entries = snapshot
+            .paths
+            .iter()
+            .map(|p| {
+                let (folder, file_name) = split_pathing_folder_and_name(&p.file_path);
+                let mut search_lower =
+                    String::with_capacity(p.name.len() + p.file_path.len() + 1);
+                search_lower.push_str(&p.name.to_ascii_lowercase());
+                search_lower.push('\n');
+                search_lower.push_str(&p.file_path.to_ascii_lowercase());
+                IndexedPathEntry {
+                    folder,
+                    file_name,
+                    search_lower,
+                }
+            })
+            .collect();
+        let (tree_roots, root_direct_count, folder_count, picker_options) =
+            build_path_folder_tree(&self.entries);
+        self.tree_roots = tree_roots;
+        self.root_direct_count = root_direct_count;
+        self.folder_count = folder_count;
+        self.picker_folder_options = picker_options;
+        self.main_filter_revision = 0;
+        self.picker_filter_revision = 0;
+    }
+
+    fn ensure_main_filtered(&mut self, filter: &str, folder: &str, direct_only: bool) {
+        let filter_trim = filter.trim();
+        if self.main_filter_revision == self.revision
+            && self.main_filter_text == filter_trim
+            && self.main_filter_folder == folder
+            && self.main_filter_direct_only == direct_only
+        {
+            return;
+        }
+        self.main_filter_revision = self.revision;
+        self.main_filter_text = filter_trim.to_string();
+        self.main_filter_folder = folder.to_string();
+        self.main_filter_direct_only = direct_only;
+        let query = filter_trim.to_ascii_lowercase();
+        self.main_filtered.clear();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if !folder_matches_filter(&entry.folder, folder, direct_only) {
+                continue;
+            }
+            if !query.is_empty() && !entry.search_lower.contains(&query) {
+                continue;
+            }
+            self.main_filtered.push(idx);
+        }
+    }
+
+    fn ensure_picker_filtered(&mut self, filter: &str, folder: &str) {
+        let filter_trim = filter.trim();
+        if self.picker_filter_revision == self.revision
+            && self.picker_filter_text == filter_trim
+            && self.picker_filter_folder == folder
+        {
+            return;
+        }
+        self.picker_filter_revision = self.revision;
+        self.picker_filter_text = filter_trim.to_string();
+        self.picker_filter_folder = folder.to_string();
+        let query = filter_trim.to_ascii_lowercase();
+        self.picker_filtered.clear();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if !folder_matches_filter(&entry.folder, folder, false) {
+                continue;
+            }
+            if !query.is_empty() && !entry.search_lower.contains(&query) {
+                continue;
+            }
+            self.picker_filtered.push(idx);
+        }
+    }
+}
+
+fn default_values_from_controls(controls: &[JsSettingControlSummary]) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for ctrl in controls {
+        if ctrl.name.is_empty() {
+            continue;
+        }
+        let val = match ctrl.control_type.as_str() {
+            "input-text" => ctrl
+                .default
+                .clone()
+                .unwrap_or_else(|| serde_json::Value::String(String::new())),
+            "select" => {
+                let fallback = ctrl.options.first().cloned().unwrap_or_default();
+                match &ctrl.default {
+                    Some(serde_json::Value::String(s))
+                        if ctrl.options.is_empty() || ctrl.options.contains(s) =>
+                    {
+                        serde_json::Value::String(s.clone())
+                    }
+                    Some(other) if ctrl.options.is_empty() => other.clone(),
+                    _ => serde_json::Value::String(fallback),
+                }
+            }
+            "checkbox" => serde_json::Value::Bool(
+                ctrl.default
+                    .as_ref()
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            ),
+            "multi-checkbox" => ctrl
+                .default
+                .clone()
+                .filter(|v| v.is_array())
+                .unwrap_or_else(|| serde_json::Value::Array(Vec::new())),
+            "separator" => continue,
+            _ => ctrl
+                .default
+                .clone()
+                .unwrap_or_else(|| serde_json::Value::String(String::new())),
+        };
+        map.insert(ctrl.name.clone(), val);
+    }
+    serde_json::Value::Object(map)
+}
+
+fn render_settings_ui_controls(
+    ui: &mut egui::Ui,
+    controls: &[JsSettingControlSummary],
+    values: &mut serde_json::Value,
+) {
+    if !values.is_object() {
+        *values = serde_json::Value::Object(serde_json::Map::new());
+    }
+    let Some(map) = values.as_object_mut() else {
+        return;
+    };
+
+    for (idx, ctrl) in controls.iter().enumerate() {
+        let label = if ctrl.label.is_empty() {
+            ctrl.name.as_str()
+        } else {
+            ctrl.label.as_str()
+        };
+        match ctrl.control_type.as_str() {
+            "separator" => {
+                ui.add_space(4.0);
+                ui.separator();
+                if !label.is_empty() {
+                    ui.label(
+                        RichText::new(label)
+                            .strong()
+                            .size(12.5)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                }
+            }
+            "checkbox" => {
+                let mut checked = map
+                    .get(&ctrl.name)
+                    .and_then(serde_json::Value::as_bool)
+                    .or_else(|| ctrl.default.as_ref().and_then(serde_json::Value::as_bool))
+                    .unwrap_or(false);
+                if ui.checkbox(&mut checked, label).changed() {
+                    map.insert(ctrl.name.clone(), serde_json::Value::Bool(checked));
+                }
+            }
+            "select" => {
+                let fallback = ctrl.options.first().cloned().unwrap_or_default();
+                let mut current = map
+                    .get(&ctrl.name)
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        ctrl.default
+                            .as_ref()
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned)
+                    })
+                    .unwrap_or(fallback);
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    egui::ComboBox::from_id_salt(("js_ctrl_select", idx, &ctrl.name))
+                        .width(220.0)
+                        .selected_text(&current)
+                        .show_ui(ui, |ui| {
+                            for opt in &ctrl.options {
+                                ui.selectable_value(&mut current, opt.clone(), opt);
+                            }
+                        });
+                });
+                map.insert(ctrl.name.clone(), serde_json::Value::String(current));
+            }
+            "multi-checkbox" => {
+                let mut selected: BTreeSet<String> = map
+                    .get(&ctrl.name)
+                    .and_then(serde_json::Value::as_array)
+                    .or_else(|| ctrl.default.as_ref().and_then(serde_json::Value::as_array))
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ui.label(RichText::new(label).strong());
+                ui.horizontal_wrapped(|ui| {
+                    let mut changed = false;
+                    for opt in &ctrl.options {
+                        let mut has = selected.contains(opt);
+                        if ui.checkbox(&mut has, opt).changed() {
+                            if has {
+                                selected.insert(opt.clone());
+                            } else {
+                                selected.remove(opt);
+                            }
+                            changed = true;
+                        }
+                    }
+                    if changed || !map.contains_key(&ctrl.name) {
+                        let arr = selected
+                            .into_iter()
+                            .map(serde_json::Value::String)
+                            .collect();
+                        map.insert(ctrl.name.clone(), serde_json::Value::Array(arr));
+                    }
+                });
+            }
+            _ => {
+                let mut text = map
+                    .get(&ctrl.name)
+                    .map(|v| match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .or_else(|| {
+                        ctrl.default.as_ref().map(|v| match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                    })
+                    .unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut text).desired_width(240.0))
+                        .changed()
+                    {
+                        map.insert(ctrl.name.clone(), serde_json::Value::String(text));
+                    }
+                });
+            }
+        }
+        ui.add_space(4.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_pathing_folder_and_name_cleanly() {
+        assert_eq!(
+            split_pathing_folder_and_name(r"璃月\采集\101.json"),
+            ("璃月/采集".to_string(), "101.json".to_string())
+        );
+        assert_eq!(
+            split_pathing_folder_and_name("single.json"),
+            (String::new(), "single.json".to_string())
+        );
+    }
+
+    #[test]
+    fn builds_default_values_for_js_controls() {
+        let controls = vec![
+            JsSettingControlSummary {
+                name: "mode".into(),
+                control_type: "select".into(),
+                label: "模式".into(),
+                default: Some(serde_json::json!("fast")),
+                options: vec!["safe".into(), "fast".into()],
+            },
+            JsSettingControlSummary {
+                name: "enabled".into(),
+                control_type: "checkbox".into(),
+                label: "开启".into(),
+                default: None,
+                options: vec![],
+            },
+        ];
+        let defaults = default_values_from_controls(&controls);
+        assert_eq!(defaults["mode"], "fast");
+        assert_eq!(defaults["enabled"], false);
+    }
+
+    #[test]
+    fn folder_tree_groups_hierarchy_and_matches_prefixes() {
+        let snapshot = Arc::new(UiSnapshot {
+            paths: vec![
+                PathSummary {
+                    name: "路线1".into(),
+                    file_path: r"矿物\紫晶块\鸣神岛.json".into(),
+                    waypoint_count: 5,
+                    supported_count: 5,
+                    skipped_actions: vec![],
+                },
+                PathSummary {
+                    name: "路线2".into(),
+                    file_path: r"矿物\魔晶矿\蒙德.json".into(),
+                    waypoint_count: 4,
+                    supported_count: 4,
+                    skipped_actions: vec![],
+                },
+                PathSummary {
+                    name: "根路线".into(),
+                    file_path: "root.json".into(),
+                    waypoint_count: 2,
+                    supported_count: 2,
+                    skipped_actions: vec![],
+                },
+            ],
+            ..Default::default()
+        });
+        let mut cache = PathingUiCache::default();
+        cache.sync(&snapshot);
+        assert_eq!(cache.root_direct_count, 1);
+        assert_eq!(cache.tree_roots.len(), 1);
+        assert_eq!(cache.tree_roots[0].name, "矿物");
+        assert_eq!(cache.tree_roots[0].total_count, 2);
+        assert_eq!(cache.tree_roots[0].children.len(), 2);
+
+        cache.ensure_main_filtered("", "矿物", false);
+        assert_eq!(cache.main_filtered, vec![0, 1]);
+
+        cache.ensure_main_filtered("", "矿物", true);
+        assert!(cache.main_filtered.is_empty());
+
+        cache.ensure_main_filtered("", "__ROOT__", false);
+        assert_eq!(cache.main_filtered, vec![2]);
+
+        assert!(folder_matches_filter("蒙德/收集", "蒙德", false));
+        assert!(!folder_matches_filter("蒙德2/收集", "蒙德", false));
     }
 }

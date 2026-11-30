@@ -436,6 +436,88 @@ pub fn load_path_file(
     load_path_file_for_version(path, env!("CARGO_PKG_VERSION"))
 }
 
+fn build_path_summary<'a>(
+    path_ref: &Path,
+    info_name: &str,
+    waypoint_count: usize,
+    actions: impl Iterator<Item = Option<&'a str>>,
+) -> PathSummary {
+    let mut supported_count = 0usize;
+    let mut skipped = BTreeSet::new();
+    for action in actions {
+        if is_basic_action_supported(action) {
+            supported_count += 1;
+        } else if let Some(act) = action {
+            skipped.insert(act.to_string());
+        }
+    }
+    let name = if info_name.trim().is_empty() {
+        path_ref
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "未命名路径".to_string())
+    } else {
+        info_name.to_string()
+    };
+    PathSummary {
+        name,
+        file_path: path_ref.to_string_lossy().into_owned(),
+        waypoint_count,
+        supported_count,
+        skipped_actions: skipped.into_iter().collect(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct PathSummaryInfo {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    bgi_version: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PathSummaryPosition {
+    #[serde(default)]
+    action: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PathSummaryFile {
+    #[serde(default)]
+    info: PathSummaryInfo,
+    #[serde(default)]
+    positions: Vec<PathSummaryPosition>,
+}
+
+/// 扫描目录展示用的轻量摘要解析：无 `control.json5` 且为标准 JSON 时直接流式提取摘要，跳过 `json5` 与 `Value` AST 开销。
+pub fn load_path_summary_fast(path: impl AsRef<Path>) -> Result<PathSummary, PathingError> {
+    let path_ref = path.as_ref();
+    let has_control = path_ref
+        .parent()
+        .is_some_and(|parent| parent.join("control.json5").is_file());
+    if has_control {
+        return load_path_file(path_ref).map(|(summary, _)| summary);
+    }
+    let bytes = fs::read(path_ref)?;
+    let trimmed = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    match serde_json::from_slice::<PathSummaryFile>(trimmed) {
+        Ok(parsed) => {
+            validate_required_version(parsed.info.bgi_version.as_deref(), env!("CARGO_PKG_VERSION"))?;
+            if parsed.positions.is_empty() {
+                return Err(PathingError::EmptyPositions);
+            }
+            Ok(build_path_summary(
+                path_ref,
+                &parsed.info.name,
+                parsed.positions.len(),
+                parsed.positions.iter().map(|wp| wp.action.as_deref()),
+            ))
+        }
+        Err(_) => load_path_file(path_ref).map(|(summary, _)| summary),
+    }
+}
+
 pub fn load_path_file_for_version(
     path: impl AsRef<Path>,
     current_version: &str,
@@ -451,32 +533,12 @@ pub fn load_path_file_for_version(
         waypoint.point_ext_params.enable_monster_loot_split = parsed.info.enable_monster_loot_split;
     }
 
-    let mut supported_count = 0usize;
-    let mut skipped = BTreeSet::new();
-    for wp in &parsed.positions {
-        if is_basic_action_supported(wp.action.as_deref()) {
-            supported_count += 1;
-        } else if let Some(act) = wp.action.as_deref() {
-            skipped.insert(act.to_string());
-        }
-    }
-
-    let name = if parsed.info.name.trim().is_empty() {
-        path_ref
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "未命名路径".to_string())
-    } else {
-        parsed.info.name.clone()
-    };
-
-    let summary = PathSummary {
-        name,
-        file_path: path_ref.to_string_lossy().into_owned(),
-        waypoint_count: parsed.positions.len(),
-        supported_count,
-        skipped_actions: skipped.into_iter().collect(),
-    };
+    let summary = build_path_summary(
+        path_ref,
+        &parsed.info.name,
+        parsed.positions.len(),
+        parsed.positions.iter().map(|wp| wp.action.as_deref()),
+    );
 
     Ok((summary, parsed))
 }
@@ -515,14 +577,42 @@ impl PathingTaskFile {
     }
 }
 
-/// Scans up to `limit` `.json` path files recursively under `root`.
+/// Scans up to `limit` `.json` path files recursively under `root` in deterministic path order.
 pub fn scan_path_directory(root: impl AsRef<Path>, limit: usize) -> Vec<PathSummary> {
     let mut files = Vec::new();
     collect_json_files(root.as_ref(), &mut files, limit);
-    files
-        .into_iter()
-        .filter_map(|p| load_path_file(p).ok().map(|(s, _)| s))
-        .collect()
+    files.sort();
+    if files.len() < 64 {
+        return files
+            .into_iter()
+            .filter_map(|p| load_path_summary_fast(p).ok())
+            .collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+        .min(files.len());
+    let chunk_size = files.len().div_ceil(workers);
+    let mut chunk_results: Vec<Vec<PathSummary>> = vec![Vec::new(); workers];
+    std::thread::scope(|scope| {
+        for (chunk, out) in files.chunks(chunk_size).zip(chunk_results.iter_mut()) {
+            scope.spawn(move || {
+                out.reserve(chunk.len());
+                for p in chunk {
+                    if let Ok(summary) = load_path_summary_fast(p) {
+                        out.push(summary);
+                    }
+                }
+            });
+        }
+    });
+    let total = chunk_results.iter().map(Vec::len).sum();
+    let mut merged = Vec::with_capacity(total);
+    for chunk in chunk_results {
+        merged.extend(chunk);
+    }
+    merged
 }
 
 fn collect_json_files(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) {
@@ -754,5 +844,38 @@ mod tests {
         assert_eq!(restored.unknown["future_root"]["value"], 3);
         assert_eq!(restored.positions[0].unknown["future"], true);
         assert_eq!(restored.positions[0].action.as_deref(), Some("log_output"));
+    }
+
+    #[test]
+    fn fast_summary_matches_full_loader_for_json_and_json5() {
+        let dir = std::env::temp_dir().join(format!("bgi-path-fast-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let std_path = dir.join("std_route.json");
+        fs::write(
+            &std_path,
+            r#"{"info":{"name":"标准路线"},"positions":[{"x":1,"y":2},{"x":3,"y":4,"action":"mining"}]}"#,
+        )
+        .unwrap();
+
+        let json5_path = dir.join("comment_route.json");
+        fs::write(
+            &json5_path,
+            "{\n// json5 comment\n\"info\":{\"name\":\"注释路线\"},\"positions\":[{\"x\":1,\"y\":2,}]}\n",
+        )
+        .unwrap();
+
+        let (full_std, _) = load_path_file(&std_path).unwrap();
+        let fast_std = load_path_summary_fast(&std_path).unwrap();
+        assert_eq!(fast_std, full_std);
+
+        let (full_j5, _) = load_path_file(&json5_path).unwrap();
+        let fast_j5 = load_path_summary_fast(&json5_path).unwrap();
+        assert_eq!(fast_j5, full_j5);
+
+        let scanned = scan_path_directory(&dir, usize::MAX);
+        assert_eq!(scanned.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

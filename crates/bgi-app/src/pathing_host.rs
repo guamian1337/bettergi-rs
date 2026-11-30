@@ -9,7 +9,7 @@ use bgi_pathing::{
     AutoPickFrame, BigMapLayerButtons, BigMapObservation, BigMapProjection, CookingObservation,
     MinimapObservation, MotionStatus, OcrHit, PathingHost,
 };
-use bgi_task::{AUTO_PICK_MAX_OBSERVATION_AGE, PauseController, PauseLease};
+use bgi_task::{AUTO_PICK_MAX_OBSERVATION_AGE, PauseController};
 use tokio::sync::mpsc;
 
 use crate::capture_host::ActiveCapturer;
@@ -58,7 +58,6 @@ pub(crate) struct CorePathingHost {
     pub events_tx: mpsc::UnboundedSender<PathingEvent>,
     pub current_index: Option<usize>,
     pub pauses: PauseController,
-    pub(crate) input_pause: Option<PauseLease>,
     pub(crate) held_keys: BTreeSet<u16>,
     pub(crate) right_mouse_held: bool,
     pub(crate) mining_limits: MiningActionLimits,
@@ -66,18 +65,6 @@ pub(crate) struct CorePathingHost {
 }
 
 impl CorePathingHost {
-    fn acquire_input_pause(&mut self) {
-        if self.input_pause.is_none() {
-            self.input_pause = Some(self.pauses.pause().expect("pause owner overflow"));
-        }
-    }
-
-    fn release_input_pause_if_idle(&mut self) {
-        if self.held_keys.is_empty() && !self.right_mouse_held {
-            self.input_pause = None;
-        }
-    }
-
     pub(crate) fn capture_raw_frame(&self) -> Result<Option<CapturedFrame>, String> {
         let mut guard = self.capturer.lock().unwrap();
         let need_reopen = match &*guard {
@@ -519,6 +506,13 @@ impl PathingHost for CorePathingHost {
         self.cv_ocr.lock().unwrap().set_last_minimap_pos(None);
     }
 
+    fn set_map_match_method(&mut self, method: Option<&str>) {
+        self.cv_ocr
+            .lock()
+            .unwrap()
+            .set_minimap_match_method(method.map(str::to_string));
+    }
+
     fn sleep_ms(&mut self, ms: u64) {
         let slice = 25u64;
         let mut rem = ms;
@@ -530,7 +524,7 @@ impl PathingHost for CorePathingHost {
     }
 
     fn key_down(&mut self, vk: u16) {
-        self.acquire_input_pause();
+        // 跑图按住 W / Shift / Space 移动时绝不能暂停实时触发器，否则自动拾取只在停步间隙才工作。
         self.held_keys.insert(vk);
         bgi_input::key_down(vk);
     }
@@ -538,7 +532,6 @@ impl PathingHost for CorePathingHost {
     fn key_up(&mut self, vk: u16) {
         bgi_input::key_up(vk);
         self.held_keys.remove(&vk);
-        self.release_input_pause_if_idle();
     }
 
     fn key_tap(&mut self, vk: u16, hold_ms: u64) {
@@ -565,7 +558,6 @@ impl PathingHost for CorePathingHost {
     }
 
     fn mouse_right_down(&mut self) {
-        self.acquire_input_pause();
         self.right_mouse_held = true;
         bgi_input::mouse_right_down();
     }
@@ -573,7 +565,6 @@ impl PathingHost for CorePathingHost {
     fn mouse_right_up(&mut self) {
         bgi_input::mouse_right_up();
         self.right_mouse_held = false;
-        self.release_input_pause_if_idle();
     }
 
     fn mouse_left_click_client(&mut self, x: i32, y: i32) {
@@ -721,7 +712,6 @@ impl PathingHost for CorePathingHost {
         bgi_input::release_all_keys();
         self.held_keys.clear();
         self.right_mouse_held = false;
-        self.input_pause = None;
     }
 
     fn mouse_middle_click(&mut self) {

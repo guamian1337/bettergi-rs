@@ -55,7 +55,9 @@ pub(crate) fn desired_wgc_interval_ms(snapshot: &UiSnapshot) -> u32 {
     let preview_ms = (1000 / snapshot.config.preview_fps.clamp(1, 60)).max(16);
     if snapshot.task_state.is_task_active() {
         16
-    } else if snapshot.triggers_active && snapshot.capturer_active {
+    } else if (snapshot.triggers_active || snapshot.config.skill_cd.enabled)
+        && snapshot.capturer_active
+    {
         preview_ms.min(50)
     } else {
         preview_ms

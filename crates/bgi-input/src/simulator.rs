@@ -370,7 +370,9 @@ pub fn mouse_left_click() {
 pub fn mouse_left_click_client(hwnd: isize, client_x: i32, client_y: i32) {
     mouse_move_to_client(hwnd, client_x, client_y);
     std::thread::sleep(std::time::Duration::from_millis(40));
-    mouse_left_click();
+    mouse_left_down();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    mouse_left_up();
 }
 
 /// Moves to a client-space target, then rechecks foreground immediately before clicking.
@@ -380,7 +382,9 @@ pub fn mouse_left_click_client_checked(hwnd: isize, client_x: i32, client_y: i32
     if !is_foreground_window(hwnd) {
         return false;
     }
-    mouse_left_click();
+    mouse_left_down();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    mouse_left_up();
     true
 }
 

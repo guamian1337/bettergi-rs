@@ -158,6 +158,7 @@ pub trait PathingHost {
     }
     fn set_minimap_prev_pos(&mut self, x: f32, y: f32);
     fn reset_minimap_prev_pos(&mut self);
+    fn set_map_match_method(&mut self, _method: Option<&str>) {}
     fn sleep_ms(&mut self, ms: u64);
     fn key_down(&mut self, vk: u16);
     fn key_up(&mut self, vk: u16);
@@ -265,6 +266,7 @@ impl<'a, H: PathingHost + ?Sized> KeyReleaseGuard<'a, H> {
 impl<H: PathingHost + ?Sized> Drop for KeyReleaseGuard<'_, H> {
     fn drop(&mut self) {
         self.host.release_all_keys();
+        self.host.set_map_match_method(None);
     }
 }
 
@@ -828,6 +830,7 @@ impl PathExecutor {
         );
         host.focus_game_window();
         host.reset_minimap_prev_pos();
+        host.set_map_match_method(task.info.map_match_method.as_deref());
 
         let guard = KeyReleaseGuard::new(host);
         let segments = split_segments_by_teleport(&task.positions);

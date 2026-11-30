@@ -247,7 +247,6 @@ impl ScriptHostRuntime {
             events_tx: self.pathing_tx.clone(),
             current_index: None,
             pauses: self.pauses.clone(),
-            input_pause: None,
             held_keys: Default::default(),
             right_mouse_held: false,
             mining_limits: self.mining_limits,
@@ -330,6 +329,7 @@ pub struct CoreHostKernel {
     allow_js_notification: bool,
     http_allowed_urls: Vec<String>,
     notify_times: Mutex<VecDeque<Instant>>,
+    html_windows: Mutex<Vec<String>>,
 }
 
 fn load_manifest_policy(project_dir: &Path) -> (bool, Vec<String>) {
@@ -383,6 +383,16 @@ impl std::fmt::Debug for CoreHostKernel {
     }
 }
 
+impl Drop for CoreHostKernel {
+    fn drop(&mut self) {
+        if let Ok(mut windows) = self.html_windows.lock() {
+            for id in windows.drain(..) {
+                crate::html_mask_host::close_window(&id);
+            }
+        }
+    }
+}
+
 impl CoreHostKernel {
     pub fn new(log_pub: LogPublisher, project_dir: PathBuf, cancel: Arc<AtomicBool>) -> Self {
         let (allow_js_notification, http_allowed_urls) = load_manifest_policy(&project_dir);
@@ -399,6 +409,7 @@ impl CoreHostKernel {
             allow_js_notification,
             http_allowed_urls,
             notify_times: Mutex::new(VecDeque::new()),
+            html_windows: Mutex::new(Vec::new()),
         }
     }
 
@@ -476,6 +487,17 @@ impl CoreHostKernel {
         }
         let is_focused = |foreground: &Option<String>| -> bool {
             if bgi_input::is_foreground_window(hwnd) {
+                return true;
+            }
+            if crate::html_mask_host::is_any_mask_foreground() {
+                return true;
+            }
+            if crate::html_mask_host::has_active_window()
+                && foreground.as_deref().is_some_and(|name| {
+                    name.eq_ignore_ascii_case("bettergi.exe")
+                        || name.eq_ignore_ascii_case("msedgewebview2.exe")
+                })
+            {
                 return true;
             }
             foreground
@@ -1375,6 +1397,160 @@ impl CoreHostKernel {
             "连续返回后仍未识别到游戏主界面".into(),
         ))
     }
+
+    fn read_uid(runtime: Arc<ScriptHostRuntime>, cancel: Arc<AtomicBool>) -> Result<u64, HostError> {
+        let frame = runtime.capture_frame(&cancel)?;
+        let mat = frame_to_bgr_mat(
+            frame.data.as_slice(),
+            frame.width,
+            frame.height,
+            frame.format.is_bgr24(),
+        )
+        .map_err(|e| HostError::Runtime("genshin.uid".into(), e.to_string()))?;
+        let w = mat.cols();
+        let h = mat.rows();
+        let roi_x = ((w as f64) * 0.84).round() as i32;
+        let roi_y = ((h as f64) * 0.94).round() as i32;
+        let roi = Rect::new(
+            roi_x.clamp(0, w - 1),
+            roi_y.clamp(0, h - 1),
+            (w - roi_x).max(1),
+            (h - roi_y).max(1),
+        );
+        let ocr = runtime
+            .cv_ocr
+            .lock()
+            .unwrap()
+            .ocr_script_mat(&mat, Some(roi))
+            .map_err(|e| HostError::Runtime("genshin.uid".into(), e))?;
+        let mut best_digits = String::new();
+        let mut cur = String::new();
+        for ch in ocr.text.chars() {
+            if ch.is_ascii_digit() {
+                cur.push(ch);
+            } else {
+                if cur.len() > best_digits.len() {
+                    best_digits = std::mem::take(&mut cur);
+                }
+                cur.clear();
+            }
+        }
+        if cur.len() > best_digits.len() {
+            best_digits = cur;
+        }
+        if best_digits.len() >= 8
+            && let Ok(uid) = best_digits.parse::<u64>()
+        {
+            return Ok(uid);
+        }
+        Ok(0)
+    }
+
+    fn set_big_map_zoom_level(
+        runtime: Arc<ScriptHostRuntime>,
+        cancel: Arc<AtomicBool>,
+        target_level: f64,
+    ) -> Result<(), HostError> {
+        let target = target_level.clamp(1.0, 6.0);
+        bgi_input::focus_window(runtime.hwnd);
+        for _ in 0..8 {
+            if cancel.load(Ordering::Acquire) {
+                return Err(HostError::Cancelled);
+            }
+            let frame = runtime.capture_frame(&cancel)?;
+            let proj = runtime
+                .cv_ocr
+                .lock()
+                .unwrap()
+                .locate_bigmap_step(
+                    frame.data.as_slice(),
+                    frame.width,
+                    frame.height,
+                    frame.format.is_bgr24(),
+                )
+                .map_err(|e| HostError::Runtime("genshin.setBigMapZoomLevel".into(), e))?;
+            let Some((projection, _)) = proj else {
+                return Err(HostError::Runtime(
+                    "genshin.setBigMapZoomLevel".into(),
+                    "当前未处于大地图或无法定位大地图".into(),
+                ));
+            };
+            let current = bgi_pathing::planner::estimate_bigmap_zoom_level(&projection) as f64;
+            let diff = target - current;
+            if diff.abs() <= 0.25 {
+                return Ok(());
+            }
+            // zoomLevel 越大地图越小（滚轮向下 -1 缩小，向上 +1 放大）
+            let notch = if diff > 0.0 { -1 } else { 1 };
+            let _ = bgi_input::mouse_wheel_notch_checked(
+                runtime.hwnd,
+                (frame.width / 2) as i32,
+                (frame.height / 2) as i32,
+                (frame.width, frame.height),
+                notch,
+            );
+            job_sleep(&cancel, 140)?;
+        }
+        Ok(())
+    }
+
+    fn click_map_point(
+        runtime: Arc<ScriptHostRuntime>,
+        cancel: Arc<AtomicBool>,
+        target_x: f64,
+        target_y: f64,
+    ) -> Result<(), HostError> {
+        bgi_input::focus_window(runtime.hwnd);
+        for _ in 0..12 {
+            if cancel.load(Ordering::Acquire) {
+                return Err(HostError::Cancelled);
+            }
+            let frame = runtime.capture_frame(&cancel)?;
+            let proj = runtime
+                .cv_ocr
+                .lock()
+                .unwrap()
+                .locate_bigmap_step(
+                    frame.data.as_slice(),
+                    frame.width,
+                    frame.height,
+                    frame.format.is_bgr24(),
+                )
+                .map_err(|e| HostError::Runtime("genshin.clickMapPoint".into(), e))?;
+            let Some((p, _)) = proj else {
+                return Err(HostError::Runtime(
+                    "genshin.clickMapPoint".into(),
+                    "当前未处于大地图或无法定位大地图".into(),
+                ));
+            };
+            let w = frame.width as f64;
+            let h = frame.height as f64;
+            let sx = ((p.game_tl_x as f64 - target_x)
+                / (p.game_tl_x as f64 - p.game_br_x as f64))
+                * w;
+            let sy = ((p.game_tl_y as f64 - target_y)
+                / (p.game_tl_y as f64 - p.game_br_y as f64))
+                * h;
+            if sx >= 120.0 && sx <= w - 120.0 && sy >= 80.0 && sy <= h - 80.0 {
+                bgi_input::mouse_left_click_client_checked(
+                    runtime.hwnd,
+                    sx.round() as i32,
+                    sy.round() as i32,
+                );
+                return Ok(());
+            }
+            let cx = (w * 0.5).round() as i32;
+            let cy = (h * 0.5).round() as i32;
+            let dx = (w * 0.5 - sx).clamp(-w * 0.35, w * 0.35).round() as i32;
+            let dy = (h * 0.5 - sy).clamp(-h * 0.35, h * 0.35).round() as i32;
+            bgi_input::mouse_drag_client(runtime.hwnd, cx, cy, cx + dx, cy + dy);
+            job_sleep(&cancel, 160)?;
+        }
+        Err(HostError::Runtime(
+            "genshin.clickMapPoint".into(),
+            format!("拖拽多次仍未将 ({target_x:.1}, {target_y:.1}) 移入大地图可视区"),
+        ))
+    }
 }
 
 impl HostKernel for CoreHostKernel {
@@ -1538,6 +1714,92 @@ impl HostKernel for CoreHostKernel {
                 crate::overlay_features::js_mask_clear(&group);
                 Ok(Value::Null)
             }
+            "htmlMask.show" => {
+                let url_or_path = Self::arg_str(&args, 0)?;
+                let requested_id = args
+                    .get(1)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let target_hwnd = self.runtime.as_ref().map(|r| r.hwnd).unwrap_or(0);
+                let id = crate::html_mask_host::show_window(
+                    &url_or_path,
+                    requested_id,
+                    &self.project_dir,
+                    target_hwnd,
+                    self.log_pub.clone(),
+                )
+                .map_err(|e| HostError::Runtime("htmlMask.show".into(), e))?;
+                let mut tracked = self.html_windows.lock().unwrap();
+                if !tracked.contains(&id) {
+                    tracked.push(id.clone());
+                }
+                Ok(Value::String(id))
+            }
+            "htmlMask.close" => {
+                let id = Self::arg_str(&args, 0)?;
+                let closed = crate::html_mask_host::close_window(&id);
+                self.html_windows.lock().unwrap().retain(|w| w != &id);
+                Ok(Value::Bool(closed))
+            }
+            "htmlMask.closeAll" => {
+                for id in crate::html_mask_host::get_window_ids() {
+                    crate::html_mask_host::close_window(&id);
+                }
+                self.html_windows.lock().unwrap().clear();
+                Ok(Value::Null)
+            }
+            "htmlMask.getWindowIds" => {
+                Ok(json!(crate::html_mask_host::get_window_ids()))
+            }
+            "htmlMask.exists" => {
+                let id = Self::arg_str(&args, 0)?;
+                Ok(Value::Bool(crate::html_mask_host::exists(&id)))
+            }
+            "htmlMask.setClickThrough" => {
+                let id = Self::arg_str(&args, 0)?;
+                let enabled = args.get(1).and_then(Value::as_bool).unwrap_or(true);
+                crate::html_mask_host::set_click_through(&id, enabled)
+                    .map_err(|e| HostError::Runtime("htmlMask.setClickThrough".into(), e))?;
+                Ok(Value::Null)
+            }
+            "htmlMask.getClickThrough" => {
+                let id = Self::arg_str(&args, 0)?;
+                Ok(Value::Bool(crate::html_mask_host::get_click_through(&id)))
+            }
+            "htmlMask.toggleClickThrough" => {
+                let id = Self::arg_str(&args, 0)?;
+                let state = crate::html_mask_host::toggle_click_through(&id)
+                    .map_err(|e| HostError::Runtime("htmlMask.toggleClickThrough".into(), e))?;
+                Ok(Value::Bool(state))
+            }
+            "htmlMask.send" => {
+                let id = Self::arg_str(&args, 0)?;
+                let url = Self::arg_str(&args, 1)?;
+                let data = args.get(2).and_then(Value::as_str).unwrap_or("{}");
+                crate::html_mask_host::send_to_html(&id, &url, data)
+                    .map_err(|e| HostError::Runtime("htmlMask.send".into(), e))?;
+                Ok(Value::Null)
+            }
+            "htmlMask.respond" => {
+                let id = Self::arg_str(&args, 0)?;
+                let request_id = Self::arg_str(&args, 1)?;
+                let data = args.get(2).and_then(Value::as_str).unwrap_or("{}");
+                crate::html_mask_host::respond_to_html(&id, &request_id, data)
+                    .map_err(|e| HostError::Runtime("htmlMask.respond".into(), e))?;
+                Ok(Value::Null)
+            }
+            "htmlMask.poll" => {
+                let id = Self::arg_str(&args, 0)?;
+                Ok(match crate::html_mask_host::poll_from_html(&id) {
+                    Some(msg) => Value::String(msg),
+                    None => Value::Null,
+                })
+            }
+            "htmlMask.pollAll" => {
+                let id = Self::arg_str(&args, 0)?;
+                Ok(Value::String(crate::html_mask_host::poll_all_from_html(&id)))
+            }
             "keyDown" | "keyUp" | "keyPress" => {
                 let vk = parse_vk(Self::arg(&args, 0)?)?;
                 match name.as_str() {
@@ -1630,8 +1892,12 @@ impl HostKernel for CoreHostKernel {
                 Ok(Value::Null)
             }
             "getGameMetrics" => {
-                let metrics = *self.runtime()?.metrics.lock().unwrap();
-                Ok(json!({"width": metrics.width, "height": metrics.height, "dpi": metrics.dpi}))
+                if let Some(rt) = &self.runtime {
+                    let metrics = *rt.metrics.lock().unwrap();
+                    Ok(json!({"width": metrics.width, "height": metrics.height, "dpi": metrics.dpi}))
+                } else {
+                    Ok(json!({"width": 1920, "height": 1080, "dpi": 1.0}))
+                }
             }
             "getAvatars" => {
                 let names = self.runtime()?.avatar_names(self.cancel.clone())?;
@@ -1944,6 +2210,33 @@ impl HostKernel for CoreHostKernel {
                         .map_err(|e| HostError::Io(format!("写入失败 {}: {e}", path.display())))?;
                     Ok(Value::Bool(true))
                 }
+                "genshin.uid" => {
+                    let runtime = required_runtime(runtime)?;
+                    let uid = run_blocking(move || Self::read_uid(runtime, cancel)).await?;
+                    Ok(json!(uid))
+                }
+                "genshin.setBigMapZoomLevel" => {
+                    let level = Self::arg_f64(args.as_slice(), 0)?;
+                    let runtime = required_runtime(runtime)?;
+                    run_blocking(move || Self::set_big_map_zoom_level(runtime, cancel, level))
+                        .await?;
+                    Ok(Value::Null)
+                }
+                "genshin.clickMapPoint" => {
+                    let x = Self::arg_f64(args.as_slice(), 0)?;
+                    let y = Self::arg_f64(args.as_slice(), 1)?;
+                    let runtime = required_runtime(runtime)?;
+                    run_blocking(move || Self::click_map_point(runtime, cancel, x, y)).await?;
+                    Ok(Value::Null)
+                }
+                "genshin.claimEncounterPointsRewards" => {
+                    log_pub.emit(
+                        LogLevel::Info,
+                        "Script",
+                        "genshin.claimEncounterPointsRewards: 当前版本跳过历练点领奖并继续",
+                    );
+                    Ok(Value::Null)
+                }
                 "genshin.returnMainUi" => {
                     let runtime = required_runtime(runtime)?;
                     run_blocking(move || Self::return_main_ui(runtime, cancel)).await?;
@@ -2008,6 +2301,36 @@ impl HostKernel for CoreHostKernel {
                         let json = std::fs::read_to_string(&path)
                             .map_err(|e| HostError::Io(format!("{}: {e}", path.display())))?;
                         run_key_mouse_task(runtime, cancel, json)
+                    })
+                    .await?;
+                    Ok(Value::Null)
+                }
+                "dispatcher.runAutoFightTask" => {
+                    let param = args.first().cloned().unwrap_or(Value::Null);
+                    let strategy = param
+                        .get("strategyPath")
+                        .or_else(|| param.get("StrategyPath"))
+                        .or_else(|| param.get("CombatStrategyPath"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let timeout_secs = param
+                        .get("timeout")
+                        .or_else(|| param.get("Timeout"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(120);
+                    let runtime = required_runtime(runtime)?;
+                    run_blocking(move || {
+                        bgi_input::focus_window(runtime.hwnd);
+                        let mut host = runtime.pathing_host(next_task_id, cancel);
+                        let res = crate::fight_host::run_standalone_fight(
+                            &mut host,
+                            &strategy,
+                            timeout_secs,
+                        )
+                        .map_err(|e| HostError::Runtime("dispatcher.runAutoFightTask".into(), e));
+                        bgi_input::release_all_keys();
+                        res
                     })
                     .await?;
                     Ok(Value::Null)
@@ -2354,6 +2677,89 @@ impl HostKernel for CoreHostKernel {
                     }
                     Ok(Value::Null)
                 }
+                "htmlMask.receive" => {
+                    let id = Self::arg_str(args.as_slice(), 0)?;
+                    let timeout_ms = args.get(1).and_then(Value::as_u64).unwrap_or(0);
+                    let msg = crate::html_mask_host::receive_from_html(&id, timeout_ms, &cancel).await;
+                    Ok(match msg {
+                        Some(s) => Value::String(s),
+                        None => Value::Null,
+                    })
+                }
+                "htmlMask.request" => {
+                    let id = Self::arg_str(args.as_slice(), 0)?;
+                    let url = Self::arg_str(args.as_slice(), 1)?;
+                    let data = args
+                        .get(2)
+                        .and_then(Value::as_str)
+                        .unwrap_or("{}")
+                        .to_string();
+                    let timeout_ms = args.get(3).and_then(Value::as_u64).unwrap_or(30_000);
+                    let res = crate::html_mask_host::request_html(
+                        &id,
+                        &url,
+                        &data,
+                        timeout_ms,
+                        &cancel,
+                    )
+                    .await
+                    .map_err(|e| HostError::Runtime("htmlMask.request".into(), e))?;
+                    Ok(match res {
+                        Some(s) => Value::String(s),
+                        None => Value::Null,
+                    })
+                }
+                "keyMouseHook.waitKey" => {
+                    const POLL_KEYS: &[(i32, &str)] = &[
+                        (0xC0, "Oem3"),
+                        (0x1B, "Escape"),
+                        (0x0D, "Return"),
+                        (0x70, "F1"),
+                        (0x71, "F2"),
+                        (0x72, "F3"),
+                        (0x73, "F4"),
+                        (0x74, "F5"),
+                        (0x75, "F6"),
+                        (0x76, "F7"),
+                        (0x77, "F8"),
+                        (0x78, "F9"),
+                        (0x79, "F10"),
+                        (0x7A, "F11"),
+                        (0x7B, "F12"),
+                    ];
+                    let prev_mask = args.get(0).and_then(Value::as_u64).unwrap_or(0) as u32;
+                    loop {
+                        if cancel.load(Ordering::Acquire) {
+                            return Ok(Value::Null);
+                        }
+                        let mut cur_mask = 0u32;
+                        let mut down = Vec::new();
+                        let mut up = Vec::new();
+                        for (idx, &(vk, name)) in POLL_KEYS.iter().enumerate() {
+                            let bit = 1u32 << idx;
+                            let is_down = unsafe {
+                                windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk)
+                            } < 0;
+                            if is_down {
+                                cur_mask |= bit;
+                            }
+                            let was_down = (prev_mask & bit) != 0;
+                            if is_down && !was_down {
+                                down.push(name);
+                            } else if !is_down && was_down {
+                                up.push(name);
+                            }
+                        }
+                        if !down.is_empty() || !up.is_empty() {
+                            return Ok(json!({
+                                "mask": cur_mask,
+                                "down": down,
+                                "up": up,
+                            }));
+                        }
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                }
                 "http.request" => {
                     let method = Self::arg_str(args.as_slice(), 0)?;
                     let url = Self::arg_str(args.as_slice(), 1)?;
@@ -2687,6 +3093,32 @@ fn parse_vk(value: &Value) -> Result<u16, HostError> {
 }
 
 fn parse_roi(args: &[Value], start: usize) -> Result<Option<Rect>, HostError> {
+    if let Some(obj) = args.get(start).and_then(Value::as_object) {
+        let rx = obj.get("x").or_else(|| obj.get("X")).and_then(value_f64);
+        let ry = obj.get("y").or_else(|| obj.get("Y")).and_then(value_f64);
+        let rw = obj
+            .get("width")
+            .or_else(|| obj.get("Width"))
+            .and_then(value_f64);
+        let rh = obj
+            .get("height")
+            .or_else(|| obj.get("Height"))
+            .and_then(value_f64);
+        if let (Some(x), Some(y), Some(w), Some(h)) = (rx, ry, rw, rh) {
+            if w <= 0.0 || h <= 0.0 {
+                return Err(HostError::InvalidArgs(
+                    "roi".into(),
+                    "宽高必须大于 0".into(),
+                ));
+            }
+            return Ok(Some(Rect::new(
+                x.round() as i32,
+                y.round() as i32,
+                w.round() as i32,
+                h.round() as i32,
+            )));
+        }
+    }
     if args.len() < start + 4 {
         return Ok(None);
     }

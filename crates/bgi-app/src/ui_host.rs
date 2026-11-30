@@ -1,4 +1,6 @@
 use std::num::NonZeroIsize;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,12 +25,13 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
     DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HWND_NOTOPMOST,
     HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SWP_NOMOVE,
     SWP_SHOWWINDOW, SW_SHOW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN,
     WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
@@ -44,8 +47,22 @@ const REPAINT_TIMER_ID: usize = 1;
 
 static CLASS_REGISTERED: std::sync::Once = std::sync::Once::new();
 
+#[derive(Debug)]
+struct HostDroppedFile(PathBuf);
+
+impl egui::DroppedFile for HostDroppedFile {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
 struct WindowInputState {
     events: Vec<Event>,
+    dropped_files: Vec<egui::DroppedFileHandle>,
     width_px: u32,
     height_px: u32,
     dpi_scale: f32,
@@ -102,6 +119,7 @@ impl UiHost {
 
         let mut input_state = Box::new(WindowInputState {
             events: Vec::with_capacity(32),
+            dropped_files: Vec::new(),
             width_px: 1120,
             height_px: 740,
             dpi_scale: 1.0,
@@ -130,6 +148,9 @@ impl UiHost {
         .map_err(|e| format!("创建主窗口失败: {e}"))?;
 
         tray.apply_window_icons(hwnd);
+        unsafe {
+            DragAcceptFiles(hwnd, true);
+        }
 
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         input_state.dpi_scale = if dpi == 0 { 1.0 } else { (dpi as f32) / 96.0 };
@@ -295,6 +316,7 @@ impl UiHost {
         let w_pt = (self.surface_config.width as f32) / ppp;
         let h_pt = (self.surface_config.height as f32) / ppp;
         let events = std::mem::take(&mut self.input_state.events);
+        let dropped_files = std::mem::take(&mut self.input_state.dropped_files);
 
         let mut viewports = egui::ViewportIdMap::default();
         viewports.insert(
@@ -316,6 +338,7 @@ impl UiHost {
             time: Some(self.start_time.elapsed().as_secs_f64()),
             predicted_dt: 1.0 / 60.0,
             events,
+            dropped_files,
             ..Default::default()
         };
 
@@ -680,6 +703,27 @@ unsafe extern "system" fn ui_wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut _);
+            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+            for idx in 0..count {
+                let len = unsafe { DragQueryFileW(hdrop, idx, None) };
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; (len as usize) + 1];
+                let copied = unsafe { DragQueryFileW(hdrop, idx, Some(&mut buf)) };
+                if copied > 0 {
+                    let path = PathBuf::from(std::ffi::OsString::from_wide(
+                        &buf[..copied as usize],
+                    ));
+                    state.dropped_files.push(Arc::new(HostDroppedFile(path)));
+                }
+            }
+            unsafe { DragFinish(hdrop) };
+            state.needs_repaint = true;
+            return LRESULT(0);
+        }
         _ => {}
     }
 
@@ -859,6 +903,7 @@ mod ui_preview_tests {
                     project_type: "Pathing".to_string(),
                     folder_name: "璃月".to_string(),
                     enabled: true,
+                    ..Default::default()
                 },
                 ScriptGroupProjectSummary {
                     index: 1,
@@ -866,6 +911,7 @@ mod ui_preview_tests {
                     project_type: "Javascript".to_string(),
                     folder_name: String::new(),
                     enabled: true,
+                    ..Default::default()
                 },
             ],
         }];

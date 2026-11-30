@@ -421,7 +421,7 @@ pub struct CoreConfig {
     pub pathing_loop_delay_ms: u64,
     #[serde(default)]
     pub pathing_wait_for_loading: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub pathing_auto_pick: bool,
     #[serde(default)]
     pub auto_pick_mode: AutoPickListMode,
@@ -1011,7 +1011,7 @@ impl Default for CoreConfig {
             pathing_runs: 1,
             pathing_loop_delay_ms: 1000,
             pathing_wait_for_loading: false,
-            pathing_auto_pick: false,
+            pathing_auto_pick: true,
             auto_pick_mode: AutoPickListMode::Whitelist,
             auto_pick_fuzzy: false,
             auto_pick_key: default_auto_pick_key(),
@@ -1216,6 +1216,14 @@ pub struct ScriptGroupProjectSummary {
     pub project_type: String,
     pub folder_name: String,
     pub enabled: bool,
+    #[serde(default = "default_one_i32")]
+    pub run_num: i32,
+    #[serde(default)]
+    pub js_script_settings: Option<serde_json::Value>,
+}
+
+fn default_one_i32() -> i32 {
+    1
 }
 
 /// 配置组当前执行进度。
@@ -1266,15 +1274,31 @@ pub struct UiSnapshot {
     #[serde(default)]
     pub js_scripts: Vec<JsScriptSummary>,
     #[serde(default)]
+    pub invalid_js_scripts: Vec<InvalidJsScriptSummary>,
+    #[serde(default)]
     pub key_mouse_scripts: Vec<String>,
     #[serde(default)]
     pub key_mouse_recording: bool,
+    #[serde(default)]
+    pub active_script_name: Option<String>,
     #[serde(default)]
     pub domain_names: Vec<String>,
     #[serde(default)]
     pub last_character_profile: Option<CharacterProfileSnapshot>,
     #[serde(default)]
     pub pip_active: bool,
+}
+
+/// JS 脚本 `settings.json` 控件定义摘要（用于 UI 动态表单渲染）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct JsSettingControlSummary {
+    pub name: String,
+    pub control_type: String,
+    pub label: String,
+    #[serde(default)]
+    pub default: Option<serde_json::Value>,
+    #[serde(default)]
+    pub options: Vec<String>,
 }
 
 /// 独立 JS 脚本摘要（来自 `User/JsScript/<folder>/manifest.json`）。
@@ -1285,6 +1309,27 @@ pub struct JsScriptSummary {
     pub version: String,
     pub description: String,
     pub has_settings: bool,
+    #[serde(default)]
+    pub controls: Vec<JsSettingControlSummary>,
+    #[serde(default)]
+    pub user_settings: serde_json::Value,
+}
+
+/// JS 脚本扫描失败诊断条目（避免损坏的 manifest/settings 被静默吞掉）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct InvalidJsScriptSummary {
+    pub folder_name: String,
+    pub error: String,
+}
+
+/// 批量加入配置组的项目描述。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BatchScriptGroupProject {
+    pub project_type: String,
+    pub folder_name: String,
+    pub name: String,
+    #[serde(default)]
+    pub js_script_settings: Option<serde_json::Value>,
 }
 
 /// Separate image data plane (`ArcSwap` single-slot, newest frame wins).
@@ -1373,6 +1418,12 @@ pub enum CoreCommand {
     StartFrameReplay(String),
     StopFrameReplay,
     SetPathingDir(String),
+    BrowsePathingDir,
+    OpenPathingDir,
+    BrowseImportPathingFiles,
+    ImportPathingFiles {
+        paths: Vec<String>,
+    },
     SetPathingRuns(u32),
     SetPathingLoopDelayMs(u64),
     SetPathingWaitForLoading(bool),
@@ -1451,9 +1502,19 @@ pub enum CoreCommand {
     SetAutoFishingTriggerEnabled(bool),
     SetSkillCdConfig(SkillCdConfig),
     RefreshJsScripts,
+    OpenJsScriptDir,
+    BrowseImportJsScriptDir,
+    ImportJsScriptDirs {
+        paths: Vec<String>,
+    },
+    SaveJsStandaloneSettings {
+        folder_name: String,
+        settings: serde_json::Value,
+    },
     StartJsScript {
         folder_name: String,
     },
+    StopActiveScript,
     StartKeyMouseScript {
         name: String,
     },
@@ -1508,12 +1569,46 @@ pub enum CoreCommand {
     DeleteScriptGroup {
         name: String,
     },
+    /// 配置组：重命名组。
+    RenameScriptGroup {
+        old_name: String,
+        new_name: String,
+    },
+    /// 配置组：复制组。
+    DuplicateScriptGroup {
+        source_name: String,
+        new_name: String,
+    },
     /// 配置组：新增一个项目。
     AddScriptGroupProject {
         group: String,
         project_type: String,
         folder_name: String,
         name: String,
+    },
+    /// 配置组：批量新增多个项目。
+    BatchAddScriptGroupProjects {
+        group: String,
+        items: Vec<BatchScriptGroupProject>,
+    },
+    /// 配置组：启用或禁用单个项目。
+    ToggleScriptGroupProject {
+        group: String,
+        index: i32,
+        enabled: bool,
+    },
+    /// 配置组：移动项目顺序并重排序号。
+    MoveScriptGroupProject {
+        group: String,
+        index: i32,
+        target_index: i32,
+    },
+    /// 配置组：更新单个项目的运行次数或 JS 参数配置。
+    UpdateScriptGroupProject {
+        group: String,
+        index: i32,
+        run_num: i32,
+        js_script_settings: Option<serde_json::Value>,
     },
     /// 配置组：删除一个项目（按索引）。
     RemoveScriptGroupProject {
@@ -1848,12 +1943,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_config_defaults_auto_pick_to_off() {
-        assert!(!CoreConfig::default().pathing_auto_pick);
+    fn config_defaults_auto_pick_to_on_like_csharp() {
+        assert!(CoreConfig::default().pathing_auto_pick);
         let mut value = serde_json::to_value(CoreConfig::default()).unwrap();
         value.as_object_mut().unwrap().remove("pathing_auto_pick");
         let config: CoreConfig = serde_json::from_value(value).unwrap();
-        assert!(!config.pathing_auto_pick);
+        assert!(config.pathing_auto_pick);
     }
 
     #[test]

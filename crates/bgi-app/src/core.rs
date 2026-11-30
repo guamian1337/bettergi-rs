@@ -53,9 +53,17 @@ struct VisionStepOutput {
     black_screen: Option<(i32, i32)>,
     quick_tp: Option<bgi_cv::quick_triggers::QuickTeleportProbe>,
     skill_cd_probe: Option<(usize, Option<f64>)>,
+    skill_cd_team: Option<crate::cv_service::SkillCdTeamSnapshot>,
     fishing_entry: bool,
     map_mask_proj: Option<Option<bgi_pathing::BigMapProjection>>,
     elapsed: Duration,
+}
+
+fn is_game_foreground(snapshot: &UiSnapshot) -> bool {
+    snapshot.selected_window.as_ref().is_some_and(|w| {
+        let active = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        !active.is_invalid() && active == windows::Win32::Foundation::HWND(w.hwnd as *mut _)
+    })
 }
 
 struct PendingVision {
@@ -217,15 +225,28 @@ async fn run_core_loop(
         snapshot.selected_window = Some(pref);
     }
 
+    // 配置组执行器：User 目录与 config_store 一致（exe 父目录/User）。
+    let user_dir = persisted_config_path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+
+    if snapshot.config.pathing_dir.is_empty()
+        && let Some(default_dir) = resolve_default_pathing_dir(&user_dir)
+    {
+        snapshot.config.pathing_dir = default_dir.to_string_lossy().into_owned();
+    }
+
+    let (path_scan_tx, mut path_scan_rx) =
+        mpsc::unbounded_channel::<(String, Vec<bgi_control::PathSummary>, u128)>();
     if !snapshot.config.pathing_dir.is_empty() {
         let dir = snapshot.config.pathing_dir.clone();
-        snapshot.paths =
-            tokio::task::spawn_blocking(move || bgi_pathing::scan_path_directory(dir, 500))
-                .await
-                .unwrap_or_default();
-        if let Some(first) = snapshot.paths.first() {
-            snapshot.active_path_file = Some(first.file_path.clone());
-        }
+        let tx = path_scan_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let scanned = bgi_pathing::scan_path_directory(&dir, usize::MAX);
+            let _ = tx.send((dir, scanned, started.elapsed().as_millis()));
+        });
     }
 
     snapshot.fight_strategies = crate::fight_host::list_fight_strategies();
@@ -234,14 +255,24 @@ async fn run_core_loop(
         .map(|d| d.name)
         .collect();
 
+    let mut group_runner = GroupRunner::new(&user_dir);
+    // 当前正在执行的路径任务是否属于配置组（避免与手动寻路的 Finished 混淆）。
+    let mut group_task_id: Option<u64> = None;
+    snapshot.script_groups = group_runner.summaries();
+    let (js_valid, js_invalid) = crate::script_group::list_js_scripts_with_diagnostics(&user_dir);
+    snapshot.js_scripts = js_valid;
+    snapshot.invalid_js_scripts = js_invalid;
+    snapshot.key_mouse_scripts = crate::script_group::list_key_mouse_scripts(&user_dir);
+
     core.publish_snapshot(Arc::new(snapshot.clone()));
     core.emit_log(
         LogLevel::Info,
         "Core",
         format!(
-            "BetterGI-RS 核心启动完成：候选窗口 {} 个，路径 {} 条，战斗策略 {} 个，Assets={}",
+            "BetterGI-RS 核心启动完成：候选窗口 {} 个，配置组 {} 个，JS {} 个，战斗策略 {} 个，路线正在后台加载，Assets={}",
             snapshot.available_windows.len(),
-            snapshot.paths.len(),
+            snapshot.script_groups.len(),
+            snapshot.js_scripts.len(),
             snapshot.fight_strategies.len(),
             snapshot.config.assets_dir
         ),
@@ -288,6 +319,7 @@ async fn run_core_loop(
     let mut last_tp_teleport_click_at = std::time::Instant::now() - Duration::from_secs(1);
     let mut quick_tp_cooldown_until = std::time::Instant::now();
     let mut skill_cd_state = crate::skill_cd::SkillCdTriggerState::default();
+    let mut prev_skill_cd_enabled = snapshot.config.skill_cd.enabled;
     let mut last_auto_fishing_launch = std::time::Instant::now() - Duration::from_secs(5);
     let mut last_map_mask_probe = std::time::Instant::now() - Duration::from_secs(2);
     let mut cached_map_markers: Option<(
@@ -301,17 +333,7 @@ async fn run_core_loop(
     let mut force_trigger_eval = false;
     let auto_pick_matcher_cache = cv_ocr.lock().unwrap().auto_pick_matcher_cache();
 
-    // 配置组执行器：User 目录与 config_store 一致（exe 父目录/User）。
-    let user_dir = persisted_config_path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .to_path_buf();
-    let mut group_runner = GroupRunner::new(&user_dir);
-    // 当前正在执行的路径任务是否属于配置组（避免与手动寻路的 Finished 混淆）。
-    let mut group_task_id: Option<u64> = None;
-    snapshot.script_groups = group_runner.summaries();
-    snapshot.js_scripts = crate::script_group::list_js_scripts(&user_dir);
-    snapshot.key_mouse_scripts = crate::script_group::list_key_mouse_scripts(&user_dir);
+    let (dialog_tx, mut dialog_rx) = mpsc::unbounded_channel::<CoreCommand>();
 
     loop {
         if active_pathing.is_none()
@@ -349,9 +371,13 @@ async fn run_core_loop(
         }
         let triggers_active = trigger_runtime.has_triggers();
         let trigger_leases = trigger_runtime.lease_status();
-        if triggers_active != snapshot.triggers_active || trigger_leases != snapshot.trigger_leases
+        let skill_cd_toggled = prev_skill_cd_enabled != snapshot.config.skill_cd.enabled;
+        prev_skill_cd_enabled = snapshot.config.skill_cd.enabled;
+        if triggers_active != snapshot.triggers_active
+            || trigger_leases != snapshot.trigger_leases
+            || skill_cd_toggled
         {
-            if triggers_active && !snapshot.triggers_active {
+            if (triggers_active && !snapshot.triggers_active) || (skill_cd_toggled && prev_skill_cd_enabled) {
                 force_trigger_eval = true;
             }
             snapshot.triggers_active = triggers_active;
@@ -368,7 +394,7 @@ async fn run_core_loop(
         let preview_period = Duration::from_millis(
             (1000 / snapshot.config.preview_fps.clamp(1, 60)).max(16) as u64,
         );
-        let triggers_running = snapshot.triggers_active
+        let triggers_running = (snapshot.triggers_active || snapshot.config.skill_cd.enabled)
             && (snapshot.capturer_active || snapshot.task_state.is_task_active());
         let preview_interval = if triggers_running || trigger_runtime.is_replaying() {
             if snapshot.preview_enabled {
@@ -385,7 +411,33 @@ async fn run_core_loop(
             .map(tokio::time::Instant::from_std);
 
         tokio::select! {
-            maybe_env = core.cmd_rx.recv() => {
+            Some((scanned_dir, scanned_paths, elapsed_ms)) = path_scan_rx.recv() => {
+                if scanned_dir == snapshot.config.pathing_dir {
+                    snapshot.paths = scanned_paths;
+                    if snapshot.active_path_file.is_none() {
+                        snapshot.active_path_file = snapshot.paths.first().map(|p| p.file_path.clone());
+                    }
+                    core.emit_log(
+                        LogLevel::Info,
+                        "Pathing",
+                        format!(
+                            "后台路线扫描完成：{} 条（耗时 {} ms）",
+                            snapshot.paths.len(),
+                            elapsed_ms
+                        ),
+                    );
+                    core.publish_snapshot(Arc::new(snapshot.clone()));
+                }
+            }
+            maybe_env = async {
+                tokio::select! {
+                    env = core.cmd_rx.recv() => env,
+                    cmd = dialog_rx.recv() => cmd.map(|cmd| {
+                        let (reply, _) = tokio::sync::oneshot::channel();
+                        bgi_control::CommandEnvelope { cmd, reply }
+                    }),
+                }
+            } => {
                 let Some(env) = maybe_env else {
                     break;
                 };
@@ -394,13 +446,26 @@ async fn run_core_loop(
                 let is_shutdown = matches!(env.cmd, CoreCommand::ShutdownCore);
                 let previous_config = snapshot.config.clone();
 
-                // 配置组命令由本层处理：需要持有 GroupRunner 并驱动 Step 状态机。
+                // 配置组 / 异步文件导入 / JS 脚本命令由本层处理。
                 let group_cmd = match &env.cmd {
                     CoreCommand::RefreshScriptGroups => Some("refresh".to_string()),
                     CoreCommand::RefreshJsScripts => Some("refresh_js".to_string()),
+                    CoreCommand::OpenJsScriptDir => Some("open_js_dir".to_string()),
+                    CoreCommand::BrowseImportJsScriptDir => Some("browse_import_js".to_string()),
+                    CoreCommand::ImportJsScriptDirs { .. } => Some("import_js".to_string()),
+                    CoreCommand::SaveJsStandaloneSettings { folder_name, .. } => {
+                        Some(format!("save_js_settings:{folder_name}"))
+                    }
+                    CoreCommand::BrowsePathingDir => Some("browse_pathing_dir".to_string()),
+                    CoreCommand::OpenPathingDir => Some("open_pathing_dir".to_string()),
+                    CoreCommand::BrowseImportPathingFiles => {
+                        Some("browse_import_pathing".to_string())
+                    }
+                    CoreCommand::ImportPathingFiles { .. } => Some("import_pathing".to_string()),
                     CoreCommand::StartJsScript { folder_name } => {
                         Some(format!("start_js:{folder_name}"))
                     }
+                    CoreCommand::StopActiveScript => Some("stop_active_script".to_string()),
                     CoreCommand::StartKeyMouseScript { name } => {
                         Some(format!("start_km:{name}"))
                     }
@@ -413,8 +478,29 @@ async fn run_core_loop(
                     CoreCommand::StopScriptGroup => Some("stop".to_string()),
                     CoreCommand::CreateScriptGroup { name } => Some(format!("create:{name}")),
                     CoreCommand::DeleteScriptGroup { name } => Some(format!("delete:{name}")),
+                    CoreCommand::RenameScriptGroup { old_name, new_name } => {
+                        Some(format!("rename:{old_name}->{new_name}"))
+                    }
+                    CoreCommand::DuplicateScriptGroup {
+                        source_name,
+                        new_name,
+                    } => Some(format!("duplicate:{source_name}->{new_name}")),
                     CoreCommand::AddScriptGroupProject { group, name, .. } => {
                         Some(format!("add:{group}/{name}"))
+                    }
+                    CoreCommand::BatchAddScriptGroupProjects { group, items } => {
+                        Some(format!("batch_add:{group}:{}", items.len()))
+                    }
+                    CoreCommand::ToggleScriptGroupProject { group, index, .. } => {
+                        Some(format!("toggle:{group}/{index}"))
+                    }
+                    CoreCommand::MoveScriptGroupProject {
+                        group,
+                        index,
+                        target_index,
+                    } => Some(format!("move:{group}/{index}->{target_index}")),
+                    CoreCommand::UpdateScriptGroupProject { group, index, .. } => {
+                        Some(format!("update:{group}/{index}"))
                     }
                     CoreCommand::RemoveScriptGroupProject { group, index } => {
                         Some(format!("remove:{group}/{index}"))
@@ -427,7 +513,12 @@ async fn run_core_loop(
                             .reload()
                             .map(|_| {
                                 snapshot.script_groups = group_runner.summaries();
-                                snapshot.js_scripts = crate::script_group::list_js_scripts(&user_dir);
+                                let (js_valid, js_invalid) =
+                                    crate::script_group::list_js_scripts_with_diagnostics(
+                                        &user_dir,
+                                    );
+                                snapshot.js_scripts = js_valid;
+                                snapshot.invalid_js_scripts = js_invalid;
                                 snapshot.key_mouse_scripts =
                                     crate::script_group::list_key_mouse_scripts(&user_dir);
                                 core.emit_log(
@@ -443,19 +534,222 @@ async fn run_core_loop(
                             })
                             .map_err(|e| e.to_string()),
                         CoreCommand::RefreshJsScripts => {
-                            snapshot.js_scripts = crate::script_group::list_js_scripts(&user_dir);
+                            let (js_valid, js_invalid) =
+                                crate::script_group::list_js_scripts_with_diagnostics(&user_dir);
+                            snapshot.js_scripts = js_valid;
+                            snapshot.invalid_js_scripts = js_invalid;
                             snapshot.key_mouse_scripts =
                                 crate::script_group::list_key_mouse_scripts(&user_dir);
                             core.emit_log(
                                 LogLevel::Info,
                                 "Script",
                                 format!(
-                                    "已扫描 {} 个 JS 脚本、{} 个键鼠宏",
+                                    "已扫描 {} 个 JS 脚本、{} 个键鼠宏（异常 {} 个）",
                                     snapshot.js_scripts.len(),
                                     snapshot.key_mouse_scripts.len(),
+                                    snapshot.invalid_js_scripts.len(),
                                 ),
                             );
                             Ok(())
+                        }
+                        CoreCommand::OpenJsScriptDir => {
+                            let dir = user_dir.join("JsScript");
+                            crate::shell_dialogs::open_dir_in_explorer(&dir).map(|_| {
+                                core.emit_log(
+                                    LogLevel::Info,
+                                    "Script",
+                                    format!("已打开 JS 脚本目录: {}", dir.display()),
+                                );
+                            })
+                        }
+                        CoreCommand::BrowseImportJsScriptDir => {
+                            let tx = dialog_tx.clone();
+                            let initial = Some(user_dir.join("JsScript"));
+                            let log_pub = core.log_publisher();
+                            tokio::spawn(async move {
+                                match tokio::task::spawn_blocking(move || {
+                                    crate::shell_dialogs::pick_folder(
+                                        "选择 JS 脚本项目文件夹（含 manifest.json）",
+                                        initial.as_deref(),
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(Ok(Some(folder))) => {
+                                        let _ = tx.send(CoreCommand::ImportJsScriptDirs {
+                                            paths: vec![folder.to_string_lossy().into_owned()],
+                                        });
+                                    }
+                                    Ok(Ok(None)) => {}
+                                    Ok(Err(e)) => {
+                                        log_pub.emit(LogLevel::Warn, "Script", e);
+                                    }
+                                    Err(e) => {
+                                        log_pub.emit(
+                                            LogLevel::Warn,
+                                            "Script",
+                                            format!("文件夹选择线程异常: {e}"),
+                                        );
+                                    }
+                                }
+                            });
+                            Ok(())
+                        }
+                        CoreCommand::ImportJsScriptDirs { paths } => {
+                            match crate::script_group::import_js_script_dirs(&user_dir, paths) {
+                                Ok(imported) => {
+                                    let (js_valid, js_invalid) =
+                                        crate::script_group::list_js_scripts_with_diagnostics(
+                                            &user_dir,
+                                        );
+                                    snapshot.js_scripts = js_valid;
+                                    snapshot.invalid_js_scripts = js_invalid;
+                                    core.emit_log(
+                                        LogLevel::Info,
+                                        "Script",
+                                        format!("已导入 {} 个 JS 脚本: {}", imported.len(), imported.join(", ")),
+                                    );
+                                    Ok(())
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        CoreCommand::SaveJsStandaloneSettings {
+                            folder_name,
+                            settings,
+                        } => crate::script_group::save_standalone_js_settings(
+                            &user_dir,
+                            folder_name,
+                            settings,
+                        )
+                        .map(|_| {
+                            let (js_valid, js_invalid) =
+                                crate::script_group::list_js_scripts_with_diagnostics(&user_dir);
+                            snapshot.js_scripts = js_valid;
+                            snapshot.invalid_js_scripts = js_invalid;
+                            core.emit_log(
+                                LogLevel::Info,
+                                "Script",
+                                format!("已保存 JS 脚本「{folder_name}」参数设置"),
+                            );
+                        }),
+                        CoreCommand::BrowsePathingDir => {
+                            let tx = dialog_tx.clone();
+                            let initial = (!snapshot.config.pathing_dir.trim().is_empty())
+                                .then(|| PathBuf::from(&snapshot.config.pathing_dir));
+                            let log_pub = core.log_publisher();
+                            tokio::spawn(async move {
+                                match tokio::task::spawn_blocking(move || {
+                                    crate::shell_dialogs::pick_folder(
+                                        "选择地图追踪路径文件夹",
+                                        initial.as_deref(),
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(Ok(Some(folder))) => {
+                                        let _ = tx.send(CoreCommand::SetPathingDir(
+                                            folder.to_string_lossy().into_owned(),
+                                        ));
+                                    }
+                                    Ok(Ok(None)) => {}
+                                    Ok(Err(e)) => log_pub.emit(LogLevel::Warn, "Pathing", e),
+                                    Err(e) => log_pub.emit(
+                                        LogLevel::Warn,
+                                        "Pathing",
+                                        format!("目录选择线程异常: {e}"),
+                                    ),
+                                }
+                            });
+                            Ok(())
+                        }
+                        CoreCommand::OpenPathingDir => {
+                            let dir = if snapshot.config.pathing_dir.trim().is_empty() {
+                                user_dir.join("AutoPathing")
+                            } else {
+                                PathBuf::from(&snapshot.config.pathing_dir)
+                            };
+                            crate::shell_dialogs::open_dir_in_explorer(&dir).map(|_| {
+                                core.emit_log(
+                                    LogLevel::Info,
+                                    "Pathing",
+                                    format!("已打开路径目录: {}", dir.display()),
+                                );
+                            })
+                        }
+                        CoreCommand::BrowseImportPathingFiles => {
+                            let tx = dialog_tx.clone();
+                            let initial = (!snapshot.config.pathing_dir.trim().is_empty())
+                                .then(|| PathBuf::from(&snapshot.config.pathing_dir));
+                            let log_pub = core.log_publisher();
+                            tokio::spawn(async move {
+                                match tokio::task::spawn_blocking(move || {
+                                    crate::shell_dialogs::pick_json_files(
+                                        "选择要导入的地图追踪路线 (.json)",
+                                        initial.as_deref(),
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(Ok(files)) if !files.is_empty() => {
+                                        let paths = files
+                                            .into_iter()
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                            .collect();
+                                        let _ = tx.send(CoreCommand::ImportPathingFiles { paths });
+                                    }
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(e)) => log_pub.emit(LogLevel::Warn, "Pathing", e),
+                                    Err(e) => log_pub.emit(
+                                        LogLevel::Warn,
+                                        "Pathing",
+                                        format!("文件选择线程异常: {e}"),
+                                    ),
+                                }
+                            });
+                            Ok(())
+                        }
+                        CoreCommand::ImportPathingFiles { paths } => {
+                            let dest = if snapshot.config.pathing_dir.trim().is_empty() {
+                                let auto_dir = user_dir.join("AutoPathing");
+                                snapshot.config.pathing_dir =
+                                    auto_dir.to_string_lossy().into_owned();
+                                let _ = persist_config(
+                                    &persisted_config_path,
+                                    &previous_config,
+                                    &snapshot.config,
+                                    &core,
+                                );
+                                auto_dir
+                            } else {
+                                PathBuf::from(&snapshot.config.pathing_dir)
+                            };
+                            match crate::script_group::import_pathing_files(&dest, paths) {
+                                Ok(count) => {
+                                    let scan_dir = dest.to_string_lossy().into_owned();
+                                    let scanned = tokio::task::spawn_blocking(move || {
+                                        bgi_pathing::scan_path_directory(scan_dir, usize::MAX)
+                                    })
+                                    .await
+                                    .unwrap_or_default();
+                                    snapshot.paths = scanned;
+                                    if snapshot.active_path_file.is_none() {
+                                        snapshot.active_path_file =
+                                            snapshot.paths.first().map(|p| p.file_path.clone());
+                                    }
+                                    core.emit_log(
+                                        LogLevel::Info,
+                                        "Pathing",
+                                        format!(
+                                            "已导入 {count} 条路线至 {}（当前共 {} 条）",
+                                            dest.display(),
+                                            snapshot.paths.len()
+                                        ),
+                                    );
+                                    Ok(())
+                                }
+                                Err(e) => Err(e),
+                            }
                         }
                         CoreCommand::StartJsScript { folder_name } => {
                             if active_script.is_some()
@@ -623,10 +917,25 @@ async fn run_core_loop(
                                 },
                             )
                         }
+                        CoreCommand::StopActiveScript => {
+                            if let Some(active) = active_script.take() {
+                                active.cancel.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            if group_runner.is_running() {
+                                group_runner.stop();
+                                group_task_id = None;
+                                snapshot.script_group_progress = None;
+                            }
+                            snapshot.active_script_name = None;
+                            trigger_runtime.set_task_mode(false);
+                            core.emit_log(LogLevel::Info, "Script", "已请求停止当前脚本");
+                            Ok(())
+                        }
                         CoreCommand::StopScriptGroup => {
                             if let Some(active) = active_script.take() {
                                 active.cancel.store(true, std::sync::atomic::Ordering::Release);
                             }
+                            snapshot.active_script_name = None;
                             group_runner.stop();
                             trigger_runtime.set_task_mode(false);
                             group_task_id = None;
@@ -706,6 +1015,29 @@ async fn run_core_loop(
                                 })
                                 .map_err(|e| e.to_string())
                         }
+                        CoreCommand::RenameScriptGroup { old_name, new_name } => group_runner
+                            .rename_group(old_name, new_name)
+                            .map(|_| {
+                                snapshot.script_groups = group_runner.summaries();
+                                core.emit_log(
+                                    LogLevel::Info,
+                                    "ScriptGroup",
+                                    format!("已重命名配置组「{old_name}」->「{new_name}」"),
+                                );
+                            }),
+                        CoreCommand::DuplicateScriptGroup {
+                            source_name,
+                            new_name,
+                        } => group_runner
+                            .duplicate_group(source_name, new_name)
+                            .map(|_| {
+                                snapshot.script_groups = group_runner.summaries();
+                                core.emit_log(
+                                    LogLevel::Info,
+                                    "ScriptGroup",
+                                    format!("已复制配置组「{source_name}」->「{new_name}」"),
+                                );
+                            }),
                         CoreCommand::AddScriptGroupProject {
                             group,
                             project_type,
@@ -722,6 +1054,49 @@ async fn run_core_loop(
                                 );
                             })
                             .map_err(|e| e.to_string()),
+                        CoreCommand::BatchAddScriptGroupProjects { group, items } => group_runner
+                            .batch_add_projects(group, items)
+                            .map(|count| {
+                                snapshot.script_groups = group_runner.summaries();
+                                core.emit_log(
+                                    LogLevel::Info,
+                                    "ScriptGroup",
+                                    format!("已批量往「{group}」添加 {count} 个项目"),
+                                );
+                            }),
+                        CoreCommand::ToggleScriptGroupProject {
+                            group,
+                            index,
+                            enabled,
+                        } => group_runner
+                            .toggle_project(group, *index, *enabled)
+                            .map(|_| {
+                                snapshot.script_groups = group_runner.summaries();
+                            }),
+                        CoreCommand::MoveScriptGroupProject {
+                            group,
+                            index,
+                            target_index,
+                        } => group_runner
+                            .move_project(group, *index, *target_index)
+                            .map(|_| {
+                                snapshot.script_groups = group_runner.summaries();
+                            }),
+                        CoreCommand::UpdateScriptGroupProject {
+                            group,
+                            index,
+                            run_num,
+                            js_script_settings,
+                        } => group_runner
+                            .update_project(group, *index, *run_num, js_script_settings.clone())
+                            .map(|_| {
+                                snapshot.script_groups = group_runner.summaries();
+                                core.emit_log(
+                                    LogLevel::Info,
+                                    "ScriptGroup",
+                                    format!("已更新配置组「{group}」项目 #{index} 设置"),
+                                );
+                            }),
                         CoreCommand::RemoveScriptGroupProject { group, index } => group_runner
                             .remove_project(group, *index)
                             .map(|_| {
@@ -787,10 +1162,21 @@ async fn run_core_loop(
                 }
             }
             Some(sig) = raw_rx.recv() => {
-                if km_recorder.is_active()
-                    && let RawInputSignal::KeyObserved { vk, pressed, .. } = &sig
-                {
-                    km_recorder.record_key(*vk, *pressed);
+                if let RawInputSignal::KeyObserved { vk, pressed, .. } = &sig {
+                    if km_recorder.is_active() {
+                        km_recorder.record_key(*vk, *pressed);
+                    }
+                    let game_fg = is_game_foreground(&snapshot);
+                    let in_gameplay = matches!(last_ui, UiCategory::Gameplay | UiCategory::Domain);
+                    skill_cd_state.on_raw_key(
+                        *vk,
+                        *pressed,
+                        snapshot.config.skill_cd.enabled,
+                        snapshot.task_state.is_task_active(),
+                        in_gameplay,
+                        game_fg,
+                        &snapshot.config.skill_cd,
+                    );
                 }
                 let was_preview = snapshot.preview_enabled;
                 let was_capturing = snapshot.capturer_active;
@@ -828,6 +1214,7 @@ async fn run_core_loop(
                     continue;
                 }
                 active_script = None;
+                snapshot.active_script_name = None;
                 trigger_runtime.set_task_mode(false);
                 let success = matches!(&finished.result, Ok(outcome) if outcome.completed && outcome.error.is_none());
                 match &finished.result {
@@ -859,6 +1246,7 @@ async fn run_core_loop(
                         snapshot.script_group_progress = None;
                     }
                 }
+                core.publish_snapshot(Arc::new(snapshot.clone()));
             }
             Some(pev) = pathing_rx.recv() => {
                 match pev {
@@ -1150,12 +1538,38 @@ async fn run_core_loop(
                         trigger_runtime.set_auto_skip_option_present(false);
                         option_first_seen_at = None;
                     }
+                    if let Some(team) = out.skill_cd_team {
+                        if team.names != *skill_cd_state.team_names()
+                            && team.names.iter().any(|s| !s.is_empty())
+                        {
+                            core.emit_log(
+                                LogLevel::Info,
+                                "SkillCd",
+                                format!(
+                                    "后台技能 CD 同步队伍: [{}] 激活槽={:?}",
+                                    team.names.join(", "),
+                                    team.active_slot.map(|s| s + 1)
+                                ),
+                            );
+                        }
+                        skill_cd_state.apply_team_sync(team.names, team.active_slot, team.complete);
+                    }
                     if let Some((slot, ocr_cd)) = out.skill_cd_probe {
                         skill_cd_state.apply_cd_probe(
                             slot,
                             ocr_cd,
                             None,
                             &snapshot.config.skill_cd.custom_cd_rules,
+                        );
+                        core.emit_log(
+                            LogLevel::Debug,
+                            "SkillCd",
+                            format!(
+                                "技能 CD 探测: slot={} role={} ocr={ocr_cd:?} cd_now={:.1}s",
+                                slot + 1,
+                                skill_cd_state.team_names()[slot],
+                                skill_cd_state.cds()[slot],
+                            ),
                         );
                     }
                     if let Some(proj_opt) = out.map_mask_proj {
@@ -1228,7 +1642,10 @@ async fn run_core_loop(
                         && let Some(probe) = out.quick_tp
                     {
                         let wall_now = std::time::Instant::now();
-                        if !probe.in_big_map || probe.has_map_close {
+                        if !probe.in_big_map
+                            || probe.has_map_close
+                            || probe.top_candidate.is_none()
+                        {
                             last_tp_candidate_click_at = None;
                         }
                         if probe.in_big_map && wall_now >= quick_tp_cooldown_until {
@@ -1240,17 +1657,25 @@ async fn run_core_loop(
                                             snapshot.config.quick_teleport_wait_panel_delay_ms,
                                         )
                                 })
-                                && bgi_input::mouse_left_click_client_checked(hwnd_val, tx, ty)
                             {
-                                let clicked_at = std::time::Instant::now();
-                                last_tp_teleport_click_at = clicked_at;
-                                last_tp_candidate_click_at = None;
-                                quick_tp_cooldown_until = clicked_at + Duration::from_millis(700);
-                                core.emit_log(
-                                    LogLevel::Info,
-                                    "QuickTeleport",
-                                    format!("快速传送：点击传送 @({tx}, {ty})"),
-                                );
+                                if bgi_input::mouse_left_click_client_checked(hwnd_val, tx, ty) {
+                                    let clicked_at = std::time::Instant::now();
+                                    last_tp_teleport_click_at = clicked_at;
+                                    last_tp_candidate_click_at = None;
+                                    quick_tp_cooldown_until =
+                                        clicked_at + Duration::from_millis(700);
+                                    core.emit_log(
+                                        LogLevel::Info,
+                                        "QuickTeleport",
+                                        format!("快速传送：点击传送 @({tx}, {ty})"),
+                                    );
+                                } else {
+                                    core.emit_log(
+                                        LogLevel::Debug,
+                                        "QuickTeleport",
+                                        format!("快速传送：放弃点击传送 @({tx}, {ty})（游戏窗口失焦）"),
+                                    );
+                                }
                             } else if !probe.has_map_close
                                 && !probe.has_map_choose
                                 && let Some((cx, cy)) = probe.top_candidate
@@ -1260,26 +1685,33 @@ async fn run_core_loop(
                                             snapshot
                                                 .config
                                                 .quick_teleport_list_click_delay_ms
-                                                .max(700),
+                                                .max(450),
                                         )
                                 })
-                                && bgi_input::mouse_left_click_client_checked(hwnd_val, cx, cy)
                             {
-                                let clicked_at = std::time::Instant::now();
-                                last_tp_candidate_click_at = Some(clicked_at);
-                                quick_tp_cooldown_until = clicked_at
-                                    + Duration::from_millis(
-                                        snapshot
-                                            .config
-                                            .quick_teleport_wait_panel_delay_ms
-                                            .max(250),
+                                if bgi_input::mouse_left_click_client_checked(hwnd_val, cx, cy) {
+                                    let clicked_at = std::time::Instant::now();
+                                    last_tp_candidate_click_at = Some(clicked_at);
+                                    quick_tp_cooldown_until = clicked_at
+                                        + Duration::from_millis(
+                                            snapshot
+                                                .config
+                                                .quick_teleport_wait_panel_delay_ms
+                                                .max(150),
+                                        );
+                                    let label = probe.candidate_label.unwrap_or("Unknown");
+                                    core.emit_log(
+                                        LogLevel::Info,
+                                        "QuickTeleport",
+                                        format!("快速传送：点击候选[{label}] @({cx}, {cy})"),
                                     );
-                                let label = probe.candidate_label.unwrap_or("Unknown");
-                                core.emit_log(
-                                    LogLevel::Info,
-                                    "QuickTeleport",
-                                    format!("快速传送：点击候选[{label}] @({cx}, {cy})"),
-                                );
+                                } else {
+                                    core.emit_log(
+                                        LogLevel::Debug,
+                                        "QuickTeleport",
+                                        format!("快速传送：放弃点击候选 @({cx}, {cy})（游戏窗口失焦）"),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1296,12 +1728,7 @@ async fn run_core_loop(
                         pending_frames.remove(position).unwrap();
                     let decision_started = std::time::Instant::now();
                     let game_hwnd = snapshot.selected_window.as_ref().map(|w| w.hwnd);
-                    let game_foreground = game_hwnd.is_some_and(|hwnd_val| {
-                        let active = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-                        !active.is_invalid()
-                            && active
-                                == windows::Win32::Foundation::HWND(hwnd_val as *mut _)
-                    });
+                    let game_foreground = is_game_foreground(&snapshot);
                     if last_ui == UiCategory::Talk {
                         last_talk_seen_at = Some(now);
                     }
@@ -1343,7 +1770,7 @@ async fn run_core_loop(
                         && last_ui != UiCategory::Talk
                         && last_talk_seen_at.is_some_and(|t| t.elapsed() <= Duration::from_secs(8))
                         && last_black_click_at.elapsed() >= Duration::from_millis(1200);
-                    let want_quick_tp = trigger_runtime.take_quick_teleport_request()
+                    let want_quick_tp = pending_vision.is_none()
                         && std::time::Instant::now() >= quick_tp_cooldown_until
                         && snapshot.config.quick_teleport
                         && game_foreground
@@ -1351,16 +1778,37 @@ async fn run_core_loop(
                             || unsafe {
                                 windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x12)
                                     < 0
-                            });
+                            })
+                        && trigger_runtime.take_quick_teleport_request();
 
-                    let in_gameplay = matches!(last_ui, UiCategory::Gameplay);
-                    let skill_cd_slot = skill_cd_state.advance_and_poll_input(
+                    let in_gameplay = matches!(last_ui, UiCategory::Gameplay | UiCategory::Domain);
+                    if snapshot.config.skill_cd.enabled
+                        && !snapshot.task_state.is_task_active()
+                        && in_gameplay
+                        && !frame.reused
+                    {
+                        skill_cd_state.push_frame_crop(
+                            crate::skill_cd::extract_e_cooldown_crop_from_raw(
+                                frame.data.as_slice(),
+                                frame.width,
+                                frame.height,
+                                frame.format.is_bgr24(),
+                            ),
+                        );
+                    }
+                    skill_cd_state.advance_and_poll_input(
                         snapshot.config.skill_cd.enabled,
                         snapshot.task_state.is_task_active(),
                         in_gameplay,
                         game_foreground,
                         (frame.width, frame.height),
                         &snapshot.config.skill_cd,
+                    );
+                    let want_skill_cd_team = skill_cd_state.should_sync_team(
+                        snapshot.config.skill_cd.enabled,
+                        snapshot.task_state.is_task_active(),
+                        in_gameplay,
+                        game_foreground,
                     );
                     let want_auto_fishing_probe = trigger_runtime.take_auto_fishing_request()
                         && snapshot.config.auto_fishing_trigger
@@ -1382,18 +1830,27 @@ async fn run_core_loop(
                         );
                     }
 
+                    let skill_cd_probe_req = if pending_vision.is_none() {
+                        skill_cd_state.take_pending_probe()
+                    } else {
+                        None
+                    };
                     if pending_vision.is_none()
                         && (want_ui_classify
                             || want_auto_eat
                             || want_skip_options
                             || want_black_screen
                             || want_quick_tp
-                            || skill_cd_slot.is_some()
+                            || want_skill_cd_team
+                            || skill_cd_probe_req.is_some()
                             || want_auto_fishing_probe
                             || want_map_mask)
                     {
                         if want_skip_options {
                             last_auto_skip_option_probe = now;
+                        }
+                        if want_skill_cd_team {
+                            skill_cd_state.mark_team_sync_started();
                         }
                         if want_map_mask {
                             last_map_mask_probe = now;
@@ -1424,6 +1881,7 @@ async fn run_core_loop(
                                         black_screen: None,
                                         quick_tp: None,
                                         skill_cd_probe: None,
+                                        skill_cd_team: None,
                                         fishing_entry: false,
                                         map_mask_proj: None,
                                         elapsed: started.elapsed(),
@@ -1459,15 +1917,34 @@ async fn run_core_loop(
                                 } else {
                                     None
                                 };
-                                let skill_cd_probe = if let Some(slot) = skill_cd_slot {
-                                    let bgr = bgi_cv::matchers::frame_to_bgr_mat(
-                                        &data, width, height, is_bgr24,
-                                    )
-                                    .ok();
-                                    let ocr_cd = bgr.as_ref().and_then(|mat| {
-                                        crate::skill_cd::ocr_e_cooldown_from_bgr(&mut guard, mat)
-                                    });
-                                    Some((slot, ocr_cd))
+                                let skill_cd_team = if want_skill_cd_team {
+                                    guard
+                                        .detect_skill_cd_team_step(&data, width, height, is_bgr24)
+                                        .ok()
+                                } else {
+                                    None
+                                };
+                                let skill_cd_probe = if let Some(probe) = skill_cd_probe_req {
+                                    let ocr_cd = if probe.source
+                                        == crate::skill_cd::SkillCdProbeSource::Switch
+                                        && let Some(crop_data) = probe.pre_switch_e_crop
+                                        && let Some(crop_mat) = crop_data.to_mat()
+                                    {
+                                        crate::skill_cd::ocr_e_cooldown_from_crop(
+                                            &mut guard, &crop_mat,
+                                        )
+                                    } else {
+                                        bgi_cv::matchers::frame_to_bgr_mat(
+                                            &data, width, height, is_bgr24,
+                                        )
+                                        .ok()
+                                        .and_then(|mat| {
+                                            crate::skill_cd::ocr_e_cooldown_from_bgr(
+                                                &mut guard, &mat,
+                                            )
+                                        })
+                                    };
+                                    Some((probe.slot, ocr_cd))
                                 } else {
                                     None
                                 };
@@ -1512,6 +1989,7 @@ async fn run_core_loop(
                                     black_screen,
                                     quick_tp,
                                     skill_cd_probe,
+                                    skill_cd_team,
                                     fishing_entry,
                                     map_mask_proj,
                                     elapsed: started.elapsed(),
@@ -1526,6 +2004,7 @@ async fn run_core_loop(
                                 black_screen: None,
                                 quick_tp: None,
                                 skill_cd_probe: None,
+                                skill_cd_team: None,
                                 fishing_entry: false,
                                 map_mask_proj: None,
                                 elapsed: Duration::ZERO,
@@ -1676,7 +2155,7 @@ async fn run_core_loop(
                             pace.last_stats_publish = std::time::Instant::now();
                             core.publish_snapshot(Arc::new(snapshot.clone()));
                         }
-                        if snapshot.triggers_active
+                        if (snapshot.triggers_active || snapshot.config.skill_cd.enabled)
                             && (!frame.reused || force_trigger_eval)
                             && (snapshot.capturer_active || snapshot.task_state.is_task_active())
                         {
@@ -1809,6 +2288,7 @@ async fn advance_group_step(
                     id: script_id,
                     cancel: cancel.clone(),
                 });
+                snapshot.active_script_name = Some(format!("键鼠: {name}"));
                 trigger_runtime.set_task_mode(true);
                 core.emit_log(
                     LogLevel::Info,
@@ -1871,6 +2351,7 @@ async fn advance_group_step(
                     id: script_id,
                     cancel: cancel.clone(),
                 });
+                snapshot.active_script_name = Some(format!("Shell: {command}"));
                 core.emit_log(
                     LogLevel::Info,
                     "Shell",
@@ -1997,6 +2478,12 @@ async fn advance_group_step(
                     id: script_id,
                     cancel: cancel.clone(),
                 });
+                let script_label = project_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("JS")
+                    .to_string();
+                snapshot.active_script_name = Some(format!("JS: {script_label}"));
                 trigger_runtime.set_task_mode(true);
                 match crate::commands::load_auto_pick_config(&snapshot.config.assets_dir) {
                     Ok(config) => trigger_runtime.set_auto_pick_config(Some(config)),
@@ -2113,6 +2600,26 @@ fn resolve_default_assets_dir() -> Option<PathBuf> {
         let p = PathBuf::from(legacy);
         if p.is_dir() {
             return Some(p);
+        }
+    }
+    None
+}
+
+fn resolve_default_pathing_dir(user_dir: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![user_dir.join("AutoPathing")];
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("User").join("AutoPathing"));
+    }
+    for legacy in [
+        r"d:\bgiprro\better-genshin-impact\BetterGenshinImpact\User\AutoPathing",
+        r"d:\bgiprro\better-genshin-impact\BetterGenshinImpact\bin\Debug\net8.0-windows10.0.22621.0\User\AutoPathing",
+        r"d:\bgiprro\bgi_publish_new\User\AutoPathing",
+    ] {
+        candidates.push(PathBuf::from(legacy));
+    }
+    for candidate in candidates {
+        if candidate.is_dir() {
+            return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
         }
     }
     None

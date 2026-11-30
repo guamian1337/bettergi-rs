@@ -7,4 +7,5 @@ license.workspace = true
 [dependencies]
 bgi-control = { path = "../bgi-control" }
 egui.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["sync"] }
