@@ -7,19 +7,33 @@ pub enum AutoSkipEvent {
     NotInDialogue,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AutoSkipController {
     last_advance: Option<Instant>,
+    advance_interval: Duration,
+}
+
+impl Default for AutoSkipController {
+    fn default() -> Self {
+        Self {
+            last_advance: None,
+            advance_interval: Duration::from_millis(200),
+        }
+    }
 }
 
 impl AutoSkipController {
+    pub fn set_advance_interval_ms(&mut self, interval_ms: u64) {
+        self.advance_interval = Duration::from_millis(interval_ms.clamp(50, 5000));
+    }
+
     pub fn observe(&mut self, in_dialogue: bool, foreground: bool, now: Instant) -> AutoSkipEvent {
         if !in_dialogue || !foreground {
             return AutoSkipEvent::NotInDialogue;
         }
         if self
             .last_advance
-            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(200))
+            .is_some_and(|last| now.duration_since(last) < self.advance_interval)
         {
             return AutoSkipEvent::Waiting;
         }

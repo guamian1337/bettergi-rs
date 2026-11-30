@@ -13,15 +13,35 @@ pub struct AutoEatObservation {
     pub resurrection_icon: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AutoEatController {
     last_recovery_check: Option<Instant>,
     recovery_detected: bool,
     last_recover: Option<Instant>,
     last_revive: Option<Instant>,
+    recover_cooldown: Duration,
+    revive_cooldown: Duration,
+}
+
+impl Default for AutoEatController {
+    fn default() -> Self {
+        Self {
+            last_recovery_check: None,
+            recovery_detected: false,
+            last_recover: None,
+            last_revive: None,
+            recover_cooldown: Duration::from_secs(1),
+            revive_cooldown: Duration::from_secs(2),
+        }
+    }
 }
 
 impl AutoEatController {
+    pub fn set_cooldowns(&mut self, recover_ms: u64, revive_ms: u64) {
+        self.recover_cooldown = Duration::from_millis(recover_ms.clamp(200, 30_000));
+        self.revive_cooldown = Duration::from_millis(revive_ms.clamp(200, 30_000));
+    }
+
     pub fn observe(
         &mut self,
         observation: AutoEatObservation,
@@ -45,9 +65,9 @@ impl AutoEatController {
                 self.last_recovery_check = Some(now);
             }
             if self.recovery_detected
-                && self.last_recover.is_none_or(|last| {
-                    now.saturating_duration_since(last) >= Duration::from_secs(1)
-                })
+                && self
+                    .last_recover
+                    .is_none_or(|last| now.saturating_duration_since(last) >= self.recover_cooldown)
             {
                 self.last_recover = Some(now);
                 return Some(AutoEatAction::Recover);
@@ -56,7 +76,7 @@ impl AutoEatController {
         if observation.resurrection_icon
             && self
                 .last_revive
-                .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(2))
+                .is_none_or(|last| now.saturating_duration_since(last) >= self.revive_cooldown)
         {
             self.last_revive = Some(now);
             return Some(AutoEatAction::Revive);
@@ -65,7 +85,11 @@ impl AutoEatController {
     }
 
     pub fn reset(&mut self) {
+        let recover_cooldown = self.recover_cooldown;
+        let revive_cooldown = self.revive_cooldown;
         *self = Self::default();
+        self.recover_cooldown = recover_cooldown;
+        self.revive_cooldown = revive_cooldown;
     }
 }
 

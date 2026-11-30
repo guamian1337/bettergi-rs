@@ -2,7 +2,6 @@
 //!
 //! 本模块只接收已经识别出的单行文字，不包含模板检测、截图或输入模拟。
 
-use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 /// OCR 文字在画面中的归一化中心位置。
@@ -54,7 +53,7 @@ impl Default for AutoPickConfig {
             mode: AutoPickMode::Whitelist,
             whitelist: Vec::new(),
             blacklist: Vec::new(),
-            cooldown: Duration::from_millis(500),
+            cooldown: Duration::ZERO,
             allow_fuzzy: false,
             fuzzy_threshold: 0.75,
             min_confidence: 0.8,
@@ -166,7 +165,6 @@ pub enum AutoPickGateState {
 pub struct AutoPickPromptGate {
     candidate: Option<(u64, usize)>,
     last_seen_at: Option<Instant>,
-    serviced: BTreeSet<u64>,
 }
 
 impl AutoPickPromptGate {
@@ -176,11 +174,6 @@ impl AutoPickPromptGate {
             self.last_seen_at = None;
             return AutoPickGateState::Idle;
         };
-        if self.serviced.contains(&identity) {
-            self.candidate = None;
-            self.last_seen_at = Some(now);
-            return AutoPickGateState::Serviced(identity);
-        }
         let stale = self
             .last_seen_at
             .is_some_and(|last| now.saturating_duration_since(last) > Duration::from_millis(500));
@@ -205,7 +198,6 @@ impl AutoPickPromptGate {
             .candidate
             .is_some_and(|(current, _)| current == identity)
         {
-            self.serviced.insert(identity);
             self.candidate = None;
         }
     }
@@ -784,45 +776,22 @@ mod tests {
     }
 
     #[test]
-    fn prompt_gate_services_each_prompt_at_most_once() {
+    fn prompt_gate_immediately_allows_consecutive_prompts_without_cooldown() {
         let mut gate = AutoPickPromptGate::default();
         let now = Instant::now();
         assert_eq!(gate.observe(Some(7), now), AutoPickGateState::Ready(7));
         gate.mark_serviced(7);
         assert_eq!(
-            gate.observe(Some(7), now + Duration::from_millis(100)),
-            AutoPickGateState::Serviced(7)
-        );
-        assert_eq!(
-            gate.observe(None, now + Duration::from_millis(200)),
-            AutoPickGateState::Idle
-        );
-        // Clearing the prompt does not un-service an identity.
-        assert_eq!(
-            gate.observe(Some(7), now + Duration::from_millis(300)),
-            AutoPickGateState::Serviced(7)
-        );
-        gate.reset();
-        assert_eq!(
-            gate.observe(Some(7), now + Duration::from_millis(400)),
+            gate.observe(Some(7), now + Duration::from_millis(10)),
             AutoPickGateState::Ready(7)
         );
-    }
-
-    #[test]
-    fn servicing_another_prompt_does_not_rearm_an_earlier_identity() {
-        let mut gate = AutoPickPromptGate::default();
-        let now = Instant::now();
-        assert_eq!(gate.observe(Some(7), now), AutoPickGateState::Ready(7));
-        gate.mark_serviced(7);
         assert_eq!(
-            gate.observe(Some(8), now + Duration::from_millis(200)),
-            AutoPickGateState::Ready(8)
+            gate.observe(None, now + Duration::from_millis(20)),
+            AutoPickGateState::Idle
         );
-        gate.mark_serviced(8);
         assert_eq!(
-            gate.observe(Some(7), now + Duration::from_millis(400)),
-            AutoPickGateState::Serviced(7)
+            gate.observe(Some(7), now + Duration::from_millis(30)),
+            AutoPickGateState::Ready(7)
         );
     }
 
@@ -831,28 +800,9 @@ mod tests {
         let mut gate = AutoPickPromptGate::default();
         let now = Instant::now();
         assert_eq!(gate.observe(Some(7), now), AutoPickGateState::Ready(7));
-        // A gap longer than the 500 ms stale window clears the candidate, but one frame is
-        // already enough, so the next sighting is Ready again.
         assert_eq!(
             gate.observe(Some(7), now + Duration::from_secs(2)),
             AutoPickGateState::Ready(7)
-        );
-    }
-
-    #[test]
-    fn prompt_gate_reset_clears_serviced_identities() {
-        let mut gate = AutoPickPromptGate::default();
-        let now = Instant::now();
-        assert_eq!(gate.observe(Some(1), now), AutoPickGateState::Ready(1));
-        gate.mark_serviced(1);
-        assert_eq!(
-            gate.observe(Some(1), now + Duration::from_secs(1)),
-            AutoPickGateState::Serviced(1)
-        );
-        gate.reset();
-        assert_eq!(
-            gate.observe(Some(1), now + Duration::from_secs(2)),
-            AutoPickGateState::Ready(1)
         );
     }
 }

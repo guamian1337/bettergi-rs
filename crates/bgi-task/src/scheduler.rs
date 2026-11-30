@@ -50,6 +50,7 @@ pub struct FrameTicket {
 #[derive(Debug, Clone)]
 struct PendingFrame {
     frame_id: u64,
+    release_at: Instant,
     deadline: Instant,
     enqueued_at: Instant,
 }
@@ -85,6 +86,25 @@ impl FrameScheduler {
         deadline: Instant,
         enqueued_at: Instant,
     ) -> Result<(), SubmitError> {
+        self.submit_with_release(frame_id, deadline, deadline, enqueued_at)
+    }
+
+    pub fn submit_immediate(
+        &mut self,
+        frame_id: u64,
+        deadline: Instant,
+        enqueued_at: Instant,
+    ) -> Result<(), SubmitError> {
+        self.submit_with_release(frame_id, enqueued_at, deadline, enqueued_at)
+    }
+
+    fn submit_with_release(
+        &mut self,
+        frame_id: u64,
+        release_at: Instant,
+        deadline: Instant,
+        enqueued_at: Instant,
+    ) -> Result<(), SubmitError> {
         if self.running {
             self.stats.dropped += 1;
             return Err(SubmitError::Overlapping);
@@ -95,13 +115,14 @@ impl FrameScheduler {
         }
         let pending = PendingFrame {
             frame_id,
+            release_at,
             deadline,
             enqueued_at,
         };
         let position = self
             .queue
             .iter()
-            .position(|frame| frame.deadline > pending.deadline)
+            .position(|frame| frame.release_at > pending.release_at)
             .unwrap_or(self.queue.len());
         self.queue.insert(position, pending);
         self.stats.submitted += 1;
@@ -113,7 +134,7 @@ impl FrameScheduler {
             return None;
         }
         let pending = self.queue.front()?;
-        if now < pending.deadline {
+        if now < pending.release_at {
             return None;
         }
         let pending = self.queue.pop_front().unwrap();
@@ -136,7 +157,7 @@ impl FrameScheduler {
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.queue.front().map(|frame| frame.deadline)
+        self.queue.front().map(|frame| frame.release_at)
     }
 
     pub fn complete(&mut self) {
@@ -257,5 +278,17 @@ mod tests {
             metrics.stage(PipelineStage::Capture).max,
             Duration::from_millis(4)
         );
+    }
+
+    #[test]
+    fn scheduler_immediate_submit_is_ready_without_waiting_for_deadline() {
+        let now = Instant::now();
+        let mut scheduler = FrameScheduler::new(Duration::from_millis(50), 2);
+        let deadline = now + Duration::from_millis(50);
+        scheduler.submit_immediate(1, deadline, now).unwrap();
+        assert_eq!(scheduler.next_deadline(), Some(now));
+        let ticket = scheduler.poll(now + Duration::from_millis(1)).unwrap();
+        assert_eq!(ticket.frame_id, 1);
+        assert!(!ticket.deadline_missed);
     }
 }

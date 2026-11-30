@@ -172,6 +172,23 @@
     error: (title, message) => sync("notification.error", [title, message]),
   });
 
+  const http = ci({
+    request: (method, url, body, headersJson) =>
+      asyncCall("http.request", [method, url, body ?? null, headersJson ?? null]),
+    get: (url, headersJson) =>
+      asyncCall("http.request", ["GET", url, null, headersJson ?? null]),
+    post: (url, body, headersJson) =>
+      asyncCall("http.request", ["POST", url, body ?? null, headersJson ?? null]),
+    put: (url, body, headersJson) =>
+      asyncCall("http.request", ["PUT", url, body ?? null, headersJson ?? null]),
+    del: (url, body, headersJson) =>
+      asyncCall("http.request", ["DELETE", url, body ?? null, headersJson ?? null]),
+  });
+
+  const serverTime = ci({
+    getServerTimeZoneOffset: () => sync("serverTime.getServerTimeZoneOffset", []),
+  });
+
   const pathingScript = ci({
     run: (json) => asyncCall("pathingScript.run", [json]),
     // C# AutoPathingScript.RunFile 返回 void Task（EnableTaskPromiseConversion 下
@@ -301,11 +318,58 @@
     return `${y}/${m}/${d}`;
   };
 
+  const mask = {
+    addText: (group, x, y, text, fontSize) =>
+      callSync(
+        "mask.addText",
+        String(group || "default"),
+        Number(x || 0),
+        Number(y || 0),
+        String(text || ""),
+        Number(fontSize || 16)
+      ),
+    addRect: (group, x, y, w, h) =>
+      callSync(
+        "mask.addRect",
+        String(group || "default"),
+        Number(x || 0),
+        Number(y || 0),
+        Number(w || 0),
+        Number(h || 0)
+      ),
+    addCircle: (group, x, y, r) =>
+      callSync(
+        "mask.addCircle",
+        String(group || "default"),
+        Number(x || 0),
+        Number(y || 0),
+        Number(r || 6)
+      ),
+    addLine: (group, x1, y1, x2, y2) =>
+      callSync(
+        "mask.addLine",
+        String(group || "default"),
+        Number(x1 || 0),
+        Number(y1 || 0),
+        Number(x2 || 0),
+        Number(y2 || 0)
+      ),
+    setHtml: (group, html) =>
+      callSync("mask.setHtml", String(group || "default"), String(html || "")),
+    clear: (group) =>
+      callSync("mask.clear", String(group || "default")),
+  };
+
   // 与 C# RealtimeTimer 字段保持一致；宿主只接收纯 JSON 配置。
   function RealtimeTimer(name, config) {
     this.name = name;
     this.interval = 50;
     this.config = config;
+  }
+
+  function SoloTask(name, config) {
+    this.name = name;
+    this.config = config || {};
   }
 
   function AutoSkipConfig() {
@@ -335,10 +399,16 @@
     genshin,
     dispatcher,
     notification,
+    http,
+    serverTime,
+    ServerTime: serverTime,
+    mask,
+    htmlMask: mask,
     pathingScript,
     keyMouseScript,
     RecognitionObject,
     RealtimeTimer,
+    SoloTask,
     AutoSkipConfig,
     dispose: release,
     settings: parseSettings(),
@@ -363,9 +433,11 @@
       },
     });
   }
-  for (const name of ["genshin", "dispatcher", "file", "notification", "pathingScript", "keyMouseScript", "log"]) {
+  for (const name of ["genshin", "dispatcher", "file", "notification", "http", "serverTime", "mask", "pathingScript", "keyMouseScript", "log"]) {
     globalThis[name] = strictProxy(exported[name], name);
   }
+  globalThis.ServerTime = globalThis.serverTime;
+  globalThis.htmlMask = globalThis.mask;
 
   // 清理注入用的临时全局，避免脚本看到内部实现细节
   delete globalThis.__host;

@@ -290,7 +290,11 @@ impl TriggerDispatcher {
         let mut decisions = Vec::new();
         for index in runnable {
             let slot = &mut self.slots[index];
-            if !ui_relaxed && slot.spec.supported_ui != frame.ui {
+            // `UiCategory::Unknown` 表示不限定界面类型；仅当触发器声明了具体界面时才在宽限期后过滤。
+            if !ui_relaxed
+                && slot.spec.supported_ui != UiCategory::Unknown
+                && slot.spec.supported_ui != frame.ui
+            {
                 continue;
             }
             match slot.trigger.on_capture(frame) {
@@ -769,6 +773,27 @@ mod tests {
                 .tick(&frame(true), now + Duration::from_secs(31))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn unknown_supported_ui_keeps_running_after_ui_grace_expires() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut trigger = RecordingTrigger::new("wildcard", 10, &events);
+        trigger.spec.supported_ui = UiCategory::Unknown;
+        let mut dispatcher = TriggerDispatcher::new(TriggerMode::Config);
+        dispatcher
+            .replace_triggers(vec![Box::new(trigger)])
+            .unwrap();
+        let now = Instant::now();
+
+        assert_eq!(dispatcher.tick(&frame(true), now).unwrap().len(), 1);
+        assert_eq!(
+            dispatcher
+                .tick(&frame(true), now + Duration::from_secs(31))
+                .unwrap()
+                .len(),
+            1
         );
     }
 }

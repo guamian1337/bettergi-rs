@@ -126,17 +126,17 @@ mod tests {
             pick_once(&mut host, &mut matcher, &mut gate, &config).unwrap(),
             1
         );
-        // The same prompt is now serviced and must not be pressed again.
+        // With no serviced cooldown lock, consecutive matching frames also interact smoothly.
         assert_eq!(
             pick_once(&mut host, &mut matcher, &mut gate, &config).unwrap(),
-            0
+            1
         );
         assert_eq!(
             host.events
                 .iter()
                 .filter(|event| event.as_str() == "press_F")
                 .count(),
-            1
+            2
         );
     }
 
@@ -177,7 +177,7 @@ mod tests {
         );
         assert_eq!(
             pick_once(&mut host, &mut matcher, &mut gate, &config).unwrap(),
-            0
+            1
         );
     }
 
