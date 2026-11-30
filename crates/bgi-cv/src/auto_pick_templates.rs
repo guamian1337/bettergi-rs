@@ -1,9 +1,15 @@
 use std::path::Path;
 
 use bgi_task::{AutoPickPrompt, AutoPickTextRoi};
-use opencv::core::{self, Mat, MatTraitConst, Point, Rect, Size, Vector};
+use opencv::core::{
+    self, BORDER_CONSTANT, BORDER_DEFAULT, CV_8UC3, CV_8UC4, CV_32F, CV_32S, Mat, MatTraitConst,
+    MatTraitConstManual, Point, REDUCE_SUM, Rect, Scalar, Size, Vector,
+};
 use opencv::imgcodecs::{IMREAD_GRAYSCALE, imdecode};
-use opencv::imgproc::{self, COLOR_BGR2GRAY, INTER_AREA, INTER_CUBIC, TM_CCOEFF_NORMED};
+use opencv::imgproc::{
+    self, COLOR_BGR2GRAY, COLOR_BGRA2BGR, COLOR_BGRA2GRAY, INTER_AREA, INTER_CUBIC, MORPH_RECT,
+    THRESH_BINARY, TM_CCOEFF_NORMED,
+};
 
 use crate::CvError;
 
@@ -23,6 +29,14 @@ pub struct AutoPickObservation {
     pub blocked: bool,
     pub width: u32,
     pub height: u32,
+}
+
+/// 已裁剪的拾取文字紧凑图像，供 `PaddleOcrEngine::recognize_cropped_bgr_mat`（rec-only）使用。
+#[derive(Debug, Clone)]
+pub struct AutoPickFastOcrCrop {
+    pub rec_only_bgr: Option<Mat>,
+    pub center_x: i32,
+    pub center_y: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -58,49 +72,108 @@ impl AutoPickPromptMatcher {
     }
 
     pub fn observe(&self, full_bgr: &Mat) -> Result<AutoPickObservation, CvError> {
-        if full_bgr.empty() {
-            return Ok(AutoPickObservation::default());
+        let (observation, _) = self.observe_mat(full_bgr, true, false)?;
+        Ok(observation)
+    }
+
+    /// Directly observes packed `BGR24` or `BGRA` frame bytes without cloning the full frame or
+    /// converting pixels outside the prompt / safety / text ROIs to grayscale.
+    pub fn observe_frame(
+        &self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<AutoPickObservation, CvError> {
+        let (observation, _) = self.observe_frame_internal(bytes, width, height, is_bgr24, false)?;
+        Ok(observation)
+    }
+
+    /// Observes packed frame bytes and, when a pickup prompt is active (not fading out), extracts
+    /// a tight white-text BGR crop for `rec-only` OCR matching C# `TextRectExtractor`.
+    pub fn observe_frame_with_ocr_crop(
+        &self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<(AutoPickObservation, Option<AutoPickFastOcrCrop>), CvError> {
+        self.observe_frame_internal(bytes, width, height, is_bgr24, true)
+    }
+
+    fn observe_frame_internal(
+        &self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        extract_ocr_crop: bool,
+    ) -> Result<(AutoPickObservation, Option<AutoPickFastOcrCrop>), CvError> {
+        let channels = if is_bgr24 { 3 } else { 4 };
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(channels))
+            .ok_or_else(|| CvError::InvalidImage("图像尺寸溢出".into()))?;
+        if width == 0 || height == 0 || bytes.len() < expected {
+            return Err(CvError::InvalidImage(format!(
+                "期望至少 {expected} 字节 ({width}x{height}x{channels})，实际 {}",
+                bytes.len()
+            )));
         }
-        let width = full_bgr.cols();
-        let height = full_bgr.rows();
+        let mat_type = if is_bgr24 { CV_8UC3 } else { CV_8UC4 };
+        let view = unsafe {
+            Mat::new_rows_cols_with_data_unsafe(
+                height as i32,
+                width as i32,
+                mat_type,
+                bytes.as_ptr() as *mut std::ffi::c_void,
+                (width as usize) * channels,
+            )
+        }?;
+        self.observe_mat(&view, is_bgr24, extract_ocr_crop)
+    }
+
+    fn observe_mat(
+        &self,
+        frame: &Mat,
+        is_bgr24: bool,
+        extract_ocr_crop: bool,
+    ) -> Result<(AutoPickObservation, Option<AutoPickFastOcrCrop>), CvError> {
+        if frame.empty() {
+            return Ok((AutoPickObservation::default(), None));
+        }
+        let width = frame.cols();
+        let height = frame.rows();
         let mut observation = AutoPickObservation {
             width: width as u32,
             height: height as u32,
             ..AutoPickObservation::default()
         };
         if width < 320 || height < 240 {
-            return Ok(observation);
+            return Ok((observation, None));
         }
         let aspect = f64::from(width) / f64::from(height);
         if (aspect - f64::from(BASE_WIDTH) / f64::from(BASE_HEIGHT)).abs() > MAX_ASPECT_ERROR {
-            return Ok(observation);
+            return Ok((observation, None));
         }
-        let mut gray = Mat::default();
-        imgproc::cvt_color(
-            full_bgr,
-            &mut gray,
-            COLOR_BGR2GRAY,
-            0,
-            core::AlgorithmHint::ALGO_HINT_DEFAULT,
-        )?;
         let scale = (f64::from(width) / f64::from(BASE_WIDTH))
             .min(f64::from(height) / f64::from(BASE_HEIGHT));
         let Some(pick_roi) = scaled_roi(PICK_ROI, scale, width, height) else {
-            return Ok(observation);
+            return Ok((observation, None));
         };
-        let pick_image = Mat::roi(&gray, pick_roi)?;
+        let pick_gray = roi_to_gray(frame, pick_roi, is_bgr24)?;
         let Some(pick) =
-            match_scaled_template(&pick_image, &self.pick, scale, pick_roi, MATCH_THRESHOLD)?
+            match_scaled_template(&pick_gray, &self.pick, scale, pick_roi, MATCH_THRESHOLD)?
         else {
-            return Ok(observation);
+            return Ok((observation, None));
         };
 
         let l_roi = scaled_roi((BASE_WIDTH - 110, 550, 70, 100), scale, width, height);
         if let Some(roi) = l_roi {
-            let image = Mat::roi(&gray, roi)?;
-            if match_scaled_template(&image, &self.l, scale, roi, MATCH_THRESHOLD)?.is_some() {
+            let l_gray = roi_to_gray(frame, roi, is_bgr24)?;
+            if match_scaled_template(&l_gray, &self.l, scale, roi, MATCH_THRESHOLD)?.is_some() {
                 observation.blocked = true;
-                return Ok(observation);
+                return Ok((observation, None));
             }
         }
 
@@ -113,15 +186,15 @@ impl AutoPickPromptMatcher {
         );
         let Some(icon_roi) = icon_roi else {
             observation.blocked = true;
-            return Ok(observation);
+            return Ok((observation, None));
         };
-        let icon_image = Mat::roi(&gray, icon_roi)?;
+        let icon_gray = roi_to_gray(frame, icon_roi, is_bgr24)?;
         for template in [&self.chat, &self.settings] {
-            if match_scaled_template(&icon_image, template, scale, icon_roi, MATCH_THRESHOLD)?
+            if match_scaled_template(&icon_gray, template, scale, icon_roi, MATCH_THRESHOLD)?
                 .is_some()
             {
                 observation.blocked = true;
-                return Ok(observation);
+                return Ok((observation, None));
             }
         }
 
@@ -133,10 +206,23 @@ impl AutoPickPromptMatcher {
             (width, height),
         ) else {
             observation.blocked = true;
-            return Ok(observation);
+            return Ok((observation, None));
+        };
+        let text_gray = roi_to_gray(frame, text_rect, is_bgr24)?;
+        if is_picking_fade(&text_gray)? {
+            observation.blocked = true;
+            return Ok((observation, None));
+        }
+
+        let fast_crop = if extract_ocr_crop {
+            Some(extract_text_crop_bgr(
+                frame, text_rect, &text_gray, is_bgr24,
+            )?)
+        } else {
+            None
         };
         observation.prompt = Some(AutoPickPrompt {
-            identity: prompt_identity(width, height, text_rect),
+            identity: prompt_identity(width, height, text_rect, &text_gray),
             text_roi: AutoPickTextRoi {
                 x0: normalized_lower(text_rect.x, width),
                 y0: normalized_lower(text_rect.y, height),
@@ -144,7 +230,7 @@ impl AutoPickPromptMatcher {
                 y1: normalized_upper(text_rect.y + text_rect.height, height),
             },
         });
-        Ok(observation)
+        Ok((observation, fast_crop))
     }
 }
 
@@ -277,7 +363,130 @@ fn normalized_upper(value: i32, size: i32) -> f32 {
     normalized
 }
 
-fn prompt_identity(width: i32, height: i32, text_rect: Rect) -> u64 {
+fn roi_to_gray(frame: &Mat, roi: Rect, is_bgr24: bool) -> Result<Mat, CvError> {
+    let sub = Mat::roi(frame, roi)?;
+    let mut gray = Mat::default();
+    let code = if is_bgr24 {
+        COLOR_BGR2GRAY
+    } else {
+        COLOR_BGRA2GRAY
+    };
+    imgproc::cvt_color(
+        &sub,
+        &mut gray,
+        code,
+        0,
+        core::AlgorithmHint::ALGO_HINT_DEFAULT,
+    )?;
+    Ok(gray)
+}
+
+/// 匹配 C# `AutoPickTrigger` 的“已在拾取中”渐变检测：文字区顶部 3 行水平 Sobel 均值 < -3 时跳过。
+fn is_picking_fade(text_gray: &Mat) -> Result<bool, CvError> {
+    if text_gray.cols() < 3 || text_gray.rows() <= 0 {
+        return Ok(false);
+    }
+    let band = Mat::roi(
+        text_gray,
+        Rect::new(0, 0, text_gray.cols(), text_gray.rows().min(3)),
+    )?;
+    let mut sobel = Mat::default();
+    imgproc::sobel(
+        &band,
+        &mut sobel,
+        CV_32F,
+        1,
+        0,
+        3,
+        1.0,
+        0.0,
+        BORDER_DEFAULT,
+    )?;
+    let avg_grad = core::mean(&sobel, &core::no_array())?[0];
+    Ok(avg_grad.is_finite() && avg_grad < -3.0)
+}
+
+/// 对齐 C# `TextRectExtractor.GetTextBoundingRect` 提取纯白文字紧凑区域供 `rec-only` OCR。
+fn extract_text_crop_bgr(
+    frame: &Mat,
+    text_rect: Rect,
+    text_gray: &Mat,
+    is_bgr24: bool,
+) -> Result<AutoPickFastOcrCrop, CvError> {
+    let mut bin = Mat::default();
+    imgproc::threshold(text_gray, &mut bin, 160.0, 255.0, THRESH_BINARY)?;
+    let kernel = imgproc::get_structuring_element(MORPH_RECT, Size::new(3, 3), Point::new(-1, -1))?;
+    let mut eroded = Mat::default();
+    imgproc::erode(
+        &bin,
+        &mut eroded,
+        &kernel,
+        Point::new(-1, -1),
+        1,
+        BORDER_CONSTANT,
+        Scalar::default(),
+    )?;
+    let mut dilated = Mat::default();
+    imgproc::dilate(
+        &eroded,
+        &mut dilated,
+        &kernel,
+        Point::new(-1, -1),
+        2,
+        BORDER_CONSTANT,
+        Scalar::default(),
+    )?;
+
+    let mut projection = Mat::default();
+    core::reduce(&dilated, &mut projection, 0, REDUCE_SUM, CV_32S)?;
+    let col_sums = projection.at_row::<i32>(0)?;
+    let mut gap_count = 0usize;
+    let mut last_non_empty = -1i32;
+    for (x, &sum) in col_sums.iter().enumerate() {
+        if sum > 0 {
+            last_non_empty = x as i32;
+            gap_count = 0;
+        } else {
+            gap_count += 1;
+            if gap_count > 30 {
+                break;
+            }
+        }
+    }
+
+    let center_y = text_rect.y + text_rect.height / 2;
+    if last_non_empty > 5 && text_rect.height > 5 {
+        let crop_w = (last_non_empty + 5).min(text_rect.width);
+        let crop_rect = Rect::new(text_rect.x, text_rect.y, crop_w, text_rect.height);
+        let sub = Mat::roi(frame, crop_rect)?;
+        let bgr = if is_bgr24 {
+            sub.try_clone()?
+        } else {
+            let mut converted = Mat::default();
+            imgproc::cvt_color(
+                &sub,
+                &mut converted,
+                COLOR_BGRA2BGR,
+                0,
+                core::AlgorithmHint::ALGO_HINT_DEFAULT,
+            )?;
+            converted
+        };
+        Ok(AutoPickFastOcrCrop {
+            rec_only_bgr: Some(bgr),
+            center_x: text_rect.x + crop_w / 2,
+            center_y,
+        })
+    } else {
+        Ok(AutoPickFastOcrCrop {
+            rec_only_bgr: None,
+            center_x: text_rect.x + text_rect.width / 2,
+            center_y,
+        })
+    }
+}
+
+fn prompt_identity(width: i32, height: i32, text_rect: Rect, text_gray: &Mat) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     for value in [
         width as u64,
@@ -290,6 +499,20 @@ fn prompt_identity(width: i32, height: i32, text_rect: Rect) -> u64 {
         for byte in value.to_le_bytes() {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    // 将文本 ROI 内 16x4 采样亮度粗量化后混入哈希，使同一屏幕槽位出现不同物品时立即产生新 identity。
+    if text_rect.width >= 4 && text_rect.height >= 4 {
+        for gy in 0..4 {
+            let py = (((gy * 2 + 1) * text_rect.height) / 8)
+                .clamp(0, text_gray.rows().saturating_sub(1));
+            for gx in 0..16 {
+                let px = (((gx * 2 + 1) * text_rect.width) / 32)
+                    .clamp(0, text_gray.cols().saturating_sub(1));
+                let luma = *text_gray.at_2d::<u8>(py, px).unwrap_or(&0) >> 5;
+                hash ^= u64::from(luma);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
         }
     }
     hash
@@ -503,6 +726,76 @@ mod tests {
                 .prompt
                 .is_some()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn observe_frame_matches_observe_for_bgr_and_bgra() -> Result<(), CvError> {
+        let matcher = AutoPickPromptMatcher::new()?;
+        let mat = screen(1.0, true, false, None);
+        let expected = matcher.observe(&mat)?;
+        let bgr_bytes = mat.data_bytes()?;
+        assert_eq!(
+            matcher.observe_frame(bgr_bytes, BASE_WIDTH as u32, BASE_HEIGHT as u32, true)?,
+            expected
+        );
+
+        let mut bgra = Mat::default();
+        imgproc::cvt_color(
+            &mat,
+            &mut bgra,
+            imgproc::COLOR_BGR2BGRA,
+            0,
+            core::AlgorithmHint::ALGO_HINT_DEFAULT,
+        )?;
+        let bgra_bytes = bgra.data_bytes()?;
+        assert_eq!(
+            matcher.observe_frame(bgra_bytes, BASE_WIDTH as u32, BASE_HEIGHT as u32, false)?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sobel_picking_fade_blocks_fading_prompt() -> Result<(), CvError> {
+        let matcher = AutoPickPromptMatcher::new()?;
+        let mut mat = screen(1.0, true, false, None);
+        // 在文字区顶部 3px 画从左亮(240)到右暗(0)的渐变条，触发水平 Sobel 负梯度 (< -3)。
+        for y in 500..503 {
+            for x in 1225..1510 {
+                let v = if x < 1265 { 240u8 } else { 0u8 };
+                *mat.at_2d_mut::<opencv::core::Vec3b>(y, x)? = opencv::core::Vec3b::from([v, v, v]);
+            }
+        }
+        let obs = matcher.observe(&mat)?;
+        assert!(obs.blocked);
+        assert!(obs.prompt.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn observe_frame_with_ocr_crop_extracts_tight_white_text_box() -> Result<(), CvError> {
+        let matcher = AutoPickPromptMatcher::new()?;
+        let mut mat = screen(1.0, true, false, None);
+        // 在文字区左侧写入高亮度白字色块，验证紧凑裁剪宽度小于整条 285px。
+        for y in 508..524 {
+            for x in 1225..1290 {
+                *mat.at_2d_mut::<opencv::core::Vec3b>(y, x)? =
+                    opencv::core::Vec3b::from([255, 255, 255]);
+            }
+        }
+        let bgr_bytes = mat.data_bytes()?;
+        let (obs, fast_crop) = matcher.observe_frame_with_ocr_crop(
+            bgr_bytes,
+            BASE_WIDTH as u32,
+            BASE_HEIGHT as u32,
+            true,
+        )?;
+        assert!(obs.prompt.is_some());
+        let crop = fast_crop.expect("ocr crop returned");
+        let rec_bgr = crop.rec_only_bgr.expect("tight white text box extracted");
+        assert!(rec_bgr.cols() > 5 && rec_bgr.cols() < 120);
+        assert_eq!(rec_bgr.rows(), 32);
         Ok(())
     }
 }

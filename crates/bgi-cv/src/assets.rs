@@ -189,9 +189,9 @@ impl AssetCatalog {
         let root = fs::canonicalize(root)?;
         let pack = LocalePack {
             ocr: OcrAssets {
-                det: r"Model\PaddleOCR\Det\V5\PP-OCRv5_mobile_det_infer\slim.onnx".into(),
-                rec: r"Model\PaddleOCR\Rec\V5\PP-OCRv5_mobile_rec_infer\slim.onnx".into(),
-                dict: r"Model\PaddleOCR\Rec\V5\PP-OCRv5_mobile_rec_infer\inference.yml".into(),
+                det: r"Model\PaddleOCR\Det\V6\PP-OCRv6_small_det_infer\slim.onnx".into(),
+                rec: r"Model\PaddleOCR\Rec\V6\PP-OCRv6_small_rec_infer\slim.onnx".into(),
+                dict: r"Model\PaddleOCR\Rec\V6\PP-OCRv6_small_rec_infer\inference.yml".into(),
             },
             maps: BTreeMap::from([("Teyvat".into(), r"Map\Teyvat".into())]),
             models: BTreeMap::from([

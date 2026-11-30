@@ -465,7 +465,7 @@ fn detect_color_in_roi(
         .map(|hit| hit.map(|(x, y, _)| (x, y)))
 }
 
-fn decode_png(bytes: &[u8], flags: i32) -> Result<Mat, CvError> {
+pub(crate) fn decode_png(bytes: &[u8], flags: i32) -> Result<Mat, CvError> {
     let vec = Vector::<u8>::from_slice(bytes);
     let mat = imdecode(&vec, flags)?;
     if mat.empty() {
@@ -479,7 +479,7 @@ fn decode_png_file(path: &Path, flags: i32) -> Result<Mat, CvError> {
     decode_png(&bytes, flags)
 }
 
-fn clamp_roi(x: i32, y: i32, w: i32, h: i32, max_w: i32, max_h: i32) -> Option<Rect> {
+pub(crate) fn clamp_roi(x: i32, y: i32, w: i32, h: i32, max_w: i32, max_h: i32) -> Option<Rect> {
     let x0 = x.clamp(0, max_w);
     let y0 = y.clamp(0, max_h);
     let x1 = (x + w).clamp(0, max_w);
@@ -539,7 +539,7 @@ fn match_scaled_template_raw(
     Ok(Some((max_val, max_loc, tpl_ref.try_clone()?)))
 }
 
-fn match_scaled_template(
+pub(crate) fn match_scaled_template(
     roi_img: &impl core::ToInputArray,
     tpl: &Mat,
     roi: Rect,

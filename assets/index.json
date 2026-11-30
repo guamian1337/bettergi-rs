@@ -32,9 +32,9 @@
         "ui.back_teyvat": "Templates/btn_back_teyvat.png"
       },
       "ocr": {
-        "det": "Model/PaddleOCR/Det/V5/PP-OCRv5_mobile_det_infer/slim.onnx",
-        "rec": "Model/PaddleOCR/Rec/V5/PP-OCRv5_mobile_rec_infer/slim.onnx",
-        "dict": "Model/PaddleOCR/Rec/V5/PP-OCRv5_mobile_rec_infer/inference.yml"
+        "det": "Model/PaddleOCR/Det/V6/PP-OCRv6_small_det_infer/slim.onnx",
+        "rec": "Model/PaddleOCR/Rec/V6/PP-OCRv6_small_rec_infer/slim.onnx",
+        "dict": "Model/PaddleOCR/Rec/V6/PP-OCRv6_small_rec_infer/inference.yml"
       },
       "models": {
         "mine": "Model/Mine/bgi_mine.onnx",

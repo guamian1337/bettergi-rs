@@ -20,6 +20,8 @@ pub mod matchers;
 #[cfg(feature = "opencv411")]
 pub mod orientation;
 #[cfg(feature = "opencv411")]
+pub mod quick_triggers;
+#[cfg(feature = "opencv411")]
 pub mod reward_cards;
 #[cfg(feature = "opencv411")]
 pub mod reward_templates;
