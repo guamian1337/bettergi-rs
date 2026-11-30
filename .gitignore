@@ -4,3 +4,9 @@
 *.log
 *.pdb
 /assets/Model/
+/assets/Map/
+/assets/Config/
+/assets/Audios/
+/assets/Highlighting/
+/assets/Strings/
+/assets/.nuget-assets-manifest.json

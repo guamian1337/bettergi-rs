@@ -1,6 +1,7 @@
 param(
     [string]$OrtSourceDir = "d:\bgiprro\bgi_publish_new\runtimes\win-x64\native",
-    [switch]$DownloadOpenCv
+    [switch]$DownloadOpenCv,
+    [switch]$SyncNuGetAssets
 )
 
 $ErrorActionPreference = "Stop"
@@ -91,3 +92,10 @@ if ((Test-Path $cvInclude) -and (Test-Path (Join-Path $cvLib "opencv_world4110.l
 
 $lines -join "`r`n" | Set-Content -Path $cargoCfg -Encoding UTF8
 Write-Host "[OK] Wrote $cargoCfg"
+
+if ($SyncNuGetAssets) {
+    $nugetAssetsScript = Join-Path $PSScriptRoot "setup_nuget_assets.ps1"
+    if (Test-Path -LiteralPath $nugetAssetsScript -PathType Leaf) {
+        & $nugetAssetsScript
+    }
+}
