@@ -39,7 +39,35 @@ impl LoopRunner {
         task: &PathingTaskFile,
         policy: LoopPolicy,
     ) -> TaskReport {
+        let task_span = tracing::info_span!(
+            target: "bgi::task",
+            "pathing.loop_run",
+            task_kind = "pathing",
+            task_id = task_id,
+            task_name = task_name,
+            runs_requested = policy.runs,
+            total_points = task.positions.len() as u64,
+            outcome = tracing::field::Empty,
+            stage = tracing::field::Empty,
+            runs_completed = tracing::field::Empty
+        );
+        let _task_guard = task_span.enter();
         let started = Instant::now();
+        let report = Self::run_inner(host, task_id, task_name, task, policy, started);
+        task_span.record("outcome", tracing::field::debug(&report.outcome));
+        task_span.record("stage", report.stage.as_str());
+        task_span.record("runs_completed", report.runs_completed as u64);
+        report
+    }
+
+    fn run_inner<H: PathingHost + ?Sized>(
+        host: &mut H,
+        task_id: u64,
+        task_name: &str,
+        task: &PathingTaskFile,
+        policy: LoopPolicy,
+        started: Instant,
+    ) -> TaskReport {
         let mut report = TaskReport {
             task_id,
             task_name: task_name.to_string(),

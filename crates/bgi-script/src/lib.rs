@@ -8,6 +8,7 @@
 pub mod error;
 pub mod kernel;
 pub mod manifest;
+pub mod module;
 
 pub use error::{HostError, ManifestError, ScriptError};
 pub use kernel::{HostFuture, HostHandle, HostKernel, HostValue, canonical_method};
@@ -15,6 +16,7 @@ pub use manifest::{
     Manifest, SettingsControl, merge_settings, parse_settings_ui, safe_join, safe_relative,
     settings_defaults,
 };
+pub use module::{HostModule, MethodKind, MethodSpec, ModuleManifest, ModuleRouter};
 pub mod engine;
 pub use engine::{Engine, ScriptOutcome, ScriptRun, decode_host_error, encode_host_error};
 pub mod quickjs;

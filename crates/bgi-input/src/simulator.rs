@@ -22,6 +22,51 @@ use windows::core::w;
 
 const WHEEL_DELTA_NOTCH: i32 = 120;
 
+fn mouse_action_name(dw_flags: MOUSE_EVENT_FLAGS) -> &'static str {
+    if dw_flags.contains(MOUSEEVENTF_LEFTDOWN) {
+        "mouse_left_down"
+    } else if dw_flags.contains(MOUSEEVENTF_LEFTUP) {
+        "mouse_left_up"
+    } else if dw_flags.contains(MOUSEEVENTF_RIGHTDOWN) {
+        "mouse_right_down"
+    } else if dw_flags.contains(MOUSEEVENTF_RIGHTUP) {
+        "mouse_right_up"
+    } else if dw_flags.contains(MOUSEEVENTF_MIDDLEDOWN) {
+        "mouse_middle_down"
+    } else if dw_flags.contains(MOUSEEVENTF_MIDDLEUP) {
+        "mouse_middle_up"
+    } else if dw_flags.contains(MOUSEEVENTF_WHEEL) {
+        "mouse_wheel"
+    } else if dw_flags.contains(MOUSEEVENTF_ABSOLUTE) {
+        "mouse_move_abs"
+    } else if dw_flags.contains(MOUSEEVENTF_MOVE) {
+        "mouse_move_rel"
+    } else {
+        "mouse_other"
+    }
+}
+
+fn vk_display_name(vk: u16) -> String {
+    match vk {
+        0x08 => "Backspace".into(),
+        0x09 => "Tab".into(),
+        0x0D => "Enter".into(),
+        0x10 | 0xA0 | 0xA1 => "Shift".into(),
+        0x11 | 0xA2 | 0xA3 => "Ctrl".into(),
+        0x12 | 0xA4 | 0xA5 => "Alt".into(),
+        0x1B => "Esc".into(),
+        0x20 => "Space".into(),
+        0x25 => "Left".into(),
+        0x26 => "Up".into(),
+        0x27 => "Right".into(),
+        0x28 => "Down".into(),
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        _ => format!("0x{vk:02X}"),
+    }
+}
+
 fn send_mouse(dw_flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, mouse_data: u32) -> bool {
     let input = INPUT {
         r#type: INPUT_MOUSE,
@@ -36,7 +81,16 @@ fn send_mouse(dw_flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, mouse_data: u32) ->
             },
         },
     };
-    unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 }
+    let ok = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 };
+    tracing::trace!(
+        target: "bgi::input",
+        action = mouse_action_name(dw_flags),
+        dx = dx,
+        dy = dy,
+        mouse_data = mouse_data,
+        ok = ok
+    );
+    ok
 }
 
 fn has_nonzero_frame_size(frame_size: (u32, u32)) -> bool {
@@ -605,7 +659,17 @@ fn send_key(vk: u16, up: bool) -> bool {
             },
         },
     };
-    unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 }
+    let ok = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 };
+    let key_name = vk_display_name(vk);
+    tracing::trace!(
+        target: "bgi::input",
+        action = if up { "key_up" } else { "key_down" },
+        vk = vk,
+        key_name = %key_name,
+        scan = scan,
+        ok = ok
+    );
+    ok
 }
 
 #[cfg(test)]

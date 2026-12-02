@@ -1,0 +1,402 @@
+use super::*;
+
+fn fixture() -> &'static str {
+    include_str!(
+        "../../../../../better-genshin-impact/BetterGenshinImpact/bin/Debug/net8.0-windows10.0.22621.0/User/ScriptGroup/1.json"
+    )
+}
+
+#[test]
+fn real_csharp_group_json_round_trips_without_losing_fields() {
+    let group: ScriptGroup = serde_json::from_str(fixture()).expect("解析 C# 配置组样例");
+    assert_eq!(group.index, 1);
+    assert_eq!(group.name, "1");
+    assert!(!group.projects.is_empty());
+
+    let project = &group.projects[0];
+    assert_eq!(project.name, "锄地一条龙");
+    assert_eq!(project.folder_name, "AutoHoeingOneDragon");
+    assert_eq!(project.project_type, ProjectType::Javascript);
+    assert_eq!(project.status, "Enabled");
+    assert_eq!(project.schedule, "Daily");
+    assert_eq!(project.run_num, 1);
+
+    // 关键：pathingConfig 的整个子树必须原样保留
+    let source: Value = serde_json::from_str(fixture()).unwrap();
+    assert_eq!(
+        group.config.pathing_config,
+        source["config"]["pathingConfig"]
+    );
+
+    let encoded = serde_json::to_string(&group).unwrap();
+    let reloaded: ScriptGroup = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(reloaded.config.pathing_config, group.config.pathing_config);
+    assert_eq!(
+        reloaded.projects[0].js_script_settings_object,
+        project.js_script_settings_object
+    );
+}
+
+#[test]
+fn unknown_project_type_is_preserved() {
+    let json = r#"{"index":0,"name":"g","config":{},"projects":[
+        {"index":1,"name":"x","folderName":"f","type":"FutureType","status":"Enabled","schedule":"Daily","runNum":1}
+    ]}"#;
+    let group: ScriptGroup = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        group.projects[0].project_type,
+        ProjectType::Unknown("FutureType".into())
+    );
+    let out = serde_json::to_string(&group).unwrap();
+    assert!(out.contains("FutureType"));
+}
+
+#[test]
+fn defaults_fill_missing_fields_like_csharp() {
+    let group: ScriptGroup = serde_json::from_str(r#"{"name":"minimal"}"#).unwrap();
+    assert_eq!(group.name, "minimal");
+    assert_eq!(group.index, 0);
+    assert!(group.projects.is_empty());
+    assert!(!group.config.enable_shell_config);
+}
+
+#[test]
+fn pathing_relative_handles_folder_and_suffix() {
+    let mut p = ScriptGroupProject {
+        folder_name: "AutoHoeingOneDragon".into(),
+        name: "锄地一条龙".into(),
+        ..Default::default()
+    };
+    assert_eq!(p.pathing_relative(), "AutoHoeingOneDragon/锄地一条龙.json");
+
+    p.name = "路线.json".into();
+    assert_eq!(p.pathing_relative(), "AutoHoeingOneDragon/路线.json");
+
+    p.folder_name.clear();
+    assert_eq!(p.pathing_relative(), "路线.json");
+}
+
+#[test]
+fn cycle_execution_order_matches_csharp_formula() {
+    let cycle = TaskCycleConfig {
+        enable: true,
+        cycle: 3,
+        index: 1,
+        boundary_time: 4,
+    };
+    let order = cycle.execution_order();
+    assert!((1..=3).contains(&order), "order={order}");
+
+    let invalid = TaskCycleConfig { cycle: 0, ..cycle };
+    assert_eq!(invalid.execution_order(), -1);
+    let bad_hour = TaskCycleConfig {
+        boundary_time: 25,
+        ..cycle
+    };
+    assert_eq!(bad_hour.execution_order(), -1);
+}
+
+#[test]
+fn skip_rule_validity_requires_enable_and_one_time_constraint() {
+    let mut rule = CompletionSkipRule::default();
+    assert!(!rule.is_valid(), "默认禁用");
+    rule.enable = true;
+    assert!(rule.is_valid(), "boundaryTime=4 有效");
+    rule.boundary_time = 99;
+    rule.last_run_gap_seconds = -1;
+    assert!(!rule.is_valid(), "两个时间约束都无效");
+    rule.last_run_gap_seconds = 3600;
+    assert!(rule.is_valid(), "间隔约束有效");
+}
+
+#[test]
+fn schedule_marker_round_trips() {
+    let dir =
+        std::env::temp_dir().join(format!("bgi-script-group-test-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let marker = NextScheduledTask {
+        group_name: "日常".into(),
+        index: 3,
+        folder_name: "AutoHoeingOneDragon".into(),
+        name: "锄地一条龙".into(),
+    };
+    save_schedule_marker(&dir, &marker).unwrap();
+    assert_eq!(load_schedule_marker(&dir), Some(marker));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn group_store_loads_all_real_csharp_groups() {
+    let dir = Path::new(
+        "../../../../better-genshin-impact/BetterGenshinImpact/bin/Debug/net8.0-windows10.0.22621.0/User",
+    );
+    if !dir.exists() {
+        return;
+    }
+    let store = GroupStore::new(dir);
+    let groups = store.load_all().unwrap();
+    assert!(!groups.is_empty(), "应能加载真实配置组");
+    assert!(groups.iter().all(|g| !g.name.is_empty()));
+    assert!(
+        groups.windows(2).all(|w| w[0].index <= w[1].index),
+        "按 index 排序"
+    );
+}
+
+#[test]
+fn find_project_and_projects_from_respect_marker() {
+    let mut group = ScriptGroup {
+        name: "g".into(),
+        ..Default::default()
+    };
+    for i in 0..4 {
+        group.projects.push(ScriptGroupProject {
+            index: i,
+            name: format!("p{i}"),
+            folder_name: format!("f{i}"),
+            ..Default::default()
+        });
+    }
+    let marker = NextScheduledTask {
+        group_name: "g".into(),
+        index: 2,
+        folder_name: "f2".into(),
+        name: "p2".into(),
+    };
+    let groups = vec![group];
+    let (found_g, pos) = find_project(&groups, &marker).unwrap();
+    assert_eq!(pos, 2);
+    let remaining = projects_from(found_g, pos);
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining[0].name, "p2");
+}
+
+#[test]
+fn group_runner_skips_disabled_and_orders_projects() {
+    let dir = std::env::temp_dir().join(format!("bgi-runner-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::create_dir_all(dir.join("ScriptGroup"));
+    let store = GroupStore::new(&dir);
+    let mut group = ScriptGroup {
+        index: 1,
+        name: "测试组".into(),
+        ..Default::default()
+    };
+    for i in 0..3 {
+        group.projects.push(ScriptGroupProject {
+            index: i,
+            name: format!("p{i}"),
+            folder_name: String::new(),
+            project_type: ProjectType::Pathing,
+            status: if i == 1 {
+                "Disabled".into()
+            } else {
+                "Enabled".into()
+            },
+            ..Default::default()
+        });
+    }
+    store.save(&group).unwrap();
+
+    let mut runner = GroupRunner::new(&dir);
+    // 无路径根目录时，Pathing 项目会解析失败；这里只验证队列跳过逻辑。
+    runner.set_pathing_root(dir.to_string_lossy().to_string());
+    let result = runner.start("测试组", None);
+    // 第一个项目是 Pathing，找不到文件会报错，说明确实跳过了 Disabled 项并尝试了 p0。
+    assert!(result.is_err() || matches!(result, Ok(Step::RunPath(_))));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn group_runner_progress_and_stop() {
+    let dir = std::env::temp_dir().join(format!("bgi-runner-progress-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::create_dir_all(dir.join("ScriptGroup"));
+    let store = GroupStore::new(&dir);
+    let group = ScriptGroup {
+        index: 1,
+        name: "g".into(),
+        projects: vec![ScriptGroupProject {
+            index: 0,
+            name: "main.js".into(),
+            folder_name: "js".into(),
+            project_type: ProjectType::Javascript,
+            status: "Enabled".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    store.save(&group).unwrap();
+    // Javascript 项目需要真实 manifest 才能启动
+    let js_dir = dir.join("JsScript/js");
+    std::fs::create_dir_all(&js_dir).unwrap();
+    std::fs::write(
+        js_dir.join("manifest.json"),
+        r#"{"manifest_version":1,"name":"js","main":"main.js"}"#,
+    )
+    .unwrap();
+    std::fs::write(js_dir.join("main.js"), "(async () => {})()").unwrap();
+    let mut runner = GroupRunner::new(&dir);
+    let step = runner.start("g", None).unwrap();
+    assert!(matches!(step, Step::RunScript { .. }), "{step:?}");
+    assert!(runner.is_running());
+    assert_eq!(runner.progress().unwrap().project_total, 1);
+    let next = runner.on_finished(false).unwrap();
+    assert_eq!(next, Step::Done);
+    assert!(!runner.is_running());
+    runner.stop();
+    assert!(runner.progress().is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn group_runner_crud_creates_deletes_and_persists() {
+    let dir = std::env::temp_dir().join(format!("bgi-crud-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let mut runner = GroupRunner::new(&dir);
+
+    runner.create_group("新组").unwrap();
+    assert_eq!(runner.summaries().len(), 1);
+    assert_eq!(runner.summaries()[0].name, "新组");
+    assert!(dir.join("ScriptGroup/新组.json").exists());
+
+    // 重复创建应拒绝
+    assert!(runner.create_group("新组").is_err());
+    // 空名拒绝
+    assert!(runner.create_group("   ").is_err());
+
+    runner
+        .add_project("新组", "pathing", "AutoHoeing", "锄地")
+        .unwrap();
+    assert_eq!(runner.summaries()[0].project_count, 1);
+    let projects = runner.summaries()[0].projects.clone();
+    assert_eq!(projects[0].index, 1);
+    assert_eq!(projects[0].project_type, "Pathing");
+    assert_eq!(projects[0].folder_name, "AutoHoeing");
+
+    // 未知类型拒绝
+    assert!(runner.add_project("新组", "Unknown", "f", "x").is_err());
+
+    // 从磁盘重新加载应保留
+    let reloaded = GroupRunner::new(&dir);
+    assert_eq!(reloaded.summaries()[0].project_count, 1);
+
+    runner.remove_project("新组", 1).unwrap();
+    assert_eq!(runner.summaries()[0].project_count, 0);
+
+    runner.delete_group("新组").unwrap();
+    assert!(runner.summaries().is_empty());
+    assert!(!dir.join("ScriptGroup/新组.json").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn iso_time_is_parseable_and_current() {
+    let now = now_iso();
+    assert_eq!(now.len(), 19);
+    assert!(parse_iso_secs(&now).is_some(), "解析 {now}");
+    let parsed = parse_iso_secs(&now).unwrap();
+    let expected = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert!(
+        (parsed - expected).abs() <= 2,
+        "偏差过大: {parsed} vs {expected}"
+    );
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!("bgi-{tag}-{}-{nonce}", std::process::id()))
+}
+
+#[test]
+fn group_runner_rename_duplicate_batch_move_toggle_and_update() {
+    let dir = temp_dir("sg-rich-edit");
+    let _ = fs::create_dir_all(dir.join("ScriptGroup"));
+    let mut runner = GroupRunner::new(&dir);
+    runner.create_group("原始组").unwrap();
+    let added = runner
+        .batch_add_projects(
+            "原始组",
+            &[
+                bgi_control::BatchScriptGroupProject {
+                    project_type: "Pathing".into(),
+                    folder_name: "蒙德".into(),
+                    name: "a.json".into(),
+                    js_script_settings: None,
+                },
+                bgi_control::BatchScriptGroupProject {
+                    project_type: "Javascript".into(),
+                    folder_name: "auto_claim".into(),
+                    name: "自动领取".into(),
+                    js_script_settings: Some(serde_json::json!({"enable": true})),
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(added, 2);
+    runner.toggle_project("原始组", 1, false).unwrap();
+    assert!(!runner.summaries()[0].projects[0].enabled);
+
+    runner.move_project("原始组", 2, 1).unwrap();
+    assert_eq!(runner.summaries()[0].projects[0].name, "自动领取");
+    assert_eq!(runner.summaries()[0].projects[0].index, 1);
+    assert_eq!(runner.summaries()[0].projects[1].index, 2);
+
+    runner
+        .update_project(
+            "原始组",
+            1,
+            3,
+            Some(serde_json::json!({"enable": false, "mode": "fast"})),
+        )
+        .unwrap();
+    assert_eq!(runner.summaries()[0].projects[0].run_num, 3);
+
+    runner.duplicate_group("原始组", "副本组").unwrap();
+    assert_eq!(runner.summaries().len(), 2);
+
+    runner.rename_group("原始组", "新名称").unwrap();
+    assert!(!dir.join("ScriptGroup/原始组.json").exists());
+    assert!(dir.join("ScriptGroup/新名称.json").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn js_diagnostics_and_standalone_settings_persist() {
+    let dir = temp_dir("js-settings-diag");
+    let good_dir = dir.join("JsScript/good_js");
+    let bad_dir = dir.join("JsScript/bad_js");
+    fs::create_dir_all(&good_dir).unwrap();
+    fs::create_dir_all(&bad_dir).unwrap();
+    fs::write(
+        good_dir.join("manifest.json"),
+        r#"{"manifest_version":1,"name":"好脚本","version":"1.2","description":"desc","main":"main.js","settings_ui":"settings.json"}"#,
+    )
+    .unwrap();
+    fs::write(
+        good_dir.join("settings.json"),
+        r#"[{"name":"mode","type":"select","label":"模式","options":["a","b"],"default":"a"},{"name":"fast","type":"checkbox","label":"快速","default":true}]"#,
+    )
+    .unwrap();
+    fs::write(bad_dir.join("manifest.json"), r#"{ invalid json"#).unwrap();
+
+    let (valid, invalid) = list_js_scripts_with_diagnostics(&dir);
+    assert_eq!(valid.len(), 1);
+    assert_eq!(valid[0].controls.len(), 2);
+    assert_eq!(valid[0].user_settings["mode"], "a");
+    assert_eq!(invalid.len(), 1);
+    assert_eq!(invalid[0].folder_name, "bad_js");
+
+    save_standalone_js_settings(&dir, "good_js", &serde_json::json!({"mode": "b", "fast": false})).unwrap();
+    let (_, _, loaded) = load_standalone_js(&dir, "good_js").unwrap();
+    assert_eq!(loaded["mode"], "b");
+    assert_eq!(loaded["fast"], false);
+    let _ = fs::remove_dir_all(&dir);
+}

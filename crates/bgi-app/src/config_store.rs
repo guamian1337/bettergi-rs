@@ -5,12 +5,107 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bgi_control::CoreConfig;
 
+pub fn app_root() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        if let Some(target_dir) = exe_dir.parent()
+            && target_dir.file_name().is_some_and(|n| n == "target")
+            && let Some(ws_root) = target_dir.parent()
+            && ws_root.join("Cargo.toml").is_file()
+        {
+            return ws_root.to_path_buf();
+        }
+        return exe_dir.to_path_buf();
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub fn user_dir() -> PathBuf {
+    app_root().join("User")
+}
+
+pub fn repos_dir() -> PathBuf {
+    app_root().join("Repos")
+}
+
 pub fn config_path() -> PathBuf {
-    let base = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    base.join("User/core_config.json")
+    user_dir().join("core_config.json")
+}
+
+fn copy_dir_if_missing(src: &Path, dst: &Path) {
+    if !src.is_dir() {
+        return;
+    }
+    let _ = fs::create_dir_all(dst);
+    let Ok(entries) = fs::read_dir(src) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let s_path = entry.path();
+        let d_path = dst.join(entry.file_name());
+        if s_path.is_dir() {
+            copy_dir_if_missing(&s_path, &d_path);
+        } else if !d_path.exists() {
+            let _ = fs::copy(&s_path, &d_path);
+        }
+    }
+}
+
+pub fn ensure_app_directories_and_migrate() {
+    let root = app_root();
+    let udir = root.join("User");
+    let rdir = root.join("Repos");
+    for sub in [
+        "AutoPathing",
+        "JsScript",
+        "AutoFight",
+        "AutoGeniusInvokation",
+        "ScriptGroup",
+        "KeyMouseScript",
+        "Subscriptions",
+    ] {
+        let _ = fs::create_dir_all(udir.join(sub));
+    }
+    let _ = fs::create_dir_all(&rdir);
+
+    // 首次从旧的 <exe_dir>/User（如 target/debug/User）无损迁移用户配置组与脚本
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+        && exe_dir != root
+    {
+        let legacy_user = exe_dir.join("User");
+        let new_cfg = udir.join("core_config.json");
+        if legacy_user.is_dir() && !new_cfg.exists() {
+            for folder in ["ScriptGroup", "JsScript", "KeyMouseScript", "AutoFight"] {
+                copy_dir_if_missing(&legacy_user.join(folder), &udir.join(folder));
+            }
+            let legacy_cfg = legacy_user.join("core_config.json");
+            if legacy_cfg.is_file() {
+                let _ = fs::copy(&legacy_cfg, &new_cfg);
+            }
+        }
+    }
+}
+
+pub fn sanitize_external_paths(config: &mut CoreConfig) {
+    let is_external = |p: &str| {
+        let lower = p.to_ascii_lowercase();
+        lower.contains("better-genshin-impact")
+            || lower.contains("bettergi-scripts-list")
+            || lower.contains("bgi_publish")
+    };
+    if config.pathing_dir.trim().is_empty() || is_external(&config.pathing_dir) {
+        let own_pathing = user_dir().join("AutoPathing");
+        let _ = fs::create_dir_all(&own_pathing);
+        config.pathing_dir = own_pathing.to_string_lossy().into_owned();
+    }
+    if config.assets_dir.trim().is_empty() || is_external(&config.assets_dir) {
+        let own_assets = app_root().join("assets");
+        if own_assets.is_dir() {
+            config.assets_dir = own_assets.to_string_lossy().into_owned();
+        }
+    }
 }
 
 pub fn load_config(path: &Path) -> Result<CoreConfig, String> {
@@ -30,8 +125,15 @@ pub fn load_config(path: &Path) -> Result<CoreConfig, String> {
 
 pub fn load_initial_config(path: &Path) -> (CoreConfig, Option<String>) {
     match load_config(path) {
-        Ok(config) => (config, None),
-        Err(error) => (CoreConfig::default(), Some(error)),
+        Ok(mut config) => {
+            sanitize_external_paths(&mut config);
+            (config, None)
+        }
+        Err(error) => {
+            let mut config = CoreConfig::default();
+            sanitize_external_paths(&mut config);
+            (config, Some(error))
+        }
     }
 }
 
@@ -114,13 +216,17 @@ mod tests {
             bgi_control::TaskLimitsConfig::default()
         );
         let (loaded, error) = load_initial_config(&path);
-        assert_eq!(loaded, load_config(&path).unwrap());
+        let mut expected_loaded = load_config(&path).unwrap();
+        sanitize_external_paths(&mut expected_loaded);
+        assert_eq!(loaded, expected_loaded);
         assert_eq!(error, None);
 
         fs::write(&path, b"{broken").unwrap();
         assert!(load_config(&path).is_err());
         let (fallback, error) = load_initial_config(&path);
-        assert_eq!(fallback, CoreConfig::default());
+        let mut expected_fallback = CoreConfig::default();
+        sanitize_external_paths(&mut expected_fallback);
+        assert_eq!(fallback, expected_fallback);
         assert!(error.is_some());
         assert_eq!(fs::read(&path).unwrap(), b"{broken");
         fs::remove_dir_all(dir).unwrap();

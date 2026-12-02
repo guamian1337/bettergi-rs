@@ -89,6 +89,48 @@ impl AutoPickPromptMatcher {
         Ok(observation)
     }
 
+    /// 仅检测原始 `[F]` 交互键图标（对齐 C# `AutoPickAssets.PickRo`，不套用自动拾取的
+    /// `chat` / `settings` 齿轮屏蔽过滤），用于秘境钥匙、石化古树、秘境入口、地脉花等交互。
+    pub fn has_raw_f_key(
+        &self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<bool, CvError> {
+        let channels = if is_bgr24 { 3 } else { 4 };
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(channels))
+            .ok_or_else(|| CvError::InvalidImage("图像尺寸溢出".into()))?;
+        if width < 320 || height < 240 || bytes.len() < expected {
+            return Ok(false);
+        }
+        let mat_type = if is_bgr24 { CV_8UC3 } else { CV_8UC4 };
+        let view = unsafe {
+            Mat::new_rows_cols_with_data_unsafe(
+                height as i32,
+                width as i32,
+                mat_type,
+                bytes.as_ptr() as *mut std::ffi::c_void,
+                (width as usize) * channels,
+            )
+        }?;
+        let w = view.cols();
+        let h = view.rows();
+        let aspect = f64::from(w) / f64::from(h);
+        if (aspect - f64::from(BASE_WIDTH) / f64::from(BASE_HEIGHT)).abs() > MAX_ASPECT_ERROR {
+            return Ok(false);
+        }
+        let scale = (f64::from(w) / f64::from(BASE_WIDTH))
+            .min(f64::from(h) / f64::from(BASE_HEIGHT));
+        let Some(pick_roi) = scaled_roi(PICK_ROI, scale, w, h) else {
+            return Ok(false);
+        };
+        let pick_gray = roi_to_gray(&view, pick_roi, is_bgr24)?;
+        Ok(match_scaled_template(&pick_gray, &self.pick, scale, pick_roi, MATCH_THRESHOLD)?.is_some())
+    }
+
     /// Observes packed frame bytes and, when a pickup prompt is active (not fading out), extracts
     /// a tight white-text BGR crop for `rec-only` OCR matching C# `TextRectExtractor`.
     pub fn observe_frame_with_ocr_crop(

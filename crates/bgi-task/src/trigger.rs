@@ -297,10 +297,38 @@ impl TriggerDispatcher {
             {
                 continue;
             }
+            let trigger_span = tracing::debug_span!(
+                target: "bgi::trigger",
+                "trigger.on_capture",
+                frame_id = frame.frame_id,
+                trigger = %slot.spec.name,
+                ui = ?frame.ui,
+                foreground = frame.foreground,
+                decision_count = tracing::field::Empty,
+                ok = tracing::field::Empty
+            );
+            let _trigger_guard = trigger_span.enter();
             match slot.trigger.on_capture(frame) {
-                Ok(mut current) => decisions.append(&mut current),
-                Err(error) if error.is_control_flow() => return Err(error),
+                Ok(mut current) => {
+                    trigger_span.record("ok", true);
+                    trigger_span.record("decision_count", current.len() as u64);
+                    for d in &current {
+                        tracing::debug!(
+                            target: "bgi::trigger",
+                            event = "trigger.decision",
+                            frame_id = frame.frame_id,
+                            trigger = %d.trigger,
+                            decision = ?d.action
+                        );
+                    }
+                    decisions.append(&mut current);
+                }
+                Err(error) if error.is_control_flow() => {
+                    trigger_span.record("ok", false);
+                    return Err(error);
+                }
                 Err(error) => {
+                    trigger_span.record("ok", false);
                     Self::record_error(&mut self.failures, &slot.spec.name, "on_capture", error);
                 }
             }

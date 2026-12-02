@@ -10,3 +10,11 @@
 /assets/Highlighting/
 /assets/Strings/
 /assets/.nuget-assets-manifest.json
+/assets/GameTask/
+/User/
+/Repos/
+/log/
+
+# egui_kittest 快照产物：基线要提交，失败产物不提交
+**/tests/snapshots/**/*.diff.png
+**/tests/snapshots/**/*.new.png

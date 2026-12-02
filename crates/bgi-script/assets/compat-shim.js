@@ -36,43 +36,34 @@
   }
 
   /**
-   * 大小写不敏感的对象代理：读取任意属性时先尝试规范名，
-   * 再尝试原样；两者都不存在返回 undefined（而不是抛错，保持 JS 常规语义）。
+   * 大小写不敏感的对象代理（O(1) 预建小写索引表）：
+   * 避免每次属性访问分配 Object.keys(t) 做线性扫描；新增/写入属性时同步维护索引。
    */
   function ci(target) {
+    const index = new Map();
+    for (const k of Object.getOwnPropertyNames(target)) {
+      index.set(k.toLowerCase(), k);
+    }
     return new Proxy(target, {
-      get(t, key) {
-        if (typeof key !== "string") return Reflect.get(t, key);
-        if (key in t) return Reflect.get(t, key);
-        const c = canonical(key);
-        if (c !== key && c in t) return Reflect.get(t, c);
-        // 找出仅大小写不同的键（C# 侧方法名既有 PascalCase 也有 camelCase）
-        for (const k of Object.keys(t)) {
-          if (k.toLowerCase() === key.toLowerCase()) return Reflect.get(t, k);
-        }
+      get(t, key, receiver) {
+        if (typeof key !== "string") return Reflect.get(t, key, receiver);
+        if (key in t) return Reflect.get(t, key, receiver);
+        const mapped = index.get(key.toLowerCase());
+        if (mapped !== undefined) return Reflect.get(t, mapped, receiver);
         return undefined;
       },
       has(t, key) {
         if (typeof key !== "string") return Reflect.has(t, key);
-        return (
-          Reflect.has(t, key) ||
-          Object.keys(t).some((k) => k.toLowerCase() === key.toLowerCase())
-        );
+        return Reflect.has(t, key) || index.has(key.toLowerCase());
       },
-      set(t, key, value) {
-        if (typeof key !== "string" || key in t) {
-          return Reflect.set(t, key, value);
-        }
-        const c = canonical(key);
-        if (c !== key && c in t) {
-          return Reflect.set(t, c, value);
-        }
-        for (const k of Object.keys(t)) {
-          if (k.toLowerCase() === key.toLowerCase()) {
-            return Reflect.set(t, k, value);
-          }
-        }
-        return Reflect.set(t, key, value);
+      set(t, key, value, receiver) {
+        if (typeof key !== "string") return Reflect.set(t, key, value, receiver);
+        if (key in t) return Reflect.set(t, key, value, receiver);
+        const lower = key.toLowerCase();
+        const mapped = index.get(lower);
+        if (mapped !== undefined) return Reflect.set(t, mapped, value, receiver);
+        index.set(lower, key);
+        return Reflect.set(t, key, value, receiver);
       },
     });
   }
@@ -103,11 +94,14 @@
     rightButtonDown: () => sync("rightButtonDown", []),
     rightButtonUp: () => sync("rightButtonUp", []),
     middleButtonClick: () => sync("middleButtonClick", []),
+    middleButtonDown: () => sync("middleButtonDown", []),
+    middleButtonUp: () => sync("middleButtonUp", []),
     verticalScroll: (delta) => sync("verticalScroll", [delta]),
     moveMouseBy: (dx, dy) => sync("moveMouseBy", [dx, dy]),
     moveMouseTo: (x, y) => sync("moveMouseTo", [x, y]),
     captureGameRegion: () => wrapHandle(sync("captureGameRegion", [])),
     getAvatars: () => sync("getAvatars", []),
+    getVersion: () => sync("getVersion", []),
     setGameMetrics: (width, height, dpi) => sync("setGameMetrics", [width, height, dpi]),
     getGameMetrics: () => sync("getGameMetrics", []),
     inputText: (text) => sync("inputText", [text]),
@@ -169,11 +163,20 @@
     deletePathSync: (path) => sync("file.deletePathSync", [path]),
   });
 
+  // ---- strategyFile（只读访问 User\AutoFight，对齐 C# StrategyFile.cs） ----
+  const strategyFile = ci({
+    readPathSync: (subPath = "./") => sync("strategyFile.readPathSync", [subPath ?? "./"]),
+    isFolder: (subPath) => sync("strategyFile.isFolder", [subPath ?? ""]),
+    isFile: (subPath) => sync("strategyFile.isFile", [subPath ?? ""]),
+    isExists: (subPath) => sync("strategyFile.isExists", [subPath ?? ""]),
+  });
+
   // ---- genshin：只映射真实脚本用到的成员（见 API 盘点） ----
   const genshin = ci({
     get width() { return sync("getGameMetrics", []).width ?? 1920; },
     get height() { return sync("getGameMetrics", []).height ?? 1080; },
     get screenDpiScale() { return sync("getGameMetrics", []).dpi ?? 1.0; },
+    get scaleTo1080PRatio() { return (sync("getGameMetrics", []).width ?? 1920) / 1920; },
     uid: () => asyncCall("genshin.uid", []),
     returnMainUi: () => asyncCall("genshin.returnMainUi", []),
     tp: (...args) => asyncCall("genshin.tp", args),
@@ -202,8 +205,8 @@
     clearAllTriggers: () => sync("dispatcher.clearAllTriggers", []),
     runTask: (...args) => asyncCall("dispatcher.runTask", args),
     runCombatScript: (...args) => asyncCall("dispatcher.runCombatScript", args),
-    runAutoFightTask: (param, _ct) =>
-      asyncCall("dispatcher.runAutoFightTask", [param ?? {}]),
+    runAutoFightTask: (param, cts) =>
+      asyncCall("dispatcher.runAutoFightTask", [param ?? {}, cts ?? null]),
     getLinkedCancellationToken: () => ({
       get isCancellationRequested() {
         return Boolean(sync("dispatcher.getLinkedCancellationToken", [])?.isCancellationRequested);
@@ -261,31 +264,50 @@
     runFile: (path) => asyncCall("keyMouseScript.runFile", [path]),
   });
 
-  /** 资源对象：截图区域 / 识别对象 / Mat。全部带 dispose。 */
-  function wrapValue(value) {
-    if (!Array.isArray(value)) return wrapHandle(value);
-    const arr = value.map(wrapHandle);
-    // C# FindMulti 返回 List<Region>，ClearScript 大小写不敏感绑定下 res.count → Count；
-    // 脚本（如 numberTemplateMatch）按 count 迭代，这里补上等价 getter。
-    Object.defineProperty(arr, "count", { get: () => arr.length, enumerable: false });
+  /** 为 FindMulti / BvPage.Ocr 返回数组挂上可重配的 count / Count getter（对齐 C# List<Region>.Count）。 */
+  function attachCount(arr) {
+    if (!Array.isArray(arr)) return arr;
+    const desc = { get: () => arr.length, enumerable: false, configurable: true };
+    Object.defineProperty(arr, "count", desc);
+    Object.defineProperty(arr, "Count", desc);
     return arr;
   }
 
+  /** 资源对象：截图区域 / 识别对象 / Mat。全部带 dispose。 */
+  function wrapValue(value) {
+    if (!Array.isArray(value)) return wrapHandle(value);
+    return attachCount(value.map(wrapHandle));
+  }
+
   /**
-   * 把 JS 侧设置的 ro.Threshold 注入 RO 参数 JSON：
-   * Rust kernel 的 recognition_threshold 只从 region.find/findMulti 的第二个参数
-   * （RO 句柄 JSON）里读 threshold 字段，JS 包装对象上的属性不会自动跨过宿主边界。
+   * 把 JS 侧设置的 ro.Threshold / ro.RegionOfInterest / ro.UseMask 注入 RO 参数 JSON：
+   * Rust kernel 的 find 只从第二个参数（RO 句柄 JSON）里读这些覆盖字段，JS 包装对象上的属性不会自动跨过宿主边界。
    */
   function withRecognitionThreshold(args) {
     return args.map((a) => {
       if (a && typeof a === "object" && a.$kind === "RecognitionObject") {
+        const extra = {};
         const t =
           typeof a.Threshold === "number"
             ? a.Threshold
             : typeof a.threshold === "number"
               ? a.threshold
               : undefined;
-        if (t !== undefined) return Object.assign({}, a, { threshold: t });
+        if (t !== undefined) extra.threshold = t;
+        const roi = a.RegionOfInterest ?? a.regionOfInterest;
+        if (roi && typeof roi === "object") {
+          extra.regionOfInterest = {
+            x: Number(roi.x ?? roi.X ?? 0),
+            y: Number(roi.y ?? roi.Y ?? 0),
+            width: Number(roi.width ?? roi.Width ?? 0),
+            height: Number(roi.height ?? roi.Height ?? 0),
+          };
+        }
+        const useMask = a.UseMask ?? a.useMask;
+        if (typeof useMask === "boolean") extra.useMask = useMask;
+        const use3Channels = a.Use3Channels ?? a.use3Channels;
+        if (typeof use3Channels === "boolean") extra.use3Channels = use3Channels;
+        if (Object.keys(extra).length > 0) return Object.assign({}, a, extra);
       }
       return a;
     });
@@ -295,10 +317,41 @@
     if (!value || typeof value !== "object" || typeof value.$handle !== "number") {
       return value;
     }
-    const methods = ["find", "findMulti", "click", "isExist", "isEmpty", "ocr", "Ocr", "TemplateMatch"];
-    // 保留 x/y/width/height/text/threshold 等数据属性，识别结果可直接读取。
+    const methods = [
+      "find",
+      "findMulti",
+      "click",
+      "isExist",
+      "isEmpty",
+      "ocr",
+      "Ocr",
+      "TemplateMatch",
+      "deriveCrop",
+      "drawSelf",
+    ];
+    // 保留 x/y/width/height/cols/rows/text/threshold 等数据属性，识别结果可直接读取。
     const base = Object.assign({}, value);
+    if (base.cols === undefined && typeof base.width === "number") base.cols = base.width;
+    if (base.rows === undefined && typeof base.height === "number") base.rows = base.height;
     base.dispose = () => release(value);
+    base.setTo = (scalar) =>
+      sync("mat.setTo", [{ $handle: value.$handle, $kind: value.$kind }, scalar]);
+    // C# ImageRegion.SrcMat：返回同一底层 Mat 句柄的只读视图，不重复释放。
+    Object.defineProperty(base, "srcMat", {
+      get: () =>
+        ci({
+          $handle: value.$handle,
+          $kind: "Mat",
+          width: base.width,
+          height: base.height,
+          cols: base.cols ?? base.width ?? 0,
+          rows: base.rows ?? base.height ?? 0,
+          setTo: base.setTo,
+          dispose: () => undefined,
+        }),
+      enumerable: false,
+      configurable: true,
+    });
     // C# RecognitionObject.InitTemplate 在 Rust 宿主侧由 find 隐式完成，脚本调它必须是
     // no-op；不能路由到宿主（kernel 无对应方法臂会抛「未实现」）。
     base.InitTemplate = initTemplateNoop;
@@ -306,7 +359,14 @@
     for (const m of methods) {
       base[m] = (...args) =>
         wrapValue(sync("region." + canonical(m), [
-          { $handle: value.$handle, $kind: value.$kind },
+          {
+            $handle: value.$handle,
+            $kind: value.$kind,
+            x: base.x,
+            y: base.y,
+            width: base.width,
+            height: base.height,
+          },
           ...withRecognitionThreshold(args),
         ]));
     }
@@ -319,7 +379,11 @@
   const recognitionTarget = {
     TemplateMatch: (...args) =>
       wrapHandle(sync("RecognitionObject.TemplateMatch", args)),
+    templateMatch: (...args) =>
+      wrapHandle(sync("RecognitionObject.TemplateMatch", args)),
     ocr: (...args) =>
+      wrapHandle(sync("RecognitionObject.ocr", args)),
+    Ocr: (...args) =>
       wrapHandle(sync("RecognitionObject.ocr", args)),
     InitTemplate: initTemplateNoop,
     initTemplate: initTemplateNoop,
@@ -331,22 +395,90 @@
   const recognition = ci(recognitionTarget);
 
   // RecognitionObject 是 new 出来的类；这里提供一个可构造的包装。
-  function RecognitionObject(options) {
+  function RecognitionObjectCtor(options) {
     return recognition;
   }
-  // C# 里 RecognitionObject 是静态类，脚本用 RecognitionObject.TemplateMatch(...)；
-  // 把识别方法挂到构造函数上支持这种静态调用形式。
-  Object.assign(RecognitionObject, recognitionTarget);
-  Object.defineProperty(RecognitionObject, "ocrThis", {
+  // C# 里 RecognitionObject 是静态类，脚本用 RecognitionObject.TemplateMatch / templateMatch；
+  // 把识别方法挂到构造函数上并用 ci() 包装以支持大小写不敏感静态调用与 new 构造。
+  Object.assign(RecognitionObjectCtor, recognitionTarget);
+  Object.defineProperty(RecognitionObjectCtor, "ocrThis", {
     get: () => wrapHandle(sync("RecognitionObject.ocr", [])),
     enumerable: false,
   });
-  Object.defineProperty(RecognitionObject, "OcrThis", {
+  Object.defineProperty(RecognitionObjectCtor, "OcrThis", {
     get: () => wrapHandle(sync("RecognitionObject.ocr", [])),
     enumerable: false,
+  });
+  const RecognitionObject = ci(RecognitionObjectCtor);
+
+  // ---- ImageRegion / Mat / Region 构造函数（对齐 C# EngineExtend.cs） ----
+  function ImageRegion(mat, x, y) {
+    return wrapHandle(sync("ImageRegion.new", [mat, Number(x || 0), Number(y || 0)]));
+  }
+  function Mat(...args) {
+    return wrapHandle(sync("Mat.new", args));
+  }
+  function Region(x, y, width, height) {
+    return ci({
+      x: Number(x || 0),
+      y: Number(y || 0),
+      width: Number(width || 0),
+      height: Number(height || 0),
+      isEmpty: () => Number(width || 0) <= 0 || Number(height || 0) <= 0,
+      isExist: () => Number(width || 0) > 0 && Number(height || 0) > 0,
+      dispose: () => undefined,
+    });
+  }
+
+  // ---- CancellationTokenSource / CancellationToken ----
+  function CancellationTokenSource() {
+    const created = sync("cts.new", []);
+    const id = created && typeof created.$ctsId === "number" ? created.$ctsId : 0;
+    const token = ci({
+      $ctsId: id,
+      get isCancellationRequested() {
+        return Boolean(sync("cts.isCancelled", [id]));
+      },
+    });
+    return ci({
+      $ctsId: id,
+      get token() {
+        return token;
+      },
+      get isCancellationRequested() {
+        return Boolean(sync("cts.isCancelled", [id]));
+      },
+      cancel: () => sync("cts.cancel", [id]),
+      dispose: () => sync("cts.dispose", [id]),
+    });
+  }
+  const CancellationToken = ci({
+    none: ci({ $ctsId: 0, isCancellationRequested: false }),
   });
 
-  // ---- OpenCvSharp 轻量几何类型（支持 OpenCvSharp.OpenCvSharp.Rect 等） ----
+  // ---- ClearScript CustomHostFunctions（host.newVarOfArr / host.newVar 等） ----
+  const host = ci({
+    newVar: (initial) => {
+      const box = { value: initial };
+      return ci({
+        get out() { return box; },
+        get value() { return box.value; },
+        set value(v) { box.value = v; },
+      });
+    },
+    newVarOfArr: (_type, _rank) => {
+      const box = { value: [] };
+      return ci({
+        get out() { return box; },
+        get value() { return box.value; },
+        set value(v) { box.value = v; },
+      });
+    },
+    typeOf: (t) => t,
+    toArr: (iterable) => Array.from(iterable || []),
+  });
+
+  // ---- OpenCvSharp 几何类型 + Cv2 桥接（支持 OpenCvSharp.OpenCvSharp.* 与 OpenCvSharp.*） ----
   function makeRect(x, y, width, height) {
     const rx = Number(x || 0);
     const ry = Number(y || 0);
@@ -372,7 +504,7 @@
   function CvSize(w, h) {
     return ci({ width: Number(w || 0), height: Number(h || 0) });
   }
-  function CvScalar(v0, v1, v2, v3) {
+  function CvScalarCtor(v0, v1, v2, v3) {
     return ci({
       val0: Number(v0 || 0),
       val1: Number(v1 || 0),
@@ -380,12 +512,130 @@
       val3: Number(v3 || 0),
     });
   }
+  CvScalarCtor.all = (v) => CvScalarCtor(v, v, v, v);
+  CvScalarCtor.All = (v) => CvScalarCtor(v, v, v, v);
+  const CvScalar = ci(CvScalarCtor);
+
+  function CvHierarchyIndex() {
+    return ci({ next: -1, previous: -1, child: -1, parent: -1 });
+  }
+
+  const ColorConversionCodes = ci({
+    BGR2BGRA: 0,
+    BGRA2BGR: 1,
+    BGR2RGBA: 2,
+    RGBA2BGR: 3,
+    BGR2RGB: 4,
+    RGB2BGR: 4,
+    BGR2GRAY: 6,
+    RGB2GRAY: 7,
+    GRAY2BGR: 8,
+    GRAY2RGB: 8,
+    BGRA2GRAY: 10,
+    RGBA2GRAY: 11,
+    BGR2HSV: 40,
+    RGB2HSV: 41,
+    HSV2BGR: 54,
+    HSV2RGB: 55,
+  });
+  const MorphShapes = ci({ Rect: 0, Cross: 1, Ellipse: 2 });
+  const MorphTypes = ci({
+    Erode: 0,
+    Dilate: 1,
+    Open: 2,
+    Close: 3,
+    Gradient: 4,
+    TopHat: 5,
+    BlackHat: 6,
+  });
+  const RetrievalModes = ci({ External: 0, List: 1, CComp: 2, Tree: 3 });
+  const ContourApproximationModes = ci({
+    ApproxNone: 1,
+    ApproxSimple: 2,
+    ApproxTC89L1: 3,
+    ApproxTC89KCOS: 4,
+  });
+
+  function syncMatDims(dst, dims) {
+    if (dst && dims && typeof dims === "object") {
+      if (typeof dims.cols === "number") {
+        dst.cols = dims.cols;
+        dst.width = dims.cols;
+      }
+      if (typeof dims.rows === "number") {
+        dst.rows = dims.rows;
+        dst.height = dims.rows;
+      }
+    }
+  }
+
+  const Cv2 = ci({
+    cvtColor: (src, dst, code) => {
+      const dims = sync("cv2.cvtColor", [src, dst, Number(code ?? 0)]);
+      syncMatDims(dst, dims);
+    },
+    inRange: (src, lower, upper, dst) => {
+      const dims = sync("cv2.inRange", [src, lower, upper, dst]);
+      syncMatDims(dst, dims);
+    },
+    getStructuringElement: (shape, size) =>
+      wrapHandle(sync("cv2.getStructuringElement", [Number(shape ?? 0), size])),
+    morphologyEx: (src, dst, op, kernel) => {
+      const dims = sync("cv2.morphologyEx", [src, dst, Number(op ?? 0), kernel]);
+      syncMatDims(dst, dims);
+    },
+    findContours: (src, contoursOut, hierarchyOut, mode, method) => {
+      const res = sync("cv2.findContours", [src, Number(mode ?? 0), Number(method ?? 2)]);
+      const contours = Array.isArray(res?.contours)
+        ? res.contours.map((pts) => pts.map((p) => CvPoint(p[0], p[1])))
+        : [];
+      const hierarchy = Array.isArray(res?.hierarchy)
+        ? res.hierarchy.map((h) => ci({ next: h[0], previous: h[1], child: h[2], parent: h[3] }))
+        : [];
+      if (contoursOut && typeof contoursOut === "object") contoursOut.value = contours;
+      if (hierarchyOut && typeof hierarchyOut === "object") hierarchyOut.value = hierarchy;
+    },
+    contourArea: (contour, oriented = false) => {
+      if (!Array.isArray(contour) || contour.length < 3) return 0;
+      let sum = 0;
+      const n = contour.length;
+      for (let i = 0; i < n; i++) {
+        const p1 = contour[i];
+        const p2 = contour[(i + 1) % n];
+        sum += (Number(p1.x) || 0) * (Number(p2.y) || 0) - (Number(p2.x) || 0) * (Number(p1.y) || 0);
+      }
+      const area = sum * 0.5;
+      return oriented ? area : Math.abs(area);
+    },
+    boundingRect: (contour) => {
+      if (!Array.isArray(contour) || contour.length === 0) return makeRect(0, 0, 0, 0);
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const p of contour) {
+        const px = Number(p.x) || 0;
+        const py = Number(p.y) || 0;
+        if (px < minX) minX = px;
+        if (py < minY) minY = py;
+        if (px > maxX) maxX = px;
+        if (py > maxY) maxY = py;
+      }
+      return makeRect(minX, minY, maxX - minX + 1, maxY - minY + 1);
+    },
+  });
+
   const openCvNs = ci({
     Rect: CvRect,
     Point: CvPoint,
     Point2f: CvPoint,
     Size: CvSize,
     Scalar: CvScalar,
+    Mat,
+    HierarchyIndex: CvHierarchyIndex,
+    ColorConversionCodes,
+    MorphShapes,
+    MorphTypes,
+    RetrievalModes,
+    ContourApproximationModes,
+    Cv2,
   });
   const OpenCvSharp = ci({
     OpenCvSharp: openCvNs,
@@ -394,6 +644,14 @@
     Point2f: CvPoint,
     Size: CvSize,
     Scalar: CvScalar,
+    Mat,
+    HierarchyIndex: CvHierarchyIndex,
+    ColorConversionCodes,
+    MorphShapes,
+    MorphTypes,
+    RetrievalModes,
+    ContourApproximationModes,
+    Cv2,
   });
 
   // ---- BvPage（对齐 BetterGenshinImpact BvPage/Locator） ----
@@ -403,15 +661,6 @@
     let retryIntervalMs = 250;
     let retryAction = null;
     const candidateTexts = Array.isArray(anyTexts) ? anyTexts.slice() : null;
-
-    const attachCount = (arr) => {
-      Object.defineProperty(arr, "count", {
-        get: () => arr.length,
-        enumerable: false,
-        configurable: true,
-      });
-      return arr;
-    };
 
     const probe = (multi) => {
       const cap = globals.captureGameRegion();
@@ -537,8 +786,10 @@
       findAll: () => probe(true),
       withRoi: (rectOrFn) => {
         if (typeof rectOrFn === "function") {
-          const metrics = typeof globals.getGameMetrics === "function" ? globals.getGameMetrics() : [1920, 1080, 1];
-          roiOverride = rectOrFn({ x: 0, y: 0, width: metrics[0] || 1920, height: metrics[1] || 1080 });
+          const metrics = typeof globals.getGameMetrics === "function" ? globals.getGameMetrics() : { width: 1920, height: 1080 };
+          const w = metrics && typeof metrics === "object" ? (metrics.width ?? metrics[0] ?? 1920) : 1920;
+          const h = metrics && typeof metrics === "object" ? (metrics.height ?? metrics[1] ?? 1080) : 1080;
+          roiOverride = rectOrFn({ x: 0, y: 0, width: w, height: h });
         } else {
           roiOverride = rectOrFn || null;
         }
@@ -648,6 +899,69 @@
       fightFinishDetectEnabled: true,
     });
   }
+
+  function AutoDomainParam(domainRoundNum, domainName) {
+    return ci({
+      domainRoundNum: Number(domainRoundNum ?? 0),
+      domainName: domainName || "",
+      partyName: "",
+      combatStrategyPath: "",
+      sundaySelectedValue: "",
+    });
+  }
+
+  function AutoBossParam(bossName, roundNum) {
+    return ci({
+      bossName: bossName || "",
+      roundNum: Number(roundNum ?? 1),
+      partyName: "",
+      combatStrategyPath: "",
+    });
+  }
+
+  function AutoLeyLineOutcropParam(count, country, leyLineOutcropType) {
+    return ci({
+      count: Number(count ?? 1),
+      country: country || "蒙德",
+      leyLineOutcropType: leyLineOutcropType || "启示之花",
+      team: "",
+      combatStrategyPath: "",
+    });
+  }
+
+  function AutoStygianOnslaughtParam(roundNum) {
+    return ci({
+      roundNum: Number(roundNum ?? 1),
+      partyName: "",
+      combatStrategyPath: "",
+    });
+  }
+
+  function CountInventoryItemParam(gridScreenName, itemNames, mode) {
+    return ci({
+      gridScreenName: gridScreenName ?? "CharacterDevelopmentItems",
+      itemNames: Array.isArray(itemNames) ? itemNames : [],
+      recognitionMode: mode ?? "Default",
+    });
+  }
+
+  const GridScreenName = ci({
+    Weapons: "Weapons",
+    Artifacts: "Artifacts",
+    CharacterDevelopmentItems: "CharacterDevelopmentItems",
+    Food: "Food",
+    Materials: "Materials",
+    Gadget: "Gadget",
+    Quest: "Quest",
+    PreciousItems: "PreciousItems",
+    Furnishings: "Furnishings",
+  });
+
+  const ItemIconRecognitionMode = ci({
+    Default: "Default",
+    TemplateMatch: "TemplateMatch",
+    FeatureMatch: "FeatureMatch",
+  });
 
   // Rust 以 JSON 字符串注入，避免 rquickjs 值生命周期跨出回调。
   function parseSettings() {
@@ -768,6 +1082,21 @@
         toJsonStr(jsonData),
         Number(timeoutMs ?? 30000),
       ]),
+    onMessage: (windowId, callback) => {
+      if (typeof callback !== "function") return () => {};
+      const id = String(windowId ?? "");
+      let stopped = false;
+      (async () => {
+        while (!stopped && sync("htmlMask.exists", [id])) {
+          const msg = await asyncCall("htmlMask.receive", [id, 1000]);
+          if (stopped) break;
+          if (msg != null) {
+            try { callback(msg); } catch (_) {}
+          }
+        }
+      })().catch(() => {});
+      return () => { stopped = true; };
+    },
   });
 
   function KeyMouseHook() {
@@ -856,10 +1185,50 @@
     this.runBackgroundEnabled = false;
   }
 
+  // ---- System.Drawing.Color / Pen 轻量兼容（供 DrawSelf / drawBox 使用） ----
+  function makeColor(a, r, g, b) {
+    return ci({
+      a: Number(a ?? 255),
+      r: Number(r ?? 0),
+      g: Number(g ?? 0),
+      b: Number(b ?? 0),
+    });
+  }
+  const Color = ci({
+    fromArgb: (...args) => {
+      if (args.length === 4) return makeColor(args[0], args[1], args[2], args[3]);
+      if (args.length === 3) return makeColor(255, args[0], args[1], args[2]);
+      if (args.length === 2 && args[1] && typeof args[1] === "object") {
+        return makeColor(args[0], args[1].r, args[1].g, args[1].b);
+      }
+      const argb = Number(args[0] ?? 0) >>> 0;
+      return makeColor((argb >>> 24) & 255, (argb >>> 16) & 255, (argb >>> 8) & 255, argb & 255);
+    },
+    red: makeColor(255, 255, 0, 0),
+    green: makeColor(255, 0, 128, 0),
+    lime: makeColor(255, 0, 255, 0),
+    limeGreen: makeColor(255, 50, 205, 50),
+    blue: makeColor(255, 0, 0, 255),
+    yellow: makeColor(255, 255, 255, 0),
+    cyan: makeColor(255, 0, 255, 255),
+    orange: makeColor(255, 255, 165, 0),
+    magenta: makeColor(255, 255, 0, 255),
+    white: makeColor(255, 255, 255, 255),
+    black: makeColor(255, 0, 0, 0),
+    transparent: makeColor(0, 0, 0, 0),
+  });
+  function Pen(color, width) {
+    return ci({
+      color: color || Color.Red,
+      width: Number(width ?? 1),
+    });
+  }
+
   // 挂到全局（同样大小写折叠：脚本用 ocr/Ocr 都命中）
   const exported = {
     log,
     file,
+    strategyFile,
     genshin,
     dispatcher,
     notification,
@@ -868,13 +1237,31 @@
     ServerTime: serverTime,
     mask,
     htmlMask,
+    host,
     KeyMouseHook,
     pathingScript,
     keyMouseScript,
     RecognitionObject,
     OpenCvSharp,
+    Mat,
+    Point2f: CvPoint,
+    ImageRegion,
+    Region,
+    GameCaptureRegion: ImageRegion,
+    DesktopRegion: ImageRegion,
     BvPage,
+    Color,
+    Pen,
+    CancellationTokenSource,
+    CancellationToken,
     AutoFightParam,
+    AutoDomainParam,
+    AutoBossParam,
+    AutoLeyLineOutcropParam,
+    AutoStygianOnslaughtParam,
+    CountInventoryItemParam,
+    GridScreenName,
+    ItemIconRecognitionMode,
     RealtimeTimer,
     SoloTask,
     AutoSkipConfig,
@@ -885,12 +1272,58 @@
     globalThis[name] = value;
   }
 
+  // ---- 从 Rust HostModule 元数据自动绑定（单一事实来源，零双端手写漂移） ----
+  function bindFromApiManifest() {
+    if (typeof globalThis.__apiManifest !== "string") return;
+    let modules;
+    try {
+      modules = JSON.parse(globalThis.__apiManifest);
+    } catch (_) {
+      return;
+    }
+    if (!Array.isArray(modules)) return;
+    for (const mod of modules) {
+      if (!mod || !Array.isArray(mod.methods)) continue;
+      const ns = String(mod.namespace || "");
+      const makeFn = (spec) => {
+        const full = ns ? `${ns}.${spec.name}` : spec.name;
+        if (spec.kind === "async") {
+          return spec.wrap_handle
+            ? (...args) => asyncCall(full, args).then(wrapHandle)
+            : (...args) => asyncCall(full, args);
+        }
+        return spec.wrap_handle
+          ? (...args) => wrapHandle(sync(full, args))
+          : (...args) => sync(full, args);
+      };
+      if (!ns) {
+        for (const spec of mod.methods) {
+          if (!(spec.name in globalThis)) {
+            globalThis[spec.name] = makeFn(spec);
+          }
+        }
+        continue;
+      }
+      if (!exported[ns]) {
+        exported[ns] = ci({});
+        globalThis[ns] = exported[ns];
+      }
+      const targetObj = exported[ns];
+      for (const spec of mod.methods) {
+        if (targetObj[spec.name] === undefined) {
+          targetObj[spec.name] = makeFn(spec);
+        }
+      }
+    }
+  }
+  bindFromApiManifest();
+
   // 未映射 API 的兜底：访问已知宿主对象上不存在的成员时，返回一个会抛错的函数，
   // 而不是 undefined —— 避免脚本静默继续、最后报出无关的 TypeError。
   function strictProxy(target, objectName) {
     return new Proxy(target, {
       get(t, key) {
-        const v = ci(t)[key];
+        const v = t[key];
         if (v !== undefined) return v;
         if (typeof key === "string") {
           return () => {
@@ -901,13 +1334,20 @@
       },
     });
   }
-  for (const name of ["genshin", "dispatcher", "file", "notification", "http", "serverTime", "mask", "htmlMask", "pathingScript", "keyMouseScript", "log"]) {
+  for (const name of ["genshin", "dispatcher", "file", "strategyFile", "notification", "http", "serverTime", "mask", "htmlMask", "pathingScript", "keyMouseScript", "log"]) {
     globalThis[name] = strictProxy(exported[name], name);
   }
   globalThis.ServerTime = globalThis.serverTime;
+
+  // C# PostMessage 可实例化为 new PostMessage()，映射到自动绑定的 postMessage 模块。
+  function PostMessage() {
+    return exported.postMessage || ci({});
+  }
+  globalThis.PostMessage = PostMessage;
 
   // 清理注入用的临时全局，避免脚本看到内部实现细节
   delete globalThis.__host;
   delete globalThis.__settings;
   delete globalThis.__settingsJson;
+  delete globalThis.__apiManifest;
 })();

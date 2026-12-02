@@ -35,11 +35,11 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWL_EXSTYLE, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongW, HWND_TOPMOST,
-    IsIconic, IsWindow, KillTimer, MSG, PostQuitMessage, PostThreadMessageW, RegisterClassW,
-    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
-    WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    IsIconic, IsWindow, KillTimer, MSG, PostMessageW, PostQuitMessage, PostThreadMessageW,
+    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow,
+    TranslateMessage, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::w;
 use wry::http::{Request, Response, StatusCode};
@@ -132,6 +132,14 @@ struct HtmlWindowState {
 
 impl HtmlWindowState {
     fn post_thread(&self, msg: u32) {
+        // 优先 PostMessageW 投递到窗口句柄，避免 WebView2/COM 子消息循环丢弃无 hwnd 的 PostThreadMessageW
+        let hwnd = self.win_hwnd.load(Ordering::Acquire);
+        if hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
         let tid = self.win_thread_id.load(Ordering::Acquire);
         if tid != 0 {
             unsafe {
@@ -605,34 +613,47 @@ fn run_webview_thread(
     }
 
     let mut last_rect = (x, y, w, h, visible);
+    let mut last_click_through = true;
+    let flush_to_html = |state: &HtmlWindowState, webview: &wry::WebView| {
+        if !state.nav_done.load(Ordering::Acquire) {
+            return;
+        }
+        let pending: Vec<HtmlMessage> = state.to_html.lock().unwrap().drain(..).collect();
+        for item in pending {
+            if let Ok(json) = serde_json::to_string(&item)
+                && let Ok(js_arg) = serde_json::to_string(&json)
+            {
+                let _ = webview.evaluate_script(&format!(
+                    "window.htmlMask && window.htmlMask._dispatch({js_arg});"
+                ));
+            }
+        }
+    };
+    let sync_click_through = |state: &HtmlWindowState, last_ct: &mut bool| {
+        let ct = state.click_through.load(Ordering::Acquire);
+        if ct != *last_ct {
+            *last_ct = ct;
+            apply_click_through_style(hwnd, ct);
+            if ct && state.target_hwnd != 0 {
+                bgi_input::focus_window(state.target_hwnd);
+            }
+        }
+    };
+    // 处理 show 返回瞬间即调用 setClickThrough 的竞态
+    sync_click_through(&state, &mut last_click_through);
+
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).into() {
             match msg.message {
                 WM_APP_FLUSH => {
-                    if state.nav_done.load(Ordering::Acquire) {
-                        let pending: Vec<HtmlMessage> =
-                            state.to_html.lock().unwrap().drain(..).collect();
-                        for item in pending {
-                            if let Ok(json) = serde_json::to_string(&item)
-                                && let Ok(js_arg) = serde_json::to_string(&json)
-                            {
-                                let _ = webview.evaluate_script(&format!(
-                                    "window.htmlMask && window.htmlMask._dispatch({js_arg});"
-                                ));
-                            }
-                        }
-                    }
+                    flush_to_html(&state, &webview);
                 }
                 WM_APP_CLICK_THROUGH => {
-                    let ct = state.click_through.load(Ordering::Acquire);
-                    apply_click_through_style(hwnd, ct);
-                    if ct && state.target_hwnd != 0 && bgi_input::is_foreground_window(hwnd.0 as isize) {
-                        bgi_input::focus_window(state.target_hwnd);
-                    }
+                    sync_click_through(&state, &mut last_click_through);
                 }
                 WM_APP_CLOSE => {
-                    if state.target_hwnd != 0 && bgi_input::is_foreground_window(hwnd.0 as isize) {
+                    if state.target_hwnd != 0 && !last_click_through {
                         bgi_input::focus_window(state.target_hwnd);
                     }
                     let _ = KillTimer(Some(hwnd), TIMER_TRACK_GAME);
@@ -641,6 +662,17 @@ fn run_webview_thread(
                     continue;
                 }
                 WM_TIMER if msg.wParam.0 == TIMER_TRACK_GAME => {
+                    if !state.alive.load(Ordering::Acquire) {
+                        if state.target_hwnd != 0 && !last_click_through {
+                            bgi_input::focus_window(state.target_hwnd);
+                        }
+                        let _ = KillTimer(Some(hwnd), TIMER_TRACK_GAME);
+                        let _ = DestroyWindow(hwnd);
+                        PostQuitMessage(0);
+                        continue;
+                    }
+                    sync_click_through(&state, &mut last_click_through);
+                    flush_to_html(&state, &webview);
                     let cur = target_client_rect(state.target_hwnd);
                     if cur != last_rect {
                         last_rect = cur;
@@ -676,6 +708,10 @@ fn run_webview_thread(
 }
 
 fn handle_ipc_message(state: &HtmlWindowState, raw: &str) {
+    // 收到页面 IPC 即表明 JS 桥接已就绪，避免 PageLoadEvent::Finished 晚于首个请求导致响应滞留
+    if !state.nav_done.swap(true, Ordering::AcqRel) {
+        state.post_thread(WM_APP_FLUSH);
+    }
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
         state.from_html.lock().unwrap().push_back(HtmlMessage {
             url: String::new(),

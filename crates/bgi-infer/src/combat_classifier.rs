@@ -60,6 +60,19 @@ pub struct CombatClassification {
     pub candidates: Vec<CombatCandidate>,
 }
 
+fn record_combat_span(span: &tracing::Span, res: &Result<CombatClassification, InferError>) {
+    match res {
+        Ok(cls) => {
+            span.record("ok", true);
+            span.record("label", cls.label.as_str());
+            span.record("confidence", cls.confidence as f64);
+        }
+        Err(_) => {
+            span.record("ok", false);
+        }
+    }
+}
+
 struct LoadedModel {
     info: CombatModelInfo,
     labels: Vec<String>,
@@ -123,7 +136,19 @@ impl CombatClassifier {
         bgr: &Mat,
         top_n: usize,
     ) -> Result<CombatClassification, InferError> {
-        classify(&mut self.avatar, bgr, top_n, "Avatar")
+        let span = tracing::debug_span!(
+            target: "bgi::vision",
+            "infer.combat_avatar",
+            model = "combat_avatar",
+            kind = "classifier",
+            label = tracing::field::Empty,
+            confidence = tracing::field::Empty,
+            ok = tracing::field::Empty
+        );
+        let _guard = span.enter();
+        let res = classify(&mut self.avatar, bgr, top_n, "Avatar");
+        record_combat_span(&span, &res);
+        res
     }
 
     /// Classifies a BGR E-skill ROI. Returns an error when E was not loaded.
@@ -137,11 +162,23 @@ impl CombatClassifier {
         bgr: &Mat,
         top_n: usize,
     ) -> Result<CombatClassification, InferError> {
+        let span = tracing::debug_span!(
+            target: "bgi::vision",
+            "infer.combat_e",
+            model = "combat_e",
+            kind = "classifier",
+            label = tracing::field::Empty,
+            confidence = tracing::field::Empty,
+            ok = tracing::field::Empty
+        );
+        let _guard = span.enter();
         let model = self
             .e
             .as_mut()
             .ok_or_else(|| InferError::Runtime("E 分类模型未加载（load_e=false）".into()))?;
-        classify(model, bgr, top_n, "E")
+        let res = classify(model, bgr, top_n, "E");
+        record_combat_span(&span, &res);
+        res
     }
 
     /// Classifies a BGR Q-skill ROI, returning the top three candidates.
@@ -155,7 +192,19 @@ impl CombatClassifier {
         bgr: &Mat,
         top_n: usize,
     ) -> Result<CombatClassification, InferError> {
-        classify(&mut self.q, bgr, top_n, "Q")
+        let span = tracing::debug_span!(
+            target: "bgi::vision",
+            "infer.combat_q",
+            model = "combat_q",
+            kind = "classifier",
+            label = tracing::field::Empty,
+            confidence = tracing::field::Empty,
+            ok = tracing::field::Empty
+        );
+        let _guard = span.enter();
+        let res = classify(&mut self.q, bgr, top_n, "Q");
+        record_combat_span(&span, &res);
+        res
     }
 
     pub fn model_dir(&self) -> &Path {
@@ -198,7 +247,6 @@ fn load_model(
     ort_dll_path: Option<&Path>,
 ) -> Result<LoadedModel, InferError> {
     let path = model_dir.join(kind.file_name());
-    // Reject unapproved assets before initializing ORT or constructing a session.
     let sha256 = sha256_file(&path).map_err(|error| {
         InferError::Io(std::io::Error::new(
             error.kind(),
@@ -207,13 +255,6 @@ fn load_model(
                 kind.display_name(),
                 path.display()
             ),
-        ))
-    })?;
-    let expected_class_count = expected_class_count(kind, &sha256).map_err(|message| {
-        InferError::Runtime(format!(
-            "{} 模型 {} SHA256 校验失败: {message}",
-            kind.display_name(),
-            path.display()
         ))
     })?;
 
@@ -227,7 +268,7 @@ fn load_model(
                 path.display()
             ))
         })?;
-    let (labels, input_name) = validate_session(&session, kind, expected_class_count)?;
+    let (labels, input_name) = validate_session(&session, kind)?;
     Ok(LoadedModel {
         info: CombatModelInfo {
             kind,
@@ -259,40 +300,6 @@ impl CombatModelKind {
     }
 }
 
-fn expected_class_count(kind: CombatModelKind, sha256: &str) -> Result<usize, String> {
-    let allowed: &[(&str, usize)] = match kind {
-        CombatModelKind::Avatar => &[
-            (
-                "eed6a4681c000ef81dd378fc6379955bf841ee3e3e0503ac90876281e91eeeb6",
-                162,
-            ),
-            (
-                "8a9e3a13912da0696d1e379a2cc9fa39a7b163f9461553e547b2c1075618096b",
-                164,
-            ),
-        ],
-        CombatModelKind::E => &[(
-            "9dc03bc2295ca590a064ab8bd7549a14c4297adcb44bd40961b094875b6a4b19",
-            1106,
-        )],
-        CombatModelKind::Q => &[(
-            "da21c5e7eb65709d3cff0ce250c3da74bd8ffd08034da8ee9c93bc8a3ab3c612",
-            6,
-        )],
-    };
-    allowed
-        .iter()
-        .find_map(|&(hash, count)| (hash == sha256).then_some(count))
-        .ok_or_else(|| {
-            let expected = allowed
-                .iter()
-                .map(|(hash, count)| format!("{hash} ({count} 类)"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("实际 {sha256}；仅允许 {expected}")
-        })
-}
-
 fn normalize_model_label(label: String) -> String {
     label.replace('_', " ")
 }
@@ -300,7 +307,6 @@ fn normalize_model_label(label: String) -> String {
 fn validate_session(
     session: &Session,
     kind: CombatModelKind,
-    expected_class_count: usize,
 ) -> Result<(Vec<String>, String), InferError> {
     let invalid = |message: String| {
         InferError::Runtime(format!("{} 模型结构无效: {message}", kind.display_name()))
@@ -323,21 +329,9 @@ fn validate_session(
     if session.outputs().len() != 1 {
         return Err(invalid("必须恰好有一个输出".into()));
     }
-    let output = &session.outputs()[0];
-    let valid_output = matches!(
-        output.dtype(),
-        ValueType::Tensor {
-            ty: TensorElementType::Float32,
-            shape,
-            ..
-        } if validate_output_shape(shape, expected_class_count).is_ok()
-    );
-    if output.name() != "output0" || !valid_output {
-        return Err(invalid(
-            "输出必须为 output0: Float32 [1,类别数]，且类别数与 names 元数据一致".into(),
-        ));
-    }
 
+    // 与 C# 一致：直接从 ONNX 元数据读取 names，不设硬编码 SHA256 白名单，
+    // 再校验 output0 维度 [1, labels.len()] 与元数据一致。
     let metadata = session
         .metadata()
         .map_err(|error| invalid(format!("读取 ONNX 元数据失败: {error}")))?;
@@ -349,11 +343,20 @@ fn validate_session(
         .into_iter()
         .map(normalize_model_label)
         .collect::<Vec<_>>();
-    if labels.len() != expected_class_count {
-        return Err(invalid(format!(
-            "names 元数据有 {} 类，SHA256 基线要求 {expected_class_count} 类",
-            labels.len()
-        )));
+
+    let output = &session.outputs()[0];
+    let valid_output = matches!(
+        output.dtype(),
+        ValueType::Tensor {
+            ty: TensorElementType::Float32,
+            shape,
+            ..
+        } if validate_output_shape(shape, labels.len()).is_ok()
+    );
+    if output.name() != "output0" || !valid_output {
+        return Err(invalid(
+            "输出必须为 output0: Float32 [1,类别数]，且类别数与 names 元数据一致".into(),
+        ));
     }
     Ok((labels, input.name().to_string()))
 }
@@ -526,7 +529,7 @@ fn parse_classification(
 /// Parses the Python-dict-like `names` value emitted by Ultralytics, e.g.
 /// `{0: 'Ayaka', 1: "Traveler (Anemo)"}`. Integer keys must be contiguous from
 /// zero; duplicate, missing, or empty labels are rejected rather than guessed.
-fn parse_names_metadata(raw: &str) -> Result<Vec<String>, String> {
+pub(crate) fn parse_names_metadata(raw: &str) -> Result<Vec<String>, String> {
     let mut parser = NamesParser {
         input: raw.as_bytes(),
         position: 0,
@@ -1103,38 +1106,6 @@ mod tests {
         let tied = parse_classification(&[1, 3], &[0.5, 0.5, 0.0], &labels, 2).unwrap();
         assert_eq!(tied.candidates[0].class_index, 0);
         assert_eq!(tied.candidates[1].class_index, 1);
-    }
-
-    #[test]
-    fn approved_model_hashes_and_class_counts_are_explicit() {
-        for (kind, hash, count) in [
-            (
-                CombatModelKind::Avatar,
-                "eed6a4681c000ef81dd378fc6379955bf841ee3e3e0503ac90876281e91eeeb6",
-                162,
-            ),
-            (
-                CombatModelKind::Avatar,
-                "8a9e3a13912da0696d1e379a2cc9fa39a7b163f9461553e547b2c1075618096b",
-                164,
-            ),
-            (
-                CombatModelKind::E,
-                "9dc03bc2295ca590a064ab8bd7549a14c4297adcb44bd40961b094875b6a4b19",
-                1106,
-            ),
-            (
-                CombatModelKind::Q,
-                "da21c5e7eb65709d3cff0ce250c3da74bd8ffd08034da8ee9c93bc8a3ab3c612",
-                6,
-            ),
-        ] {
-            assert_eq!(expected_class_count(kind, hash).unwrap(), count);
-        }
-        let error = expected_class_count(CombatModelKind::Avatar, &"00".repeat(32)).unwrap_err();
-        assert!(error.contains("仅允许"));
-        assert!(error.contains("162 类"));
-        assert!(error.contains("164 类"));
     }
 
     #[test]

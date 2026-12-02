@@ -1,0 +1,440 @@
+#[allow(unused_imports)]
+use super::*;
+
+impl CvOcrServices {
+    pub(crate) fn prepare_combat_vision(&mut self, load_e: bool) -> Result<(), String> {
+        self.ensure_combat_classifier(load_e)?;
+        // OCR is the required fallback for every uncertain avatar slot.
+        self.ensure_ocr()?;
+        Ok(())
+    }
+
+    pub(crate) fn ensure_combat_classifier(
+        &mut self,
+        load_e: bool,
+    ) -> Result<&mut CombatClassifier, String> {
+        let reload_for_e = self.combat_load_e.is_some_and(|loaded| loaded != load_e);
+        if self.combat_classifier.is_none() || reload_for_e {
+            let model_dir = self.assets.root().join("Model").join("Common");
+            let started = Instant::now();
+            let classifier = CombatClassifier::load(&model_dir, load_e).map_err(|error| {
+                let message = format!(
+                    "[战斗视觉] 模型加载失败 model_dir={} load_e={load_e} error={error}",
+                    model_dir.display()
+                );
+                self.log_pub.emit(LogLevel::Error, "CV", message.clone());
+                message
+            })?;
+            for kind in [
+                CombatModelKind::Avatar,
+                CombatModelKind::Q,
+                CombatModelKind::E,
+            ] {
+                let Some(info) = classifier.model_info(kind) else {
+                    continue;
+                };
+                self.log_pub.emit(
+                    LogLevel::Info,
+                    "CV",
+                    format!(
+                        "[战斗视觉] 模型就绪 kind={:?} path={} sha256={} classes={} labels={} load_ms={:.0}",
+                        kind,
+                        info.model_path.display(),
+                        info.sha256,
+                        info.class_count,
+                        classifier.labels(kind).map_or(0, <[String]>::len),
+                        started.elapsed().as_secs_f64() * 1000.0
+                    ),
+                );
+            }
+            self.combat_classifier = Some(classifier);
+            self.combat_load_e = Some(load_e);
+        }
+        self.combat_classifier_last_used = Some(Instant::now());
+        Ok(self.combat_classifier.as_mut().expect("just loaded"))
+    }
+
+    pub(super) fn ensure_combat_matcher(&mut self) -> Result<&CombatTemplateMatcher, String> {
+        if self.combat_matcher.is_none() {
+            let matcher = CombatTemplateMatcher::new().map_err(|e| e.to_string())?;
+            self.combat_matcher = Some(matcher);
+        }
+        Ok(self.combat_matcher.as_ref().expect("just initialized"))
+    }
+
+    /// 静默识别当前出战队伍角色名（1~4 号位）及当前场上槽位，供后台技能 CD 兜底与初始激活槽同步。
+    pub(crate) fn detect_skill_cd_team_step(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<SkillCdTeamSnapshot, String> {
+        let bgr = frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
+        let matcher = self.ensure_combat_matcher()?.clone();
+        let scale = asset_scale(bgr.cols(), bgr.rows());
+        let multiplayer = matcher.detect_multiplayer(&bgr).map_err(|e| e.to_string())?;
+        let layout = matcher
+            .discover_layout_or_fixed(&bgr, multiplayer.status, scale)
+            .map_err(|e| e.to_string())?;
+
+        let slot_count = layout.avatar_rois.len().min(4);
+        let mut names: [String; 4] = Default::default();
+        if slot_count > 0 {
+            let load_e = self.combat_load_e.unwrap_or(false);
+            let _ = self.ensure_combat_classifier(load_e)?;
+            let table = bgi_task::fight::avatar::CombatAvatarTable::global();
+
+            for (idx, (&avatar_roi, &ocr_roi)) in layout
+                .avatar_rois
+                .iter()
+                .zip(&layout.ocr_rois)
+                .take(4)
+                .enumerate()
+            {
+                let mut resolved: Option<String> = None;
+                if let Ok(view) = opencv::core::Mat::roi(&bgr, avatar_roi)
+                    && let Ok(crop) = view.try_clone()
+                    && let Some(classifier) = self.combat_classifier.as_mut()
+                    && let Ok(classification) = classifier.classify_avatar(&crop)
+                    && let Ok((name, _)) =
+                        crate::combat_vision::avatar_identity_from_label(&classification)
+                {
+                    resolved = Some(name);
+                }
+                if resolved.is_none()
+                    && let Ok(ocr) = self.ocr_script_mat(&bgr, Some(ocr_roi))
+                {
+                    let chinese = crate::fight_host::extract_chinese(&ocr.text);
+                    if let Some(name) = table
+                        .standardize_name(&chinese)
+                        .filter(|n| table.is_known_avatar_name(n) && *n != "未知角色")
+                    {
+                        resolved = Some(name.to_string());
+                    }
+                }
+                if let Some(name) = resolved {
+                    names[idx] = name;
+                }
+            }
+        }
+
+        let active_slot = to_gray(&bgr).ok().and_then(|gray| {
+            let mut active_ctx = AvatarActiveCheckContext::default();
+            matcher
+                .detect_active_avatar(&gray, &layout.index_rects, scale, &mut active_ctx)
+                .ok()
+                .and_then(|res| res.detection.index)
+                .and_then(|idx| usize::from(idx).checked_sub(1))
+                .filter(|slot| *slot < 4)
+        });
+        let complete = slot_count > 0 && names[..slot_count].iter().all(|s| !s.is_empty());
+        Ok(SkillCdTeamSnapshot {
+            names,
+            active_slot,
+            complete,
+        })
+    }
+
+
+    pub(crate) fn auto_pick_matcher_cache(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<Option<AutoPickPromptMatcher>>> {
+        self.auto_pick_shared.clone()
+    }
+
+    pub(crate) fn clone_auto_pick_matcher(&mut self) -> Result<AutoPickPromptMatcher, String> {
+        Ok(self.ensure_auto_pick_matcher()?.clone())
+    }
+
+    pub(crate) fn has_raw_interact_f_key(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<bool, String> {
+        self.ensure_auto_pick_matcher()?
+            .has_raw_f_key(bytes, width, height, is_bgr24)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn detect_auto_pick_prompt(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<AutoPickObservation, String> {
+        self.ensure_auto_pick_matcher()?
+            .observe_frame(bytes, width, height, is_bgr24)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn detect_auto_pick_step(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<(AutoPickObservation, Vec<OcrHit>), String> {
+        let observation = self.detect_auto_pick_prompt(bytes, width, height, is_bgr24)?;
+        let hits = if let Some(prompt) = observation.prompt {
+            let roi = prompt.text_roi;
+            self.ocr_roi_step(
+                bytes, width, height, is_bgr24, roi.x0, roi.y0, roi.x1, roi.y1,
+            )?
+        } else {
+            Vec::new()
+        };
+        Ok((observation, hits))
+    }
+
+    /// C# `TextRectExtractor + OcrWithoutDetector` 口径：仅运行 rec 模型识别裁剪后的拾取文字条。
+    pub(crate) fn ocr_rec_only_auto_pick_step(
+        &mut self,
+        bgr_crop: &opencv::core::Mat,
+        center_x: i32,
+        center_y: i32,
+    ) -> Result<Vec<OcrHit>, String> {
+        let started = Instant::now();
+        let res = self.ocr_rec_only_mat(bgr_crop)?;
+        let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let hits: Vec<OcrHit> = res
+            .regions
+            .into_iter()
+            .map(|r| OcrHit {
+                text: r.text,
+                center_x,
+                center_y,
+                confidence: r.score,
+            })
+            .collect();
+        if let Some(first) = hits.first() {
+            self.log_pub.emit(
+                LogLevel::Debug,
+                "OCR",
+                format!(
+                    "[AutoPick rec-only] '{}' ({:.2}) ({elapsed_ms:.1}ms)",
+                    first.text, first.confidence
+                ),
+            );
+        }
+        Ok(hits)
+    }
+
+    /// rec-only OCR（小面积白字裁剪，如 E 技能 CD 数字）。
+    pub(crate) fn ocr_rec_only_mat(
+        &mut self,
+        mat: &opencv::core::Mat,
+    ) -> Result<OcrResult, String> {
+        self.ensure_ocr()?
+            .recognize_cropped_bgr_mat(mat)
+            .map_err(|e| e.to_string())
+    }
+
+    /// 派蒙图标可见（`Bv.IsInMainUi` 主判定：派蒙菜单可见且不在复苏确认弹窗或全队死亡复苏界面）。
+    pub(crate) fn detect_paimon_visible_step(
+        &mut self,
+        frame: &opencv::core::Mat,
+    ) -> Result<bool, String> {
+        let screens = self
+            .ensure_ui_screens()?
+            .detect(frame)
+            .map_err(|e| e.to_string())?;
+        if !screens.paimon_menu {
+            return Ok(false);
+        }
+        if self.detect_revive_prompt_step(frame).unwrap_or(false) {
+            return Ok(false);
+        }
+        if self.detect_revive_modal_step(frame).unwrap_or(false) {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// 复苏确认弹窗检测（严格对齐 C# `BvStatus.IsInRevivePrompt`）：
+    /// 1. 在右下四分之一 ROI 匹配 `AutoFight/confirm.png`（不复用 AutoEat 营养袋图标）；
+    /// 2. 命中后 OCR 上半屏确认包含「复苏」/「復甦」/「Revive」。
+    pub(crate) fn detect_revive_prompt_step(
+        &mut self,
+        frame: &opencv::core::Mat,
+    ) -> Result<bool, String> {
+        if self.combat_matcher.is_none() {
+            let matcher = CombatTemplateMatcher::new().map_err(|e| e.to_string())?;
+            self.combat_matcher = Some(matcher);
+        }
+        let has_confirm = self
+            .combat_matcher
+            .as_ref()
+            .expect("combat_matcher initialized")
+            .has_revive_confirm(frame)
+            .map_err(|e| e.to_string())?;
+        if !has_confirm {
+            return Ok(false);
+        }
+        let top_half = opencv::core::Rect::new(0, 0, frame.cols(), (frame.rows() / 2).max(1));
+        let ocr = self.ocr_script_mat(frame, Some(top_half))?;
+        let text = ocr.text.as_str();
+        Ok(text.contains("复苏")
+            || text.contains("復甦")
+            || text.to_ascii_lowercase().contains("revive"))
+    }
+
+    /// 全队死亡底部「复苏」按钮界面检测（严格对齐 C# `BvStatus.IsInReviveModal` + `IsReviveButtonText`）：
+    /// 仅匹配底部按钮 ROI `(0.25w, 0.88h, 0.50w, 0.10h)` 内的按钮短文本，排除说明文案。
+    pub(crate) fn detect_revive_modal_step(
+        &mut self,
+        frame: &opencv::core::Mat,
+    ) -> Result<bool, String> {
+        let cw = frame.cols();
+        let ch = frame.rows();
+        if cw < 320 || ch < 240 {
+            return Ok(false);
+        }
+        let roi = opencv::core::Rect::new(
+            (f64::from(cw) * 0.25) as i32,
+            (f64::from(ch) * 0.88) as i32,
+            ((f64::from(cw) * 0.50) as i32).max(1),
+            ((f64::from(ch) * 0.10) as i32).max(1),
+        );
+        let ocr = self.ocr_script_mat(frame, Some(roi))?;
+        let is_revive_button = |raw: &str| -> bool {
+            let normalized: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+            for label in ["复苏", "復甦", "Revive"] {
+                let norm_cmp = if label.is_ascii() {
+                    normalized.to_ascii_lowercase()
+                } else {
+                    normalized.clone()
+                };
+                let label_cmp = if label.is_ascii() {
+                    label.to_ascii_lowercase()
+                } else {
+                    label.to_string()
+                };
+                let n_len = norm_cmp.chars().count();
+                let l_len = label_cmp.chars().count();
+                if norm_cmp == label_cmp || (norm_cmp.contains(&label_cmp) && n_len <= l_len + 1) {
+                    return true;
+                }
+            }
+            false
+        };
+        Ok(ocr.regions.iter().any(|r| is_revive_button(&r.text))
+            || (ocr.regions.is_empty() && is_revive_button(&ocr.text)))
+    }
+
+    /// 大世界通用 YOLO 目标检测（`BgiOnnxModel.BgiWorld`：`Assets/Model/World/bgi_world.onnx`）。
+    /// 供 `ScanPickTask` 检测 `"drops"` / `"ore"` 与战斗目标检测使用。
+    pub(crate) fn detect_world_items_step(
+        &mut self,
+        frame: &opencv::core::Mat,
+    ) -> Result<Vec<WorldDetection>, String> {
+        if self.world_detector.is_none() {
+            let model_path = self.assets.root().join("Model").join("World").join("bgi_world.onnx");
+            let detector = WorldDetector::load(&model_path, None).map_err(|e| e.to_string())?;
+            self.world_detector = Some(detector);
+        }
+        self.world_detector
+            .as_mut()
+            .expect("world_detector initialized")
+            .detect_bgr(frame)
+            .map_err(|e| e.to_string())
+    }
+
+    /// 通用模板探测：灰度 matchTemplate，命中返回中心点与分数。
+    /// `template_id` 来自 assets/index.json 的 `ui.*` 键。
+    pub(crate) fn find_template_step(
+        &mut self,
+        frame: &opencv::core::Mat,
+        template_id: &str,
+        threshold: f64,
+    ) -> Result<Option<(i32, i32, f64)>, String> {
+        let path = self
+            .assets
+            .template(template_id)
+            .map_err(|e| e.to_string())?;
+        let template = opencv::imgcodecs::imread(
+            &*path.to_string_lossy(),
+            opencv::imgcodecs::IMREAD_GRAYSCALE,
+        )
+        .map_err(|e| format!("读取模板 {template_id} 失败: {e}"))?;
+        if template.empty() {
+            return Err(format!("模板 {template_id} 为空"));
+        }
+        let mut grey = opencv::core::Mat::default();
+        opencv::imgproc::cvt_color(
+            frame,
+            &mut grey,
+            opencv::imgproc::COLOR_BGR2GRAY,
+            0,
+            opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut result = opencv::core::Mat::default();
+        opencv::imgproc::match_template(
+            &grey,
+            &template,
+            &mut result,
+            opencv::imgproc::TM_CCOEFF_NORMED,
+            &opencv::core::no_array(),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut min_val = 0.0;
+        let mut max_val = 0.0;
+        let mut min_loc = opencv::core::Point::default();
+        let mut max_loc = opencv::core::Point::default();
+        opencv::core::min_max_loc(
+            &result,
+            Some(&mut min_val),
+            Some(&mut max_val),
+            Some(&mut min_loc),
+            Some(&mut max_loc),
+            &opencv::core::no_array(),
+        )
+        .map_err(|e| e.to_string())?;
+        if max_val < threshold {
+            return Ok(None);
+        }
+        let x = max_loc.x + template.cols() / 2;
+        let y = max_loc.y + template.rows() / 2;
+        Ok(Some((x, y, max_val)))
+    }
+
+    pub(crate) fn detect_chest_step(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<(ChestObservation, bool), String> {
+        let full_bgr =
+            frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
+        let chest = self
+            .ensure_chest_matcher()?
+            .detect(&full_bgr)
+            .map_err(|e| e.to_string())?;
+        let gameplay = self
+            .ensure_ui_screens()?
+            .detect(&full_bgr)
+            .map_err(|e| e.to_string())?
+            .is_gameplay();
+        Ok((chest, gameplay))
+    }
+
+    pub(crate) fn detect_rewards_step(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<(Vec<bgi_task::RewardCandidate>, bool), String> {
+        let full_bgr =
+            frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
+        self.ensure_reward_matcher()?
+            .detect(&full_bgr)
+            .map_err(|e| e.to_string())
+    }
+
+}

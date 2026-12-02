@@ -122,6 +122,28 @@ impl CorePathingHost {
         bgi_input::mouse_left_click_client_checked(self.hwnd, x, y)
     }
 
+    /// 毫秒级检测当前画面是否存在 `[F]` 交互键图标（纯模板匹配，不跑 OCR）。
+    pub(crate) fn has_interact_f_prompt(&self) -> Result<bool, String> {
+        let Some(frame) = self.capture_raw_frame()? else {
+            return Ok(false);
+        };
+        let mut guard = self.cv_ocr.lock().unwrap();
+        guard.has_raw_interact_f_key(
+            frame.data.as_slice(),
+            frame.width,
+            frame.height,
+            frame.format.is_bgr24(),
+        )
+    }
+
+    /// 按当前游戏客户区实际分辨率缩放 1080p 坐标并左键点击。
+    pub(crate) fn click_1080p(&mut self, x1080: i32, y1080: i32) {
+        let (w, h) = bgi_input::window_client_size(self.hwnd).unwrap_or((1920, 1080));
+        let x = ((x1080 as f64) * (w as f64) / 1920.0).round() as i32;
+        let y = ((y1080 as f64) * (h as f64) / 1080.0).round() as i32;
+        self.mouse_left_click_client(x, y);
+    }
+
     pub(crate) fn detect_artifact_salvage(&self) -> Result<Option<ArtifactSalvageStep>, String> {
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(None);

@@ -1,0 +1,407 @@
+#[allow(unused_imports)]
+use super::*;
+
+impl CvOcrServices {
+    pub(crate) fn classify_ui_step(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> UiCategory {
+        let full_bgr = match frame_to_bgr_mat(bytes, width, height, is_bgr24) {
+            Ok(frame) => frame,
+            Err(_) => return UiCategory::Unknown,
+        };
+        if let Ok(screens) = self
+            .ensure_ui_screens()
+            .and_then(|matcher| matcher.detect(&full_bgr).map_err(|e| e.to_string()))
+        {
+            let category = classify_screens(&screens);
+            if category != UiCategory::Unknown {
+                return category;
+            }
+        }
+        // 未加载小地图引擎时（独立截图器 / 纯实时触发）不再因 UI 分类去加载 288 层地图模板，
+        // 避免空闲态每 250ms 触发重匹配卡顿并常驻 ~500MB 地图缓存。
+        if self.minimap.is_none() && (!self.uses_sift_minimap() || self.minimap_sift.is_none()) {
+            return UiCategory::Unknown;
+        }
+        let previous = self.last_minimap_pos;
+        let result = self.locate_minimap_step(bytes, width, height, is_bgr24, None);
+        self.last_minimap_pos = previous;
+        match result {
+            Ok(Some(_)) => UiCategory::Gameplay,
+            Ok(None) => UiCategory::Loading,
+            Err(_) => UiCategory::Unknown,
+        }
+    }
+
+    pub(crate) fn detect_auto_eat_step(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> bgi_task::AutoEatObservation {
+        let detected = frame_to_bgr_mat(bytes, width, height, is_bgr24)
+            .ok()
+            .and_then(|frame| self.ensure_ui_screens().ok()?.detect_auto_eat(&frame).ok());
+        match detected {
+            Some((low_hp, recovery_icon, resurrection_icon)) => bgi_task::AutoEatObservation {
+                low_hp,
+                recovery_icon,
+                resurrection_icon,
+            },
+            None => bgi_task::AutoEatObservation::default(),
+        }
+    }
+
+
+    pub(crate) fn detect_auto_skip_option_target(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        option_mode: bgi_control::AutoSkipOptionMode,
+        custom_keywords: &[String],
+    ) -> Option<(i32, i32, String, Vec<String>)> {
+        let frame = frame_to_bgr_mat(bytes, width, height, is_bgr24).ok()?;
+        let (excl, rows) = {
+            let matcher = self.ensure_auto_skip_matcher().ok()?;
+            let excl = matcher.detect_exclamation(&frame).ok().flatten();
+            let rows = if excl.is_none() {
+                matcher.detect_option_rows(&frame).ok()?
+            } else {
+                Vec::new()
+            };
+            (excl, rows)
+        };
+        if let Some((x, y)) = excl {
+            return Some((x, y, "感叹号选项".to_string(), Vec::new()));
+        }
+        if rows.is_empty() {
+            return None;
+        }
+        let mut row_texts: Vec<String> = Vec::with_capacity(rows.len());
+        for row in rows.iter().take(5) {
+            let roi = opencv::core::Rect::new(row.ocr_x, row.ocr_y, row.ocr_w, row.ocr_h);
+            let text = opencv::core::Mat::roi(&frame, roi)
+                .ok()
+                .and_then(|sub| sub.try_clone().ok())
+                .and_then(|sub_owned| self.ocr_rec_only_mat(&sub_owned).ok())
+                .map(|ocr_res| ocr_res.text.trim().to_string())
+                .unwrap_or_default();
+            row_texts.push(text);
+        }
+        let non_empty_texts: Vec<String> = row_texts
+            .iter()
+            .filter(|t| !t.is_empty())
+            .cloned()
+            .collect();
+
+        if !custom_keywords.is_empty() {
+            for (idx, row) in rows.iter().enumerate() {
+                if let Some(text) = row_texts.get(idx)
+                    && let Some(matched) = custom_keywords
+                        .iter()
+                        .find(|kw| text.contains(kw.as_str()))
+                {
+                    return Some((
+                        row.click_x,
+                        row.click_y,
+                        format!("自定义「{matched}」"),
+                        non_empty_texts,
+                    ));
+                }
+            }
+        }
+        match option_mode {
+            bgi_control::AutoSkipOptionMode::Disabled => None,
+            bgi_control::AutoSkipOptionMode::First => rows.first().map(|r| {
+                let first_text = row_texts
+                    .first()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("第一项: {s}"))
+                    .unwrap_or_else(|| "第一项".to_string());
+                (r.click_x, r.click_y, first_text, non_empty_texts)
+            }),
+            bgi_control::AutoSkipOptionMode::Last => rows.last().map(|r| {
+                let last_text = row_texts
+                    .get(rows.len().saturating_sub(1))
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("最后一项: {s}"))
+                    .unwrap_or_else(|| "最后一项".to_string());
+                (r.click_x, r.click_y, last_text, non_empty_texts)
+            }),
+        }
+    }
+
+    pub(crate) fn detect_auto_skip_black_screen(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Option<(i32, i32)> {
+        let frame = frame_to_bgr_mat(bytes, width, height, is_bgr24).ok()?;
+        self.ensure_auto_skip_matcher()
+            .ok()?
+            .black_screen_click_target(&frame)
+            .ok()?
+    }
+
+    pub(crate) fn detect_quick_teleport_step(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<QuickTeleportProbe, String> {
+        let frame = frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
+        let mut probe = self
+            .ensure_quick_teleport_matcher()?
+            .detect(&frame)
+            .map_err(|e| e.to_string())?;
+        if probe.in_big_map && probe.teleport_button.is_none() && probe.has_map_close {
+            let cw = frame.cols();
+            let ch = frame.rows();
+            let scale = (cw as f64 / 1920.0).min(ch as f64 / 1080.0);
+            let roi_x = (1440.0 * scale).round().max(0.0) as i32;
+            let roi_y = (ch as f64 - 120.0 * scale).round().max(0.0) as i32;
+            let roi_w = (cw - roi_x - (20.0 * scale).round() as i32).max(1);
+            let roi_h = (ch - roi_y - (10.0 * scale).round() as i32).max(1);
+            let roi = opencv::core::Rect::new(roi_x, roi_y, roi_w, roi_h);
+            if let Ok(ocr) = self.ocr_script_mat(&frame, Some(roi))
+                && let Some(hit) = ocr.regions.iter().find(|r| {
+                    let t = r.text.trim();
+                    (t.contains("传送") && !t.contains("锚点") && !t.contains("传送点"))
+                        || t.eq_ignore_ascii_case("Teleport")
+                })
+            {
+                let cx = (hit.x + hit.width * 0.5).round() as i32;
+                let cy = (hit.y + hit.height * 0.5).round() as i32;
+                probe.teleport_button = Some((cx.clamp(0, cw - 1), cy.clamp(0, ch - 1)));
+                probe.has_map_close = false;
+            }
+        }
+        Ok(probe)
+    }
+
+    pub(crate) fn reset_cooking_ui_cache(&mut self) {
+        self.cooking_ui_checked = None;
+        self.cooking_page = false;
+        self.cooking_confirm = None;
+        self.cooking_recover = None;
+    }
+
+    pub(crate) fn detect_cooking_ui_step(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<CookingUiState, String> {
+        if self
+            .cooking_ui_checked
+            .is_some_and(|checked| checked.elapsed() < Duration::from_millis(400))
+        {
+            return Ok(CookingUiState {
+                page_visible: self.cooking_page,
+                white_confirm: self.cooking_confirm,
+                recover_visible: self.cooking_recover.is_some(),
+            });
+        }
+        let full_bgr =
+            frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
+        let matcher = self.ensure_ui_screens()?;
+        let screens = matcher.detect(&full_bgr).map_err(|e| e.to_string())?;
+        let (confirm, recover) = if screens.cooking_page {
+            (
+                matcher
+                    .find_white_confirm(&full_bgr)
+                    .map_err(|e| e.to_string())?,
+                matcher
+                    .find_white_recover(&full_bgr)
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            (None, None)
+        };
+        self.cooking_page = screens.cooking_page;
+        self.cooking_confirm = confirm;
+        self.cooking_recover = recover;
+        self.cooking_ui_checked = Some(Instant::now());
+        Ok(CookingUiState {
+            page_visible: self.cooking_page,
+            white_confirm: self.cooking_confirm,
+            recover_visible: self.cooking_recover.is_some(),
+        })
+    }
+
+
+    #[allow(clippy::too_many_arguments)]
+    /// JS `ImageRegion.find/findMulti` 的通用 OCR 入口。
+    /// 返回坐标统一平移到输入 Mat 坐标系，避免把 ROI 内坐标误当屏幕坐标。
+    pub(crate) fn ocr_script_mat(
+        &mut self,
+        source: &opencv::core::Mat,
+        roi: Option<opencv::core::Rect>,
+    ) -> Result<OcrResult, String> {
+        let width = source.cols();
+        let height = source.rows();
+        if width <= 0 || height <= 0 {
+            return Err("OCR 输入图像为空".into());
+        }
+        let full = opencv::core::Rect::new(0, 0, width, height);
+        let requested = roi.unwrap_or(full);
+        let x0 = requested.x.clamp(0, width - 1);
+        let y0 = requested.y.clamp(0, height - 1);
+        let x1 = (requested.x + requested.width).clamp(x0 + 1, width);
+        let y1 = (requested.y + requested.height).clamp(y0 + 1, height);
+        if requested.width <= 0 || requested.height <= 0 {
+            return Err(format!("OCR 区域无效: {requested:?}"));
+        }
+        let rect = opencv::core::Rect::new(x0, y0, x1 - x0, y1 - y0);
+        let view = opencv::core::Mat::roi(source, rect).map_err(|e| e.to_string())?;
+        let contiguous = view.try_clone().map_err(|e| e.to_string())?;
+        let mut result = self
+            .ensure_ocr()?
+            .recognize_bgr_mat(&contiguous)
+            .map_err(|e| e.to_string())?;
+        for region in &mut result.regions {
+            region.x += x0 as f32;
+            region.y += y0 as f32;
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn ocr_roi_step(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        norm_x0: f32,
+        norm_y0: f32,
+        norm_x1: f32,
+        norm_y1: f32,
+    ) -> Result<Vec<OcrHit>, String> {
+        self.ocr_roi_step_with_level(
+            bytes,
+            width,
+            height,
+            is_bgr24,
+            norm_x0,
+            norm_y0,
+            norm_x1,
+            norm_y1,
+            LogLevel::Info,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ocr_roi_step_with_level(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        norm_x0: f32,
+        norm_y0: f32,
+        norm_x1: f32,
+        norm_y1: f32,
+        log_level: LogLevel,
+    ) -> Result<Vec<OcrHit>, String> {
+        let started = Instant::now();
+        let (ox, oy, res) = self
+            .ensure_ocr()?
+            .recognize_frame_roi(
+                bytes,
+                width,
+                height,
+                is_bgr24,
+                NormalizedRoi {
+                    x0: norm_x0,
+                    y0: norm_y0,
+                    x1: norm_x1,
+                    y1: norm_y1,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let hits: Vec<OcrHit> = res
+            .regions
+            .into_iter()
+            .map(|r| OcrHit {
+                text: r.text,
+                center_x: ox + (r.x + r.width * 0.5).round() as i32,
+                center_y: oy + (r.y + r.height * 0.5).round() as i32,
+                confidence: r.score,
+            })
+            .collect();
+        let summary: Vec<String> = hits
+            .iter()
+            .map(|h| format!("'{}'@({},{})", h.text, h.center_x, h.center_y))
+            .collect();
+        self.log_pub.emit(
+            log_level,
+            "OCR",
+            format!(
+                "[OCR ROI] rect=({norm_x0:.2},{norm_y0:.2})->({norm_x1:.2},{norm_y1:.2}) src={width}x{height} 命中 {} 条: [{}] ({elapsed_ms:.1}ms)",
+                hits.len(),
+                summary.join(", "),
+            ),
+        );
+        Ok(hits)
+    }
+
+
+    pub(crate) fn probe_ocr(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        seq: u64,
+    ) -> Result<CvDebugResult, String> {
+        let started = Instant::now();
+        let bgr = frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
+        let res = self
+            .ensure_ocr()?
+            .recognize_bgr_mat(&bgr)
+            .map_err(|e| e.to_string())?;
+
+        Ok(CvDebugResult {
+            updated_seq: seq,
+            source_label: format!("PaddleOCR ({} 区域)", res.regions.len()),
+            game_x: None,
+            game_y: None,
+            match_confidence: None,
+            floor: None,
+            camera_angle: None,
+            camera_confidence: None,
+            character_angle: None,
+            ocr_text: Some(res.text),
+            elapsed_ms: Some(started.elapsed().as_secs_f32() * 1000.0),
+        })
+    }
+}
+
+pub(super) fn classify_screens(screens: &bgi_cv::ui_templates::UiScreens) -> UiCategory {
+    if screens.talk {
+        UiCategory::Talk
+    } else if screens.in_domain {
+        UiCategory::Domain
+    } else if screens.paimon_menu {
+        // The Paimon corner button is a HUD element, so its presence means the in-game
+        // view (C# `Bv.IsInMainUi`) rather than the menu. Inventory stays after it as a
+        // fallback because that button is also part of the normal HUD.
+        UiCategory::Gameplay
+    } else if screens.inventory {
+        UiCategory::Inventory
+    } else {
+        UiCategory::Unknown
+    }
+}

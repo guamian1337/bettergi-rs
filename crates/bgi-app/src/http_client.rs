@@ -315,7 +315,74 @@ fn query_raw_headers(request: *mut c_void) -> BTreeMap<String, String> {
     map
 }
 
-fn read_response_body(request: *mut c_void) -> Result<String, String> {
+pub fn http_get_bytes(url: &str, timeout_ms: u32) -> Result<Vec<u8>, String> {
+    let parsed = crack_url(url)?;
+    let ua_wide = to_wide_null("BetterGI-Rust/0.67");
+    let session = WinHttpHandle::new(
+        unsafe {
+            WinHttpOpen(
+                PCWSTR(ua_wide.as_ptr()),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            )
+        },
+        "WinHttpOpen",
+    )?;
+    let timeout_bytes = timeout_ms.to_ne_bytes();
+    unsafe {
+        let _ = WinHttpSetOption(
+            Some(session.0),
+            WINHTTP_OPTION_CONNECT_TIMEOUT,
+            Some(&timeout_bytes),
+        );
+        let _ = WinHttpSetOption(
+            Some(session.0),
+            WINHTTP_OPTION_RECEIVE_TIMEOUT,
+            Some(&timeout_bytes),
+        );
+    }
+    let host_wide = to_wide_null(&parsed.host);
+    let connect = WinHttpHandle::new(
+        unsafe { WinHttpConnect(session.0, PCWSTR(host_wide.as_ptr()), parsed.port, 0) },
+        "WinHttpConnect",
+    )?;
+    let verb_wide = to_wide_null("GET");
+    let obj_wide = to_wide_null(&parsed.path_and_query);
+    let flags = if parsed.https {
+        WINHTTP_FLAG_SECURE
+    } else {
+        WINHTTP_OPEN_REQUEST_FLAGS(0)
+    };
+    let request = WinHttpHandle::new(
+        unsafe {
+            WinHttpOpenRequest(
+                connect.0,
+                PCWSTR(verb_wide.as_ptr()),
+                PCWSTR(obj_wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                flags,
+            )
+        },
+        "WinHttpOpenRequest",
+    )?;
+    unsafe {
+        WinHttpSendRequest(request.0, None, None, 0, 0, 0)
+            .map_err(|e| format!("发送 HTTP 请求失败 ({url}): {e}"))?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut())
+            .map_err(|e| format!("接收 HTTP 响应失败 ({url}): {e}"))?;
+    }
+    let status = query_status_code(request.0)?;
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP 下载失败 (status={status}): {url}"));
+    }
+    read_response_bytes(request.0, 256 * 1024 * 1024)
+}
+
+fn read_response_bytes(request: *mut c_void, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
         let mut avail = 0u32;
@@ -341,10 +408,15 @@ fn read_response_body(request: *mut c_void) -> Result<String, String> {
             break;
         }
         out.extend_from_slice(&chunk[..read as usize]);
-        if out.len() > 16 * 1024 * 1024 {
-            return Err("HTTP 响应体超过 16 MiB 上限".to_string());
+        if out.len() > max_bytes {
+            return Err(format!("HTTP 响应体超过 {} MiB 上限", max_bytes / (1024 * 1024)));
         }
     }
+    Ok(out)
+}
+
+fn read_response_body(request: *mut c_void) -> Result<String, String> {
+    let out = read_response_bytes(request, 16 * 1024 * 1024)?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 

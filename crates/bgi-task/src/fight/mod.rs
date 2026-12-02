@@ -15,6 +15,7 @@ pub mod avatar;
 pub mod engine;
 pub mod finish;
 pub mod io;
+pub mod json_strategy;
 pub mod mining;
 pub mod parser;
 
@@ -27,6 +28,10 @@ pub use finish::{FinishDetectConfig, FinishState, check_fight_finish};
 pub use io::{
     ESkillReadiness, FightError, FightIo, RecognitionMethod, SkillCdState, TeamRecognition,
     TeamSlot,
+};
+pub use json_strategy::{
+    ConditionEvaluator, JsonAction, JsonCombatStrategy, JsonCondition, JsonInfo, JsonMorePriority,
+    is_valid_action_name, parse_json_strategy, parse_json_strategy_file, run_json_strategy,
 };
 pub use mining::{MINING_ACTIONS, PICK_UP_ACTIONS, base_character_name};
 pub use parser::{

@@ -1,0 +1,395 @@
+#[allow(unused_imports)]
+use super::*;
+
+impl CvOcrServices {
+    pub(crate) fn set_last_minimap_pos(&mut self, pos: Option<(f32, f32)>) {
+        self.last_minimap_pos = pos;
+        if pos.is_none() {
+            self.consecutive_minimap_template_misses = 0;
+        }
+    }
+
+    pub(crate) fn set_minimap_match_method(&mut self, method: Option<String>) {
+        self.minimap_match_method = method
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    pub(super) fn uses_sift_minimap(&self) -> bool {
+        self.minimap_match_method
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("SIFT"))
+    }
+
+    /// Dumps one frame under `log/failed` without throttling and without logging, so the
+    /// caller can attach the path to its own failure message instead of emitting a
+    /// second, nearly identical line.
+
+    pub(crate) fn detect_bigmap_layer_buttons_step(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<BigMapLayerButtons, String> {
+        let full_bgr =
+            frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
+        let btns = self
+            .ensure_ui_matcher()?
+            .detect_bigmap_layer_buttons(&full_bgr)
+            .map_err(|e| e.to_string())?;
+        Ok(BigMapLayerButtons {
+            underground_switch: btns.underground_switch.map(|(x, y, _)| (x, y)),
+            to_ground: btns.to_ground.map(|(x, y, _)| (x, y)),
+        })
+    }
+
+    pub(crate) fn detect_motion_status_step(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<MotionStatus, String> {
+        let full_bgr =
+            frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
+        let status = self
+            .ensure_ui_matcher()?
+            .detect_motion_status(&full_bgr)
+            .map_err(|e| e.to_string())?;
+        Ok(map_motion_status(status))
+    }
+
+
+    pub(crate) fn locate_minimap_step(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        prev_override: Option<(f32, f32)>,
+    ) -> Result<Option<MinimapObservation>, String> {
+        let full_bgr =
+            frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
+        let minimap_bgr = extract_minimap_bgr(&full_bgr).map_err(|e| e.to_string())?;
+        if !TeyvatMiniMapLocalizer::has_terrain_contrast(&minimap_bgr) {
+            return Ok(None);
+        }
+        let hint = prev_override.or(self.last_minimap_pos);
+        let mut located = if self.uses_sift_minimap() {
+            self.ensure_minimap_sift()?
+                .locate(&minimap_bgr, hint)
+                .map_err(|e| e.to_string())?
+        } else {
+            self.ensure_minimap()?
+                .locate(&minimap_bgr, hint, 2)
+                .map_err(|e| e.to_string())?
+        };
+        if located.is_none() && hint.is_some() && prev_override.is_some() {
+            self.log_pub.emit(
+                LogLevel::Debug,
+                "CV",
+                format!("[小地图] 局部提示 {hint:?} 未命中，回退全图匹配"),
+            );
+            located = if self.uses_sift_minimap() {
+                self.ensure_minimap_sift()?
+                    .locate(&minimap_bgr, None)
+                    .map_err(|e| e.to_string())?
+            } else {
+                self.ensure_minimap()?
+                    .locate(&minimap_bgr, None, 2)
+                    .map_err(|e| e.to_string())?
+            };
+        }
+        if located.is_none() && !self.uses_sift_minimap() {
+            self.consecutive_minimap_template_misses =
+                self.consecutive_minimap_template_misses.saturating_add(1);
+            if self.consecutive_minimap_template_misses >= 3
+                && hint.is_some()
+                && self
+                    .teyvat_map_dir()
+                    .join("Teyvat_0_2048_SIFT.kp.bin")
+                    .is_file()
+            {
+                if let Ok(Some(sift_hit)) = self
+                    .ensure_minimap_sift()
+                    .and_then(|s| s.locate(&minimap_bgr, hint).map_err(|e| e.to_string()))
+                {
+                    self.log_pub.emit(
+                        LogLevel::Info,
+                        "CV",
+                        format!(
+                            "[小地图] 模板匹配连续未命中 ({} 次)，已自动回退 2048 SIFT 定位 pos=({:.1}, {:.1}) conf={:.3}",
+                            self.consecutive_minimap_template_misses,
+                            sift_hit.game_x,
+                            sift_hit.game_y,
+                            sift_hit.confidence,
+                        ),
+                    );
+                    located = Some(sift_hit);
+                }
+            }
+        }
+        if let Some(m) = located {
+            self.consecutive_minimap_template_misses = 0;
+            let motion = self
+                .ensure_ui_matcher()?
+                .detect_motion_status(&full_bgr)
+                .map(map_motion_status)
+                .unwrap_or(MotionStatus::Normal);
+            self.last_minimap_pos = Some((m.game_x, m.game_y));
+            Ok(Some(MinimapObservation {
+                game_x: m.game_x,
+                game_y: m.game_y,
+                confidence: m.confidence,
+                camera_angle: m.camera_angle,
+                camera_confidence: m.camera_confidence,
+                motion,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn locate_bigmap_step(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<Option<(bgi_pathing::BigMapProjection, usize)>, String> {
+        let started = Instant::now();
+        let full_bgr =
+            frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
+        let res = self.ensure_sift()?.locate_big_map_rect(&full_bgr);
+        let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+        match res {
+            Ok(m) => {
+                let span_x = m.game_tl_x - m.game_br_x;
+                let span_y = m.game_tl_y - m.game_br_y;
+                if m.inliers < 12 {
+                    self.record_failed_capture(
+                        "bigmap_low_inliers",
+                        &format!(
+                            "[大地图 SIFT] 内点数偏低 center=({:.1},{:.1}) tl=({:.1},{:.1}) br=({:.1},{:.1}) span=({span_x:.0},{span_y:.0}) kps={} good={} inliers={} src={width}x{height} ({elapsed_ms:.1}ms)",
+                            m.game_center_x,
+                            m.game_center_y,
+                            m.game_tl_x,
+                            m.game_tl_y,
+                            m.game_br_x,
+                            m.game_br_y,
+                            m.query_kps,
+                            m.good_matches,
+                            m.inliers,
+                        ),
+                        bytes,
+                        width,
+                        height,
+                        is_bgr24,
+                        true,
+                    );
+                } else {
+                    self.log_pub.emit(
+                        LogLevel::Info,
+                        "CV",
+                        format!(
+                            "[大地图 SIFT] 命中 center=({:.1},{:.1}) tl=({:.1},{:.1}) br=({:.1},{:.1}) span=({span_x:.0},{span_y:.0}) kps={} good={} inliers={} src={width}x{height} ({elapsed_ms:.1}ms)",
+                            m.game_center_x,
+                            m.game_center_y,
+                            m.game_tl_x,
+                            m.game_tl_y,
+                            m.game_br_x,
+                            m.game_br_y,
+                            m.query_kps,
+                            m.good_matches,
+                            m.inliers,
+                        ),
+                    );
+                }
+                Ok(Some(to_projection(m)))
+            }
+            Err(err) => {
+                self.record_failed_capture(
+                    "bigmap_sift_fail",
+                    &format!("[大地图 SIFT 匹配失败] ({elapsed_ms:.1}ms) {err}"),
+                    bytes,
+                    width,
+                    height,
+                    is_bgr24,
+                    true,
+                );
+                Ok(None)
+            }
+        }
+    }
+
+
+    pub(crate) fn probe_minimap(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        seq: u64,
+    ) -> Result<CvDebugResult, String> {
+        let started = Instant::now();
+        let full_bgr =
+            frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
+        let minimap_bgr = extract_minimap_bgr(&full_bgr).map_err(|e| e.to_string())?;
+
+        if self.orient.is_none() {
+            self.orient = Some(MiniMapPreprocessor::new().map_err(|e| e.to_string())?);
+        }
+        let (cam_angle, cam_conf) = self
+            .orient
+            .as_mut()
+            .unwrap()
+            .compute_camera_orientation(&minimap_bgr)
+            .map_err(|e| e.to_string())?;
+        let char_angle = compute_character_orientation(&minimap_bgr).map_err(|e| e.to_string())?;
+
+        let located = match self.ensure_minimap()?.locate(&minimap_bgr, None, 2) {
+            Ok(opt) => opt,
+            Err(err) => {
+                self.record_failed_capture(
+                    "minimap_probe_err",
+                    &format!("[小地图测试异常] {err}"),
+                    bytes,
+                    width,
+                    height,
+                    is_bgr24,
+                    false,
+                );
+                return Err(err.to_string());
+            }
+        };
+
+        if let Some(m) = located {
+            self.last_minimap_pos = Some((m.game_x, m.game_y));
+            Ok(CvDebugResult {
+                updated_seq: seq,
+                source_label: "小地图模板匹配 + 朝向".to_string(),
+                game_x: Some(m.game_x),
+                game_y: Some(m.game_y),
+                match_confidence: Some(m.confidence),
+                floor: Some(m.floor),
+                camera_angle: Some(m.camera_angle),
+                camera_confidence: Some(m.camera_confidence),
+                character_angle: char_angle,
+                ocr_text: None,
+                elapsed_ms: Some(started.elapsed().as_secs_f32() * 1000.0),
+            })
+        } else {
+            self.last_minimap_pos = None;
+            self.record_failed_capture(
+                "minimap_probe_miss",
+                &format!(
+                    "[小地图测试未命中] cam={cam_angle:.1} (conf={cam_conf:.2}), src={width}x{height}"
+                ),
+                bytes,
+                width,
+                height,
+                is_bgr24,
+                false,
+            );
+            Ok(CvDebugResult {
+                updated_seq: seq,
+                source_label: "小地图模板匹配 (未命中)".to_string(),
+                game_x: None,
+                game_y: None,
+                match_confidence: None,
+                floor: None,
+                camera_angle: Some(cam_angle),
+                camera_confidence: Some(cam_conf),
+                character_angle: char_angle,
+                ocr_text: None,
+                elapsed_ms: Some(started.elapsed().as_secs_f32() * 1000.0),
+            })
+        }
+    }
+
+    pub(crate) fn probe_bigmap_sift(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        seq: u64,
+    ) -> Result<CvDebugResult, String> {
+        let started = Instant::now();
+        let full_bgr =
+            frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
+        let res = self.ensure_sift()?.locate_big_map_rect(&full_bgr);
+        let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let m = match res {
+            Ok(v) => v,
+            Err(err) => {
+                let err_str = err.to_string();
+                let saved = self.record_failed_capture(
+                    "bigmap_sift_probe_fail",
+                    &format!("[大地图 SIFT 测试失败] ({elapsed_ms:.1}ms) {err_str}"),
+                    bytes,
+                    width,
+                    height,
+                    is_bgr24,
+                    false,
+                );
+                let suffix = saved
+                    .map(|p| format!(" (已保存截图: {})", p.display()))
+                    .unwrap_or_default();
+                return Err(format!("{err_str}{suffix}"));
+            }
+        };
+
+        let span_x = m.game_tl_x - m.game_br_x;
+        let span_y = m.game_tl_y - m.game_br_y;
+        if m.inliers < 12 {
+            self.record_failed_capture(
+                "bigmap_sift_low_inliers",
+                &format!(
+                    "[大地图 SIFT 测试] 内点数偏低 center=({:.1},{:.1}) tl=({:.1},{:.1}) br=({:.1},{:.1}) span=({span_x:.0},{span_y:.0}) kps={} good={} inliers={} src={width}x{height} ({elapsed_ms:.1}ms)",
+                    m.game_center_x,
+                    m.game_center_y,
+                    m.game_tl_x,
+                    m.game_tl_y,
+                    m.game_br_x,
+                    m.game_br_y,
+                    m.query_kps,
+                    m.good_matches,
+                    m.inliers,
+                ),
+                bytes,
+                width,
+                height,
+                is_bgr24,
+                false,
+            );
+        }
+
+        Ok(CvDebugResult {
+            updated_seq: seq,
+            source_label: format!(
+                "大地图 SIFT (kps={}, good={}, inliers={}, span={span_x:.0}x{span_y:.0})",
+                m.query_kps, m.good_matches, m.inliers
+            ),
+            game_x: Some(m.game_center_x),
+            game_y: Some(m.game_center_y),
+            match_confidence: None,
+            floor: Some(0),
+            camera_angle: None,
+            camera_confidence: None,
+            character_angle: None,
+            ocr_text: None,
+            elapsed_ms: Some(elapsed_ms),
+        })
+    }
+
+}
+
+pub(super) fn map_motion_status(s: CvMotionStatus) -> MotionStatus {
+    match s {
+        CvMotionStatus::Normal => MotionStatus::Normal,
+        CvMotionStatus::Fly => MotionStatus::Fly,
+        CvMotionStatus::Climb => MotionStatus::Climb,
+    }
+}

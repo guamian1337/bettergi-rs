@@ -1,0 +1,355 @@
+#[allow(unused_imports)]
+use super::*;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn advance_group_step(
+    mut step: Step,
+    group_runner: &mut GroupRunner,
+    snapshot: &mut UiSnapshot,
+    raw_hub: &Option<bgi_input::RawInputHub>,
+    capturer: &Arc<Mutex<ActiveCapturer>>,
+    pool: &Arc<FrameBufferPool>,
+    frame_seq: &mut u64,
+    dbg_seq: &mut u64,
+    pace: &mut CapturePaceState,
+    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    trigger_runtime: &mut TriggerRuntime,
+    active_pathing: &mut Option<ActiveTask>,
+    next_task_id: &mut u64,
+    pathing_tx: &mpsc::UnboundedSender<PathingEvent>,
+    active_script: &mut Option<ActiveScript>,
+    script_tx: &mpsc::UnboundedSender<ScriptFinished>,
+    core: &CoreEndpoint,
+    group_task_id: &mut Option<u64>,
+) -> Result<(), String> {
+    // 非 Pathing 项目：记录日志后自动推进，不占用任务槽。
+    loop {
+        match step {
+            Step::Unsupported { project_type } => {
+                core.emit_log(
+                    LogLevel::Warn,
+                    "ScriptGroup",
+                    format!("项目类型 {project_type} 暂不支持，跳过该项"),
+                );
+                step = group_runner.on_finished(false).unwrap_or(Step::Done);
+            }
+            Step::RunKeyMouse { name, path } => {
+                let Some(window) = snapshot.selected_window.as_ref() else {
+                    return Err("执行键鼠脚本前请先绑定游戏窗口".to_string());
+                };
+                let hwnd = window.hwnd;
+                let json = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("读取键鼠脚本 {} 失败: {e}", path.display()))?;
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let script_id = *next_task_id;
+                *next_task_id += 1;
+                *active_script = Some(ActiveScript {
+                    id: script_id,
+                    cancel: cancel.clone(),
+                });
+                snapshot.active_script_name = Some(format!("键鼠: {name}"));
+                trigger_runtime.set_task_mode(true);
+                core.emit_log(
+                    LogLevel::Info,
+                    "ScriptGroup",
+                    format!("开始执行键鼠脚本「{name}」"),
+                );
+                let finished_tx = script_tx.clone();
+                tokio::spawn(async move {
+                    let started = std::time::Instant::now();
+                    let run_res = tokio::task::spawn_blocking(move || {
+                        bgi_input::focus_window(hwnd);
+                        crate::script_host::play_key_mouse_standalone(hwnd, &cancel, &json)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r);
+                    let outcome = match run_res {
+                        Ok(()) => Ok(bgi_script::ScriptOutcome {
+                            completed: true,
+                            error: None,
+                            log_calls: 0,
+                            leaked_handles: 0,
+                        }),
+                        Err(err) if err.contains("取消") => Err(bgi_script::ScriptError::Cancelled),
+                        Err(err) => Ok(bgi_script::ScriptOutcome {
+                            completed: false,
+                            error: Some(err),
+                            log_calls: 0,
+                            leaked_handles: 0,
+                        }),
+                    };
+                    let _ = finished_tx.send(ScriptFinished {
+                        id: script_id,
+                        result: outcome,
+                        elapsed_ms: started.elapsed().as_millis(),
+                    });
+                });
+                snapshot.script_group_progress = group_runner.progress();
+                return Ok(());
+            }
+            Step::RunShell {
+                command,
+                disable,
+                timeout_secs,
+                output,
+            } => {
+                if disable || command.trim().is_empty() {
+                    core.emit_log(
+                        LogLevel::Warn,
+                        "ScriptGroup",
+                        "Shell 任务为空或已被禁用，跳过",
+                    );
+                    step = group_runner.on_finished(false).unwrap_or(Step::Done);
+                    continue;
+                }
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let script_id = *next_task_id;
+                *next_task_id += 1;
+                *active_script = Some(ActiveScript {
+                    id: script_id,
+                    cancel: cancel.clone(),
+                });
+                snapshot.active_script_name = Some(format!("Shell: {command}"));
+                core.emit_log(
+                    LogLevel::Info,
+                    "Shell",
+                    format!("执行 Shell: {command} (超时 {}s)", timeout_secs),
+                );
+                let finished_tx = script_tx.clone();
+                let log_pub = core.log_publisher();
+                tokio::spawn(async move {
+                    let started = std::time::Instant::now();
+                    let mut cmd = tokio::process::Command::new("cmd");
+                    cmd.args(["/C", &command]);
+                    #[cfg(windows)]
+                    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                    let res = if timeout_secs <= 0 {
+                        cmd.spawn()
+                            .map(|_child| String::new())
+                            .map_err(|e| e.to_string())
+                    } else {
+                        let deadline = Duration::from_secs(timeout_secs.max(1) as u64);
+                        tokio::select! {
+                            out = tokio::time::timeout(deadline, cmd.output()) => match out {
+                                Ok(Ok(o)) if o.status.success() => {
+                                    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+                                }
+                                Ok(Ok(o)) => Err(format!(
+                                    "Shell 退出码 {:?}: {}",
+                                    o.status.code(),
+                                    String::from_utf8_lossy(&o.stderr).trim()
+                                )),
+                                Ok(Err(e)) => Err(e.to_string()),
+                                Err(_) => Err(format!("Shell 执行超时 ({timeout_secs}s)")),
+                            },
+                            _ = async {
+                                while !cancel.load(std::sync::atomic::Ordering::Acquire) {
+                                    tokio::time::sleep(Duration::from_millis(80)).await;
+                                }
+                            } => Err("已取消".to_string()),
+                        }
+                    };
+                    if output && let Ok(ref text) = res {
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            log_pub.emit(LogLevel::Info, "Shell", trimmed.to_string());
+                        }
+                    }
+                    let outcome = match res {
+                        Ok(_) => Ok(bgi_script::ScriptOutcome {
+                            completed: true,
+                            error: None,
+                            log_calls: 0,
+                            leaked_handles: 0,
+                        }),
+                        Err(e) if e == "已取消" => Err(bgi_script::ScriptError::Cancelled),
+                        Err(e) => Ok(bgi_script::ScriptOutcome {
+                            completed: false,
+                            error: Some(e),
+                            log_calls: 0,
+                            leaked_handles: 0,
+                        }),
+                    };
+                    let _ = finished_tx.send(ScriptFinished {
+                        id: script_id,
+                        result: outcome,
+                        elapsed_ms: started.elapsed().as_millis(),
+                    });
+                });
+                snapshot.script_group_progress = group_runner.progress();
+                return Ok(());
+            }
+            Step::RunScript {
+                project_dir,
+                main,
+                settings,
+            } => {
+                use crate::script_host::CoreHostKernel;
+                use bgi_script::{Engine, QuickJsEngine};
+
+                let script_run = bgi_script::ScriptRun {
+                    project_dir: project_dir.clone(),
+                    main: main.clone(),
+                    settings: match settings {
+                        serde_json::Value::Object(map) => {
+                            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                        }
+                        _ => std::collections::BTreeMap::new(),
+                    },
+                    cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    allowed_methods: Vec::new(),
+                };
+                let cancel = script_run.cancel.clone();
+                let mut script_kernel = CoreHostKernel::new(
+                    core.log_publisher(),
+                    project_dir.clone(),
+                    cancel.clone(),
+                )
+                .with_notification_config(snapshot.config.notification.clone());
+                if let Some(window) = snapshot.selected_window.as_ref() {
+                    script_kernel = script_kernel.with_runtime(
+                        window.hwnd,
+                        window.process_name.clone(),
+                        snapshot.config.restore_focus_on_lost,
+                        snapshot.config.capture_mode,
+                        capturer.clone(),
+                        pool.clone(),
+                        cv_ocr.clone(),
+                        std::path::PathBuf::from(&snapshot.config.assets_dir),
+                        std::path::PathBuf::from(&snapshot.config.pathing_dir),
+                        pathing_tx.clone(),
+                        trigger_runtime.task_pauses(),
+                        trigger_runtime.task_leases(),
+                        crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
+                        snapshot.config.enable_e_skill_classify,
+                    );
+                }
+                let kernel = std::sync::Arc::new(script_kernel);
+                core.emit_log(
+                    LogLevel::Info,
+                    "ScriptGroup",
+                    format!("执行 JS 脚本「{}」", project_dir.display()),
+                );
+                let script_id = *next_task_id;
+                *next_task_id += 1;
+                *active_script = Some(ActiveScript {
+                    id: script_id,
+                    cancel: cancel.clone(),
+                });
+                let script_label = project_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("JS")
+                    .to_string();
+                snapshot.active_script_name = Some(format!("JS: {script_label}"));
+                trigger_runtime.set_task_mode(true);
+                match crate::commands::load_auto_pick_config(&snapshot.config.assets_dir) {
+                    Ok(config) => trigger_runtime.set_auto_pick_config(Some(config)),
+                    Err(error) => {
+                        core.emit_log(
+                            LogLevel::Warn,
+                            "AutoPick",
+                            format!("JS 拾取配置加载失败，使用默认配置: {error}"),
+                        );
+                        trigger_runtime.set_auto_pick_config(Some(Default::default()));
+                    }
+                }
+                let finished_tx = script_tx.clone();
+                tokio::spawn(async move {
+                    use tracing::Instrument as _;
+                    let script_label = script_run
+                        .project_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| script_run.main.clone());
+                    let script_span = tracing::info_span!(
+                        target: "bgi::script",
+                        "script.run",
+                        task_kind = "js_script",
+                        script_id = script_id,
+                        script = %script_label,
+                        ok = tracing::field::Empty,
+                        error = tracing::field::Empty
+                    );
+                    let started = std::time::Instant::now();
+                    let result = QuickJsEngine
+                        .run(&script_run, kernel)
+                        .instrument(script_span.clone())
+                        .await;
+                    match &result {
+                        Ok(_) => {
+                            script_span.record("ok", true);
+                        }
+                        Err(err) => {
+                            script_span.record("ok", false);
+                            script_span.record("error", err.to_string().as_str());
+                        }
+                    }
+                    let _ = finished_tx.send(ScriptFinished {
+                        id: script_id,
+                        result,
+                        elapsed_ms: started.elapsed().as_millis(),
+                    });
+                });
+                snapshot.script_group_progress = group_runner.progress();
+                return Ok(());
+            }
+            Step::Done => {
+                let group_name = group_runner.current_group_name().to_string();
+                group_runner.stop();
+                snapshot.script_group_progress = None;
+                *group_task_id = None;
+                core.emit_log(
+                    LogLevel::Info,
+                    "ScriptGroup",
+                    format!("配置组「{group_name}」执行结束"),
+                );
+                if snapshot.config.notification.include_task_events {
+                    crate::notifier::notify_async(
+                        snapshot.config.notification.clone(),
+                        core.log_publisher(),
+                        crate::notifier::NotificationPayload::new(
+                            "ScriptGroupEnd",
+                            "Success",
+                            format!("配置组「{group_name}」执行结束"),
+                        ),
+                    );
+                }
+                return Ok(());
+            }
+            Step::RunPath(path) => {
+                // 记录即将启动的任务 id，供 Finished 分支识别。
+                let requested_id = *next_task_id;
+                let previous_file = snapshot.active_path_file.clone();
+                snapshot.active_path_file = Some(path.clone());
+                let result = handle_command(
+                    CoreCommand::StartBasicPathing,
+                    snapshot,
+                    raw_hub,
+                    capturer,
+                    pool,
+                    frame_seq,
+                    dbg_seq,
+                    pace,
+                    cv_ocr,
+                    trigger_runtime,
+                    active_pathing,
+                    next_task_id,
+                    pathing_tx,
+                    core,
+                )
+                .await;
+                snapshot.active_path_file = previous_file;
+                if let Err(error) = result {
+                    snapshot.active_path_file = Some(path);
+                    return Err(error);
+                }
+                *group_task_id = Some(requested_id);
+                snapshot.script_group_progress = group_runner.progress();
+                return Ok(());
+            }
+        }
+    }
+}

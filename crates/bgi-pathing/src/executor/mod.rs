@@ -1,0 +1,695 @@
+mod movement;
+mod teleport;
+#[cfg(test)]
+pub(crate) mod tests;
+
+pub use teleport::TpTask;
+
+use std::time::Instant;
+
+use bgi_control::LogLevel;
+use serde::{Deserialize, Serialize};
+
+use crate::planner::{
+    BigMapProjection, PlannedWaypoint, split_segments_by_teleport, target_orientation_deg,
+};
+use crate::{PathingTaskFile, Waypoint};
+
+const BIGMAP_CLICK_MAX_ZOOM: f32 = 3.4;
+const BIGMAP_CLICK_TARGET_ZOOM: f32 = 2.4;
+const BIGMAP_ZOOM_PER_NOTCH: f32 = 0.085;
+
+/// 对齐 C# RetryException 语义（PathExecutor.cs:656/:672/:810/:897 + Avatar.cs:151/:224）：
+/// 仅「3 次卡死」「单点超时」「神像复活恢复」「战斗游泳恢复」「回血完成后重试」
+/// 参与段重试（回到当前段起点传送点重跑）；其余错误（取消、识别失败、传送失败、
+/// 恢复本身失败等）直接向调用方传播，与 C# 只捕获 RetryException 的行为一致。
+fn is_retryable_error(err: &str) -> bool {
+    if err.contains("恢复失败") {
+        return false;
+    }
+    err.contains("3次卡死")
+        || err.contains("移动超时")
+        || err.contains("检测到复苏界面")
+        || err.contains("战斗过程检测到游泳")
+        || err.contains("回血完成后重试")
+}
+
+pub const VK_W: u16 = 0x57;
+pub const VK_A: u16 = 0x41;
+pub const VK_S: u16 = 0x53;
+pub const VK_D: u16 = 0x44;
+pub const VK_F: u16 = 0x46;
+pub const VK_X: u16 = 0x58;
+pub const VK_M: u16 = 0x4D;
+pub const VK_Z: u16 = 0x5A;
+pub const VK_SPACE: u16 = 0x20;
+pub const VK_LSHIFT: u16 = 0xA0;
+pub const VK_ESCAPE: u16 = 0x1B;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MotionStatus {
+    #[default]
+    Normal,
+    Fly,
+    Climb,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BigMapLayerButtons {
+    /// Center `(x, y)` of active cyan layered-map toggle icon (`MapUndergroundSwitchButton`).
+    pub underground_switch: Option<(i32, i32)>,
+    /// Center `(x, y)` of ground/surface layer button (`MapUndergroundToGroundButton`).
+    pub to_ground: Option<(i32, i32)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MinimapObservation {
+    pub game_x: f32,
+    pub game_y: f32,
+    pub confidence: f64,
+    pub camera_angle: f32,
+    pub camera_confidence: f32,
+    pub motion: MotionStatus,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BigMapObservation {
+    pub projection: BigMapProjection,
+    pub inliers: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CookingObservation {
+    pub color_count: u32,
+    pub scale: f64,
+    pub page_visible: bool,
+    pub white_confirm: Option<(i32, i32)>,
+    pub recover_visible: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct OcrHit {
+    pub text: String,
+    pub center_x: i32,
+    pub center_y: i32,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathingCheckpoint {
+    pub path_fingerprint: u64,
+    pub current_index: usize,
+}
+
+impl PathingCheckpoint {
+    pub fn for_task(task: &PathingTaskFile, current_index: usize) -> Result<Self, String> {
+        Self::for_positions(&task.positions, current_index)
+    }
+
+    pub fn for_positions(positions: &[Waypoint], current_index: usize) -> Result<Self, String> {
+        if current_index >= positions.len() {
+            return Err("恢复点位超出路径范围".into());
+        }
+        let bytes = serde_json::to_vec(positions).map_err(|error| error.to_string())?;
+        let mut hash = 0xcbf29ce484222325u64;
+        for byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        Ok(Self {
+            path_fingerprint: hash,
+            current_index,
+        })
+    }
+}
+
+pub trait PathingHost {
+    fn is_cancelled(&self) -> bool;
+    /// 查询系统实际按键状态（对齐 C# InputHub.IsKeyDown）。
+    /// 默认 false：mock 宿主无真实键盘，move_to 每帧会补按 VK_W（对齐 C# :801-804）。
+    fn is_key_down(&self, _vk: u16) -> bool {
+        false
+    }
+    /// 动作间隙的焦点门控：前台不是游戏窗口时阻塞等待切回（期间不得发送输入），
+    /// 返回 true 表示经历过失焦暂停（调用方应重置脱困监测基准）。Err = 已取消。
+    fn ensure_focus(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn current_waypoint_index(&self) -> Option<usize> {
+        None
+    }
+    fn detect_loading(&mut self) -> Result<bool, String> {
+        Err("加载检测未实现".into())
+    }
+    fn dpi_scale(&self) -> f32;
+    fn focus_game_window(&mut self);
+    fn capture_minimap(
+        &mut self,
+        prev_pos: Option<(f32, f32)>,
+    ) -> Result<Option<MinimapObservation>, String>;
+    fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String>;
+    fn capture_ocr_roi(
+        &mut self,
+        norm_x0: f32,
+        norm_y0: f32,
+        norm_x1: f32,
+        norm_y1: f32,
+    ) -> Result<Vec<OcrHit>, String>;
+    fn capture_auto_pick(&mut self) -> Result<Option<crate::auto_pick::AutoPickFrame>, String> {
+        Err("自动拾取正例识别未实现".into())
+    }
+    fn key_tap_checked(
+        &mut self,
+        _vk: u16,
+        _hold_ms: u64,
+        _frame_size: (u32, u32),
+        _observed_at: Instant,
+    ) -> Result<(), String> {
+        Err("自动拾取安全输入未实现".into())
+    }
+    fn set_minimap_prev_pos(&mut self, x: f32, y: f32);
+    fn reset_minimap_prev_pos(&mut self);
+    fn set_map_match_method(&mut self, _method: Option<&str>) {}
+    fn sleep_ms(&mut self, ms: u64);
+    fn key_down(&mut self, vk: u16);
+    fn key_up(&mut self, vk: u16);
+    fn key_tap(&mut self, vk: u16, hold_ms: u64);
+    fn mouse_move_rel(&mut self, dx: i32, dy: i32);
+    fn mouse_move_client(&mut self, _x: i32, _y: i32) {}
+    fn mouse_left_click(&mut self);
+    fn mouse_right_click(&mut self) {}
+    fn mouse_right_down(&mut self) {}
+    fn mouse_right_up(&mut self) {}
+    /// 中键点击（视角回正；C# MiddleButtonClick）。
+    fn mouse_middle_click(&mut self) {}
+    fn mouse_left_click_client(&mut self, x: i32, y: i32);
+    fn mouse_drag_client(&mut self, x1: i32, y1: i32, x2: i32, y2: i32);
+    fn mouse_wheel(&mut self, notches: i32);
+    fn detect_bigmap_layer_buttons(&mut self) -> Result<BigMapLayerButtons, String> {
+        Ok(BigMapLayerButtons::default())
+    }
+    fn detect_motion_status(&mut self) -> Result<MotionStatus, String> {
+        Ok(MotionStatus::Normal)
+    }
+    fn capture_cooking_bar(&mut self) -> Result<Option<CookingObservation>, String> {
+        Err("烹饪条识别未实现".into())
+    }
+    /// 莉奈娅挖矿动作：参数形如 `"3"`、`"3,10"`、`"mines=3,rounds=10"`。
+    fn run_linnea_mining(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("莉奈娅挖矿动作需要采矿运行时，当前 host 未接入".into())
+    }
+
+    // ---- 完整动作处理（C# AutoPathing/Handler 移植，实现在 bgi-app） ----
+
+    /// combat_script：内联战斗脚本单遍执行（CombatScriptHandler）。
+    fn run_combat_script(&mut self, _script: &str) -> Result<(), String> {
+        Err("combat_script 需要战斗运行时，当前 host 未接入".into())
+    }
+    /// fight：完整自动战斗（AutoFightHandler / AutoFightTask）。
+    fn run_fight(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("fight 需要战斗运行时，当前 host 未接入".into())
+    }
+    /// mining：预置挖矿动作（MiningHandler）。
+    fn run_mining(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("mining 需要战斗运行时，当前 host 未接入".into())
+    }
+    /// normal_attack：普通攻击（C# 已标记 Obsolete，行为保留）。
+    fn run_normal_attack(&mut self) -> Result<(), String> {
+        Err("normal_attack 需要战斗运行时，当前 host 未接入".into())
+    }
+    /// elemental_skill：元素战技（C# 已标记 Obsolete，行为保留）。
+    fn run_elemental_skill(&mut self) -> Result<(), String> {
+        Err("elemental_skill 需要战斗运行时，当前 host 未接入".into())
+    }
+    /// set_time：`"HH:MM"` 或 `"HH:MM:skip"`（SetTimeTask 拨盘 UI）。
+    fn run_set_time(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("set_time 需要拨盘 UI 运行时，当前 host 未接入".into())
+    }
+    /// pick_around：小范围绕圈拾取，参数为圈数（PickAroundHandler）。
+    fn run_pick_around(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("pick_around 需要拾取运行时，当前 host 未接入".into())
+    }
+    /// up_down_grab_leaf：须弥四叶印（UpDownGrabLeafHandler，Before 相位）。
+    fn run_up_down_grab_leaf(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("up_down_grab_leaf 需要像素检测运行时，当前 host 未接入".into())
+    }
+    /// fishing：自动钓鱼（FishingHandler）。
+    fn run_fishing(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("fishing 需要钓鱼运行时，当前 host 未接入".into())
+    }
+    /// pick_up_collect：万叶/琴聚怪拾取（PickUpCollectHandler）。
+    fn run_pick_up_collect(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("pick_up_collect 需要战斗运行时，当前 host 未接入".into())
+    }
+    /// nahida_collect：纳西妲长按 E 转圈收集（NahidaCollectHandler）。
+    fn run_nahida_collect(&mut self, _params: Option<&str>) -> Result<(), String> {
+        Err("nahida_collect 需要战斗运行时，当前 host 未接入".into())
+    }
+    /// 元素采集：element ∈ Hydro/Electro/Anemo/Pyro（ElementalCollectHandler）。
+    fn run_element_collect(&mut self, _element: &str) -> Result<(), String> {
+        Err("元素采集需要战斗运行时，当前 host 未接入".into())
+    }
+    /// exit_and_relogin：退出重登（ExitAndReloginJob）。
+    fn run_exit_and_relogin(&mut self) -> Result<(), String> {
+        Err("exit_and_relogin 需要模板识别运行时，当前 host 未接入".into())
+    }
+    /// wonderland_cycle：进出千星奇域（EnterAndExitWonderlandJob）。
+    fn run_wonderland_cycle(&mut self) -> Result<(), String> {
+        Err("wonderland_cycle 需要模板识别运行时，当前 host 未接入".into())
+    }
+
+    fn release_all_keys(&mut self);
+    fn on_progress(&mut self, current_index: usize, total_points: usize);
+    fn on_checkpoint(&mut self, _checkpoint: &PathingCheckpoint) {}
+    fn on_log(&mut self, level: LogLevel, message: String);
+}
+
+struct KeyReleaseGuard<'a, H: PathingHost + ?Sized> {
+    host: &'a mut H,
+}
+
+impl<'a, H: PathingHost + ?Sized> KeyReleaseGuard<'a, H> {
+    fn new(host: &'a mut H) -> Self {
+        Self { host }
+    }
+}
+
+impl<H: PathingHost + ?Sized> Drop for KeyReleaseGuard<'_, H> {
+    fn drop(&mut self) {
+        self.host.release_all_keys();
+        self.host.set_map_match_method(None);
+    }
+}
+
+pub struct PathExecutor;
+
+impl PathExecutor {
+    pub fn run<H: PathingHost + ?Sized>(
+        host: &mut H,
+        task_name: &str,
+        task: &PathingTaskFile,
+    ) -> Result<(), String> {
+        Self::run_from(host, task_name, task, None)
+    }
+
+    pub fn run_from<H: PathingHost + ?Sized>(
+        host: &mut H,
+        task_name: &str,
+        task: &PathingTaskFile,
+        checkpoint: Option<&PathingCheckpoint>,
+    ) -> Result<(), String> {
+        let total = task.positions.len();
+        if total == 0 {
+            return Err("路径点位为空".into());
+        }
+        let resume_index = if let Some(checkpoint) = checkpoint {
+            let current = PathingCheckpoint::for_task(task, checkpoint.current_index)?;
+            if current.path_fingerprint != checkpoint.path_fingerprint {
+                return Err("恢复点位与当前路径内容不匹配".into());
+            }
+            checkpoint.current_index
+        } else {
+            0
+        };
+        let path_fingerprint =
+            PathingCheckpoint::for_positions(&task.positions, resume_index)?.path_fingerprint;
+
+        host.on_log(
+            LogLevel::Info,
+            format!("PathExecutor: 开始执行「{task_name}」，共 {total} 个点位"),
+        );
+        host.focus_game_window();
+        host.reset_minimap_prev_pos();
+        host.set_map_match_method(task.info.map_match_method.as_deref());
+
+        let guard = KeyReleaseGuard::new(host);
+        let segments = split_segments_by_teleport(&task.positions);
+
+        // 执行前汇总未支持动作：让"特殊动作没执行"在日志里一目了然，而不是静默路过。
+        let mut skipped_actions: std::collections::BTreeMap<&str, usize> = Default::default();
+        for item in segments.iter().flatten() {
+            if !item.basic_action_supported
+                && let Some(act) = item.waypoint.action.as_deref()
+            {
+                *skipped_actions.entry(act).or_default() += 1;
+            }
+        }
+        if !skipped_actions.is_empty() {
+            let summary = skipped_actions
+                .iter()
+                .map(|(act, count)| format!("{act}×{count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            guard.host.on_log(
+                LogLevel::Warn,
+                format!("本路线包含未支持动作，对应点位将按仅跑图经过: {summary}"),
+            );
+        }
+
+        // 对齐 C# Pathing 结构（PathExecutor.cs:171-304）：按传送段尝试，RetryTimes=2。
+        // 可重试错误（3 次卡死 / 单点超时）第 1 次失败重试当前段（段首是传送点会
+        // 重新传送），第 2 次仍失败跳过该段继续后续段；仅最后一段重试耗尽才向调用方
+        // 报错（保持 JS 层能感知路线失败）。其余错误直接传播。
+        // in_trap 对齐 C# _inTrap：跨段、跨重试累计，不清零。
+        let mut in_trap = 0usize;
+        let segment_count = segments.len();
+        for (seg_idx, segment) in segments.into_iter().enumerate() {
+            let is_last_segment = seg_idx + 1 == segment_count;
+            let mut final_error: Option<String> = None;
+            for attempt in 0..2 {
+                // 第 1 次可按断点跳过已完成点位；段重试时必须从段首（含传送点）重跑，
+                // 避免神像复活后跳过段首传送点、直接在神像旁继续走路。
+                let seg_resume_index = if attempt == 0 { resume_index } else { 0 };
+                if let Some(first) = segment.iter().find(|item| item.index >= seg_resume_index)
+                    && first.waypoint.waypoint_type != "teleport"
+                {
+                    guard
+                        .host
+                        .set_minimap_prev_pos(first.waypoint.x as f32, first.waypoint.y as f32);
+                }
+                let mut outcome = Ok(());
+                for item in &segment {
+                    if item.index < seg_resume_index {
+                        continue;
+                    }
+                    if guard.host.is_cancelled() {
+                        outcome = Err("已手动停止寻路".to_string());
+                        break;
+                    }
+                    guard.host.on_progress(item.index + 1, total);
+                    let checkpoint = PathingCheckpoint {
+                        path_fingerprint,
+                        current_index: item.index,
+                    };
+                    guard.host.on_checkpoint(&checkpoint);
+                    let wp = &item.waypoint;
+                    let wp_span = tracing::debug_span!(
+                        target: "bgi::fsm",
+                        "pathing.waypoint",
+                        fsm = "pathing",
+                        seg_idx = seg_idx as u64,
+                        attempt = attempt as u64,
+                        waypoint_idx = item.index as u64,
+                        waypoint_type = wp.waypoint_type.as_str(),
+                        move_mode = wp.move_mode.as_str(),
+                        action = wp.action.as_deref().unwrap_or(""),
+                        x = wp.x,
+                        y = wp.y,
+                        ok = tracing::field::Empty
+                    );
+                    let _wp_guard = wp_span.enter();
+                    if let Err(err) = Self::execute_waypoint(guard.host, item, total, &mut in_trap)
+                    {
+                        wp_span.record("ok", false);
+                        outcome = Err(err);
+                        break;
+                    }
+                    wp_span.record("ok", true);
+                }
+                match outcome {
+                    Ok(()) => {
+                        final_error = None;
+                        break;
+                    }
+                    Err(err) if !guard.host.is_cancelled() && is_retryable_error(&err) => {
+                        guard.host.release_all_keys();
+                        guard.host.reset_minimap_prev_pos();
+                        if attempt == 0 {
+                            guard
+                                .host
+                                .on_log(LogLevel::Warn, format!("段执行失败，重试当前段: {err}"));
+                        } else {
+                            guard
+                                .host
+                                .on_log(LogLevel::Warn, format!("段重试后仍失败，跳过该段: {err}"));
+                            final_error = Some(err);
+                            break;
+                        }
+                    }
+                    // 取消/识别失败/传送失败等硬错误：直接传播，不重试
+                    Err(err) => return Err(err),
+                }
+            }
+            if let Some(err) = final_error
+                && is_last_segment
+            {
+                return Err(err);
+            }
+        }
+
+        guard.host.on_log(
+            LogLevel::Info,
+            format!("PathExecutor:「{task_name}」全部执行完成"),
+        );
+        Ok(())
+    }
+
+    fn execute_waypoint<H: PathingHost + ?Sized>(
+        host: &mut H,
+        item: &PlannedWaypoint,
+        total: usize,
+        in_trap: &mut usize,
+    ) -> Result<(), String> {
+        let wp = &item.waypoint;
+        let idx1 = item.index + 1;
+        // 每个点位开始前先做焦点门控：失焦期间不发任何输入（传送/转视角/移动）。
+        host.ensure_focus()?;
+        if wp.waypoint_type == "teleport" {
+            host.on_log(
+                LogLevel::Info,
+                format!("[{idx1}/{total}] 传送点 ({:.1}, {:.1})", wp.x, wp.y),
+            );
+            return TpTask::teleport(host, wp.x, wp.y);
+        }
+
+        let is_orientation = wp.waypoint_type == "orientation";
+        if is_orientation {
+            // 方位点：只转向不移动（C# PathExecutor.cs:214-221 FaceTo）。
+            // 其后的 action（combat_script / log_output 等）照常执行——
+            // C# 221-240 行对 orientation 点同样走 AfterMoveToTarget，
+            // 注释原话"方位点大概率是作为执行action的最后一个点"。
+            let obs = Self::locate_minimap_retry(host, None, 5)?
+                .ok_or_else(|| format!("[{idx1}/{total}] 方向点初始定位失败"))?;
+            let target_angle =
+                target_orientation_deg(obs.game_x as f64, obs.game_y as f64, wp.x, wp.y);
+            Self::wait_until_rotated_to(host, target_angle, 3.0, 25)?;
+            if wp.action.as_deref() == Some("log_output")
+                && let Some(msg) = wp.action_params.as_deref()
+            {
+                host.on_log(LogLevel::Info, format!("[{idx1}/{total}] {msg}"));
+            }
+        } else {
+            if !item.basic_action_supported
+                && let Some(act) = wp.action.as_deref()
+            {
+                host.on_log(
+                    LogLevel::Warn,
+                    format!("[{idx1}/{total}] 复杂动作「{act}」暂未实现，按仅跑图经过"),
+                );
+            } else if wp.action.as_deref() == Some("log_output")
+                && let Some(msg) = wp.action_params.as_deref()
+            {
+                host.on_log(LogLevel::Info, format!("[{idx1}/{total}] {msg}"));
+            }
+
+            // Before 相位：四叶印（C# PathExecutor.BeforeMoveToTarget）：
+            // 回正视角 → 朝向目标点 → 上下搜索四叶印并交互
+            if wp.action.as_deref() == Some("up_down_grab_leaf") {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 四叶印搜索 (up_down_grab_leaf)"),
+                );
+                host.mouse_middle_click();
+                host.sleep_ms(100);
+                if let Some(obs) = Self::locate_minimap_retry(host, None, 5)? {
+                    let target_angle =
+                        target_orientation_deg(obs.game_x as f64, obs.game_y as f64, wp.x, wp.y);
+                    Self::wait_until_rotated_to(host, target_angle, 10.0, 25)?;
+                }
+                host.run_up_down_grab_leaf(wp.action_params.as_deref())?;
+            }
+
+            Self::move_to(host, item, total, in_trap)?;
+        }
+
+        // C# PathExecutor.cs:227-232：target 点先精确接近到 2u 内（MoveCloseTo）
+        // 再执行动作处理器；fly+stop_flying 例外——收伞落地后才能精确接近
+        // （对应 C# BeforeMoveCloseToTarget）。
+        let mut stop_fly_done = false;
+        if wp.waypoint_type == "target" {
+            if wp.move_mode == "fly" && wp.action.as_deref().map(str::trim) == Some("stop_flying") {
+                let wait_ms = wp
+                    .action_params
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|&ms| ms > 0);
+                Self::run_stop_flying(host, idx1, total, wait_ms)?;
+                stop_fly_done = true;
+            }
+            Self::move_close_to(host, wp.x, wp.y, wp.move_mode == "climb")?;
+        }
+
+        match wp.action.as_deref().map(str::trim) {
+            Some("stop_flying") if !stop_fly_done => {
+                let wait_ms = wp
+                    .action_params
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|&ms| ms > 0);
+                Self::run_stop_flying(host, idx1, total, wait_ms)?;
+            }
+            Some("use_gadget") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 使用小道具 (按 Z)"),
+                );
+                host.key_tap(VK_Z, 50);
+                host.sleep_ms(250);
+            }
+            Some("linnea_mining") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!(
+                        "[{idx1}/{total}] 莉奈娅挖矿（参数 {}）",
+                        wp.action_params.as_deref().unwrap_or("默认")
+                    ),
+                );
+                host.run_linnea_mining(wp.action_params.as_deref())?;
+            }
+            // After 相位动作处理（C# PathExecutor.AfterMoveToTarget：处理完统一等 1s）
+            Some("combat_script") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 执行战斗脚本 (combat_script)"),
+                );
+                host.run_combat_script(wp.action_params.as_deref().unwrap_or(""))?;
+                host.sleep_ms(1000);
+            }
+            Some("fight") => {
+                host.on_log(LogLevel::Info, format!("[{idx1}/{total}] 自动战斗 (fight)"));
+                host.run_fight(wp.action_params.as_deref())?;
+                host.sleep_ms(1000);
+            }
+            Some("mining") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 挖矿并拾取 (mining)"),
+                );
+                host.run_mining(wp.action_params.as_deref())?;
+                host.sleep_ms(1000);
+            }
+            Some("normal_attack") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 普通攻击 (normal_attack)"),
+                );
+                host.run_normal_attack()?;
+                host.sleep_ms(1000);
+            }
+            Some("elemental_skill") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 释放元素战技 (elemental_skill)"),
+                );
+                host.run_elemental_skill()?;
+                host.sleep_ms(1000);
+            }
+            Some("set_time") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!(
+                        "[{idx1}/{total}] 设置时间 (set_time {})",
+                        wp.action_params.as_deref().unwrap_or("")
+                    ),
+                );
+                host.run_set_time(wp.action_params.as_deref())?;
+                host.sleep_ms(1000);
+            }
+            Some("pick_around") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 小范围自动拾取 (pick_around)"),
+                );
+                host.run_pick_around(wp.action_params.as_deref())?;
+                host.sleep_ms(1000);
+            }
+            Some("nahida_collect") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 纳西妲长按E收集 (nahida_collect)"),
+                );
+                host.run_nahida_collect(wp.action_params.as_deref())?;
+                host.sleep_ms(1000);
+            }
+            Some("fishing") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 自动钓鱼 (fishing)"),
+                );
+                host.run_fishing(wp.action_params.as_deref())?;
+                host.sleep_ms(1000);
+            }
+            Some("pick_up_collect") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 聚集材料 (pick_up_collect)"),
+                );
+                host.run_pick_up_collect(wp.action_params.as_deref())?;
+                host.sleep_ms(1000);
+            }
+            Some("exit_and_relogin") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 退出重新登录 (exit_and_relogin)"),
+                );
+                host.run_exit_and_relogin()?;
+                host.sleep_ms(1000);
+            }
+            Some("wonderland_cycle") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 进出千星奇域 (wonderland_cycle)"),
+                );
+                host.run_wonderland_cycle()?;
+                host.sleep_ms(1000);
+            }
+            Some("hydro_collect") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 水元素力采集 (hydro_collect)"),
+                );
+                host.run_element_collect("Hydro")?;
+                host.sleep_ms(1000);
+            }
+            Some("electro_collect") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 雷元素力采集 (electro_collect)"),
+                );
+                host.run_element_collect("Electro")?;
+                host.sleep_ms(1000);
+            }
+            Some("anemo_collect") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 风元素力采集 (anemo_collect)"),
+                );
+                host.run_element_collect("Anemo")?;
+                host.sleep_ms(1000);
+            }
+            Some("pyro_collect") => {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("[{idx1}/{total}] 火元素力采集 (pyro_collect)"),
+                );
+                host.run_element_collect("Pyro")?;
+                host.sleep_ms(1000);
+            }
+            _ => {}
+        }
+
+        // 裸目标点不按 F：拾取完全交给实时拾取触发器（对齐现行 C#——
+        // PathExecutor 无显式 F 按键，AfterMoveToTarget 只跑显式动作处理器）。
+        Ok(())
+    }
+}

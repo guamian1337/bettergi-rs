@@ -15,3 +15,4 @@ bgi-cv = { path = "../bgi-cv", optional = true, features = ["opencv411"] }
 opencv = { workspace = true, optional = true }
 ort = { workspace = true, optional = true }
 thiserror.workspace = true
+tracing.workspace = true

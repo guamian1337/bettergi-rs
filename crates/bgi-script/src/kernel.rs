@@ -62,6 +62,11 @@ pub trait HostKernel: Send + Sync + 'static {
     fn is_cancelled(&self) -> bool {
         false
     }
+
+    /// 可选：宿主声明的模块化 API 元数据清单，QuickJS 启动时据此自动绑定方法。
+    fn api_manifest(&self) -> Vec<crate::module::ModuleManifest> {
+        Vec::new()
+    }
 }
 
 /// 把大小写不敏感的调用名归一化为规范名。

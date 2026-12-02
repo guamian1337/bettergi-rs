@@ -742,7 +742,9 @@ fn q_cooldown_after_key_confirms_success_even_when_index_rect_remains() {
     let mut avatar = Avatar::new("钟离", 1, -1.0);
     use_burst(&mut io, &mut avatar).unwrap();
     assert_eq!(io.count("tap:51"), 1);
-    assert!(avatar.skill_cd_seconds(Instant::now()) > 0.0);
+    // 放 Q 成功后等待 1500ms（含按下后 200ms），且绝不污染 E 技能 CD
+    assert!(*io.total_sleep_ms.borrow() >= 1700);
+    assert_eq!(avatar.skill_cd_seconds(Instant::now()), 0.0);
 }
 
 #[test]

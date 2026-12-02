@@ -25,11 +25,7 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 static FAILED_IMG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn log_dir_path() -> PathBuf {
-    let base = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    base.join("log")
+    crate::config_store::app_root().join("log")
 }
 
 pub fn local_date_and_time() -> (String, String) {
@@ -375,6 +371,7 @@ where
 
 pub struct LoggingGuard {
     file_logger: Arc<Mutex<RollingFileLogger>>,
+    telemetry_store: Arc<crate::telemetry::TelemetryStore>,
 }
 
 impl Drop for LoggingGuard {
@@ -382,12 +379,14 @@ impl Drop for LoggingGuard {
         if let Ok(mut guard) = self.file_logger.lock() {
             guard.flush();
         }
+        self.telemetry_store.flush();
     }
 }
 
 pub fn init_logging(publisher: LogPublisher) -> LoggingGuard {
     let log_dir = log_dir_path();
     let file_logger = Arc::new(Mutex::new(RollingFileLogger::new(log_dir)));
+    let telemetry_store = crate::telemetry::init_global_store();
 
     publisher.set_timestamp_provider(Some(Arc::new(|| local_date_and_time().1)));
 
@@ -410,29 +409,42 @@ pub fn init_logging(publisher: LogPublisher) -> LoggingGuard {
     });
 
     let _ = tracing_subscriber::registry()
-        .with(env_filter)
-        .with(UiAndFileTracingLayer {
-            publisher: publisher.clone(),
-        })
+        .with(
+            UiAndFileTracingLayer {
+                publisher: publisher.clone(),
+            }
+            .with_filter(env_filter),
+        )
+        .with(
+            crate::telemetry::CausalTraceLayer::new(telemetry_store.clone())
+                .with_filter(crate::telemetry::telemetry_target_filter()),
+        )
         .try_init();
 
     // 空闲期刷盘线程：没有新日志时 write_entry 永远不会触发定时 flush，
     // 空闲进程的启动日志会一直滞留在 BufWriter 里（debug 下常见 Warn/Error
     // 强刷掩盖了这个问题）。每 FLUSH_INTERVAL 检查一次 dirty 标记。
     let flusher = file_logger.clone();
+    let telemetry_flusher = telemetry_store.clone();
     let _ = std::thread::Builder::new()
         .name("log-flush".into())
         .spawn(move || {
             loop {
                 std::thread::sleep(FLUSH_INTERVAL);
-                let mut guard = flusher.lock().unwrap_or_else(|err| err.into_inner());
-                guard.flush_if_dirty();
+                {
+                    let mut guard = flusher.lock().unwrap_or_else(|err| err.into_inner());
+                    guard.flush_if_dirty();
+                }
+                telemetry_flusher.flush_if_dirty();
             }
         });
 
     install_panic_hook(publisher, file_logger.clone());
 
-    LoggingGuard { file_logger }
+    LoggingGuard {
+        file_logger,
+        telemetry_store,
+    }
 }
 
 fn install_panic_hook(publisher: LogPublisher, file_logger: Arc<Mutex<RollingFileLogger>>) {

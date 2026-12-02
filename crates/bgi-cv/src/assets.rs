@@ -396,7 +396,8 @@ fn is_teyvat_map_dir(path: &Path) -> bool {
             || path.join("Teyvat_0_256.png").is_file()
             || path.join("mapback_info.json").is_file()
             || path.join("layer_map_info.json").is_file()
-            || path.join("path_map_info.json").is_file())
+            || path.join("path_map_info.json").is_file()
+            || path.join("template_match_studio_mapback.json").is_file())
 }
 
 fn push_unique_path(dirs: &mut Vec<PathBuf>, dir: PathBuf) {

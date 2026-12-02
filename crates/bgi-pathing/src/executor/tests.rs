@@ -1,0 +1,1287 @@
+use super::*;
+use crate::fault_host::FaultHost;
+use crate::{PathingInfo, Waypoint};
+use bgi_task::FaultBoundary;
+
+#[test]
+fn injected_input_failure_suppresses_action() {
+    let mut host = FaultHost::new(MockHost::new((0.0, 0.0)));
+    host.injector
+        .add(FaultBoundary::Input, 1, "input unavailable");
+    host.key_tap(VK_W, 30);
+    assert!(host.inner.events.is_empty());
+}
+
+#[test]
+fn injected_recognition_failure_propagates() {
+    let mut host = FaultHost::new(MockHost::new((0.0, 0.0)));
+    host.injector
+        .add(FaultBoundary::Minimap, 1, "minimap unavailable");
+    let result = host.capture_minimap(None);
+    assert_eq!(result.unwrap_err(), "minimap unavailable");
+}
+
+#[test]
+fn injected_cancellation_is_observed() {
+    let host = FaultHost::new(MockHost::new((0.0, 0.0)));
+    host.injector.add(FaultBoundary::Cancellation, 1, "cancel");
+    assert!(host.is_cancelled());
+}
+
+pub(crate) struct MockHost {
+    pub(crate) cancelled: bool,
+    pub(crate) capture_failures: usize,
+    pub(crate) fail_on_focus: usize,
+    fail_next_capture: bool,
+    focus_calls: usize,
+    pub(crate) capture_calls: usize,
+    pub(crate) loading: bool,
+    pub(crate) ocr_hits: Vec<OcrHit>,
+    pub(crate) auto_pick_frame: Option<crate::auto_pick::AutoPickFrame>,
+    pub(crate) checked_input_error: Option<String>,
+    /// 前 N 次 capture_minimap 直接报错（段级重试测试用）。
+    pub(crate) fail_captures: usize,
+    /// 注入错误文案（默认 injected capture failure）。
+    pub(crate) capture_error_text: String,
+    pos: (f32, f32),
+    angle: f32,
+    pub(crate) events: Vec<String>,
+    progress: Vec<(usize, usize)>,
+    checkpoints: Vec<PathingCheckpoint>,
+    bigmap_open: bool,
+    clicked_tp_btn: bool,
+    w_down: bool,
+    turn_enabled: bool,
+    move_step: f32,
+}
+
+impl MockHost {
+    pub(crate) fn new(start: (f32, f32)) -> Self {
+        Self {
+            cancelled: false,
+            capture_failures: 0,
+            fail_on_focus: 0,
+            fail_next_capture: false,
+            focus_calls: 0,
+            capture_calls: 0,
+            loading: false,
+            ocr_hits: Vec::new(),
+            auto_pick_frame: None,
+            checked_input_error: None,
+            fail_captures: 0,
+            capture_error_text: "injected capture failure".into(),
+            pos: start,
+            angle: 0.0,
+            events: Vec::new(),
+            progress: Vec::new(),
+            checkpoints: Vec::new(),
+            bigmap_open: false,
+            clicked_tp_btn: false,
+            w_down: false,
+            turn_enabled: true,
+            move_step: 2.5,
+        }
+    }
+}
+
+impl PathingHost for MockHost {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
+    fn current_waypoint_index(&self) -> Option<usize> {
+        self.progress.last().map(|(index, _)| *index)
+    }
+    fn detect_loading(&mut self) -> Result<bool, String> {
+        let loading = self.loading;
+        self.loading = false;
+        Ok(loading)
+    }
+    fn dpi_scale(&self) -> f32 {
+        1.0
+    }
+    fn focus_game_window(&mut self) {
+        self.events.push("focus".into());
+        self.focus_calls += 1;
+        if self.fail_on_focus == self.focus_calls {
+            self.fail_next_capture = true;
+        }
+    }
+    fn capture_minimap(
+        &mut self,
+        prev: Option<(f32, f32)>,
+    ) -> Result<Option<MinimapObservation>, String> {
+        if self.fail_captures > 0 {
+            self.fail_captures -= 1;
+            return Err(self.capture_error_text.clone());
+        }
+        if self.fail_next_capture {
+            self.fail_next_capture = false;
+            return Err("injected capture failure".into());
+        }
+        if self.loading {
+            self.loading = false;
+            return Ok(None);
+        }
+        self.capture_calls += 1;
+        if self.capture_failures == self.capture_calls {
+            return Err("injected capture failure".into());
+        }
+        if self.clicked_tp_btn {
+            self.pos = prev.unwrap_or(self.pos);
+            self.clicked_tp_btn = false;
+            self.bigmap_open = false;
+        }
+        Ok(Some(MinimapObservation {
+            game_x: self.pos.0,
+            game_y: self.pos.1,
+            confidence: 0.99,
+            camera_angle: self.angle,
+            camera_confidence: 0.9,
+            motion: MotionStatus::Normal,
+        }))
+    }
+    fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+        if !self.bigmap_open {
+            return Ok(None);
+        }
+        Ok(Some(BigMapObservation {
+            projection: BigMapProjection {
+                game_tl_x: 100.0,
+                game_tl_y: 100.0,
+                game_br_x: -100.0,
+                game_br_y: -100.0,
+                frame_width: 1920,
+                frame_height: 1080,
+            },
+            inliers: 40,
+        }))
+    }
+    fn capture_ocr_roi(
+        &mut self,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+    ) -> Result<Vec<OcrHit>, String> {
+        if self.ocr_hits.is_empty() {
+            Ok(vec![OcrHit {
+                text: "传送".into(),
+                center_x: 1600,
+                center_y: 960,
+                confidence: 1.0,
+            }])
+        } else {
+            Ok(self.ocr_hits.clone())
+        }
+    }
+    fn capture_auto_pick(&mut self) -> Result<Option<crate::auto_pick::AutoPickFrame>, String> {
+        Ok(self.auto_pick_frame.clone())
+    }
+    fn key_tap_checked(
+        &mut self,
+        vk: u16,
+        _: u64,
+        frame_size: (u32, u32),
+        observed_at: Instant,
+    ) -> Result<(), String> {
+        if observed_at.elapsed() > bgi_task::AUTO_PICK_MAX_OBSERVATION_AGE {
+            return Err("自动拾取帧已过期".into());
+        }
+        if let Some(error) = &self.checked_input_error {
+            return Err(error.clone());
+        }
+        assert_eq!(frame_size, (1280, 720));
+        if vk == VK_F {
+            self.events.push("press_F".into());
+        }
+        Ok(())
+    }
+    fn set_minimap_prev_pos(&mut self, x: f32, y: f32) {
+        self.pos = (x, y);
+    }
+    fn reset_minimap_prev_pos(&mut self) {}
+    fn sleep_ms(&mut self, _: u64) {
+        if self.w_down {
+            let rad = self.angle.to_radians();
+            // 0° points East (-game_x), 90° points South (-game_y).
+            self.pos.0 -= rad.cos() * self.move_step;
+            self.pos.1 -= rad.sin() * self.move_step;
+        }
+    }
+    fn key_down(&mut self, vk: u16) {
+        if vk == VK_W {
+            self.w_down = true;
+        }
+    }
+    fn key_up(&mut self, vk: u16) {
+        if vk == VK_W {
+            self.w_down = false;
+        }
+    }
+    fn key_tap(&mut self, vk: u16, _: u64) {
+        if vk == VK_M {
+            self.bigmap_open = true;
+        } else if vk == VK_F {
+            self.events.push("press_F".into());
+        }
+    }
+    fn mouse_move_rel(&mut self, dx: i32, _: i32) {
+        if self.turn_enabled {
+            // Positive horizontal mouse movement turns clockwise (+degree in image coords).
+            self.angle = (self.angle + (dx as f32) * 0.25).rem_euclid(360.0);
+        }
+    }
+    fn mouse_left_click(&mut self) {}
+    fn mouse_left_click_client(&mut self, x: i32, y: i32) {
+        self.events.push(format!("click({x},{y})"));
+        if x > 1400 && y > 800 {
+            self.clicked_tp_btn = true;
+        }
+    }
+    fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+    fn mouse_wheel(&mut self, _: i32) {}
+    fn release_all_keys(&mut self) {
+        self.w_down = false;
+        self.events.push("release_all".into());
+    }
+    fn on_progress(&mut self, current_index: usize, total_points: usize) {
+        self.progress.push((current_index, total_points));
+    }
+    fn on_checkpoint(&mut self, checkpoint: &PathingCheckpoint) {
+        self.checkpoints.push(*checkpoint);
+    }
+    fn on_log(&mut self, _: LogLevel, msg: String) {
+        self.events.push(msg);
+    }
+    fn run_linnea_mining(&mut self, params: Option<&str>) -> Result<(), String> {
+        self.events
+            .push(format!("linnea_mining:{}", params.unwrap_or("")));
+        Ok(())
+    }
+}
+
+#[test]
+fn mock_path_executor_runs_linnea_mining_action() {
+    let task = PathingTaskFile {
+        info: PathingInfo {
+            name: "MiningAction".into(),
+            ..Default::default()
+        },
+        positions: vec![Waypoint {
+            x: 0.0,
+            y: 0.0,
+            waypoint_type: "path".into(),
+            move_mode: "walk".into(),
+            action: Some("linnea_mining".into()),
+            action_params: Some("mines=2,rounds=3".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let mut host = MockHost::new((0.0, 0.0));
+    PathExecutor::run(&mut host, "MiningAction", &task).unwrap();
+    assert!(
+        host.events
+            .iter()
+            .any(|event| event == "linnea_mining:mines=2,rounds=3"),
+        "{:?}",
+        host.events
+    );
+    assert!(
+        !host.events.iter().any(|event| event.contains("暂未实现")),
+        "linnea_mining 已支持，不应再报未实现: {:?}",
+        host.events
+    );
+}
+
+#[test]
+fn mock_path_executor_teleports_walks_and_presses_f() {
+    let task = PathingTaskFile {
+        info: PathingInfo {
+            name: "MockRoute".into(),
+            ..Default::default()
+        },
+        positions: vec![
+            Waypoint {
+                x: 10.0,
+                y: 20.0,
+                waypoint_type: "teleport".into(),
+                move_mode: "walk".into(),
+                action: None,
+                action_params: None,
+                ..Default::default()
+            },
+            Waypoint {
+                x: 20.0,
+                y: 20.0,
+                waypoint_type: "target".into(),
+                move_mode: "walk".into(),
+                action: None,
+                action_params: None,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let mut host = MockHost::new((-500.0, -500.0));
+    PathExecutor::run(&mut host, "MockRoute", &task).unwrap();
+    assert_eq!(host.progress, vec![(1, 2), (2, 2)]);
+    // 裸目标点不再按 F（拾取交给实时拾取触发器）
+    assert!(!host.events.iter().any(|e| e == "press_F"));
+    assert_eq!(host.events.last().map(String::as_str), Some("release_all"));
+}
+
+#[test]
+fn resumes_after_teleport_without_replaying_completed_waypoints() {
+    let task = PathingTaskFile {
+        info: PathingInfo {
+            name: "ResumeRoute".into(),
+            ..Default::default()
+        },
+        positions: vec![
+            Waypoint {
+                x: 10.0,
+                y: 20.0,
+                waypoint_type: "teleport".into(),
+                ..Default::default()
+            },
+            Waypoint {
+                x: 20.0,
+                y: 20.0,
+                waypoint_type: "path".into(),
+                ..Default::default()
+            },
+            Waypoint {
+                x: 30.0,
+                y: 20.0,
+                waypoint_type: "target".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let checkpoint = PathingCheckpoint::for_task(&task, 2).unwrap();
+    let mut host = MockHost::new((29.0, 20.0));
+    PathExecutor::run_from(&mut host, "ResumeRoute", &task, Some(&checkpoint)).unwrap();
+    assert_eq!(host.progress, [(3, 3)]);
+    assert_eq!(host.checkpoints, [checkpoint]);
+    assert!(!host.events.iter().any(|event| event == "press_F"));
+}
+
+#[test]
+fn retryable_segment_failure_is_retried() {
+    let task = PathingTaskFile {
+        info: PathingInfo {
+            name: "RetryRoute".into(),
+            ..Default::default()
+        },
+        positions: vec![
+            Waypoint {
+                x: 10.0,
+                y: 20.0,
+                waypoint_type: "path".into(),
+                ..Default::default()
+            },
+            Waypoint {
+                x: 20.0,
+                y: 20.0,
+                waypoint_type: "target".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut host = MockHost::new((0.0, 0.0));
+    host.fail_captures = 1;
+    host.capture_error_text = "移动超时 (240s)".into();
+    PathExecutor::run(&mut host, "RetryRoute", &task).unwrap();
+    // 重试会重放当前段的 on_progress：wp1 两次 + wp2 一次
+    assert_eq!(host.progress, vec![(1, 2), (1, 2), (2, 2)]);
+    assert!(
+        host.events
+            .iter()
+            .any(|e| e.contains("段执行失败，重试当前段"))
+    );
+}
+
+#[test]
+fn last_segment_failure_after_retry_returns_error() {
+    let task = PathingTaskFile {
+        info: PathingInfo {
+            name: "FailRoute".into(),
+            ..Default::default()
+        },
+        positions: vec![Waypoint {
+            x: 10.0,
+            y: 20.0,
+            waypoint_type: "path".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut host = MockHost::new((0.0, 0.0));
+    host.fail_captures = 2;
+    host.capture_error_text = "移动超时 (240s)".into();
+    let err = PathExecutor::run(&mut host, "FailRoute", &task).unwrap_err();
+    assert!(err.contains("移动超时"), "{err}");
+    assert!(
+        host.events
+            .iter()
+            .any(|e| e.contains("段重试后仍失败，跳过该段"))
+    );
+    // 两次尝试各触发一次 on_progress，但点位未完成
+    assert_eq!(host.progress, vec![(1, 1), (1, 1)]);
+    // 中止路径已松键
+    assert!(!host.w_down);
+}
+
+#[test]
+fn rejects_checkpoint_from_a_different_path() {
+    let task = PathingTaskFile {
+        positions: vec![Waypoint {
+            x: 1.0,
+            y: 2.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let checkpoint = PathingCheckpoint {
+        path_fingerprint: 0,
+        current_index: 0,
+    };
+    let mut host = MockHost::new((1.0, 2.0));
+    let error =
+        PathExecutor::run_from(&mut host, "route", &task, Some(&checkpoint)).unwrap_err();
+    assert!(error.contains("不匹配"), "{error}");
+    assert!(host.progress.is_empty());
+}
+
+#[test]
+fn rotation_timeout_is_an_error() {
+    let mut host = MockHost::new((0.0, 0.0));
+    host.turn_enabled = false;
+    let err = PathExecutor::wait_until_rotated_to(&mut host, 90.0, 1.0, 3).unwrap_err();
+    assert!(err.contains("转向失败"), "{err}");
+}
+
+#[test]
+fn close_approach_timeout_warns_and_continues() {
+    // 对齐 C# MoveCloseTo：25 步走不到位只警告后继续（不报错），W 释放。
+    let mut host = MockHost::new((0.0, 0.0));
+    host.move_step = 0.0;
+    PathExecutor::move_close_to(&mut host, 20.0, 0.0, false).unwrap();
+    assert!(!host.w_down);
+}
+
+#[test]
+fn close_approach_reaches_within_2u() {
+    let mut host = MockHost::new((0.0, 0.0));
+    host.move_step = 2.0;
+    PathExecutor::move_close_to(&mut host, 20.0, 0.0, false).unwrap();
+    assert!(!host.w_down);
+}
+
+struct CrossRegionMockHost {
+    auto_pick_frame: Option<crate::auto_pick::AutoPickFrame>,
+    checked_input_error: Option<String>,
+    pos: (f32, f32),
+    view_center: (f32, f32),
+    bigmap_open: bool,
+    region_drawer_open: bool,
+    clicked_tp_btn: bool,
+    events: Vec<String>,
+}
+
+impl PathingHost for CrossRegionMockHost {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+    fn dpi_scale(&self) -> f32 {
+        1.0
+    }
+    fn focus_game_window(&mut self) {}
+    fn capture_minimap(
+        &mut self,
+        prev: Option<(f32, f32)>,
+    ) -> Result<Option<MinimapObservation>, String> {
+        if self.clicked_tp_btn {
+            self.pos = prev.unwrap_or(self.pos);
+            self.clicked_tp_btn = false;
+            self.bigmap_open = false;
+        }
+        Ok(Some(MinimapObservation {
+            game_x: self.pos.0,
+            game_y: self.pos.1,
+            confidence: 0.99,
+            camera_angle: 0.0,
+            camera_confidence: 0.9,
+            motion: MotionStatus::Normal,
+        }))
+    }
+    fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+        if !self.bigmap_open {
+            return Ok(None);
+        }
+        Ok(Some(BigMapObservation {
+            projection: BigMapProjection {
+                game_tl_x: self.view_center.0 + 400.0,
+                game_tl_y: self.view_center.1 + 225.0,
+                game_br_x: self.view_center.0 - 400.0,
+                game_br_y: self.view_center.1 - 225.0,
+                frame_width: 1920,
+                frame_height: 1080,
+            },
+            inliers: 35,
+        }))
+    }
+    fn capture_ocr_roi(
+        &mut self,
+        norm_x0: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+    ) -> Result<Vec<OcrHit>, String> {
+        if self.region_drawer_open && norm_x0 >= 0.60 {
+            return Ok(vec![
+                OcrHit {
+                    text: "璃月".into(),
+                    center_x: 1620,
+                    center_y: 380,
+                    confidence: 1.0,
+                },
+                OcrHit {
+                    text: "稻妻".into(),
+                    center_x: 1620,
+                    center_y: 460,
+                    confidence: 1.0,
+                },
+            ]);
+        }
+        Ok(vec![OcrHit {
+            text: "传送".into(),
+            center_x: 1600,
+            center_y: 960,
+            confidence: 1.0,
+        }])
+    }
+    fn capture_auto_pick(&mut self) -> Result<Option<crate::auto_pick::AutoPickFrame>, String> {
+        Ok(self.auto_pick_frame.clone())
+    }
+    fn key_tap_checked(
+        &mut self,
+        vk: u16,
+        _: u64,
+        frame_size: (u32, u32),
+        observed_at: Instant,
+    ) -> Result<(), String> {
+        if observed_at.elapsed() > bgi_task::AUTO_PICK_MAX_OBSERVATION_AGE {
+            return Err("自动拾取帧已过期".into());
+        }
+        if let Some(error) = &self.checked_input_error {
+            return Err(error.clone());
+        }
+        assert_eq!(frame_size, (1280, 720));
+        if vk == VK_F {
+            self.events.push("press_F".into());
+        }
+        Ok(())
+    }
+    fn set_minimap_prev_pos(&mut self, x: f32, y: f32) {
+        self.pos = (x, y);
+    }
+    fn reset_minimap_prev_pos(&mut self) {}
+    fn sleep_ms(&mut self, _: u64) {}
+    fn key_down(&mut self, _: u16) {}
+    fn key_up(&mut self, _: u16) {}
+    fn key_tap(&mut self, vk: u16, _: u64) {
+        if vk == VK_M {
+            self.bigmap_open = true;
+        }
+    }
+    fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+    fn mouse_left_click(&mut self) {}
+    fn mouse_left_click_client(&mut self, x: i32, y: i32) {
+        self.events.push(format!("click({x},{y})"));
+        if x >= 1700 && y >= 980 {
+            self.region_drawer_open = true;
+        } else if self.region_drawer_open && x == 1620 && y == 460 {
+            self.region_drawer_open = false;
+            self.view_center = (-4400.0, -3050.0);
+            self.events.push("switched_to_inazuma".into());
+        } else if x > 1400 && y > 800 {
+            self.clicked_tp_btn = true;
+        }
+    }
+    fn mouse_drag_client(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) {
+        self.events.push(format!("drag({x1},{y1}->{x2},{y2})"));
+    }
+    fn mouse_wheel(&mut self, _: i32) {}
+    fn release_all_keys(&mut self) {}
+    fn on_progress(&mut self, _: usize, _: usize) {}
+    fn on_log(&mut self, _: LogLevel, msg: String) {
+        self.events.push(msg);
+    }
+}
+
+#[test]
+fn mock_cross_region_teleport_switches_country_before_panning() {
+    let mut host = CrossRegionMockHost {
+        auto_pick_frame: None,
+        checked_input_error: None,
+        pos: (270.0, -666.0),
+        view_center: (270.0, -666.0),
+        bigmap_open: false,
+        region_drawer_open: false,
+        clicked_tp_btn: false,
+        events: Vec::new(),
+    };
+
+    TpTask::teleport(&mut host, -4350.0, -3010.0).unwrap();
+    assert!(host.events.iter().any(|e| e == "switched_to_inazuma"));
+    assert!((host.pos.0 - (-4350.0)).abs() < 1.0);
+    assert!((host.pos.1 - (-3010.0)).abs() < 1.0);
+}
+
+struct ZoomInMockHost {
+    auto_pick_frame: Option<crate::auto_pick::AutoPickFrame>,
+    checked_input_error: Option<String>,
+    pos: (f32, f32),
+    view_center: (f64, f64),
+    zoom: f32,
+    bigmap_open: bool,
+    clicked_tp_pin_zoomed_in: bool,
+    clicked_tp_btn: bool,
+    events: Vec<String>,
+}
+
+impl PathingHost for ZoomInMockHost {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+    fn dpi_scale(&self) -> f32 {
+        1.0
+    }
+    fn focus_game_window(&mut self) {}
+    fn capture_minimap(
+        &mut self,
+        prev: Option<(f32, f32)>,
+    ) -> Result<Option<MinimapObservation>, String> {
+        if self.clicked_tp_btn {
+            self.pos = prev.unwrap_or(self.pos);
+            self.clicked_tp_btn = false;
+            self.bigmap_open = false;
+        }
+        Ok(Some(MinimapObservation {
+            game_x: self.pos.0,
+            game_y: self.pos.1,
+            confidence: 0.99,
+            camera_angle: 0.0,
+            camera_confidence: 0.9,
+            motion: MotionStatus::Normal,
+        }))
+    }
+    fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+        if !self.bigmap_open {
+            return Ok(None);
+        }
+        let half_x = (1920.0 * self.zoom as f64 / 2.361) * 0.5;
+        let half_y = (1080.0 * self.zoom as f64 / 2.361) * 0.5;
+        Ok(Some(BigMapObservation {
+            projection: BigMapProjection {
+                game_tl_x: (self.view_center.0 + half_x) as f32,
+                game_tl_y: (self.view_center.1 + half_y) as f32,
+                game_br_x: (self.view_center.0 - half_x) as f32,
+                game_br_y: (self.view_center.1 - half_y) as f32,
+                frame_width: 1920,
+                frame_height: 1080,
+            },
+            inliers: 75,
+        }))
+    }
+    fn capture_ocr_roi(
+        &mut self,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+    ) -> Result<Vec<OcrHit>, String> {
+        if self.clicked_tp_pin_zoomed_in {
+            Ok(vec![OcrHit {
+                text: "传送".into(),
+                center_x: 1600,
+                center_y: 960,
+                confidence: 1.0,
+            }])
+        } else {
+            Ok(vec![OcrHit {
+                text: "八酝岛".into(),
+                center_x: 1600,
+                center_y: 960,
+                confidence: 1.0,
+            }])
+        }
+    }
+    fn capture_auto_pick(&mut self) -> Result<Option<crate::auto_pick::AutoPickFrame>, String> {
+        Ok(self.auto_pick_frame.clone())
+    }
+    fn key_tap_checked(
+        &mut self,
+        vk: u16,
+        _: u64,
+        frame_size: (u32, u32),
+        observed_at: Instant,
+    ) -> Result<(), String> {
+        if observed_at.elapsed() > bgi_task::AUTO_PICK_MAX_OBSERVATION_AGE {
+            return Err("自动拾取帧已过期".into());
+        }
+        if let Some(error) = &self.checked_input_error {
+            return Err(error.clone());
+        }
+        assert_eq!(frame_size, (1280, 720));
+        if vk == VK_F {
+            self.events.push("press_F".into());
+        }
+        Ok(())
+    }
+    fn set_minimap_prev_pos(&mut self, x: f32, y: f32) {
+        self.pos = (x, y);
+    }
+    fn reset_minimap_prev_pos(&mut self) {}
+    fn sleep_ms(&mut self, _: u64) {}
+    fn key_down(&mut self, _: u16) {}
+    fn key_up(&mut self, _: u16) {}
+    fn key_tap(&mut self, vk: u16, _: u64) {
+        if vk == VK_M {
+            self.bigmap_open = true;
+        } else if vk == VK_ESCAPE {
+            self.bigmap_open = false;
+        }
+    }
+    fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+    fn mouse_move_client(&mut self, x: i32, y: i32) {
+        self.events.push(format!("move_client({x},{y})"));
+    }
+    fn mouse_left_click(&mut self) {}
+    fn mouse_left_click_client(&mut self, x: i32, y: i32) {
+        self.events.push(format!("click({x},{y})"));
+        if x > 1400 && y > 800 {
+            self.clicked_tp_btn = true;
+        } else if self.zoom <= BIGMAP_CLICK_MAX_ZOOM {
+            self.clicked_tp_pin_zoomed_in = true;
+        }
+    }
+    fn mouse_drag_client(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) {
+        self.events.push(format!("drag({x1},{y1}->{x2},{y2})"));
+        let scale = self.zoom as f64 / 2.361;
+        self.view_center.0 += (x2 - x1) as f64 * scale;
+        self.view_center.1 += (y2 - y1) as f64 * scale;
+    }
+    fn mouse_wheel(&mut self, notches: i32) {
+        self.events.push(format!("wheel({notches})"));
+        self.zoom = (self.zoom - notches as f32 * BIGMAP_ZOOM_PER_NOTCH).clamp(1.0, 6.0);
+    }
+    fn release_all_keys(&mut self) {}
+    fn on_progress(&mut self, _: usize, _: usize) {}
+    fn on_log(&mut self, _: LogLevel, msg: String) {
+        self.events.push(msg);
+    }
+}
+
+#[test]
+fn mock_zooms_in_and_centers_before_clicking_teleport() {
+    // Reproduces log scenario: map zoomed way out (zoom=5.8, span~4709x2655) with target near top edge.
+    let mut host = ZoomInMockHost {
+        auto_pick_frame: None,
+        checked_input_error: None,
+        pos: (9561.8, 5321.7),
+        view_center: (9514.3, 4664.8),
+        zoom: 5.8,
+        bigmap_open: false,
+        clicked_tp_pin_zoomed_in: false,
+        clicked_tp_btn: false,
+        events: Vec::new(),
+    };
+
+    TpTask::teleport(&mut host, 9561.8, 5321.7).unwrap();
+    assert!(
+        host.zoom <= BIGMAP_CLICK_MAX_ZOOM,
+        "expected zoom <= 3.4, got {}",
+        host.zoom
+    );
+    assert!(host.clicked_tp_pin_zoomed_in);
+    assert!(
+        host.events
+            .iter()
+            .any(|e| e.starts_with("move_client(960,540)"))
+    );
+    assert!(
+        host.events
+            .iter()
+            .any(|e| e.starts_with("wheel(") && !e.contains('-'))
+    );
+}
+
+struct LoadingFalsePositiveHost {
+    poll_count: usize,
+    clicked_tp_btn: bool,
+    events: Vec<String>,
+}
+
+impl PathingHost for LoadingFalsePositiveHost {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+    fn dpi_scale(&self) -> f32 {
+        1.0
+    }
+    fn focus_game_window(&mut self) {}
+    fn capture_minimap(
+        &mut self,
+        _: Option<(f32, f32)>,
+    ) -> Result<Option<MinimapObservation>, String> {
+        self.poll_count += 1;
+        let pos = if self.poll_count <= 2 {
+            (-5228.0, -6149.4)
+        } else {
+            (3656.2, 2433.5)
+        };
+        Ok(Some(MinimapObservation {
+            game_x: pos.0,
+            game_y: pos.1,
+            confidence: 0.96,
+            camera_angle: 0.0,
+            camera_confidence: 0.9,
+            motion: MotionStatus::Normal,
+        }))
+    }
+    fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+        Ok(Some(BigMapObservation {
+            projection: BigMapProjection {
+                game_tl_x: 3656.2 + 950.0,
+                game_tl_y: 2433.5 + 540.0,
+                game_br_x: 3656.2 - 950.0,
+                game_br_y: 2433.5 - 540.0,
+                frame_width: 1920,
+                frame_height: 1080,
+            },
+            inliers: 60,
+        }))
+    }
+    fn capture_ocr_roi(
+        &mut self,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+    ) -> Result<Vec<OcrHit>, String> {
+        Ok(vec![OcrHit {
+            text: "传送".into(),
+            center_x: 1691,
+            center_y: 1007,
+            confidence: 1.0,
+        }])
+    }
+    fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+    fn reset_minimap_prev_pos(&mut self) {
+        self.events.push("reset_prev".into());
+    }
+    fn sleep_ms(&mut self, _: u64) {}
+    fn key_down(&mut self, _: u16) {}
+    fn key_up(&mut self, _: u16) {}
+    fn key_tap(&mut self, _: u16, _: u64) {}
+    fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+    fn mouse_left_click(&mut self) {}
+    fn mouse_left_click_client(&mut self, x: i32, y: i32) {
+        if x > 1400 && y > 800 {
+            self.clicked_tp_btn = true;
+        }
+    }
+    fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+    fn mouse_wheel(&mut self, _: i32) {}
+    fn release_all_keys(&mut self) {}
+    fn on_progress(&mut self, _: usize, _: usize) {}
+    fn on_log(&mut self, _: LogLevel, msg: String) {
+        self.events.push(msg);
+    }
+}
+
+#[test]
+fn mock_teleport_ignores_distant_loading_false_positive() {
+    let mut host = LoadingFalsePositiveHost {
+        poll_count: 0,
+        clicked_tp_btn: false,
+        events: Vec::new(),
+    };
+    TpTask::teleport(&mut host, 3656.2, 2433.5).unwrap();
+    assert!(
+        host.poll_count >= 3,
+        "should ignore first two far false positives"
+    );
+    assert!(host.events.iter().any(|e| e == "reset_prev"));
+}
+
+struct LayeredMapMockHost {
+    pos: (f32, f32),
+    bigmap_open: bool,
+    on_underground_layer: bool,
+    clicked_tp_btn: bool,
+    events: Vec<String>,
+}
+
+impl PathingHost for LayeredMapMockHost {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+    fn dpi_scale(&self) -> f32 {
+        1.0
+    }
+    fn focus_game_window(&mut self) {}
+    fn capture_minimap(
+        &mut self,
+        prev: Option<(f32, f32)>,
+    ) -> Result<Option<MinimapObservation>, String> {
+        if self.clicked_tp_btn {
+            self.pos = prev.unwrap_or(self.pos);
+            self.clicked_tp_btn = false;
+            self.bigmap_open = false;
+        }
+        Ok(Some(MinimapObservation {
+            game_x: self.pos.0,
+            game_y: self.pos.1,
+            confidence: 0.99,
+            camera_angle: 0.0,
+            camera_confidence: 0.9,
+            motion: MotionStatus::Normal,
+        }))
+    }
+    fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+        if !self.bigmap_open {
+            return Ok(None);
+        }
+        let inliers = if self.on_underground_layer { 4 } else { 72 };
+        Ok(Some(BigMapObservation {
+            projection: BigMapProjection {
+                game_tl_x: 960.0,
+                game_tl_y: 540.0,
+                game_br_x: -960.0,
+                game_br_y: -540.0,
+                frame_width: 1920,
+                frame_height: 1080,
+            },
+            inliers,
+        }))
+    }
+    fn capture_ocr_roi(
+        &mut self,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+    ) -> Result<Vec<OcrHit>, String> {
+        Ok(vec![OcrHit {
+            text: "传送".into(),
+            center_x: 1691,
+            center_y: 1007,
+            confidence: 1.0,
+        }])
+    }
+    fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+    fn reset_minimap_prev_pos(&mut self) {}
+    fn sleep_ms(&mut self, _: u64) {}
+    fn key_down(&mut self, _: u16) {}
+    fn key_up(&mut self, _: u16) {}
+    fn key_tap(&mut self, vk: u16, _: u64) {
+        if vk == VK_M {
+            self.bigmap_open = true;
+        }
+    }
+    fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+    fn mouse_left_click(&mut self) {}
+    fn mouse_left_click_client(&mut self, x: i32, y: i32) {
+        self.events.push(format!("click({x},{y})"));
+        if x == 1843 && y == 503 {
+            self.on_underground_layer = false;
+            self.events.push("switched_to_ground_layer".into());
+        } else if x > 1400 && y > 800 {
+            self.clicked_tp_btn = true;
+        }
+    }
+    fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+    fn mouse_wheel(&mut self, _: i32) {}
+    fn detect_bigmap_layer_buttons(&mut self) -> Result<BigMapLayerButtons, String> {
+        if self.bigmap_open && self.on_underground_layer {
+            Ok(BigMapLayerButtons {
+                underground_switch: Some((1841, 577)),
+                to_ground: Some((1843, 503)),
+            })
+        } else {
+            Ok(BigMapLayerButtons::default())
+        }
+    }
+    fn release_all_keys(&mut self) {}
+    fn on_progress(&mut self, _: usize, _: usize) {}
+    fn on_log(&mut self, _: LogLevel, msg: String) {
+        self.events.push(msg);
+    }
+}
+
+#[test]
+fn mock_switches_from_layered_map_to_ground_before_teleport() {
+    let mut host = LayeredMapMockHost {
+        pos: (0.0, 0.0),
+        bigmap_open: true,
+        on_underground_layer: true,
+        clicked_tp_btn: false,
+        events: Vec::new(),
+    };
+    TpTask::teleport(&mut host, 25.0, -30.0).unwrap();
+    assert!(!host.on_underground_layer);
+    assert!(host.events.iter().any(|e| e == "switched_to_ground_layer"));
+}
+
+struct ActionMoveMockHost {
+    pos: (f32, f32),
+    motion: MotionStatus,
+    w_down: bool,
+    events: Vec<String>,
+}
+
+impl PathingHost for ActionMoveMockHost {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+    fn dpi_scale(&self) -> f32 {
+        1.0
+    }
+    fn focus_game_window(&mut self) {}
+    fn capture_minimap(
+        &mut self,
+        _: Option<(f32, f32)>,
+    ) -> Result<Option<MinimapObservation>, String> {
+        Ok(Some(MinimapObservation {
+            game_x: self.pos.0,
+            game_y: self.pos.1,
+            confidence: 0.99,
+            camera_angle: 180.0,
+            camera_confidence: 0.9,
+            motion: self.motion,
+        }))
+    }
+    fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+        Ok(None)
+    }
+    fn capture_ocr_roi(
+        &mut self,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+    ) -> Result<Vec<OcrHit>, String> {
+        Ok(Vec::new())
+    }
+    fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+    fn reset_minimap_prev_pos(&mut self) {}
+    fn sleep_ms(&mut self, _: u64) {
+        if self.w_down {
+            self.pos.0 += 4.0;
+        }
+    }
+    fn key_down(&mut self, vk: u16) {
+        if vk == VK_W {
+            self.w_down = true;
+        }
+    }
+    fn key_up(&mut self, vk: u16) {
+        if vk == VK_W {
+            self.w_down = false;
+        }
+    }
+    fn key_tap(&mut self, vk: u16, _: u64) {
+        self.events.push(format!("key_tap({vk:#x})"));
+        if vk == VK_SPACE {
+            self.motion = MotionStatus::Fly;
+        }
+    }
+    fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+    fn mouse_left_click(&mut self) {
+        self.events.push("left_click".into());
+        self.motion = MotionStatus::Normal;
+    }
+    fn mouse_right_click(&mut self) {
+        self.events.push("right_dash".into());
+    }
+    fn mouse_left_click_client(&mut self, _: i32, _: i32) {}
+    fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+    fn mouse_wheel(&mut self, _: i32) {}
+    fn detect_motion_status(&mut self) -> Result<MotionStatus, String> {
+        Ok(self.motion)
+    }
+    fn release_all_keys(&mut self) {}
+    fn on_progress(&mut self, _: usize, _: usize) {}
+    fn on_log(&mut self, _: LogLevel, msg: String) {
+        self.events.push(msg);
+    }
+}
+
+#[test]
+fn mock_dash_jump_and_fly_move_modes() {
+    let task = PathingTaskFile {
+        info: PathingInfo {
+            name: "ActionTest".into(),
+            ..Default::default()
+        },
+        positions: vec![
+            Waypoint {
+                x: 12.0,
+                y: 0.0,
+                waypoint_type: "path".into(),
+                move_mode: "dash".into(),
+                action: None,
+                action_params: None,
+                ..Default::default()
+            },
+            Waypoint {
+                x: 24.0,
+                y: 0.0,
+                waypoint_type: "path".into(),
+                move_mode: "jump".into(),
+                action: None,
+                action_params: None,
+                ..Default::default()
+            },
+            Waypoint {
+                x: 36.0,
+                y: 0.0,
+                waypoint_type: "path".into(),
+                move_mode: "fly".into(),
+                action: Some("stop_flying".into()),
+                action_params: None,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut host = ActionMoveMockHost {
+        pos: (0.0, 0.0),
+        motion: MotionStatus::Normal,
+        w_down: false,
+        events: Vec::new(),
+    };
+    PathExecutor::run(&mut host, "ActionTest", &task).unwrap();
+    assert!(host.events.iter().any(|e| e == "right_dash"));
+    assert!(host.events.iter().any(|e| e == "key_tap(0x20)"));
+    assert!(host.events.iter().any(|e| e == "left_click"));
+}
+
+#[test]
+fn retryable_error_matches_revive_swimming_and_excludes_hard_errors() {
+    assert!(is_retryable_error("检测到复苏界面，存在角色被击败，前往七天神像复活"));
+    assert!(is_retryable_error("战斗过程检测到游泳，前往七天神像重试"));
+    assert!(is_retryable_error("回血完成后重试路线"));
+    assert!(is_retryable_error("路线出现3次卡死"));
+    assert!(is_retryable_error("[3/10] 移动超时"));
+
+    assert!(!is_retryable_error(
+        "检测到复苏界面，存在角色被击败，前往七天神像复活；恢复失败：传送失败"
+    ));
+    assert!(!is_retryable_error("已手动停止寻路"));
+    assert!(!is_retryable_error("自动战斗超时结束"));
+    assert!(!is_retryable_error("队伍存在未识别身份，禁止执行战斗脚本"));
+}
+
+struct ReviveRetryMockHost {
+    pos: (f32, f32),
+    fight_calls: usize,
+    minimap_resets: usize,
+    events: Vec<String>,
+}
+
+impl PathingHost for ReviveRetryMockHost {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+    fn dpi_scale(&self) -> f32 {
+        1.0
+    }
+    fn focus_game_window(&mut self) {}
+    fn capture_minimap(
+        &mut self,
+        _prev: Option<(f32, f32)>,
+    ) -> Result<Option<MinimapObservation>, String> {
+        Ok(Some(MinimapObservation {
+            game_x: self.pos.0,
+            game_y: self.pos.1,
+            confidence: 0.99,
+            camera_angle: 0.0,
+            camera_confidence: 0.95,
+            motion: MotionStatus::Normal,
+        }))
+    }
+    fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+        Ok(None)
+    }
+    fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> {
+        Ok(Vec::new())
+    }
+    fn set_minimap_prev_pos(&mut self, x: f32, y: f32) {
+        self.pos = (x, y);
+    }
+    fn reset_minimap_prev_pos(&mut self) {
+        self.minimap_resets += 1;
+    }
+    fn sleep_ms(&mut self, _: u64) {}
+    fn key_down(&mut self, _: u16) {}
+    fn key_up(&mut self, _: u16) {}
+    fn key_tap(&mut self, _: u16, _: u64) {}
+    fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+    fn mouse_left_click(&mut self) {}
+    fn mouse_left_click_client(&mut self, _: i32, _: i32) {}
+    fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+    fn mouse_wheel(&mut self, _: i32) {}
+    fn release_all_keys(&mut self) {
+        self.events.push("release_all_keys".into());
+    }
+    fn run_fight(&mut self, _params: Option<&str>) -> Result<(), String> {
+        self.fight_calls += 1;
+        if self.fight_calls == 1 {
+            return Err("检测到复苏界面，存在角色被击败，前往七天神像复活".into());
+        }
+        Ok(())
+    }
+    fn on_progress(&mut self, _: usize, _: usize) {}
+    fn on_log(&mut self, _: LogLevel, msg: String) {
+        self.events.push(msg);
+    }
+}
+
+#[test]
+fn revive_in_fight_retries_current_segment_instead_of_aborting_route() {
+    let task = PathingTaskFile {
+        info: PathingInfo {
+            name: "ReviveRetryTest".into(),
+            ..Default::default()
+        },
+        positions: vec![Waypoint {
+            x: 10.0,
+            y: 20.0,
+            waypoint_type: "path".into(),
+            move_mode: "walk".into(),
+            action: Some("fight".into()),
+            action_params: None,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut host = ReviveRetryMockHost {
+        pos: (10.0, 20.0),
+        fight_calls: 0,
+        minimap_resets: 0,
+        events: Vec::new(),
+    };
+    PathExecutor::run(&mut host, "ReviveRetryTest", &task).unwrap();
+    assert_eq!(host.fight_calls, 2);
+    assert!(host.minimap_resets >= 2);
+    assert!(host.events.iter().any(|e| e.contains("重试当前段")));
+}

@@ -1,0 +1,535 @@
+use std::time::{Duration, Instant};
+
+use bgi_control::LogLevel;
+
+use crate::planner::{
+    CountryAnchor, compute_bigmap_drag, distance_2d, estimate_bigmap_zoom_level,
+    is_bigmap_click_in_safe_zone, normalize_region_ocr_text, predict_post_zoom_click,
+    project_bigmap_click, should_switch_country,
+};
+
+use super::{
+    BIGMAP_CLICK_MAX_ZOOM, BIGMAP_CLICK_TARGET_ZOOM, BIGMAP_ZOOM_PER_NOTCH, BigMapObservation,
+    PathingHost, VK_ESCAPE, VK_M,
+};
+
+pub struct TpTask;
+
+impl TpTask {
+    pub fn teleport<H: PathingHost + ?Sized>(
+        host: &mut H,
+        tp_x: f64,
+        tp_y: f64,
+    ) -> Result<(), String> {
+        host.on_log(
+            LogLevel::Info,
+            format!("TpTask: 开始传送至 ({tp_x:.1}, {tp_y:.1})"),
+        );
+        host.focus_game_window();
+
+        let bigmap = Self::ensure_bigmap_open(host)?;
+        if let Err(err) = Self::select_and_confirm_teleport(host, bigmap, tp_x, tp_y) {
+            host.key_tap(VK_ESCAPE, 40);
+            host.sleep_ms(300);
+            return Err(err);
+        }
+
+        // Wait briefly for the teleport transition/loading screen to begin so we do not
+        // mistake the pre-teleport world or early fade frame for arrival.
+        host.sleep_ms(900);
+        host.reset_minimap_prev_pos();
+
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(25) {
+            if host.is_cancelled() {
+                return Err("已取消".to_string());
+            }
+            if let Ok(Some(obs)) = host.capture_minimap(Some((tp_x as f32, tp_y as f32))) {
+                let arrived_dist = distance_2d(obs.game_x as f64, obs.game_y as f64, tp_x, tp_y);
+                if obs.confidence >= 0.72 && arrived_dist <= 160.0 {
+                    host.set_minimap_prev_pos(obs.game_x, obs.game_y);
+                    host.sleep_ms(600);
+                    host.on_log(
+                        LogLevel::Info,
+                        format!(
+                            "TpTask: 传送完成 pos=({:.1}, {:.1}) -> target=({tp_x:.1}, {tp_y:.1})",
+                            obs.game_x, obs.game_y
+                        ),
+                    );
+                    return Ok(());
+                }
+                host.on_log(
+                    LogLevel::Debug,
+                    format!(
+                        "TpTask: 忽略加载期远距离匹配 pos=({:.1}, {:.1}) dist={arrived_dist:.1} conf={:.3}",
+                        obs.game_x, obs.game_y, obs.confidence
+                    ),
+                );
+                host.reset_minimap_prev_pos();
+            }
+            host.sleep_ms(350);
+        }
+
+        Err("TpTask: 等待传送加载回到大世界超时 (25s)".to_string())
+    }
+
+    fn zoom_bigmap_centered<H: PathingHost + ?Sized>(
+        host: &mut H,
+        frame_width: u32,
+        frame_height: u32,
+        notches: i32,
+    ) {
+        let cx = (frame_width.max(320) / 2) as i32;
+        let cy = (frame_height.max(240) / 2) as i32;
+        host.mouse_move_client(cx, cy);
+        host.sleep_ms(20);
+        host.mouse_wheel(notches);
+    }
+
+    fn capture_bigmap_after_zoom<H: PathingHost + ?Sized>(
+        host: &mut H,
+        frame_width: u32,
+        frame_height: u32,
+        notches: i32,
+        delay_ms: u64,
+    ) -> Result<Option<BigMapObservation>, String> {
+        Self::zoom_bigmap_centered(host, frame_width, frame_height, notches);
+        host.sleep_ms(delay_ms);
+        host.capture_bigmap()
+    }
+
+    fn select_and_confirm_teleport<H: PathingHost + ?Sized>(
+        host: &mut H,
+        mut bigmap: BigMapObservation,
+        tp_x: f64,
+        tp_y: f64,
+    ) -> Result<(), String> {
+        let cur_x = ((bigmap.projection.game_tl_x + bigmap.projection.game_br_x) * 0.5) as f64;
+        let cur_y = ((bigmap.projection.game_tl_y + bigmap.projection.game_br_y) * 0.5) as f64;
+        if let Some(anchor) = should_switch_country(Some((cur_x, cur_y)), tp_x, tp_y) {
+            let w = bigmap.projection.frame_width;
+            let h = bigmap.projection.frame_height;
+            host.on_log(
+                LogLevel::Info,
+                format!(
+                    "TpTask: 当前中心 ({cur_x:.0}, {cur_y:.0}) 距目标 ({tp_x:.0}, {tp_y:.0}) 较远，尝试切换地区 -> {}",
+                    anchor.name
+                ),
+            );
+            if Self::switch_country_map(host, anchor, w, h)? {
+                bigmap = match host.capture_bigmap()? {
+                    Some(bm) if bm.inliers >= 12 => bm,
+                    _ => match Self::capture_bigmap_after_zoom(host, w, h, -5, 220)? {
+                        Some(bm) if bm.inliers >= 12 => bm,
+                        _ => match Self::capture_bigmap_after_zoom(host, w, h, 3, 220)? {
+                            Some(bm) if bm.inliers >= 12 => bm,
+                            _ => {
+                                return Err(format!(
+                                    "切换地区 [{}] 后大地图 SIFT 定位失败，请检查 Teyvat 地图资源版本",
+                                    anchor.name
+                                ));
+                            }
+                        },
+                    },
+                };
+            }
+        }
+
+        let mut selected = false;
+        let mut zoom_outs = 0usize;
+        let mut zoom_ins = 0usize;
+        let mut stall_count = 0usize;
+        let mut last_center: Option<(f64, f64)> = None;
+
+        for step in 0..22 {
+            if host.is_cancelled() {
+                return Err("已取消".to_string());
+            }
+            // 拖图/点击大地图前确认焦点：暂停期间不得拖动地图。
+            host.ensure_focus()?;
+            let Some((cx, cy)) = project_bigmap_click(&bigmap.projection, tp_x, tp_y) else {
+                return Err("大地图投影无效".to_string());
+            };
+            let w = bigmap.projection.frame_width;
+            let h = bigmap.projection.frame_height;
+            let est_zoom = estimate_bigmap_zoom_level(&bigmap.projection);
+
+            let in_safe_zone = is_bigmap_click_in_safe_zone(cx, cy, w, h);
+            if in_safe_zone {
+                if est_zoom > BIGMAP_CLICK_MAX_ZOOM && zoom_ins < 4 {
+                    let (pred_x, pred_y) =
+                        predict_post_zoom_click(cx, cy, w, h, est_zoom, BIGMAP_CLICK_TARGET_ZOOM);
+                    if is_bigmap_click_in_safe_zone(pred_x, pred_y, w, h) {
+                        let notches = ((est_zoom - BIGMAP_CLICK_TARGET_ZOOM)
+                            / BIGMAP_ZOOM_PER_NOTCH)
+                            .round()
+                            .clamp(2.0, 12.0) as i32;
+                        host.on_log(
+                            LogLevel::Info,
+                            format!(
+                                "TpTask: 当前大地图过小 (zoom≈{est_zoom:.2} > {BIGMAP_CLICK_MAX_ZOOM:.1})，滚轮放大 (+{notches}) 后再点击"
+                            ),
+                        );
+                        zoom_ins += 1;
+                        last_center = None;
+                        bigmap = match Self::capture_bigmap_after_zoom(host, w, h, notches, 240)? {
+                            Some(bm) if bm.inliers >= 12 => bm,
+                            _ => {
+                                zoom_ins = 4;
+                                match Self::capture_bigmap_after_zoom(host, w, h, -3, 240)? {
+                                    Some(bm) if bm.inliers >= 12 => bm,
+                                    _ => {
+                                        return Err("滚轮放大后大地图 SIFT 定位失效".to_string());
+                                    }
+                                }
+                            }
+                        };
+                        continue;
+                    }
+                    host.on_log(
+                        LogLevel::Debug,
+                        format!(
+                            "TpTask: 目标 ({cx:.0}, {cy:.0}) 放大后可能出界 ({pred_x:.0}, {pred_y:.0})，先向中心拖动"
+                        ),
+                    );
+                } else {
+                    host.on_log(
+                        LogLevel::Info,
+                        format!(
+                            "TpTask: 目标点位于屏幕 ({cx:.0}, {cy:.0}, zoom≈{est_zoom:.2})，点击选中 (第 {} 步)",
+                            step + 1
+                        ),
+                    );
+                    host.mouse_left_click_client(cx.round() as i32, cy.round() as i32);
+                    host.sleep_ms(450);
+                    selected = true;
+                    break;
+                }
+            }
+
+            let off_dist = ((cx - w as f32 * 0.5).powi(2) + (cy - h as f32 * 0.5).powi(2)).sqrt();
+            if !in_safe_zone && zoom_outs < 2 && off_dist > (w.max(h) as f32) * 1.15 {
+                zoom_outs += 1;
+                last_center = None;
+                host.on_log(
+                    LogLevel::Debug,
+                    format!(
+                        "TpTask: 目标偏离屏外较远 ({off_dist:.0}px)，滚轮缩小大地图 ({zoom_outs}/2)"
+                    ),
+                );
+                if let Some(bm) = Self::capture_bigmap_after_zoom(host, w, h, -5, 220)?
+                    && bm.inliers >= 12
+                {
+                    bigmap = bm;
+                    continue;
+                }
+            }
+
+            let cur_x = ((bigmap.projection.game_tl_x + bigmap.projection.game_br_x) * 0.5) as f64;
+            let cur_y = ((bigmap.projection.game_tl_y + bigmap.projection.game_br_y) * 0.5) as f64;
+            if let Some((px, py)) = last_center {
+                let moved = distance_2d(px, py, cur_x, cur_y);
+                if moved < 25.0 {
+                    stall_count += 1;
+                    host.on_log(
+                        LogLevel::Warn,
+                        format!(
+                            "TpTask: 上次拖拽位移过小 ({moved:.1})，第 {stall_count} 次自动偏移拖拽区域"
+                        ),
+                    );
+                } else {
+                    stall_count = 0;
+                }
+            }
+            last_center = Some((cur_x, cur_y));
+
+            let (mut x1, mut y1, mut x2, mut y2) = compute_bigmap_drag(cx, cy, w, h);
+            if stall_count > 0 {
+                let scale = ((w as f32 / 1920.0).min(h as f32 / 1080.0)).max(0.5);
+                let offsets: &[(f32, f32)] = &[
+                    (180.0, 0.0),
+                    (-180.0, 0.0),
+                    (0.0, 140.0),
+                    (0.0, -140.0),
+                    (220.0, 120.0),
+                    (-220.0, -120.0),
+                ];
+                let (ox, oy) = offsets[(stall_count - 1) % offsets.len()];
+                let ox_i = (ox * scale).round() as i32;
+                let oy_i = (oy * scale).round() as i32;
+                let pad_x = (140.0 * scale).round() as i32;
+                let pad_y = (120.0 * scale).round() as i32;
+                let max_x = (w as i32) - pad_x;
+                let max_y = (h as i32) - pad_y;
+                if x1 + ox_i >= pad_x
+                    && x1 + ox_i <= max_x
+                    && x2 + ox_i >= pad_x
+                    && x2 + ox_i <= max_x
+                {
+                    x1 += ox_i;
+                    x2 += ox_i;
+                }
+                if y1 + oy_i >= pad_y
+                    && y1 + oy_i <= max_y
+                    && y2 + oy_i >= pad_y
+                    && y2 + oy_i <= max_y
+                {
+                    y1 += oy_i;
+                    y2 += oy_i;
+                }
+            }
+
+            host.on_log(
+                LogLevel::Info,
+                format!(
+                    "TpTask: 拖拽大地图 step={} zoom≈{est_zoom:.2} cur=({cur_x:.0},{cur_y:.0}) tp=({tp_x:.0},{tp_y:.0}) click=({cx:.0},{cy:.0}) drag=({x1},{y1})->({x2},{y2}) inliers={}",
+                    step + 1,
+                    bigmap.inliers
+                ),
+            );
+            host.mouse_drag_client(x1, y1, x2, y2);
+            host.sleep_ms(200);
+
+            bigmap = match host.capture_bigmap()? {
+                Some(bm) if bm.inliers >= 12 => bm,
+                _ => Self::capture_bigmap_after_zoom(host, w, h, -5, 240)?
+                    .ok_or_else(|| "拖拽大地图后 SIFT 定位失效".to_string())?,
+            };
+        }
+
+        if !selected {
+            return Err(format!("拖拽超过上限仍未接近传送点 ({tp_x:.1}, {tp_y:.1})"));
+        }
+
+        Self::confirm_teleport_panel(host)
+    }
+
+    fn switch_to_ground_map_layer_if_needed<H: PathingHost + ?Sized>(
+        host: &mut H,
+    ) -> Result<bool, String> {
+        let mut clicked_switch = false;
+        let mut clicked_ground = false;
+
+        for attempt in 0..10 {
+            if host.is_cancelled() {
+                return Err("已取消".to_string());
+            }
+            let buttons = host.detect_bigmap_layer_buttons()?;
+            if let Some((gx, gy)) = buttons.to_ground {
+                if !clicked_ground {
+                    host.on_log(
+                        LogLevel::Info,
+                        format!("TpTask: 检测到分层地图界面，点击切回地表图层 ({gx}, {gy})"),
+                    );
+                    host.mouse_left_click_client(gx, gy);
+                    host.sleep_ms(260);
+                    clicked_ground = true;
+                    continue;
+                }
+                if buttons.underground_switch.is_none() && attempt >= 1 {
+                    return Ok(true);
+                }
+            } else if let Some((sx, sy)) = buttons.underground_switch {
+                if !clicked_switch {
+                    host.on_log(
+                        LogLevel::Info,
+                        format!("TpTask: 检测到分层地图开关 ({sx}, {sy})，点击展开图层列表"),
+                    );
+                    host.mouse_left_click_client(sx, sy);
+                    host.sleep_ms(260);
+                    clicked_switch = true;
+                    continue;
+                }
+            } else {
+                return Ok(clicked_ground || clicked_switch);
+            }
+
+            host.sleep_ms(140);
+        }
+
+        Ok(clicked_ground || clicked_switch)
+    }
+
+    fn ensure_bigmap_open<H: PathingHost + ?Sized>(
+        host: &mut H,
+    ) -> Result<BigMapObservation, String> {
+        for attempt in 0..4 {
+            if host.is_cancelled() {
+                return Err("已取消".to_string());
+            }
+            host.ensure_focus()?;
+            match host.capture_bigmap() {
+                Ok(Some(bm)) if bm.inliers >= 12 => {
+                    let cx = (bm.projection.game_tl_x + bm.projection.game_br_x) * 0.5;
+                    let cy = (bm.projection.game_tl_y + bm.projection.game_br_y) * 0.5;
+                    host.on_log(
+                        LogLevel::Info,
+                        format!(
+                            "TpTask: 大地图 SIFT 定位成功 (attempt={}, inliers={}, center=({cx:.1}, {cy:.1}))",
+                            attempt + 1,
+                            bm.inliers,
+                        ),
+                    );
+                    return Ok(bm);
+                }
+                Ok(Some(bm)) => {
+                    host.on_log(
+                        LogLevel::Warn,
+                        format!(
+                            "TpTask: 第 {} 次大地图定位内点不足 (inliers={} < 12)，检查分层图层或调整视图",
+                            attempt + 1,
+                            bm.inliers
+                        ),
+                    );
+                }
+                Ok(None) => {
+                    host.on_log(
+                        LogLevel::Debug,
+                        format!(
+                            "TpTask: 第 {} 次检测大地图未匹配，尝试打开、切回地表图层或缩放地图",
+                            attempt + 1
+                        ),
+                    );
+                }
+                Err(err) => return Err(format!("TpTask: 大地图识别出错: {err}")),
+            }
+
+            if Self::switch_to_ground_map_layer_if_needed(host)? {
+                host.sleep_ms(320);
+                continue;
+            }
+
+            if attempt == 0 {
+                host.key_tap(VK_M, 50);
+            } else {
+                host.mouse_wheel(-5);
+            }
+            host.sleep_ms(850);
+        }
+        Err("TpTask: 打开大地图后仍无法通过 SIFT 定位当前视图".to_string())
+    }
+
+    fn switch_country_map<H: PathingHost + ?Sized>(
+        host: &mut H,
+        anchor: &CountryAnchor,
+        frame_width: u32,
+        frame_height: u32,
+    ) -> Result<bool, String> {
+        let w = frame_width.max(640) as f32;
+        let h = frame_height.max(360) as f32;
+        let scale = (w / 1920.0).min(h / 1080.0);
+
+        // Mirrors C# TpTask.TrySwitchArea: click bottom-right region switcher button.
+        let btn_x = (w - 160.0 * scale).round() as i32;
+        let btn_y = (h - 60.0 * scale).round() as i32;
+        host.on_log(
+            LogLevel::Info,
+            format!(
+                "TpTask: 点击右下角地区按钮 ({btn_x},{btn_y}) (视口 {frame_width}x{frame_height}, scale={scale:.2}) 寻找 [{}]",
+                anchor.name
+            ),
+        );
+        host.mouse_left_click_client(btn_x, btn_y);
+        host.sleep_ms(120);
+
+        let aliases: Vec<String> = anchor
+            .aliases
+            .iter()
+            .map(|a| normalize_region_ocr_text(a))
+            .collect();
+        let mut last_candidates = Vec::new();
+
+        for _attempt in 0..16 {
+            if host.is_cancelled() {
+                return Err("已取消".to_string());
+            }
+            let hits = host.capture_ocr_roi(0.66, 0.0, 1.0, 1.0)?;
+            last_candidates = hits.iter().map(|h| h.text.clone()).collect();
+
+            let matched = hits
+                .iter()
+                .filter(|hit| {
+                    let norm = normalize_region_ocr_text(&hit.text);
+                    !norm.is_empty() && aliases.iter().any(|alias| norm.contains(alias))
+                })
+                .max_by_key(|hit| hit.center_y);
+
+            if let Some(hit) = matched {
+                host.on_log(
+                    LogLevel::Info,
+                    format!(
+                        "TpTask: OCR 命中地区 [{}] -> '{}' ({}, {})，点击切换",
+                        anchor.name, hit.text, hit.center_x, hit.center_y
+                    ),
+                );
+                host.mouse_left_click_client(hit.center_x, hit.center_y);
+                host.sleep_ms(480);
+                return Ok(true);
+            }
+            host.sleep_ms(80);
+        }
+
+        host.on_log(
+            LogLevel::Warn,
+            format!(
+                "TpTask: 切换地区 [{}] 未在右侧菜单识别到匹配项，OCR候选: {:?}，将回退直接拖拽地图",
+                anchor.name, last_candidates
+            ),
+        );
+        // Close region drawer if still open before falling back to dragging.
+        host.mouse_left_click_client((w * 0.45).round() as i32, (h * 0.50).round() as i32);
+        host.sleep_ms(150);
+        Ok(false)
+    }
+
+    fn confirm_teleport_panel<H: PathingHost + ?Sized>(host: &mut H) -> Result<(), String> {
+        for attempt in 0..3 {
+            if host.is_cancelled() {
+                return Err("已取消".to_string());
+            }
+            let hits = host.capture_ocr_roi(0.55, 0.25, 0.99, 0.98)?;
+            if let Some(tp_btn) = hits
+                .iter()
+                .find(|h| h.text.contains("传送") && !h.text.contains("锚点"))
+                .or_else(|| {
+                    hits.iter()
+                        .find(|h| h.text.eq_ignore_ascii_case("Teleport"))
+                })
+            {
+                host.on_log(
+                    LogLevel::Info,
+                    format!(
+                        "TpTask: 确认传送按钮 '{}' @ ({},{}) (第 {} 次)",
+                        tp_btn.text,
+                        tp_btn.center_x,
+                        tp_btn.center_y,
+                        attempt + 1
+                    ),
+                );
+                host.mouse_left_click_client(tp_btn.center_x, tp_btn.center_y);
+                host.sleep_ms(200);
+                return Ok(());
+            }
+
+            if attempt < 2
+                && let Some(cand) = hits.iter().find(|h| {
+                    h.text.contains("传送锚点")
+                        || h.text.contains("七天神像")
+                        || h.text.contains("秘境")
+                })
+            {
+                host.on_log(
+                    LogLevel::Info,
+                    format!("TpTask: 命中重叠候选「{}」，尝试展开", cand.text),
+                );
+                host.mouse_left_click_client(cand.center_x, cand.center_y);
+                host.sleep_ms(350);
+                continue;
+            }
+            host.sleep_ms(250);
+        }
+
+        host.key_tap(VK_ESCAPE, 40);
+        Err("TpTask: 点击地图点位后未识别到「传送」确认按钮".to_string())
+    }
+}

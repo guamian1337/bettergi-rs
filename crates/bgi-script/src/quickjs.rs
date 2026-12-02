@@ -91,6 +91,9 @@ async fn run_quickjs(
             let settings_json =
                 serde_json::to_string(&run.settings).unwrap_or_else(|_| "{}".into());
             ctx.globals().set("__settingsJson", settings_json)?;
+            let manifest_json =
+                serde_json::to_string(&kernel.api_manifest()).unwrap_or_else(|_| "[]".into());
+            ctx.globals().set("__apiManifest", manifest_json)?;
             let _: () = ctx.eval(SHIM)?;
             Ok(())
         })
@@ -194,6 +197,7 @@ async fn run_quickjs(
                 // idle 在没有可推进的 future 时会返回；稍作让出，避免空转。
                 tokio::task::yield_now().await;
             }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
         }
     }
 
@@ -1272,6 +1276,10 @@ import { runMain } from "./src/core/runner.js";
   if (typeof page.ocr !== "function" || typeof page.locator !== "function") {
     throw new Error("BvPage 异常");
   }
+  const pen = new Pen(Color.FromArgb(255, 0, 255, 178), 2);
+  if (pen.width !== 2 || pen.color.g !== 255 || Color.Red.r !== 255) {
+    throw new Error("Pen/Color 异常");
+  }
   for (const m of [
     "show", "close", "closeAll", "getWindowIds", "exists",
     "setClickThrough", "getClickThrough", "toggleClickThrough",
@@ -1305,6 +1313,74 @@ import { runMain } from "./src/core/runner.js";
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn bvpage_ocr_and_derive_crop_do_not_throw_non_configurable() {
+        struct BvMockKernel;
+        impl HostKernel for BvMockKernel {
+            fn sync_call(
+                &self,
+                method: &str,
+                _args: Vec<serde_json::Value>,
+            ) -> Result<serde_json::Value, HostError> {
+                match method {
+                    "captureGameRegion" => Ok(serde_json::json!({
+                        "$handle": 1, "$kind": "ImageRegion", "x": 0, "y": 0, "width": 1920, "height": 1080
+                    })),
+                    "RecognitionObject.ocr" => Ok(serde_json::json!({
+                        "$handle": 2, "$kind": "RecognitionObject"
+                    })),
+                    "region.findMulti" => Ok(serde_json::json!([
+                        { "$handle": 3, "$kind": "ImageRegion", "text": "每日委托", "exists": true }
+                    ])),
+                    "region.deriveCrop" => Ok(serde_json::json!({
+                        "$handle": 4, "$kind": "ImageRegion", "x": 10, "y": 20, "width": 100, "height": 50
+                    })),
+                    "region.drawSelf" => Ok(serde_json::Value::Null),
+                    _ => Ok(serde_json::Value::Null),
+                }
+            }
+            fn async_call(
+                &self,
+                _method: &str,
+                _args: Vec<serde_json::Value>,
+            ) -> crate::kernel::HostFuture {
+                Box::pin(async { Ok(serde_json::Value::Null) })
+            }
+            fn drop_handle(&self, _handle: HostHandle) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("bgi-qjs-bv-ocr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run = make_run(
+            &dir,
+            r#"
+(async function () {
+  const page = new BvPage();
+  const rect = new OpenCvSharp.OpenCvSharp.Rect(10, 20, 100, 50);
+  const res = page.Ocr(rect);
+  if (!Array.isArray(res) || res.count !== 1 || res.Count !== 1 || res[0].text !== "每日委托") {
+    throw new Error("BvPage.Ocr 结果异常");
+  }
+  const ro = RecognitionObject.ocr(rect);
+  const found = page.locator(ro).findAll();
+  if (!Array.isArray(found) || found.count !== 1) {
+    throw new Error("BvPage.locator(ro).findAll 异常");
+  }
+  const cap = captureGameRegion();
+  const crop = cap.DeriveCrop(10, 20, 100, 50);
+  crop.DrawSelf("icon", new Pen(Color.Red, 2));
+  crop.dispose();
+  cap.dispose();
+  return "ok";
+})()
+"#,
+        );
+        let outcome = QuickJsEngine.run(&run, Arc::new(BvMockKernel)).await.unwrap();
+        assert!(outcome.completed, "{outcome:?}");
+        assert_eq!(outcome.error, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn es_module_rejects_missing_or_escaping_imports() {
         let dir = std::env::temp_dir().join(format!("bgi-qjs-esm-err-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1324,6 +1400,171 @@ import { evil } from "../../outside.js";
             msg.contains("无法解析模块") || msg.contains("outside.js") || msg.contains("Compile"),
             "越界或缺失模块应返回明确编译错误: {msg}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compat_shim_exposes_engine_extend_globals_and_cv2_surface() {
+        let dir = std::env::temp_dir().join(format!("bgi-qjs-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run = make_run(
+            &dir,
+            r#"
+(async function () {
+  // 对齐 C# EngineExtend.cs 导出的核心全局类型/函数/对象
+  const requiredGlobals = [
+    "sleep", "getVersion", "keyDown", "keyUp", "keyPress",
+    "setGameMetrics", "getGameMetrics", "moveMouseBy", "moveMouseTo",
+    "click", "leftButtonClick", "leftButtonDown", "leftButtonUp",
+    "rightButtonClick", "rightButtonDown", "rightButtonUp",
+    "middleButtonClick", "middleButtonDown", "middleButtonUp",
+    "verticalScroll", "captureGameRegion", "getAvatars", "inputText",
+    "log", "file", "strategyFile", "genshin", "dispatcher",
+    "notification", "http", "serverTime", "ServerTime",
+    "pathingScript", "keyMouseScript", "htmlMask", "host",
+    "RecognitionObject", "OpenCvSharp", "Mat", "Point2f",
+    "ImageRegion", "Region", "GameCaptureRegion", "DesktopRegion",
+    "BvPage", "Color", "Pen", "KeyMouseHook",
+    "CancellationTokenSource", "CancellationToken",
+    "AutoFightParam", "AutoDomainParam", "AutoBossParam",
+    "AutoLeyLineOutcropParam", "AutoStygianOnslaughtParam",
+    "CountInventoryItemParam", "GridScreenName", "ItemIconRecognitionMode",
+    "PostMessage", "RealtimeTimer", "SoloTask", "AutoSkipConfig"
+  ];
+  for (const name of requiredGlobals) {
+    if (typeof globalThis[name] === "undefined") {
+      throw new Error("缺失 C# EngineExtend 全局导出: " + name);
+    }
+  }
+  // RecognitionObject 大小写折叠（camelCase / PascalCase 均可用）
+  if (typeof RecognitionObject.templateMatch !== "function" || typeof RecognitionObject.TemplateMatch !== "function") {
+    throw new Error("RecognitionObject.templateMatch 大小写绑定异常");
+  }
+  if (typeof RecognitionObject.ocr !== "function" || typeof RecognitionObject.Ocr !== "function") {
+    throw new Error("RecognitionObject.ocr 大小写绑定异常");
+  }
+  // OpenCvSharp.Cv2 + Scalar.All + host.newVarOfArr + ContourArea/BoundingRect
+  const cv = OpenCvSharp.OpenCvSharp;
+  const s = cv.Scalar.All(0);
+  if (s.val0 !== 0 || s.val3 !== 0) throw new Error("Scalar.All 异常");
+  if (cv.ColorConversionCodes.BGR2HSV !== 40) throw new Error("ColorConversionCodes.BGR2HSV 异常");
+  const outVar = host.newVarOfArr(cv.Point, 2);
+  outVar.out.value = [[{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 5 }, { x: 0, y: 5 }]];
+  const area = cv.Cv2.ContourArea(outVar.value[0]);
+  const br = cv.Cv2.BoundingRect(outVar.value[0]);
+  if (Math.abs(area - 50) > 1e-6 || br.width !== 11 || br.height !== 6) {
+    throw new Error("ContourArea/BoundingRect 异常: area=" + area + " br=" + JSON.stringify(br));
+  }
+  // CancellationTokenSource + strategyFile + ImageRegion + Mat
+  const cts = new CancellationTokenSource();
+  cts.cancel();
+  cts.dispose();
+  if (typeof strategyFile.readPathSync !== "function" || typeof strategyFile.isFolder !== "function") {
+    throw new Error("strategyFile 方法缺失");
+  }
+  const mat = new Mat();
+  const reg = new ImageRegion(mat, 0, 0);
+  if (typeof ImageRegion !== "function" || typeof Mat !== "function") throw new Error("ImageRegion/Mat 类型异常");
+  if (reg && !reg.SrcMat) throw new Error("ImageRegion.SrcMat 异常");
+  return "ok";
+})()
+"#,
+        );
+        struct AuditMockKernel;
+        impl HostKernel for AuditMockKernel {
+            fn sync_call(&self, method: &str, _args: Vec<JsonValue>) -> Result<JsonValue, HostError> {
+                match method {
+                    "Mat.new" | "mat.new" => Ok(serde_json::json!({ "$handle": 1, "$kind": "Mat", "cols": 10, "rows": 10 })),
+                    "ImageRegion.new" | "imageRegion.new" => Ok(serde_json::json!({ "$handle": 2, "$kind": "ImageRegion", "x": 0, "y": 0, "width": 10, "height": 10 })),
+                    "cts.new" => Ok(serde_json::json!({ "$ctsId": 1 })),
+                    "cts.isCancelled" => Ok(serde_json::json!(false)),
+                    _ => Ok(serde_json::json!(null)),
+                }
+            }
+            fn async_call(&self, _method: &str, _args: Vec<JsonValue>) -> crate::HostFuture {
+                Box::pin(async { Ok(serde_json::json!(null)) })
+            }
+            fn drop_handle(&self, _handle: HostHandle) {}
+        }
+        let outcome = QuickJsEngine.run(&run, Arc::new(AuditMockKernel)).await.unwrap();
+        assert!(outcome.completed, "EngineExtend 审计失败: {outcome:?}");
+        assert_eq!(outcome.error, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn host_module_router_auto_binds_sync_and_async_methods_case_insensitively() {
+        use crate::module::{HostModule, MethodSpec, ModuleManifest, ModuleRouter};
+
+        struct DemoModule;
+        const DEMO_METHODS: &[MethodSpec] = &[
+            MethodSpec::sync("ping"),
+            MethodSpec::async_("echoAsync"),
+        ];
+        impl HostModule for DemoModule {
+            fn namespace(&self) -> &'static str {
+                "demoMod"
+            }
+            fn methods(&self) -> &'static [MethodSpec] {
+                DEMO_METHODS
+            }
+            fn call_sync(&self, method: &str, args: Vec<JsonValue>) -> Result<JsonValue, HostError> {
+                match method {
+                    "ping" => Ok(serde_json::json!(format!("pong:{}", args[0].as_str().unwrap_or("")))),
+                    _ => Err(HostError::Unimplemented(method.into())),
+                }
+            }
+            fn call_async(&self, method: &str, args: Vec<JsonValue>) -> crate::HostFuture {
+                let m = method.to_string();
+                Box::pin(async move {
+                    match m.as_str() {
+                        "echoAsync" => Ok(args.into_iter().next().unwrap_or(JsonValue::Null)),
+                        _ => Err(HostError::Unimplemented(m)),
+                    }
+                })
+            }
+        }
+
+        struct RouterKernel(ModuleRouter);
+        impl HostKernel for RouterKernel {
+            fn sync_call(&self, method: &str, args: Vec<JsonValue>) -> Result<JsonValue, HostError> {
+                self.0
+                    .dispatch_sync(method, args)
+                    .unwrap_or_else(|| Err(HostError::Unimplemented(method.into())))
+            }
+            fn async_call(&self, method: &str, args: Vec<JsonValue>) -> crate::HostFuture {
+                self.0
+                    .dispatch_async(method, args)
+                    .unwrap_or_else(|| Box::pin(async move { Err(HostError::Unimplemented("unknown".into())) }))
+            }
+            fn drop_handle(&self, _handle: HostHandle) {}
+            fn api_manifest(&self) -> Vec<ModuleManifest> {
+                self.0.api_manifest()
+            }
+        }
+
+        let mut router = ModuleRouter::new();
+        router.register(DemoModule);
+
+        let dir = std::env::temp_dir().join(format!("bgi-qjs-modrouter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run = make_run(
+            &dir,
+            r#"
+(async function () {
+  const r1 = demoMod.ping("a");
+  const r2 = demoMod.Ping("b");
+  const r3 = await demoMod.EchoAsync(42);
+  if (r1 !== "pong:a" || r2 !== "pong:b" || r3 !== 42) {
+    throw new Error("ModuleRouter 自动绑定异常: " + JSON.stringify([r1, r2, r3]));
+  }
+  return "ok";
+})()
+"#,
+        );
+        let outcome = QuickJsEngine.run(&run, Arc::new(RouterKernel(router))).await.unwrap();
+        assert!(outcome.completed, "ModuleRouter 自动绑定测试失败: {outcome:?}");
+        assert_eq!(outcome.error, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,6 +4,10 @@ pub mod combat_classifier;
 pub use combat_classifier::{
     CombatCandidate, CombatClassification, CombatClassifier, CombatModelInfo, CombatModelKind,
 };
+#[cfg(feature = "combat")]
+pub mod world_detector;
+#[cfg(feature = "combat")]
+pub use world_detector::{WorldDetection, WorldDetector};
 #[cfg(feature = "paddle-ocr")]
 pub mod item_icon;
 #[cfg(feature = "paddle-ocr")]

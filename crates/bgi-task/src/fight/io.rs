@@ -300,6 +300,12 @@ pub trait FightIo {
         false
     }
 
+    /// 秘境对局结束检测（对齐 C# `AutoDomainTask.IsDomainEnd`）：
+    /// 检测屏幕「挑战达成」或「自动退出」提示；非秘境战斗返回 false。
+    fn is_domain_end(&mut self) -> bool {
+        false
+    }
+
     /// 处于复活确认弹窗（`Bv.IsInRevivePrompt`）。
     fn is_in_revive_prompt(&mut self) -> bool {
         false
@@ -324,6 +330,37 @@ pub trait FightIo {
     /// 当前出战角色 Q（元素爆发）就绪状态。Unknown 时引擎不按键，也不宣称成功。
     fn burst_state(&mut self) -> SkillCdState {
         SkillCdState::Unknown
+    }
+
+    /// 当前出战角色是否处于低血量状态（`Bv.CurrentAvatarIsLowHp`，供 JSON 策略 `low-hp()` 使用）。
+    fn is_current_avatar_low_hp(&mut self) -> bool {
+        false
+    }
+
+    /// 视口 DPI 缩放因子（那维莱特/恰斯卡/桑多涅特化与 ScanPick 相机下移用，默认 1.0）。
+    fn dpi_scale(&mut self) -> f64 {
+        1.0
+    }
+
+    /// 技能图标白色冷却数字连通域检测（`AutoFightSeek.cs` `AvatarSkillAsync`）：
+    /// `is_burst=false` 查 E，`true` 查 Q；连通域 > 2 返回 true（冷却中）。
+    fn is_skill_icon_on_cd_by_white_pixels(&mut self, is_burst: bool) -> bool {
+        false
+    }
+
+    /// 后台槽位（1..=4）Q 爆发就绪霍夫圆检测（`AutoFightSeek.cs:519-542`）。
+    fn is_background_burst_ready(&mut self, slot: usize) -> bool {
+        false
+    }
+
+    /// 桑多涅（木偶）红温状态特征评分（`AvatarSpecialActions.IsOverheated`）。
+    fn is_sandrone_overheated(&mut self) -> bool {
+        false
+    }
+
+    /// 原始 `[F]` 交互键存在性检测（对齐 C# `AutoPickAssets.PickRo`，不含自动拾取的对话/齿轮过滤副作用）。
+    fn has_raw_f_key(&mut self) -> bool {
+        false
     }
 
     // ---- 恢复动作（依赖传送/寻路基础设施，由适配器实现） ----

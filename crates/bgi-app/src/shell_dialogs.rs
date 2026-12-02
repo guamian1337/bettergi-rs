@@ -178,3 +178,38 @@ pub fn open_dir_in_explorer(dir: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Opens a native Windows file picker for `.zip` script repository archives.
+pub fn pick_zip_file(title: &str, initial_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let _com = ComGuard::init()?;
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| format!("创建系统文件选择框失败: {e}"))?;
+
+    let title_w = to_wide(title);
+    let filter_name = w!("脚本仓库压缩包 (*.zip)");
+    let filter_spec = w!("*.zip");
+    let specs = [COMDLG_FILTERSPEC {
+        pszName: filter_name,
+        pszSpec: filter_spec,
+    }];
+    unsafe {
+        let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+        let _ = dialog.SetFileTypes(&specs);
+        let opts = dialog.GetOptions().unwrap_or_default();
+        dialog
+            .SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST)
+            .map_err(|e| format!("配置文件选择框失败: {e}"))?;
+    }
+    set_initial_folder(&dialog, initial_dir);
+
+    match unsafe { dialog.Show(None) } {
+        Ok(()) => {
+            let item = unsafe { dialog.GetResult() }
+                .map_err(|e| format!("获取所选文件失败: {e}"))?;
+            shell_item_to_path(&item).map(Some)
+        }
+        Err(e) if e.code() == ERROR_CANCELLED.into() => Ok(None),
+        Err(e) => Err(format!("打开文件选择框失败: {e}")),
+    }
+}

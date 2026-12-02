@@ -561,6 +561,15 @@ pub fn match_template_subpix(
     } else {
         Point2f::new(best_loc.x as f32, best_loc.y as f32)
     };
+    tracing::trace!(
+        target: "bgi::vision",
+        event = "template_match",
+        kind = "template",
+        mode = mode,
+        confidence = best_val,
+        x = sub_loc.x as f64,
+        y = sub_loc.y as f64
+    );
     Ok((sub_loc, best_val))
 }
 

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -174,9 +174,9 @@ pub struct MiniMapMatchOutput {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerLoadScope {
-    /// Loads surface, terrain-patch, and city layers (`mapback*`, `path_map*`, `city*`), skipping underground `layer_map*`.
+    /// Loads surface, terrain-patch, and city layers (including `template_match_studio_mapback` / `cities`), skipping underground `layer_map*` / `*layers*`.
     SurfaceOnly,
-    /// Loads every layer JSON in the directory (including underground `layer_map*`).
+    /// Loads every layer JSON in the directory (including underground `layer_map*` and `template_match_studio_layers*`).
     AllLayers,
 }
 
@@ -319,6 +319,20 @@ impl TeyvatMiniMapLocalizer {
         self.layers.len()
     }
 
+    pub fn has_layer(&self, layer_id: &str) -> bool {
+        self.layers.iter().any(|l| l.layer_id == layer_id)
+    }
+
+    /// Returns `false` for solid black/white/loading frames whose minimap lacks terrain contrast.
+    pub fn has_terrain_contrast(minimap_bgr: &Mat) -> bool {
+        let mut mean = core::Scalar::default();
+        let mut stddev = core::Scalar::default();
+        if core::mean_std_dev(minimap_bgr, &mut mean, &mut stddev, &core::no_array()).is_err() {
+            return true;
+        }
+        stddev[0].max(stddev[1]).max(stddev[2]) >= 4.0
+    }
+
     pub fn unload_if_idle(&mut self) -> bool {
         if !self.layers.is_empty() && self.last_used_at.elapsed() >= self.idle_timeout {
             self.layers.clear();
@@ -426,7 +440,18 @@ impl TeyvatMiniMapLocalizer {
         self.fine_cache.len()
     }
 
-    /// Loads `mapback_info*.json` layers (plus `city_info*.json` if present) on demand.
+    fn should_load_manifest(file_name: &str, scope: LayerLoadScope) -> bool {
+        match scope {
+            LayerLoadScope::AllLayers => true,
+            LayerLoadScope::SurfaceOnly => {
+                let lower = file_name.to_ascii_lowercase();
+                !lower.contains("layer_map") && !lower.contains("layers")
+            }
+        }
+    }
+
+    /// Loads map layer manifests in `self.map_dir` (including `mapback*`, `city*`, `path_map*`,
+    /// `layer_map*`, and `template_match_studio_*.json`) on demand.
     pub fn ensure_loaded(&mut self) -> Result<(), CvError> {
         self.last_used_at = Instant::now();
         if !self.layers.is_empty() {
@@ -436,6 +461,7 @@ impl TeyvatMiniMapLocalizer {
         self.fine_gray_cap = 0;
 
         let mut loaded = Vec::new();
+        let mut seen_layer_ids = HashSet::new();
         let entries = fs::read_dir(&self.map_dir)?;
         let mut manifests: Vec<PathBuf> = entries
             .flatten()
@@ -444,23 +470,9 @@ impl TeyvatMiniMapLocalizer {
                 p.is_file()
                     && p.extension()
                         .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-                    && match self.load_scope {
-                        LayerLoadScope::SurfaceOnly => {
-                            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                                n.starts_with("mapback")
-                                    || n.starts_with("path_map")
-                                    || n.starts_with("city")
-                            })
-                        }
-                        LayerLoadScope::AllLayers => {
-                            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                                n.starts_with("mapback")
-                                    || n.starts_with("path_map")
-                                    || n.starts_with("city")
-                                    || n.starts_with("layer_map")
-                            })
-                        }
-                    }
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| Self::should_load_manifest(n, self.load_scope))
             })
             .collect();
         manifests.sort();
@@ -471,6 +483,14 @@ impl TeyvatMiniMapLocalizer {
                 continue;
             };
             for item in items {
+                if self.load_scope == LayerLoadScope::SurfaceOnly
+                    && (item.floor != 0 || item.layer_id.starts_with("LayeredMap_"))
+                {
+                    continue;
+                }
+                if !seen_layer_ids.insert(item.layer_id.clone()) {
+                    continue;
+                }
                 let color_name = format!("{}_color.webp", item.layer_id);
                 let gray_name = format!(
                     "{}_gray.{}",
@@ -990,5 +1010,105 @@ mod tests {
         assert!(lazy.unload_if_idle());
         assert_eq!(lazy.fine_cache_len(), 0);
         assert_eq!(lazy.loaded_layer_count(), 0);
+    }
+
+    #[test]
+    fn loads_snezhnaya_template_match_studio_manifests_and_locates_domain() {
+        let local_assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("Map")
+            .join("Teyvat");
+        let dir = if local_assets.join("template_match_studio_mapback.json").is_file() {
+            local_assets
+        } else {
+            teyvat_map_dir_for_tests()
+        };
+        if !dir.join("template_match_studio_mapback.json").is_file() {
+            return;
+        }
+
+        // 1. SurfaceOnly 应加载 template_match_studio_mapback / cities，跳过地下 LayeredMap_*。
+        let mut surface = TeyvatMiniMapLocalizer::new_with_mode(
+            &dir,
+            LayerLoadScope::SurfaceOnly,
+            Duration::from_secs(60),
+            FineGrayMode::LazyLru,
+        )
+        .unwrap();
+        surface.ensure_loaded().unwrap();
+        assert!(surface.has_layer("MapBack_06"), "missing MapBack_06 in SurfaceOnly");
+        assert!(surface.has_layer("MapBack_07"), "missing MapBack_07 (Snezhnaya) in SurfaceOnly");
+        assert!(surface.has_layer("City_560"), "missing Snezhnaya City_560 in SurfaceOnly");
+        assert!(
+            !surface.has_layer("LayeredMap_14_-1"),
+            "underground LayeredMap_14_-1 should not be loaded in SurfaceOnly"
+        );
+
+        // 2. AllLayers 应同时加载地表、城市与地下分层（含至冬）。
+        let mut all = TeyvatMiniMapLocalizer::new_with_mode(
+            &dir,
+            LayerLoadScope::AllLayers,
+            Duration::from_secs(60),
+            FineGrayMode::LazyLru,
+        )
+        .unwrap();
+        all.ensure_loaded().unwrap();
+        assert!(all.has_layer("MapBack_07"), "missing MapBack_07 in AllLayers");
+        assert!(all.has_layer("LayeredMap_14_-1"), "missing Snezhnaya LayeredMap_14_-1 in AllLayers");
+
+        // 3. 验证至冬秘境「逆悬的冰河」坐标 (7471.0, 8919.8) 在 MapBack_07 范围内可被模板匹配定位。
+        let mapback07 = all
+            .layers
+            .iter()
+            .find(|l| l.layer_id == "MapBack_07")
+            .expect("MapBack_07 loaded");
+        let (target_x, target_y) = (7471.0f32, 8919.8f32);
+        let (ex, ey) = mapback07.world_to_map(target_x, target_y, EXACT_ZOOM);
+        let (gw, gh) = mapback07.gray_size;
+        assert!(
+            ex > 200 && ex + 200 < gw && ey > 200 && ey + 200 < gh,
+            "Snezhnaya domain (7471.0, 8919.8) mapped to ({ex}, {ey}), outside MapBack_07 ({gw}x{gh})"
+        );
+
+        let full_color = imread(
+            &*dir.join("MapBack_07_color.webp").to_string_lossy(),
+            IMREAD_COLOR,
+        )
+        .unwrap();
+        let (rx, ry) = mapback07.world_to_map(target_x, target_y, ROUGH_ZOOM);
+        // 真实 212x212 小地图经 MiniMapPreprocessor 中心裁切为 156x156（对应 260x260 精图），
+        // 因此完整 212x212 在 1/5 粗图上约对应 52 * 212 / 156 ≈ 71x71。
+        let rough_outer = ((ROUGH_SIZE as f32) * 212.0 / 156.0).round() as i32;
+        let crop_rect = Rect::new(
+            rx - rough_outer / 2,
+            ry - rough_outer / 2,
+            rough_outer,
+            rough_outer,
+        );
+        let crop_small = Mat::roi(&full_color, crop_rect).unwrap().clone_pointee();
+        let mut fake_minimap = Mat::default();
+        imgproc::resize(
+            &crop_small,
+            &mut fake_minimap,
+            Size::new(212, 212),
+            0.0,
+            0.0,
+            INTER_CUBIC,
+        )
+        .unwrap();
+
+        let out = all
+            .locate(&fake_minimap, Some((target_x, target_y)), 2)
+            .unwrap()
+            .expect("expected Snezhnaya domain minimap to match on MapBack_07");
+        assert!(
+            (out.game_x - target_x).abs() < 10.0 && (out.game_y - target_y).abs() < 10.0,
+            "expected near ({target_x}, {target_y}), got ({}, {}) conf={}",
+            out.game_x,
+            out.game_y,
+            out.confidence
+        );
     }
 }

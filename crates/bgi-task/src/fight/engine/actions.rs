@@ -1,502 +1,5 @@
-//! 自动战斗引擎：`AutoFightTask` 主循环 + `CombatCommand.Execute` + `Avatar` 行为。
-//!
-//! 全部 I/O 经 [`FightIo`] 注入；本文件只有控制流、时序与判定，单测用 Mock 覆盖。
-
-use std::time::{Duration, Instant};
-
-use crate::fight::avatar::{
-    Avatar, CombatAvatarTable, apply_e_cd_fallback, clear_e_cd, record_e_cd,
-};
-use crate::fight::finish::{
-    FinishDetectConfig, FinishState, QIN_LONG_E_ACTIONS, check_fight_finish,
-};
-use crate::fight::io::{
-    ESkillReadiness, FightError, FightIo, FightLogLevel as L, SkillCdState, fight_vk,
-};
-use crate::fight::parser::{
-    CURRENT_AVATAR_NAME, CombatCommand, CombatMethod, CombatScript, CombatScriptBag,
-    parse_action_scheduler_by_cd, parse_fast_check_end_delay_string, parse_vk_name,
-};
-
-/// 战斗参数（`AutoFightParam` 的引擎侧切片）。
-#[derive(Debug, Clone)]
-pub struct FightParam {
-    /// 战斗超时（秒），默认 120
-    pub timeout_seconds: u64,
-    pub finish_detect_enabled: bool,
-    pub finish: FinishDetectConfig,
-    /// `ActionSchedulerByCd`：`名字;名字,秒;` 按CD跳过配置
-    pub action_scheduler_by_cd: String,
-    /// 盾奶位队伍序号（1 起），None=关闭
-    pub guardian_slot: Option<usize>,
-    pub guardian_hold: bool,
-    pub guardian_combat_skip: bool,
-    pub burst_enabled: bool,
-    /// 战后万叶/琴长E聚怪拾取
-    pub kazuha_pickup_enabled: bool,
-    /// 战后掉落物扫描拾取
-    pub pick_drops_after_fight_enabled: bool,
-    pub pick_drops_after_fight_seconds: u64,
-    /// 触发战后拾取所需的最低战斗人次（≥2 才生效，-1 关闭）
-    pub battle_threshold_for_loot: i32,
-}
-
-impl Default for FightParam {
-    fn default() -> Self {
-        Self {
-            timeout_seconds: 120,
-            finish_detect_enabled: true,
-            finish: FinishDetectConfig::default(),
-            action_scheduler_by_cd: String::new(),
-            guardian_slot: None,
-            guardian_hold: false,
-            guardian_combat_skip: false,
-            burst_enabled: false,
-            kazuha_pickup_enabled: true,
-            pick_drops_after_fight_enabled: true,
-            pick_drops_after_fight_seconds: 15,
-            battle_threshold_for_loot: -1,
-        }
-    }
-}
-
-impl FightParam {
-    /// 寻路 party 配置（`PathingPartyConfig.AutoFightConfig`）默认值下的参数：
-    /// 结束检测开启、CheckEndDelay "0.4;钟离,1.4;" → 延时 400ms/钟离 1400ms、
-    /// BeforeDetectDelay 0.4、派蒙检查关闭、超时 120s。
-    pub fn for_pathing_party() -> Self {
-        let mut finish = FinishDetectConfig::default();
-        let delays = parse_fast_check_end_delay_string("0.4;钟离,1.4;");
-        finish.delay_time_ms = delays.delay_time_ms;
-        finish.delay_times = delays.delay_times;
-        finish.detect_delay_time_ms = 400;
-        finish.paimon_end_check_enabled = false;
-        Self {
-            finish,
-            ..Default::default()
-        }
-    }
-}
-
-/// 战斗结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FightOutcome {
-    /// 编队像素判定为结束
-    Finished,
-    /// 超时或旋转次数达上限
-    Timeout,
-    /// 外部取消
-    Cancelled,
-}
-
-/// 战斗统计。
-#[derive(Debug, Clone, Copy, Default)]
-pub struct FightStats {
-    pub count_fight: u32,
-    pub rotation_count: i32,
-    pub elapsed_ms: u64,
-}
-
-/// 一次完整战斗的运行结果。
-#[derive(Debug, Clone, Copy)]
-pub struct FightRunResult {
-    pub outcome: FightOutcome,
-    pub stats: FightStats,
-}
-
-/// 主入口（`AutoFightTask.Start` 移植）：识别队伍 → 匹配策略 → 轮转主循环 → 战后拾取。
-///
-/// 队伍识别重试（5 次×1s）由适配器在 `recognize_team` 内实现。
-pub fn run(
-    io: &mut dyn FightIo,
-    param: &FightParam,
-    bag: &CombatScriptBag,
-) -> Result<FightRunResult, String> {
-    let run_start = Instant::now();
-    clear_e_cd();
-
-    io.prepare_combat_vision()
-        .map_err(|e| FightError::from(e).to_string())?;
-    // 队伍识别（C# GetCombatScenesWithRetry 由适配器承担）
-    let team = io
-        .recognize_team()
-        .map_err(|e| FightError::from(e).to_string())?;
-    if !team.identities_complete {
-        return Err(
-            FightError::Identity("队伍存在未识别身份，禁止执行战斗脚本".to_string()).to_string(),
-        );
-    }
-    if team.slots.is_empty()
-        || team
-            .slots
-            .iter()
-            .enumerate()
-            .any(|(i, slot)| slot.position != i + 1 || slot.name.is_none())
-    {
-        return Err(FightError::Identity("队伍槽位编号不连续或身份为空".to_string()).to_string());
-    }
-    let team_names = team.names();
-    let mut avatars: Vec<Avatar> = team_names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let manual =
-                parse_action_scheduler_by_cd(name, &param.action_scheduler_by_cd).unwrap_or(-1.0);
-            Avatar::new(name.clone(), i + 1, manual)
-        })
-        .collect();
-
-    // 策略匹配 + 命令过滤（AutoFightTask.cs:233-245）
-    let (_, mut commands) = bag.find_combat_script(&team_names)?;
-    // 每个缺失角色只告警一次，并跳过其全部命令；绝不重定向到其他槽位。
-    let mut missing_names = Vec::new();
-    for command in &commands {
-        if command.name != CURRENT_AVATAR_NAME
-            && !team_names.contains(&command.name)
-            && !missing_names.contains(&command.name)
-        {
-            missing_names.push(command.name.clone());
-        }
-    }
-    for name in &missing_names {
-        io.log(
-            L::Warn,
-            format!("队伍中不存在角色 {name}，跳过该角色的战斗命令"),
-        );
-    }
-    commands.retain(|command| {
-        command.name == CURRENT_AVATAR_NAME || team_names.contains(&command.name)
-    });
-
-    let mut command_avatar_names: Vec<String> = Vec::new();
-    for command in &commands {
-        if !command_avatar_names.contains(&command.name) {
-            command_avatar_names.push(command.name.clone());
-        }
-    }
-    if command_avatar_names.is_empty() {
-        return Err("没有可用战斗脚本".to_string());
-    }
-
-    // 可跳过角色 = ActionSchedulerByCd 配置命中 ∩ 命令角色
-    let can_be_skipped: Vec<String> = command_avatar_names
-        .iter()
-        .filter(|n| parse_action_scheduler_by_cd(n, &param.action_scheduler_by_cd).is_some())
-        .cloned()
-        .collect();
-    let all_can_be_skipped = command_avatar_names
-        .iter()
-        .all(|n| can_be_skipped.contains(n));
-
-    let guardian = param
-        .guardian_slot
-        .filter(|slot| (1..=team.max_controllable_avatars.max(avatars.len())).contains(slot))
-        .and_then(|slot| avatars.get(slot - 1))
-        .map(|avatar| avatar.name.clone());
-
-    let finish_config = &param.finish;
-
-    let mut state = FinishState::default();
-    let mut last_fight_name = String::new();
-    let mut skip_fight_name = String::new();
-    let mut delay_time = finish_config.delay_time_ms;
-    let mut count_fight: u32 = 0;
-    let mut fight_end_flag = false;
-    let start = Instant::now();
-    let fight_start = Instant::now();
-    let mut check_stopwatch = Instant::now();
-    let _ = delay_time;
-    let _ = &mut check_stopwatch;
-
-    io.log(
-        L::Info,
-        format!(
-            "战斗开始：队伍 [{}]，人数 {}，可控槽位 {}，房主 {}，命令 {} 条",
-            team_names.join("/"),
-            team.player_count,
-            team.max_controllable_avatars,
-            team.is_host,
-            commands.len()
-        ),
-    );
-
-    'outer: while !io.is_cancelled() {
-        // 全队可跳过且技能都没好：强制等待防止刷屏
-        if all_can_be_skipped {
-            let min_cd = command_avatar_names
-                .iter()
-                .filter_map(|name| avatars.iter().find(|a| &a.name == name))
-                .map(|a| a.skill_cd_seconds(Instant::now()))
-                .fold(f64::INFINITY, f64::min);
-            if min_cd.is_finite() && min_cd > 0.0 {
-                io.log(
-                    L::Info,
-                    format!(
-                        "队伍中所有角色的技能都在冷却中,等待{}秒后继续。",
-                        min_cd.round()
-                    ),
-                );
-                io.sleep_ms((min_cd * 1000.0).ceil() as u64);
-            }
-        }
-        skip_fight_name.clear();
-
-        for i in 0..commands.len() {
-            if io.is_cancelled() {
-                break 'outer;
-            }
-            let command = &commands[i];
-            let last_command_name = if i == 0 {
-                command.name.clone()
-            } else {
-                commands[i - 1].name.clone()
-            };
-
-            // 盾奶位技能优先（AutoFightSkill.EnsureGuardianSkill 简化版）
-            if let (Some(slot), Some(guardian_name)) = (param.guardian_slot, guardian.as_deref()) {
-                if last_fight_name != command.name && last_fight_name != guardian_name {
-                    ensure_guardian_skill(io, &mut avatars, slot, param)
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-
-            let avatar_index = if command.name == CURRENT_AVATAR_NAME {
-                None
-            } else {
-                let Some(index) = avatars.iter().position(|a| a.name == command.name) else {
-                    continue;
-                };
-                Some(index)
-            };
-            // 盾奶位被跳过/只放大时跳过其普通命令
-            if Some(command.name.as_str()) == guardian.as_deref()
-                && (param.guardian_combat_skip || param.burst_enabled)
-            {
-                continue;
-            }
-
-            // 按 CD 跳过（AutoFightTask.cs:366-403）；当前角色由实时状态自行判定。
-            if let Some(avatar_index) = avatar_index {
-                let skip_candidate = (last_fight_name != command.name
-                    || skip_fight_name.is_empty())
-                    && (all_can_be_skipped || can_be_skipped.contains(&command.name));
-                if skip_candidate {
-                    let cd = avatars[avatar_index].skill_cd_seconds(Instant::now());
-                    if cd > 0.0 {
-                        if skip_fight_name != command.name {
-                            let manual = avatars[avatar_index].manual_skill_cd;
-                            if manual > 0.0 {
-                                io.log(
-                                    L::Info,
-                                    format!(
-                                        "{}cd冷却为{}秒,剩余{}秒,跳过此次行动",
-                                        command.name,
-                                        manual,
-                                        (cd * 100.0).round() / 100.0
-                                    ),
-                                );
-                            } else {
-                                io.log(
-                                    L::Info,
-                                    format!(
-                                        "{}cd冷却剩余{}秒,跳过此次行动",
-                                        command.name,
-                                        (cd * 100.0).round() / 100.0
-                                    ),
-                                );
-                            }
-                        }
-                        skip_fight_name = command.name.clone();
-                        continue;
-                    }
-                    skip_fight_name.clear();
-                }
-            }
-
-            // 超时 / 旋转次数达上限
-            if start.elapsed() > Duration::from_secs(param.timeout_seconds)
-                || state.rotation_count >= 6
-            {
-                io.log(
-                    L::Info,
-                    if state.rotation_count >= 6 {
-                        "旋转次数达到上限，战斗结束".to_string()
-                    } else {
-                        "战斗超时结束".to_string()
-                    },
-                );
-                fight_end_flag = true;
-                break;
-            }
-
-            execute_command(io, &mut avatars, command, &last_command_name, true)
-                .map_err(|e| e.to_string())?;
-
-            // 统计战斗人次：轮内最后一次该角色命令
-            if i == commands.len() - 1 || command.name != commands[i + 1].name {
-                count_fight += 1;
-            }
-
-            // check 指令强制结束检测
-            if command.method == CombatMethod::Check && param.finish_detect_enabled {
-                fight_end_flag = check_fight_finish(
-                    io,
-                    finish_config,
-                    delay_time,
-                    finish_config.detect_delay_time_ms,
-                    fight_start,
-                    &mut state,
-                    Instant::now(),
-                )?;
-            }
-
-            last_fight_name = command.name.clone();
-
-            // 轮末 / FastCheck 条件触发结束检测
-            if !fight_end_flag && param.finish_detect_enabled {
-                let is_last = i == commands.len() - 1;
-                let fast_check_hit = !is_last
-                    && finish_config.fast_check_enabled
-                    && command.name != commands[i + 1].name
-                    && ((finish_config.check_time_seconds > 0.0
-                        && check_stopwatch.elapsed().as_secs_f64()
-                            > finish_config.check_time_seconds)
-                        || finish_config.check_names.contains(&command.name));
-                if is_last || fast_check_hit {
-                    check_stopwatch = Instant::now();
-                    if let Some(time) = finish_config.delay_times.get(&command.name) {
-                        delay_time = *time;
-                    }
-                    fight_end_flag = check_fight_finish(
-                        io,
-                        finish_config,
-                        delay_time,
-                        finish_config.detect_delay_time_ms,
-                        fight_start,
-                        &mut state,
-                        Instant::now(),
-                    )?;
-                }
-            }
-
-            if fight_end_flag {
-                break;
-            }
-        }
-
-        if fight_end_flag {
-            break;
-        }
-    }
-
-    // finally：释放按键
-    io.release_all_keys();
-
-    let mut outcome = if fight_end_flag && !io.is_cancelled() {
-        // 超时/旋转上限走 fight_end_flag=true；真正的像素判定结束也走同一路径，
-        // 这里以超时标志区分：像素判定结束不计入 Timeout
-        if start.elapsed() > Duration::from_secs(param.timeout_seconds) || state.rotation_count >= 6
-        {
-            FightOutcome::Timeout
-        } else {
-            FightOutcome::Finished
-        }
-    } else {
-        FightOutcome::Cancelled
-    };
-
-    if !io.is_cancelled() {
-        // 战后拾取（AutoFightTask.cs:533-834）：拾取阈值 ≥2 才生效
-        if count_fight as i32 >= param.battle_threshold_for_loot.max(2) {
-            if param.kazuha_pickup_enabled {
-                kazuha_qin_pickup(io, &mut avatars).map_err(|e| e.to_string())?;
-            }
-            if param.pick_drops_after_fight_enabled {
-                io.log(L::Info, "战斗结束，扫描拾取掉落物".to_string());
-                io.pick_drops(param.pick_drops_after_fight_seconds);
-            }
-        } else if param.kazuha_pickup_enabled || param.pick_drops_after_fight_enabled {
-            io.log(
-                L::Info,
-                format!("战斗人次 {count_fight} 低于拾取阈值，跳过战后拾取"),
-            );
-        }
-    }
-
-    if io.is_cancelled() {
-        outcome = FightOutcome::Cancelled;
-    }
-    let stats = FightStats {
-        count_fight,
-        rotation_count: state.rotation_count,
-        elapsed_ms: run_start.elapsed().as_millis() as u64,
-    };
-    Ok(FightRunResult { outcome, stats })
-}
-
-/// `CombatScriptExecutor.ExecuteAsync` 移植：单遍顺序执行（路径 combat_script / mining 节点）。
-///
-/// `team` 为 None 时无法切人：命名角色告警后跳过，"当前角色"仍按实时识图执行。
-pub fn execute_once(
-    io: &mut dyn FightIo,
-    script: &CombatScript,
-    mut team: Option<&mut [Avatar]>,
-) -> Result<(), String> {
-    // 命名角色缺失时逐角色告警并跳过，不让缺失角色拖垮脚本中的其他角色片段。
-    let mut missing_names = Vec::new();
-    for command in &script.commands {
-        let present = team
-            .as_ref()
-            .is_some_and(|team| team.iter().any(|avatar| avatar.name == command.name));
-        if command.name != CURRENT_AVATAR_NAME && !present && !missing_names.contains(&command.name)
-        {
-            missing_names.push(command.name.clone());
-        }
-    }
-    for name in missing_names {
-        io.log(
-            L::Warn,
-            format!("队伍中不存在角色 {name}，跳过该角色的战斗命令"),
-        );
-    }
-
-    for i in 0..script.commands.len() {
-        if io.is_cancelled() {
-            return Ok(());
-        }
-        let command = &script.commands[i];
-        let command_missing = command.name != CURRENT_AVATAR_NAME
-            && !team
-                .as_ref()
-                .is_some_and(|team| team.iter().any(|avatar| avatar.name == command.name));
-        if command_missing {
-            continue;
-        }
-        let last_command_name = if i == 0 {
-            command.name.clone()
-        } else {
-            script.commands[i - 1].name.clone()
-        };
-        let empty: &mut [Avatar] = &mut [];
-        let avatars: &mut [Avatar] = match team.as_deref_mut() {
-            Some(t) => t,
-            None => empty,
-        };
-        let result = execute_command(io, avatars, command, &last_command_name, false);
-        // 仅恢复类 typed error 上抛；身份/切人失败记录后跳过，不能被文本分支误判。
-        if let Err(e) = result {
-            if e.is_retry() {
-                io.log(
-                    L::Warn,
-                    format!("简易策略脚本执行时出现重试异常，原因：{e}，重试中..."),
-                );
-                return Err(e.to_string());
-            }
-            io.log(L::Error, format!("执行简易策略脚本时发生错误！{e}"));
-        }
-    }
-    Ok(())
-}
+#[allow(unused_imports)]
+use super::*;
 
 // ---------------------------------------------------------------------------
 // 指令执行（CombatCommand.Execute 移植）
@@ -554,7 +57,7 @@ pub fn execute_command(
 }
 
 /// -2 是编号框刷新信号：有限重试且不输入；耗尽后仍返回 Unknown 语义。
-fn active_avatar_index_with_retry(io: &mut dyn FightIo) -> i32 {
+pub(super) fn active_avatar_index_with_retry(io: &mut dyn FightIo) -> i32 {
     const RETRIES: usize = 3;
     let mut active = io.active_avatar_index();
     for _ in 1..RETRIES {
@@ -568,7 +71,7 @@ fn active_avatar_index_with_retry(io: &mut dyn FightIo) -> i32 {
 }
 
 /// `CombatCommand.Execute(Avatar)`。
-fn execute_avatar_method(
+pub(super) fn execute_avatar_method(
     io: &mut dyn FightIo,
     avatar: &mut Avatar,
     command: &CombatCommand,
@@ -596,9 +99,10 @@ fn execute_avatar_method(
             let ms = if command.args.is_empty() {
                 1000
             } else {
-                (command.arg_seconds(0)? * 1000.0) as i64
+                let v = (command.arg_seconds(0)? * 1000.0) as i64;
+                if v == 0 { 1000 } else { v }
             };
-            charge(io, ms);
+            charge_for_avatar(io, &avatar.name, ms);
         }
         CombatMethod::Wait => {
             let ms = (command.arg_seconds(0)? * 1000.0) as u64;
@@ -730,7 +234,7 @@ fn execute_avatar_method(
 // ---------------------------------------------------------------------------
 
 /// `ThrowWhenDefeated`：切人/放Q前的复活与游泳检查。Err 上抛中止战斗。
-fn throw_when_defeated(io: &mut dyn FightIo) -> Result<(), FightError> {
+pub(super) fn throw_when_defeated(io: &mut dyn FightIo) -> Result<(), FightError> {
     if io.is_in_revive_prompt() {
         const MESSAGE: &str = "检测到复苏界面，存在角色被击败，前往七天神像复活";
         io.log(L::Warn, MESSAGE.to_string());
@@ -741,6 +245,11 @@ fn throw_when_defeated(io: &mut dyn FightIo) -> Result<(), FightError> {
         return Err(FightError::Revive(MESSAGE.to_string()));
     }
     if io.swimming_confirm() {
+        // C# Avatar.cs:157-163：二次确认（延迟 800ms 后重检，避免同帧误判）
+        io.sleep_ms(800);
+        if !io.swimming_confirm() {
+            return Ok(());
+        }
         const MESSAGE: &str = "战斗过程检测到游泳，前往七天神像重试";
         io.log(L::Warn, MESSAGE.to_string());
         io.recover_swimming()
@@ -751,7 +260,7 @@ fn throw_when_defeated(io: &mut dyn FightIo) -> Result<(), FightError> {
 }
 
 /// `SimulateSwitchAction`：先按 X（Drop）再按对应数字键。
-fn simulate_switch_action(io: &mut dyn FightIo, index: usize) {
+pub(super) fn simulate_switch_action(io: &mut dyn FightIo, index: usize) {
     io.key_tap(fight_vk::DROP, 40); // 反正会重试就不等落地了
     let vk = fight_vk::switch_member(index);
     if vk != 0 {
@@ -855,7 +364,7 @@ pub fn try_switch(
 }
 
 /// `PerformUnstuckAction`：跳跃 → 随机方向按住+切人 → 攻击 → 释放。
-fn perform_unstuck(io: &mut dyn FightIo, index: usize) {
+pub(super) fn perform_unstuck(io: &mut dyn FightIo, index: usize) {
     // 简易伪随机（无 rand 依赖）：由时钟派生
     let seed = Instant::now().elapsed().subsec_nanos() as usize;
     const DIRECTIONS: [u16; 4] = [
@@ -930,7 +439,7 @@ fn observe_e_cd(io: &mut dyn FightIo, avatar: &mut Avatar) -> (ECdObservation, b
 }
 
 /// E 技能 CD 读取 + 合法性校验 + 记录（`ReadSkillCdByOcr` 契约）。
-fn read_and_record_e_cd(io: &mut dyn FightIo, avatar: &mut Avatar) -> f64 {
+pub(super) fn read_and_record_e_cd(io: &mut dyn FightIo, avatar: &mut Avatar) -> f64 {
     match observe_e_cd(io, avatar).0 {
         ECdObservation::Cooldown(cd) => cd,
         _ => 0.0,
@@ -942,7 +451,7 @@ pub fn use_skill(io: &mut dyn FightIo, avatar: &mut Avatar, hold: bool) {
     use_skill_with_options(io, avatar, hold, false, false);
 }
 
-fn use_skill_with_options(
+pub(super) fn use_skill_with_options(
     io: &mut dyn FightIo,
     avatar: &mut Avatar,
     hold: bool,
@@ -953,8 +462,9 @@ fn use_skill_with_options(
         return;
     }
 
-    // 分类可用时以三态为门禁；不可用/关闭时完整保留旧 CD 跟踪行为。
-    // 关闭分类器的首帧不做 OCR，保持“先按 E，再轮询 CD”的旧时序。
+    // 显式差异说明（与 C# Avatar.UseSkill 对比）：
+    // Rust 在开启 E 分类器时，先做一次三态门禁（Unknown/Cooldown 不按键），确保 fail-closed 不乱按；
+    // 关闭分类器时完全遵循 C# 原版时序（fast/wait 走本地 CD 推算，首帧不做 OCR，先按 E 再轮询 CD）。
     let (initial, classified) = match avatar.config().cloned() {
         Some(config) => match io.read_e_skill_state(&config) {
             Some(readiness) => (apply_e_classification(avatar, &config, readiness), true),
@@ -993,6 +503,11 @@ fn use_skill_with_options(
         }
     } else if wait {
         wait_skill_cd(io, avatar);
+    }
+
+    // 角色特化 E 技能分派（C# AvatarSpecialActions.cs:132-133, 170-203）
+    if hold && execute_specialized_use_skill(io, &avatar.name) {
+        return;
     }
 
     if hold {
@@ -1082,9 +597,8 @@ pub fn use_burst(io: &mut dyn FightIo, avatar: &mut Avatar) -> Result<(), FightE
                 );
                 return Ok(());
             }
-            // 四星角色没有大招动画时，进 CD 也可确认释放成功。
+            // 四星角色没有大招动画时，进 CD 也可确认释放成功（不修改 E 技能的 last_skill_at，对齐 C# Avatar.UseBurst）。
             SkillCdState::Cooldown => {
-                avatar.record_skill_used(Instant::now());
                 io.sleep_ms(1500);
                 return Ok(());
             }
@@ -1092,7 +606,6 @@ pub fn use_burst(io: &mut dyn FightIo, avatar: &mut Avatar) -> Result<(), FightE
         }
         if !io.has_any_index_rect() {
             // 找不到角色编号块且分类未给出 Unknown，视为技能释放成功。
-            avatar.record_skill_used(Instant::now());
             io.sleep_ms(1500);
             return Ok(());
         }
@@ -1117,6 +630,134 @@ pub fn charge(io: &mut dyn FightIo, ms: i64) {
     io.mouse_left_down();
     io.sleep_ms(ms.max(0) as u64);
     io.mouse_left_up();
+}
+
+/// 角色特化 UseSkill（`AvatarSpecialActions.ExecuteUseSkillSpecialized`）：
+/// 纳西妲长 E 旋转扫码 / 坎蒂丝长 E 3 秒。
+pub(super) fn execute_specialized_use_skill(io: &mut dyn FightIo, name: &str) -> bool {
+    match name {
+        "纳西妲" => {
+            io.key_down(fight_vk::ELEMENTAL_SKILL);
+            io.sleep_ms(300);
+            for _ in 0..10 {
+                if io.is_cancelled() {
+                    break;
+                }
+                io.mouse_move_rel(1000, 0);
+                io.sleep_ms(50);
+            }
+            io.sleep_ms(300);
+            io.key_up(fight_vk::ELEMENTAL_SKILL);
+            true
+        }
+        "坎蒂丝" => {
+            io.key_down(fight_vk::ELEMENTAL_SKILL);
+            io.sleep_ms(3000);
+            io.key_up(fight_vk::ELEMENTAL_SKILL);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 角色特化 Charge（`AvatarSpecialActions.ExecuteChargeSpecialized`）：
+/// 那维莱特高速旋转 / 恰斯卡分段变速旋转 / 桑多涅血条追踪 + 红温特征评分。
+pub(super) fn charge_for_avatar(io: &mut dyn FightIo, name: &str, mut ms: i64) {
+    match name {
+        "那维莱特" => {
+            let dpi = io.dpi_scale();
+            io.mouse_left_down();
+            while ms >= 0 && !io.is_cancelled() {
+                io.mouse_move_rel((1000.0 * dpi) as i32, 0);
+                ms -= 50;
+                io.sleep_ms(50);
+            }
+            io.mouse_left_up();
+        }
+        "恰斯卡" => {
+            let dpi = io.dpi_scale();
+            io.mouse_left_down();
+            let mut tick: i32 = -4;
+            while ms >= 0 && !io.is_cancelled() {
+                const LOWSPEED: f64 = 0.7;
+                const HIGHSPEED: f64 = 50.0;
+                let (rate_x, rate_y) = if tick < 3 {
+                    (HIGHSPEED, HIGHSPEED * 0.23)
+                } else if tick < 40 {
+                    (LOWSPEED * 0.7, 0.0)
+                } else if tick < 43 {
+                    (HIGHSPEED, HIGHSPEED * 0.4)
+                } else if tick < 70 {
+                    (LOWSPEED * 0.9, 0.0)
+                } else if tick < 73 {
+                    (HIGHSPEED, HIGHSPEED)
+                } else {
+                    (LOWSPEED, 0.0)
+                };
+                io.mouse_move_rel(
+                    (rate_x * 50.0 * dpi) as i32,
+                    (rate_y * 50.0 * dpi) as i32,
+                );
+                tick = (tick + 1) % 100;
+                io.sleep_ms(25);
+                ms -= 25;
+            }
+            io.mouse_left_up();
+        }
+        "桑多涅" => {
+            let dpi = io.dpi_scale();
+            let (cw, ch) = io.viewport_size();
+            let pre_aim_x = cw / 2;
+            let pre_aim_y = (ch as f64 * (480.0 / 1080.0)) as i32;
+            io.mouse_left_down();
+            let start = Instant::now();
+            let max_dur = Duration::from_millis(ms.max(0) as u64);
+            let mut last_seen: Option<Instant> = None;
+            let mut overheat_count: u32 = 0;
+            while !io.is_cancelled() && start.elapsed() < max_dur {
+                if start.elapsed() >= Duration::from_secs(3) {
+                    if io.is_sandrone_overheated() {
+                        overheat_count += 1;
+                        if overheat_count >= 3 {
+                            io.log(
+                                L::Info,
+                                "桑多涅重击特化：连续 3 次检测到红温状态，提前退出".to_string(),
+                            );
+                            break;
+                        }
+                    } else {
+                        overheat_count = 0;
+                    }
+                }
+                let bars = io.find_blood_bars();
+                if let Some(&(bx, by, bw, bh)) = bars.iter().min_by_key(|&&(x, y, w, h)| {
+                    ((x + w / 2) - pre_aim_x).abs() + ((y + h / 2) - pre_aim_y).abs()
+                }) {
+                    last_seen = Some(Instant::now());
+                    let ox = (bx + bw / 2) - pre_aim_x;
+                    let oy = (by + bh / 2) - pre_aim_y;
+                    io.mouse_move_rel(
+                        (ox as f64 * 0.35 * dpi) as i32,
+                        (oy as f64 * 0.25 * dpi) as i32,
+                    );
+                } else {
+                    if last_seen.unwrap_or(start).elapsed() >= Duration::from_millis(1500) {
+                        io.log(
+                            L::Info,
+                            "桑多涅重击特化：超过1.5秒未找到目标，提前退出".to_string(),
+                        );
+                        break;
+                    }
+                    if last_seen.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+                        io.mouse_move_rel((1000.0 * dpi) as i32, 0);
+                    }
+                }
+                io.sleep_ms(50);
+            }
+            io.mouse_left_up();
+        }
+        _ => charge(io, ms),
+    }
 }
 
 /// `Walk(key, ms)`：w/a/s/d 按住行走（不可取消）。
@@ -1158,7 +799,7 @@ pub fn wait_skill_cd(io: &mut dyn FightIo, avatar: &mut Avatar) {
 }
 
 /// `TryTriggerESkillCdCheck`：KeyUp/KeyPress 为 E 时同步检测 CD（最多 4 次 × 100ms）。
-fn try_trigger_e_cd_check(io: &mut dyn FightIo, avatar: &mut Avatar) {
+pub(super) fn try_trigger_e_cd_check(io: &mut dyn FightIo, avatar: &mut Avatar) {
     let mut observation = ECdObservation::Unknown;
     let mut classifier_used = false;
     for attempt in 0..4 {
@@ -1192,85 +833,3 @@ fn try_trigger_e_cd_check(io: &mut dyn FightIo, avatar: &mut Avatar) {
         io.log(L::Warn, format!("{} 战技cd未更新", avatar.name));
     }
 }
-
-/// `AutoFightSkill.EnsureGuardianSkill` 简化忠实版：盾奶位 CD 好时切过去放一次 E。
-fn ensure_guardian_skill(
-    io: &mut dyn FightIo,
-    avatars: &mut [Avatar],
-    slot: usize,
-    param: &FightParam,
-) -> Result<(), FightError> {
-    if slot == 0 || slot > avatars.len() {
-        return Ok(());
-    }
-    let idx = slot - 1;
-    if !avatars[idx].skill_ready(Instant::now()) {
-        return Ok(());
-    }
-    if try_switch(io, &mut avatars[idx], 10, true)? {
-        avatars[idx].manual_skill_cd = -1.0;
-        use_skill(io, &mut avatars[idx], param.guardian_hold);
-    }
-    Ok(())
-}
-
-/// 战后万叶/琴聚怪拾取（AutoFightTask.cs:579-828 单队版本）。
-///
-/// `KazuhaPartyName` 换队拾取未移植（换队 UI 子系统），无万叶/琴时记日志跳过。
-fn kazuha_qin_pickup(io: &mut dyn FightIo, avatars: &mut [Avatar]) -> Result<(), FightError> {
-    let kazuha = avatars.iter().position(|a| a.name == "枫原万叶");
-    let qin = avatars.iter().position(|a| a.name == "琴");
-    let Some(picker_index) = kazuha.or(qin) else {
-        io.log(
-            L::Warn,
-            "队伍中没有枫原万叶/琴，跳过战后聚怪拾取（自动换队未支持）".to_string(),
-        );
-        return Ok(());
-    };
-    let is_kazuha = kazuha.is_some();
-    io.log(
-        L::Info,
-        format!(
-            "使用 {} 执行战后聚怪拾取",
-            if is_kazuha { "枫原万叶" } else { "琴" }
-        ),
-    );
-
-    if try_switch(io, &mut avatars[picker_index], 10, false)? {
-        if is_kazuha {
-            // 万叶：等 CD → 长按 E 800ms → 左键 6 次 → 等待
-            wait_skill_cd(io, &mut avatars[picker_index]);
-            io.key_down(fight_vk::ELEMENTAL_SKILL);
-            io.sleep_ms(800);
-            io.key_up(fight_vk::ELEMENTAL_SKILL);
-            for _ in 0..6 {
-                if io.is_cancelled() {
-                    return Ok(());
-                }
-                io.mouse_left_click();
-                io.sleep_ms(100);
-            }
-            io.sleep_ms(1500);
-            read_and_record_e_cd(io, &mut avatars[picker_index]);
-        } else {
-            // 琴：琴-长E 脚本 × 2 轮
-            if let Ok(script) = crate::fight::parser::parse_context(QIN_LONG_E_ACTIONS, false, None)
-            {
-                for _ in 0..2 {
-                    if io.is_cancelled() {
-                        return Ok(());
-                    }
-                    let _ = execute_once(io, &script, Some(avatars));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-#[allow(dead_code)]
-fn unused_table_witness(_: &CombatAvatarTable) {}
-
-#[cfg(test)]
-#[path = "engine_tests.rs"]
-mod engine_tests;

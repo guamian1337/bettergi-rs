@@ -1,0 +1,644 @@
+#[allow(unused_imports)]
+use super::*;
+
+#[derive(Debug)]
+pub struct GroupRunner {
+    store: GroupStore,
+    groups: Vec<ScriptGroup>,
+    /// 当前组名。
+    group_name: String,
+    /// 当前待执行的项目（原始序号，索引到 group.projects）。
+    queue: Vec<usize>,
+    /// queue 游标。
+    cursor: usize,
+    /// 当前项目已完成的轮次（RunNum）。
+    current_run: i32,
+    /// 当前项目路径（用于写执行记录）。
+    current_folder: String,
+    current_project_name: String,
+    current_type: String,
+    /// 核心注入的路径根目录（`CoreConfig.pathing_dir`）。
+    pathing_root: Option<String>,
+}
+
+impl GroupRunner {
+    pub fn new(user_dir: &Path) -> Self {
+        let store = GroupStore::new(user_dir);
+        let groups = store.load_all().unwrap_or_default();
+        Self {
+            store,
+            groups,
+            group_name: String::new(),
+            queue: Vec::new(),
+            cursor: 0,
+            current_run: 0,
+            current_folder: String::new(),
+            current_project_name: String::new(),
+            current_type: String::new(),
+            pathing_root: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn store(&self) -> &GroupStore {
+        &self.store
+    }
+
+    #[allow(dead_code)]
+    pub fn groups(&self) -> &[ScriptGroup] {
+        &self.groups
+    }
+
+    pub fn summaries(&self) -> Vec<bgi_control::ScriptGroupSummary> {
+        group_summaries(&self.groups)
+    }
+
+    pub fn is_running(&self) -> bool {
+        !self.queue.is_empty() && self.cursor < self.queue.len()
+    }
+
+    pub fn current_group_name(&self) -> &str {
+        &self.group_name
+    }
+
+    pub fn reload(&mut self) -> Result<(), String> {
+        self.groups = self.store.load_all()?;
+        Ok(())
+    }
+
+    /// 新建空组。若同名组已存在则拒绝。
+    pub fn create_group(&mut self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("组名不能为空".into());
+        }
+        if self.groups.iter().any(|g| g.name == name) {
+            return Err(format!("配置组「{name}」已存在"));
+        }
+        let next_index = self.groups.iter().map(|g| g.index).max().unwrap_or(0) + 1;
+        let group = ScriptGroup {
+            index: next_index,
+            name: name.to_string(),
+            ..Default::default()
+        };
+        self.store.save(&group)?;
+        self.groups.push(group);
+        self.groups.sort_by_key(|g| g.index);
+        Ok(())
+    }
+
+    /// 删除组及其 JSON 文件。正在运行的组不能删除。
+    pub fn delete_group(&mut self, name: &str) -> Result<(), String> {
+        if self.is_running() && self.group_name == name {
+            return Err("无法删除正在运行的配置组".into());
+        }
+        let pos = self
+            .groups
+            .iter()
+            .position(|g| g.name == name)
+            .ok_or_else(|| format!("找不到配置组「{name}」"))?;
+        self.store.remove_group(name)?;
+        self.groups.remove(pos);
+        Ok(())
+    }
+
+    /// 往组里新增项目。项目类型按 C# 四类型解析。
+    pub fn add_project(
+        &mut self,
+        group_name: &str,
+        project_type: &str,
+        folder_name: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("项目名不能为空".into());
+        }
+        let pos = self
+            .groups
+            .iter()
+            .position(|g| g.name == group_name)
+            .ok_or_else(|| format!("找不到配置组「{group_name}」"))?;
+        let project_type = parse_project_type(project_type)?;
+        let next_index = self.groups[pos]
+            .projects
+            .iter()
+            .map(|p| p.index)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.groups[pos].projects.push(ScriptGroupProject {
+            index: next_index,
+            name: name.to_string(),
+            folder_name: folder_name.trim().to_string(),
+            project_type,
+            ..Default::default()
+        });
+        self.store.save(&self.groups[pos])?;
+        Ok(())
+    }
+
+    /// 按索引删除项目。
+    pub fn remove_project(&mut self, group_name: &str, index: i32) -> Result<(), String> {
+        if self.is_running() && self.group_name == group_name {
+            return Err("无法修改正在运行的配置组".into());
+        }
+        let pos = self
+            .groups
+            .iter()
+            .position(|g| g.name == group_name)
+            .ok_or_else(|| format!("找不到配置组「{group_name}」"))?;
+        let project_pos = self.groups[pos]
+            .projects
+            .iter()
+            .position(|p| p.index == index)
+            .ok_or_else(|| format!("找不到项目序号 {index}"))?;
+        self.groups[pos].projects.remove(project_pos);
+        for (i, project) in self.groups[pos].projects.iter_mut().enumerate() {
+            project.index = (i + 1) as i32;
+        }
+        self.store.save(&self.groups[pos])?;
+        Ok(())
+    }
+
+    /// 重命名配置组（保存新 JSON 并移除旧 JSON）。
+    pub fn rename_group(&mut self, old_name: &str, new_name: &str) -> Result<(), String> {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            return Err("新配置组名不能为空".into());
+        }
+        if self.is_running() && self.group_name == old_name {
+            return Err("无法重命名正在运行的配置组".into());
+        }
+        if old_name == new_name {
+            return Ok(());
+        }
+        if self.groups.iter().any(|g| g.name == new_name) {
+            return Err(format!("配置组「{new_name}」已存在"));
+        }
+        let pos = self
+            .groups
+            .iter()
+            .position(|g| g.name == old_name)
+            .ok_or_else(|| format!("找不到配置组「{old_name}」"))?;
+        let mut renamed = self.groups[pos].clone();
+        renamed.name = new_name.to_string();
+        self.store.save(&renamed)?;
+        self.store.remove_group(old_name)?;
+        self.groups[pos] = renamed;
+        Ok(())
+    }
+
+    /// 复制现有配置组为新组。
+    pub fn duplicate_group(&mut self, source_name: &str, new_name: &str) -> Result<(), String> {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            return Err("新配置组名不能为空".into());
+        }
+        if self.groups.iter().any(|g| g.name == new_name) {
+            return Err(format!("配置组「{new_name}」已存在"));
+        }
+        let src = self
+            .groups
+            .iter()
+            .find(|g| g.name == source_name)
+            .ok_or_else(|| format!("找不到配置组「{source_name}」"))?
+            .clone();
+        let next_index = self.groups.iter().map(|g| g.index).max().unwrap_or(0) + 1;
+        let cloned = ScriptGroup {
+            index: next_index,
+            name: new_name.to_string(),
+            config: src.config,
+            projects: src.projects,
+            ..Default::default()
+        };
+        self.store.save(&cloned)?;
+        self.groups.push(cloned);
+        self.groups.sort_by_key(|g| g.index);
+        Ok(())
+    }
+
+    /// 批量往配置组追加项目。
+    pub fn batch_add_projects(
+        &mut self,
+        group_name: &str,
+        items: &[bgi_control::BatchScriptGroupProject],
+    ) -> Result<usize, String> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let pos = self
+            .groups
+            .iter()
+            .position(|g| g.name == group_name)
+            .ok_or_else(|| format!("找不到配置组「{group_name}」"))?;
+        let mut parsed_items = Vec::with_capacity(items.len());
+        for item in items {
+            let name = item.name.trim();
+            if name.is_empty() {
+                return Err("批量添加中存在空白项目名".into());
+            }
+            let project_type = parse_project_type(&item.project_type)?;
+            parsed_items.push((
+                project_type,
+                item.folder_name.trim().to_string(),
+                name.to_string(),
+                item.js_script_settings.clone(),
+            ));
+        }
+        let mut next_index = self.groups[pos]
+            .projects
+            .iter()
+            .map(|p| p.index)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        for (project_type, folder_name, name, js_script_settings_object) in parsed_items {
+            self.groups[pos].projects.push(ScriptGroupProject {
+                index: next_index,
+                name,
+                folder_name,
+                project_type,
+                js_script_settings_object,
+                ..Default::default()
+            });
+            next_index += 1;
+        }
+        self.store.save(&self.groups[pos])?;
+        Ok(items.len())
+    }
+
+    /// 切换单个项目的启用/禁用状态。
+    pub fn toggle_project(
+        &mut self,
+        group_name: &str,
+        index: i32,
+        enabled: bool,
+    ) -> Result<(), String> {
+        if self.is_running() && self.group_name == group_name {
+            return Err("无法修改正在运行的配置组".into());
+        }
+        let pos = self
+            .groups
+            .iter()
+            .position(|g| g.name == group_name)
+            .ok_or_else(|| format!("找不到配置组「{group_name}」"))?;
+        let project = self.groups[pos]
+            .projects
+            .iter_mut()
+            .find(|p| p.index == index)
+            .ok_or_else(|| format!("找不到项目序号 {index}"))?;
+        project.status = if enabled {
+            "Enabled".to_string()
+        } else {
+            "Disabled".to_string()
+        };
+        self.store.save(&self.groups[pos])?;
+        Ok(())
+    }
+
+    /// 移动单个项目到目标索引位置，并重排 #1..#N 序号。
+    pub fn move_project(
+        &mut self,
+        group_name: &str,
+        index: i32,
+        target_index: i32,
+    ) -> Result<(), String> {
+        if self.is_running() && self.group_name == group_name {
+            return Err("无法修改正在运行的配置组".into());
+        }
+        let pos = self
+            .groups
+            .iter()
+            .position(|g| g.name == group_name)
+            .ok_or_else(|| format!("找不到配置组「{group_name}」"))?;
+        let from_pos = self.groups[pos]
+            .projects
+            .iter()
+            .position(|p| p.index == index)
+            .ok_or_else(|| format!("找不到项目序号 {index}"))?;
+        let to_pos = self.groups[pos]
+            .projects
+            .iter()
+            .position(|p| p.index == target_index)
+            .ok_or_else(|| format!("找不到目标项目序号 {target_index}"))?;
+        if from_pos == to_pos {
+            return Ok(());
+        }
+        let moved = self.groups[pos].projects.remove(from_pos);
+        self.groups[pos].projects.insert(to_pos, moved);
+        for (i, project) in self.groups[pos].projects.iter_mut().enumerate() {
+            project.index = (i + 1) as i32;
+        }
+        self.store.save(&self.groups[pos])?;
+        Ok(())
+    }
+
+    /// 更新单个项目的运行轮数和/或 JS 脚本参数。
+    pub fn update_project(
+        &mut self,
+        group_name: &str,
+        index: i32,
+        run_num: i32,
+        js_script_settings: Option<Value>,
+    ) -> Result<(), String> {
+        if self.is_running() && self.group_name == group_name {
+            return Err("无法修改正在运行的配置组".into());
+        }
+        let pos = self
+            .groups
+            .iter()
+            .position(|g| g.name == group_name)
+            .ok_or_else(|| format!("找不到配置组「{group_name}」"))?;
+        let project = self.groups[pos]
+            .projects
+            .iter_mut()
+            .find(|p| p.index == index)
+            .ok_or_else(|| format!("找不到项目序号 {index}"))?;
+        project.run_num = run_num.max(1);
+        project.js_script_settings_object = js_script_settings;
+        self.store.save(&self.groups[pos])?;
+        Ok(())
+    }
+
+    /// 启动一个组。返回第一步动作。
+    pub fn start(&mut self, name: &str, from_index: Option<i32>) -> Result<Step, String> {
+        let group = self
+            .groups
+            .iter()
+            .find(|g| g.name == name)
+            .ok_or_else(|| format!("找不到配置组「{name}」"))?;
+        let start_pos = from_index
+            .and_then(|idx| group.projects.iter().position(|p| p.index == idx))
+            .unwrap_or(0);
+
+        let mut queue = Vec::new();
+        for pos in start_pos..group.projects.len() {
+            let project = &group.projects[pos];
+            if !project.is_enabled() {
+                continue;
+            }
+            match should_skip(group, project, &self.store) {
+                Some(reason) => {
+                    tracing::info!("配置组跳过 {}：{reason}", project.name);
+                }
+                None => queue.push(pos),
+            }
+        }
+
+        self.group_name = name.to_string();
+        self.queue = queue;
+        self.cursor = 0;
+        self.current_run = 0;
+        if self.queue.is_empty() {
+            return Ok(Step::Done);
+        }
+        self.prepare_current()
+    }
+
+    /// 准备当前项目：判断类型、写断点标记。
+    fn prepare_current(&mut self) -> Result<Step, String> {
+        let Some(&pos) = self.queue.get(self.cursor) else {
+            return Ok(Step::Done);
+        };
+        let group = &self.groups[self.group_name_index()];
+        let project = &group.projects[pos];
+        self.current_folder = project.folder_name.clone();
+        self.current_project_name = project.name.clone();
+        self.current_type = project.project_type.as_str().to_string();
+        self.current_run = 1;
+
+        // 写断点标记，供停止后「从此项目开始」。
+        let _ = save_schedule_marker(
+            self.store.dir().parent().unwrap_or(Path::new(".")),
+            &NextScheduledTask {
+                group_name: self.group_name.clone(),
+                index: project.index,
+                folder_name: project.folder_name.clone(),
+                name: project.name.clone(),
+            },
+        );
+
+        match project.project_type {
+            ProjectType::Javascript => {
+                let script_root = self
+                    .store
+                    .dir()
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join("JsScript");
+                let project_dir = script_root.join(&project.folder_name);
+                let manifest_path = project_dir.join("manifest.json");
+                if !manifest_path.is_file() {
+                    return Err(format!("找不到 JS 脚本项目: {}", project_dir.display()));
+                }
+                let manifest_text = fs::read_to_string(&manifest_path)
+                    .map_err(|e| format!("读取 JS manifest 失败: {e}"))?;
+                let manifest = bgi_script::Manifest::parse(&manifest_text)
+                    .map_err(|e| format!("解析 JS manifest 失败: {e}"))?;
+                let mut defaults = std::collections::BTreeMap::new();
+                if let Some(settings_ui) = manifest.settings_ui.as_deref() {
+                    let settings_path = bgi_script::safe_join(&project_dir, settings_ui)
+                        .ok_or_else(|| format!("settings_ui 路径非法: {settings_ui}"))?;
+                    let settings_text = fs::read_to_string(&settings_path)
+                        .map_err(|e| format!("读取 JS settings 失败 {settings_ui}: {e}"))?;
+                    let controls = bgi_script::parse_settings_ui(&settings_text)
+                        .map_err(|e| format!("解析 JS settings 失败 {settings_ui}: {e}"))?;
+                    defaults = bgi_script::settings_defaults(&controls);
+                }
+                let settings = bgi_script::merge_settings(
+                    &defaults,
+                    project.js_script_settings_object.as_ref(),
+                );
+                Ok(Step::RunScript {
+                    project_dir,
+                    main: manifest.main,
+                    settings: serde_json::to_value(settings)
+                        .map_err(|e| format!("合并 JS settings 失败: {e}"))?,
+                })
+            }
+            ProjectType::Pathing => {
+                let relative = project.pathing_relative();
+                let path = self.resolve_pathing(&relative)?;
+                Ok(Step::RunPath(path))
+            }
+            ProjectType::KeyMouse => {
+                let user_root = self.store.dir().parent().unwrap_or(Path::new("."));
+                let km_root = user_root.join("KeyMouseScript");
+                let mut candidate = km_root.join(&project.name);
+                if !candidate.is_file() && !project.name.to_ascii_lowercase().ends_with(".json") {
+                    candidate = km_root.join(format!("{}.json", project.name));
+                }
+                if !candidate.is_file() {
+                    return Err(format!(
+                        "找不到键鼠脚本 {}: {}",
+                        project.name,
+                        candidate.display()
+                    ));
+                }
+                Ok(Step::RunKeyMouse {
+                    name: project.name.clone(),
+                    path: candidate,
+                })
+            }
+            ProjectType::Shell => {
+                let shell_cfg = if group.config.enable_shell_config {
+                    &group.config.shell_config
+                } else {
+                    &Value::Null
+                };
+                let disable = shell_cfg
+                    .get("disable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let timeout_secs = shell_cfg
+                    .get("timeout")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(60);
+                let output = shell_cfg
+                    .get("output")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                Ok(Step::RunShell {
+                    command: project.name.clone(),
+                    disable,
+                    timeout_secs,
+                    output,
+                })
+            }
+            ProjectType::Unknown(_) => Ok(Step::Unsupported {
+                project_type: self.current_type.clone(),
+            }),
+        }
+    }
+
+    fn group_name_index(&self) -> usize {
+        self.groups
+            .iter()
+            .position(|g| g.name == self.group_name)
+            .unwrap_or(0)
+    }
+
+    /// 解析 Pathing 项目到实际文件：优先 folder/name 拼接，再尝试直接文件名。
+    fn resolve_pathing(&self, relative: &str) -> Result<String, String> {
+        // 路径根目录来自 config；这里通过 store 目录反推 user 目录再取配置不现实，
+        // 因此由 core 侧注入 base 目录（见 set_pathing_root）。
+        let root = self
+            .pathing_root
+            .as_deref()
+            .ok_or_else(|| "未设置路径根目录".to_string())?;
+        let candidate = Path::new(root).join(relative);
+        if candidate.exists() {
+            return Ok(candidate.to_string_lossy().to_string());
+        }
+        // 尝试在根目录下递归查找同名文件
+        let file_name = Path::new(relative)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(relative);
+        if let Some(found) = find_file_recursive(Path::new(root), file_name, 6) {
+            return Ok(found.to_string_lossy().to_string());
+        }
+        Err(format!("找不到路径文件 {relative}（根目录 {root}）"))
+    }
+
+    /// 核心注入的路径根目录。
+    pub fn set_pathing_root(&mut self, root: String) {
+        self.pathing_root = Some(root);
+    }
+
+    /// 当前项目的执行记录素材。
+    pub fn record_context(&self) -> (String, String, String) {
+        (
+            self.current_folder.clone(),
+            self.current_project_name.clone(),
+            self.current_type.clone(),
+        )
+    }
+
+    /// 一个项目执行结束，推进到下一项目/下一轮。成功时写执行记录。
+    pub fn on_finished(&mut self, success: bool) -> Result<Step, String> {
+        if !self.is_running() {
+            return Ok(Step::Done);
+        }
+        let (folder, name, project_type) = self.record_context();
+        let group_name = self.group_name.clone();
+        let start = now_iso();
+        let record = ExecutionRecord {
+            guid: new_record_id(&group_name, &name),
+            group_name,
+            project_name: name,
+            folder_name: folder,
+            project_type,
+            server_start_time: None,
+            start_time: start.clone(),
+            server_end_time: None,
+            end_time: now_iso(),
+            is_successful: success,
+        };
+        if let Err(error) = self.store.append_record(&record) {
+            tracing::warn!("写入执行记录失败: {error}");
+        }
+
+        let run_num = self.groups[self.group_name_index()].projects[self.queue[self.cursor]]
+            .run_num
+            .max(1);
+        if success && self.current_run < run_num {
+            self.current_run += 1;
+            return self.prepare_current();
+        }
+
+        self.cursor += 1;
+        self.current_run = 0;
+        self.prepare_current()
+    }
+
+    /// 当前进度摘要。
+    pub fn progress(&self) -> Option<bgi_control::ScriptGroupProgress> {
+        if !self.is_running() {
+            return None;
+        }
+        Some(bgi_control::ScriptGroupProgress {
+            group_name: self.group_name.clone(),
+            project_name: self.current_project_name.clone(),
+            project_index: self.cursor + 1,
+            project_total: self.queue.len(),
+            run_num: self.current_run,
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.queue.clear();
+        self.cursor = 0;
+        self.current_run = 0;
+    }
+}
+
+/// 组执行器给出的下一步动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// 启动一条路径文件。
+    RunPath(String),
+    /// 执行一个 Javascript 脚本项目。
+    RunScript {
+        project_dir: PathBuf,
+        main: String,
+        settings: Value,
+    },
+    /// 回放一个键鼠录制脚本（`User/KeyMouseScript/<name>`）。
+    RunKeyMouse { name: String, path: PathBuf },
+    /// 执行一条 Shell 命令。
+    RunShell {
+        command: String,
+        disable: bool,
+        timeout_secs: i64,
+        output: bool,
+    },
+    /// 类型不支持时记日志后推进。
+    #[allow(dead_code)]
+    Unsupported { project_type: String },
+    /// 组已跑完。
+    Done,
+}
+
+pub(super) const STANDALONE_JS_SETTINGS_FILE: &str = "settings.user.json";

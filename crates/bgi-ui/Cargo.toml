@@ -9,3 +9,6 @@ bgi-control = { path = "../bgi-control" }
 egui.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.37", features = ["wgpu", "snapshot"] }

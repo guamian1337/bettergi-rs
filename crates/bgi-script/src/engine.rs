@@ -81,7 +81,7 @@ pub fn encode_host_error(error: &crate::error::HostError) -> Value {
     let (kind, message) = match error {
         crate::error::HostError::Unimplemented(m) => ("Unimplemented", m.clone()),
         crate::error::HostError::InvalidArgs(m, d) => ("InvalidArgs", format!("{m}: {d}")),
-        crate::error::HostError::Cancelled => ("Cancelled", "任务已取消".into()),
+        crate::error::HostError::Cancelled => ("Cancelled", "取消自动任务".into()),
         crate::error::HostError::Runtime(m, d) => ("Runtime", format!("{m}: {d}")),
         crate::error::HostError::Io(d) => ("Io", d.clone()),
         crate::error::HostError::Timeout => ("Timeout", "脚本执行超时".into()),

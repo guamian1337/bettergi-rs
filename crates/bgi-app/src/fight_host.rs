@@ -16,11 +16,18 @@ use std::time::{Duration, Instant};
 use opencv::core::{Mat, MatTraitConst, MatTraitConstManual, Rect, Scalar as CvScalar, Vec3b};
 use opencv::imgproc;
 
+use bgi_control::AutoFightConfig;
 use bgi_cv::matchers::frame_to_bgr_mat;
 use bgi_pathing::PathingHost;
 use bgi_task::fight::engine::{FightOutcome, FightParam, execute_once, run};
+use bgi_task::fight::finish::FinishDetectConfig;
 use bgi_task::fight::io::{ESkillReadiness, FightIo, FightLogLevel, SkillCdState, TeamRecognition};
-use bgi_task::fight::parser::{parse_context, read_and_parse};
+use bgi_task::fight::json_strategy::{
+    JsonCombatStrategy, parse_json_strategy_file, run_json_strategy,
+};
+use bgi_task::fight::parser::{
+    CombatScriptBag, parse_context, parse_fast_check_end_delay_string, read_and_parse,
+};
 
 use crate::combat_vision::{
     active_avatar_index, avatars_from_team, burst_state, has_any_index_rect, prepare_combat_vision,
@@ -160,21 +167,185 @@ impl CorePathingHost {
         .map_err(|e| e.to_string())
     }
 
-    /// 单次掉落拾取（复用自动拾取提示检测 + F 键），返回是否拾取。
-    fn pick_drop_once(&mut self) -> Result<usize, String> {
-        const VK_F: u16 = 0x46;
-        let frame = PathingHost::capture_auto_pick(self)?.ok_or_else(|| "帧未就绪".to_string())?;
-        if frame.prompt.is_none() {
-            return Ok(0);
+    /// 扫描拾取相机回正并下移视角（对齐 C# `ScanPickTask.ResetCamera`）。
+    fn scan_pick_reset_camera(&mut self) {
+        let dpi = FightIo::dpi_scale(self);
+        FightIo::mouse_middle_click(self);
+        PathingHost::sleep_ms(self, 500);
+        PathingHost::mouse_move_rel(self, 0, (500.0 * dpi) as i32);
+        PathingHost::sleep_ms(self, 100);
+    }
+
+    /// 使用 `BgiWorld` YOLO 检测当前画面可拾取物品（`"drops"` / `"ore"`，对齐 `ScanPickTask.DetectPickableItems`）。
+    fn scan_pick_detect_items(&mut self) -> Result<(Vec<(f32, f32, f32, f32)>, (f32, f32)), String> {
+        let frame = self.capture_bgr_frame()?;
+        let scale_x = 1920.0 / (frame.cols().max(1) as f32);
+        let scale_y = 1080.0 / (frame.rows().max(1) as f32);
+        let dets = {
+            let mut guard = self.cv_ocr.lock().unwrap();
+            guard.detect_world_items_step(&frame)?
+        };
+        let items: Vec<(f32, f32, f32, f32)> = dets
+            .into_iter()
+            .filter(|d| d.label == "drops" || d.label == "ore")
+            .map(|d| (d.x * scale_x, d.y * scale_y, d.width * scale_x, d.height * scale_y))
+            .collect();
+        Ok((items, (scale_x, scale_y)))
+    }
+
+    /// 朝目标掉落物控制移动按键（对齐 C# `ScanPickTask.MoveTowardsItem`）。
+    fn scan_pick_move_towards(&mut self, item: (f32, f32, f32, f32)) {
+        use bgi_task::fight::io::fight_vk;
+        let (x, y, w, h) = item;
+        let center_x = x + w / 2.0;
+        let bottom = y + h;
+
+        if center_x < 880.0 {
+            PathingHost::key_up(self, fight_vk::MOVE_RIGHT);
+            PathingHost::key_down(self, fight_vk::MOVE_LEFT);
+        } else if center_x > 1040.0 {
+            PathingHost::key_up(self, fight_vk::MOVE_LEFT);
+            PathingHost::key_down(self, fight_vk::MOVE_RIGHT);
+        } else {
+            PathingHost::key_up(self, fight_vk::MOVE_LEFT);
+            PathingHost::key_up(self, fight_vk::MOVE_RIGHT);
         }
-        PathingHost::key_tap_checked(
-            self,
-            VK_F,
-            40,
-            (frame.width, frame.height),
-            frame.observed_at,
-        )?;
-        Ok(1)
+
+        if bottom < 770.0 {
+            PathingHost::key_up(self, fight_vk::MOVE_BACKWARD);
+            PathingHost::key_down(self, fight_vk::MOVE_FORWARD);
+        } else if bottom > 900.0 {
+            PathingHost::key_up(self, fight_vk::MOVE_FORWARD);
+            PathingHost::key_down(self, fight_vk::MOVE_BACKWARD);
+        } else {
+            PathingHost::key_up(self, fight_vk::MOVE_FORWARD);
+            PathingHost::key_up(self, fight_vk::MOVE_BACKWARD);
+        }
+    }
+
+    /// 传送至最近七天神像（对齐 C# `Avatar.TpForRecover` → `TpTask.TpToStatueOfTheSeven`）。
+    fn tp_to_nearest_statue(&mut self) -> Result<(), String> {
+        #[derive(serde::Deserialize)]
+        struct TpFile {
+            data: Vec<TpScene>,
+        }
+        #[derive(serde::Deserialize)]
+        struct TpScene {
+            #[serde(rename = "mapName", default)]
+            map_name: String,
+            #[serde(default)]
+            points: Vec<TpPoint>,
+        }
+        #[derive(serde::Deserialize)]
+        struct TpPoint {
+            #[serde(rename = "type", default)]
+            point_type: String,
+            #[serde(default)]
+            position: Vec<f64>,
+            #[serde(rename = "tranPosition", default)]
+            tran_position: Vec<f64>,
+        }
+
+        // 若处于复苏弹窗，先按 Esc 关闭，避免大地图 SIFT 首次匹配被弹窗遮挡。
+        if self.is_in_revive_prompt() {
+            PathingHost::key_tap(self, bgi_task::fight::io::fight_vk::ESC, 50);
+            PathingHost::sleep_ms(self, 350);
+        }
+
+        let frame = self
+            .capture_raw_frame()?
+            .ok_or_else(|| "当前帧尚未就绪".to_string())?;
+        let position = {
+            let mut guard = self.cv_ocr.lock().unwrap();
+            guard
+                .locate_minimap_step(
+                    frame.data.as_slice(),
+                    frame.width,
+                    frame.height,
+                    frame.format.is_bgr24(),
+                    None,
+                )?
+                .ok_or_else(|| "小地图定位失败，无法确定最近七天神像".to_string())?
+        };
+        let assets_dir = {
+            let guard = self.cv_ocr.lock().unwrap();
+            guard.assets_root().to_path_buf()
+        };
+        let tp_candidates = [
+            crate::domain_leyline::resolve_game_task_dir(&assets_dir)
+                .join("AutoTrackPath")
+                .join("Assets")
+                .join("tp.json"),
+            assets_dir.join("tp.json"),
+        ];
+        let tp_path = tp_candidates
+            .iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| "未找到 tp.json，无法查询七天神像坐标".to_string())?;
+        let text = std::fs::read_to_string(tp_path)
+            .map_err(|e| format!("读取 {} 失败: {e}", tp_path.display()))?;
+        let file: TpFile =
+            serde_json::from_str(&text).map_err(|e| format!("解析 tp.json 失败: {e}"))?;
+        let (tx, ty, tran_x, tran_y) = file
+            .data
+            .iter()
+            .filter(|scene| scene.map_name == "Teyvat")
+            .flat_map(|scene| &scene.points)
+            // C# GiWorldPosition: Position = [a(Y), b(高度), c(X)] → X = Position[2], Y = Position[0]
+            .filter(|pt| pt.point_type == "Goddess" && pt.position.len() >= 3)
+            .map(|pt| {
+                let x = pt.position[2];
+                let y = pt.position[0];
+                let (trx, try_) = if pt.tran_position.len() >= 3 {
+                    (pt.tran_position[2], pt.tran_position[0])
+                } else {
+                    (x, y)
+                };
+                (x, y, trx, try_)
+            })
+            .min_by(|(ax, ay, _, _), (bx, by, _, _)| {
+                let ad =
+                    (ax - position.game_x as f64).powi(2) + (ay - position.game_y as f64).powi(2);
+                let bd =
+                    (bx - position.game_x as f64).powi(2) + (by - position.game_y as f64).powi(2);
+                ad.total_cmp(&bd)
+            })
+            .ok_or_else(|| "tp.json 中未找到七天神像坐标".to_string())?;
+        bgi_pathing::TpTask::teleport(self, tx, ty)?;
+        PathingHost::release_all_keys(self);
+
+        // 对齐 C# TpTask.TpToStatueOfTheSeven (GetClosestPoint(tranX, tranY, x, y, 5) + MoveTo + Drop)：
+        // 传送落点（tranPosition）常在神像回血光环外，需步行靠近神像后再等待回血/复活。
+        let dx = tx - tran_x;
+        let dy = ty - tran_y;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let (walk_x, walk_y) = if dist > 5.0 {
+            let ratio = 5.0 / dist;
+            (tx - dx * ratio, ty - dy * ratio)
+        } else {
+            (tx, ty)
+        };
+        if dist > 2.5 {
+            let walk_json = serde_json::json!({
+                "info": { "name": "靠近七天神像回血", "type": "collect", "map_name": "Teyvat" },
+                "positions": [{
+                    "id": 1,
+                    "x": walk_x,
+                    "y": walk_y,
+                    "type": "path",
+                    "move_mode": "walk",
+                    "action": "",
+                    "action_params": ""
+                }]
+            });
+            if let Ok(task) = serde_json::from_value::<bgi_pathing::PathingTaskFile>(walk_json) {
+                let _ = bgi_pathing::PathExecutor::run(self, "靠近七天神像回血", &task);
+            }
+            PathingHost::release_all_keys(self);
+            PathingHost::key_tap(self, bgi_task::fight::io::fight_vk::DROP, 40);
+        }
+        PathingHost::sleep_ms(self, 5000);
+        Ok(())
     }
 }
 
@@ -284,6 +455,22 @@ impl FightIo for CorePathingHost {
         burst_state(self)
     }
 
+    fn is_current_avatar_low_hp(&mut self) -> bool {
+        let Ok(frame) = self.capture_bgr_frame() else {
+            return false;
+        };
+        let Ok(bytes) = frame.data_bytes() else {
+            return false;
+        };
+        let obs = self.cv_ocr.lock().unwrap().detect_auto_eat_step(
+            bytes,
+            frame.cols() as u32,
+            frame.rows() as u32,
+            true,
+        );
+        obs.low_hp
+    }
+
     fn read_skill_cd(&mut self, config: &bgi_task::fight::avatar::CombatAvatar) -> Option<f64> {
         let frame = self.capture_bgr_frame().ok()?;
         let width = frame.cols();
@@ -343,13 +530,55 @@ impl FightIo for CorePathingHost {
     }
 
     fn is_in_revive_prompt(&mut self) -> bool {
-        // 复苏界面图标（Resurrection 模板，`Bv.IsInRevivePrompt`）
+        // 复苏确认弹窗（AutoFight/confirm.png + 上半屏 OCR「复苏」，严格对齐 C# BvStatus.IsInRevivePrompt）
         let Ok(frame) = self.capture_bgr_frame() else {
             return false;
         };
         let mut guard = self.cv_ocr.lock().unwrap();
         guard
-            .detect_resurrection_visible_step(&frame)
+            .detect_revive_prompt_step(&frame)
+            .unwrap_or(false)
+    }
+
+    fn dpi_scale(&mut self) -> f64 {
+        let (w, h) = self.viewport_size();
+        (f64::from(w) / 1920.0).min(f64::from(h) / 1080.0).max(0.5)
+    }
+
+    fn is_skill_icon_on_cd_by_white_pixels(&mut self, is_burst: bool) -> bool {
+        let Ok(frame) = self.capture_bgr_frame() else {
+            return false;
+        };
+        bgi_cv::combat_templates::is_skill_icon_on_cd_by_white_pixels(&frame, is_burst)
+            .unwrap_or(false)
+    }
+
+    fn is_background_burst_ready(&mut self, slot: usize) -> bool {
+        let Ok(frame) = self.capture_bgr_frame() else {
+            return false;
+        };
+        bgi_cv::combat_templates::is_background_burst_ready_by_hough(&frame, slot).unwrap_or(false)
+    }
+
+    fn is_sandrone_overheated(&mut self) -> bool {
+        let Ok(frame) = self.capture_bgr_frame() else {
+            return false;
+        };
+        bgi_cv::combat_templates::is_sandrone_overheated(&frame)
+    }
+
+    fn has_raw_f_key(&mut self) -> bool {
+        let Ok(Some(frame)) = self.capture_raw_frame() else {
+            return false;
+        };
+        let mut guard = self.cv_ocr.lock().unwrap();
+        guard
+            .has_raw_interact_f_key(
+                frame.data.as_slice(),
+                frame.width,
+                frame.height,
+                frame.format.is_bgr24(),
+            )
             .unwrap_or(false)
     }
 
@@ -400,25 +629,159 @@ impl FightIo for CorePathingHost {
         bars
     }
 
+    fn is_domain_end(&mut self) -> bool {
+        let Ok(Some(frame)) = self.capture_raw_frame() else {
+            return false;
+        };
+        let (upper_hits, lower_hits) = {
+            let mut guard = self.cv_ocr.lock().unwrap();
+            // 对齐 C# AutoFightAssets.EndTipsUpperRect (860..1060, 243..293 @ 1080p)
+            let upper = guard
+                .ocr_roi_step_with_level(
+                    frame.data.as_slice(),
+                    frame.width,
+                    frame.height,
+                    frame.format.is_bgr24(),
+                    0.42,
+                    0.20,
+                    0.58,
+                    0.29,
+                    bgi_control::LogLevel::Debug,
+                )
+                .unwrap_or_default();
+            // 对齐 C# AutoFightAssets.EndTipsRect (760..1160, 920..1000 @ 1080p)
+            let lower = guard
+                .ocr_roi_step_with_level(
+                    frame.data.as_slice(),
+                    frame.width,
+                    frame.height,
+                    frame.format.is_bgr24(),
+                    0.37,
+                    0.84,
+                    0.63,
+                    0.94,
+                    bgi_control::LogLevel::Debug,
+                )
+                .unwrap_or_default();
+            (upper, lower)
+        };
+        if upper_hits
+            .iter()
+            .any(|h| h.text.contains("挑战达成") || h.text.contains("挑戰達成"))
+        {
+            self.log(
+                FightLogLevel::Info,
+                "检测到秘境结束提示(挑战达成)，结束秘境战斗".to_string(),
+            );
+            return true;
+        }
+        if lower_hits
+            .iter()
+            .any(|h| h.text.contains("自动退出") || h.text.contains("自動退出"))
+        {
+            self.log(
+                FightLogLevel::Info,
+                "检测到秘境结束提示(自动退出)，结束秘境战斗".to_string(),
+            );
+            return true;
+        }
+        false
+    }
+
     fn tp_for_recover(&mut self) -> Result<(), String> {
-        // C# TpForRecover = TpTask.TpToStatueOfTheSeven()（大地图找最近神像）；
-        // 神像识别未移植：记日志后中止战斗（与 C# 最终抛 RetryException 中止的语义一致）。
         self.log(
             FightLogLevel::Warn,
-            "角色被击败：自动传送七天神像复活尚未实现，中止本场战斗".to_string(),
+            "检测到复苏界面，正在传送至最近七天神像恢复".to_string(),
         );
-        Err("检测到复苏界面，存在角色被击败，前往七天神像复活".to_string())
+        self.tp_to_nearest_statue()?;
+        self.log(
+            FightLogLevel::Info,
+            "血量恢复完成，中止本场战斗以触发上层重试".to_string(),
+        );
+        Ok(())
+    }
+
+    fn recover_swimming(&mut self) -> Result<(), String> {
+        self.log(
+            FightLogLevel::Warn,
+            "战斗过程检测到游泳，正在传送至最近七天神像重试".to_string(),
+        );
+        self.tp_to_nearest_statue()?;
+        Ok(())
     }
 
     fn pick_drops(&mut self, seconds: u64) {
+        use bgi_task::fight::io::fight_vk;
         let deadline = Instant::now() + Duration::from_secs(seconds);
+        PathingHost::key_tap(self, fight_vk::DROP, 40);
+        self.scan_pick_reset_camera();
+
         while Instant::now() < deadline && !FightIo::is_cancelled(self) {
-            match self.pick_drop_once() {
-                Ok(0) => PathingHost::sleep_ms(self, 400),
-                Ok(_) => {}
-                Err(_) => return,
+            let mut items = match self.scan_pick_detect_items() {
+                Ok((items, _)) => items,
+                Err(error) => {
+                    self.log(
+                        FightLogLevel::Error,
+                        format!("BgiWorld 掉落物检测不可用，终止扫描拾取（不静默降级）: {error}"),
+                    );
+                    break;
+                }
+            };
+
+            if items.is_empty() {
+                PathingHost::release_all_keys(self);
+                self.scan_pick_reset_camera();
+                for i in 0..10 {
+                    if Instant::now() >= deadline || FightIo::is_cancelled(self) {
+                        break;
+                    }
+                    PathingHost::mouse_move_rel(self, 400, 0);
+                    if i > 5 {
+                        PathingHost::key_down(self, fight_vk::MOVE_FORWARD);
+                        PathingHost::sleep_ms(self, 100);
+                        PathingHost::key_up(self, fight_vk::MOVE_FORWARD);
+                    }
+                    PathingHost::key_tap(self, fight_vk::DROP, 40);
+                    PathingHost::sleep_ms(self, 300);
+                    match self.scan_pick_detect_items() {
+                        Ok((found, _)) if !found.is_empty() => {
+                            items = found;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            self.log(
+                                FightLogLevel::Error,
+                                format!("BgiWorld 掉落物检测异常，终止扫描拾取: {error}"),
+                            );
+                            PathingHost::release_all_keys(self);
+                            return;
+                        }
+                    }
+                }
             }
+
+            if items.is_empty() {
+                continue;
+            }
+
+            // C# ScanPickTask 距离公式：dist = (x - 960)^2 + 14 * (bottom - 888.88)^2
+            items.sort_by(|a, b| {
+                let da = (a.0 - 960.0).powi(2) + 14.0 * ((a.1 + a.3) - 888.88).powi(2);
+                let db = (b.0 - 960.0).powi(2) + 14.0 * ((b.1 + b.3) - 888.88).powi(2);
+                da.total_cmp(&db)
+            });
+            self.scan_pick_move_towards(items[0]);
+            PathingHost::sleep_ms(self, 200);
+            PathingHost::key_tap(self, fight_vk::DROP, 40);
         }
+
+        self.log(
+            FightLogLevel::Info,
+            "超时或视野内没有可拾取物品，结束扫描".to_string(),
+        );
+        PathingHost::release_all_keys(self);
+        PathingHost::key_tap(self, fight_vk::DROP, 40);
     }
 }
 
@@ -443,67 +806,176 @@ fn stats_of_last_cc(mask: &Mat) -> Result<Mat, String> {
 // 寻路动作入口（AutoFightHandler / CombatScriptExecutor）
 // ---------------------------------------------------------------------------
 
-/// 策略目录：exe 目录/User/AutoFight（与 C# User\AutoFight 一致），缺省回退开发目录。
-fn resolve_strategy_root() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        let candidate = parent.join("User").join("AutoFight");
-        if candidate.is_dir() {
-            return candidate;
-        }
-    }
-    PathBuf::from(r"d:\bgiprro\better-genshin-impact\BetterGenshinImpact\User\AutoFight")
+/// 策略目录：统一使用 BetterGI-RS 自有 `User/AutoFight`（与配置组/订阅系统共用）。
+pub(crate) fn resolve_strategy_root() -> PathBuf {
+    let own = crate::config_store::user_dir().join("AutoFight");
+    let _ = std::fs::create_dir_all(&own);
+    own
 }
 
-/// 枚举当前可用的战斗策略脚本文件名（`.txt`）。
+/// 枚举当前可用的战斗策略脚本（递归 `.json` 与 `.txt`，对齐 C# `AutoFightParam`）。
 pub(crate) fn list_fight_strategies() -> Vec<String> {
-    let root = resolve_strategy_root();
-    let Ok(entries) = std::fs::read_dir(&root) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
+    fn collect(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.filter_map(Result::ok) {
             let path = entry.path();
-            if path.is_file()
-                && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+            if path.is_dir() {
+                collect(root, &path, out);
+            } else if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("json")
+                })
             {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .map(str::to_string)
-            } else {
-                None
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
             }
-        })
-        .collect();
+        }
+    }
+    let root = resolve_strategy_root();
+    let mut names = Vec::new();
+    collect(&root, &root, &mut names);
     names.sort_unstable();
     names
 }
 
-/// 独立任务入口：支持指定策略脚本文件，或留空由队伍自动匹配策略。
-pub(crate) fn run_standalone_fight(
-    host: &mut CorePathingHost,
-    strategy_name: &str,
-    timeout_secs: u64,
-) -> Result<(), String> {
-    let root = resolve_strategy_root();
-    let bag = if !strategy_name.trim().is_empty() {
-        let path = root.join(strategy_name.trim());
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("读取战斗策略 {} 失败: {e}", path.display()))?;
-        let mut script = parse_context(&text, true, None)?;
-        script.name = strategy_name.trim().to_string();
-        bgi_task::fight::parser::CombatScriptBag::single(script)
+/// 将持久化的 `AutoFightConfig` 转换为纯引擎 `FightParam`（100% 对齐 C# `AutoFightParam`）。
+pub(crate) fn build_fight_param(cfg: &AutoFightConfig) -> FightParam {
+    let mut finish = FinishDetectConfig::default();
+    let delay_str = if cfg.check_end_delay.trim().is_empty() {
+        "0.4;钟离,1.4;"
     } else {
-        read_and_parse(&root)?
+        cfg.check_end_delay.as_str()
     };
-    let mut param = FightParam::for_pathing_party();
-    param.timeout_seconds = timeout_secs.clamp(5, 3600);
-    let result = run(host, &param, &bag)?;
+    let delays = parse_fast_check_end_delay_string(delay_str);
+    finish.delay_time_ms = delays.delay_time_ms;
+    finish.delay_times = delays.delay_times;
+    finish.detect_delay_time_ms = cfg.before_detect_delay_ms.clamp(50, 5000) as i32;
+    finish.fast_check_enabled = cfg.fast_check_enabled;
+    if !cfg.fast_check_params.trim().is_empty() {
+        for token in cfg
+            .fast_check_params
+            .split([';', '；'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(sec) = token.parse::<f64>()
+                && sec.is_finite()
+                && sec > 0.0
+            {
+                finish.check_time_seconds = sec;
+            } else {
+                finish.check_names.push(token.to_string());
+            }
+        }
+    }
+    finish.rotate_find_enemy_enabled = cfg.rotate_find_enemy_enabled;
+    finish.skip_when_enemy_visible =
+        !cfg.rotate_find_enemy_enabled && cfg.skip_when_enemy_visible;
+    finish.rotary_factor = (cfg.rotary_factor as i32).clamp(1, 13);
+    finish.paimon_end_check_enabled = cfg.paimon_end_check_enabled;
+    finish.paimon_end_check_delay_ms = cfg.paimon_end_check_delay_ms.clamp(50, 2000) as i32;
+    finish.block_check_before_battle_seconds =
+        cfg.block_check_before_battle_secs.min(300) as u32;
+
+    let forced_team_names: Vec<String> = cfg
+        .team_names
+        .split([',', '，'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
+    FightParam {
+        timeout_seconds: cfg.timeout_secs.clamp(5, 3600),
+        finish_detect_enabled: cfg.finish_detect_enabled,
+        domain_end_detect_enabled: false,
+        finish,
+        action_scheduler_by_cd: cfg.action_scheduler_by_cd.clone(),
+        guardian_slot: (1..=4).contains(&cfg.guardian_slot).then_some(cfg.guardian_slot as usize),
+        guardian_hold: cfg.guardian_hold,
+        guardian_combat_skip: cfg.guardian_combat_skip,
+        burst_enabled: cfg.burst_enabled,
+        kazuha_pickup_enabled: cfg.kazuha_pickup_enabled,
+        pick_drops_after_fight_enabled: cfg.pick_drops_after_fight_enabled,
+        pick_drops_after_fight_seconds: cfg.pick_drops_after_fight_secs.clamp(1, 120),
+        battle_threshold_for_loot: cfg.battle_threshold_for_loot,
+        is_first_check: false,
+        check_before_burst: false,
+        qin_double_pick_up: false,
+        forced_team_names,
+    }
+}
+
+enum ResolvedStrategy {
+    Txt(CombatScriptBag),
+    Json(JsonCombatStrategy),
+}
+
+/// 解析战斗策略路径（对齐 C# `AutoFightParam.ResolveStrategyPath`：无后缀时优先 `.json`，未命中回退 `.txt`）。
+fn resolve_strategy(strategy_name: &str) -> Result<ResolvedStrategy, String> {
+    let root = resolve_strategy_root();
+    let trimmed = strategy_name.trim();
+    if trimmed.is_empty() || trimmed == "根据队伍自动选择" {
+        return read_and_parse(&root).map(ResolvedStrategy::Txt);
+    }
+    let direct = PathBuf::from(trimmed);
+    let lower = trimmed.to_ascii_lowercase();
+    let path = if direct.is_file() {
+        direct
+    } else {
+        let with_root = root.join(trimmed);
+        if with_root.is_file() {
+            with_root
+        } else if !lower.ends_with(".json") && !lower.ends_with(".txt") {
+            let json_cand = root.join(format!("{trimmed}.json"));
+            if json_cand.is_file() {
+                json_cand
+            } else {
+                root.join(format!("{trimmed}.txt"))
+            }
+        } else {
+            with_root
+        }
+    };
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return parse_json_strategy_file(&path).map(ResolvedStrategy::Json);
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("读取战斗策略 {} 失败: {e}", path.display()))?;
+    let mut script = parse_context(&text, true, None)?;
+    script.name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(trimmed)
+        .to_string();
+    Ok(ResolvedStrategy::Txt(CombatScriptBag::single(script)))
+}
+
+/// 完整配置入口：独立自动战斗 / 地脉花统一调用。
+pub(crate) fn run_fight_with_config(
+    host: &mut CorePathingHost,
+    cfg: &AutoFightConfig,
+    strategy_override: Option<&str>,
+) -> Result<(), String> {
+    let strategy = strategy_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cfg.strategy_name.as_str());
+    let resolved = resolve_strategy(strategy)?;
+    let param = build_fight_param(cfg);
+    let result = match &resolved {
+        ResolvedStrategy::Txt(bag) => run(host, &param, bag)?,
+        ResolvedStrategy::Json(json_strategy) => run_json_strategy(host, &param, json_strategy)?,
+    };
     match result.outcome {
         FightOutcome::Finished => {
             host.log(FightLogLevel::Info, "自动战斗已结束".to_string());
@@ -514,22 +986,73 @@ pub(crate) fn run_standalone_fight(
     }
 }
 
-/// fight 动作入口（`AutoFightHandler.StartFight`）：解析策略 → 引擎主循环。
-pub(crate) fn run_fight_action(
+/// 自动秘境专属战斗入口（对齐 C# `AutoDomainTask`）：
+/// 秘境内无法按 `L` 打开编队界面，因此关闭大世界 `finish_detect_enabled` 与战后地面拾取，
+/// 改为每 1s 检测「挑战达成」/「自动退出」提示结束战斗。
+pub(crate) fn run_domain_fight_with_config(
     host: &mut CorePathingHost,
-    _params: Option<&str>,
+    cfg: &AutoFightConfig,
+    strategy_override: Option<&str>,
 ) -> Result<(), String> {
-    let bag = read_and_parse(&resolve_strategy_root())?;
-    let param = FightParam::for_pathing_party();
-    let result = run(host, &param, &bag)?;
+    let strategy = strategy_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cfg.strategy_name.as_str());
+    let resolved = resolve_strategy(strategy)?;
+    let mut param = build_fight_param(cfg);
+    param.finish_detect_enabled = false;
+    param.domain_end_detect_enabled = true;
+    param.pick_drops_after_fight_enabled = false;
+    param.kazuha_pickup_enabled = false;
+    let result = match &resolved {
+        ResolvedStrategy::Txt(bag) => run(host, &param, bag)?,
+        ResolvedStrategy::Json(json_strategy) => run_json_strategy(host, &param, json_strategy)?,
+    };
     match result.outcome {
         FightOutcome::Finished => {
-            host.log(FightLogLevel::Info, "战斗结束".to_string());
+            host.log(FightLogLevel::Info, "自动秘境战斗已结束".to_string());
             Ok(())
         }
-        FightOutcome::Timeout => Err("战斗超时结束".to_string()),
-        FightOutcome::Cancelled => Err("已取消".to_string()),
+        FightOutcome::Timeout => Err("自动战斗超时结束".to_string()),
+        FightOutcome::Cancelled => Err("自动战斗已取消".to_string()),
     }
+}
+
+/// 独立任务入口：兼容旧参数签名，内部转发到完整 `AutoFightConfig` 执行路径。
+pub(crate) fn run_standalone_fight(
+    host: &mut CorePathingHost,
+    strategy_name: &str,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    run_standalone_fight_with_config(host, &AutoFightConfig::default(), strategy_name, timeout_secs)
+}
+
+/// 独立任务入口：兼容旧参数签名，同时合并完整 `AutoFightConfig`。
+pub(crate) fn run_standalone_fight_with_config(
+    host: &mut CorePathingHost,
+    base_cfg: &AutoFightConfig,
+    strategy_name: &str,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let mut cfg = base_cfg.clone();
+    if !strategy_name.trim().is_empty() {
+        cfg.strategy_name = strategy_name.trim().to_string();
+    }
+    if timeout_secs > 0 {
+        cfg.timeout_secs = timeout_secs;
+    }
+    run_fight_with_config(host, &cfg, None)
+}
+
+/// fight 动作入口（`AutoFightHandler.StartFight`）：加载持久化 `AutoFightConfig` 并支持参数覆盖策略 → 引擎主循环。
+pub(crate) fn run_fight_action(
+    host: &mut CorePathingHost,
+    params: Option<&str>,
+) -> Result<(), String> {
+    let cfg = crate::config_store::load_config(&crate::config_store::config_path())
+        .map(|core| core.auto_fight)
+        .unwrap_or_default();
+    run_fight_with_config(host, &cfg, params)
 }
 
 /// combat_script 动作入口（`CombatScriptExecutor.ExecuteAsync`）：单遍执行。

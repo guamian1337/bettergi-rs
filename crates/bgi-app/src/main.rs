@@ -20,12 +20,16 @@ mod pathing_host;
 mod quick_tasks;
 mod script_group;
 mod script_macro;
+mod script_repo;
 mod shell_dialogs;
 mod skill_cd;
 mod task_runtime;
+mod telemetry;
 mod tray;
 mod trigger_runtime;
 mod ui_host;
+#[cfg(test)]
+mod ui_preview;
 
 use bgi_control::{CoreCommand, UiSnapshot, create_control_bus};
 use mimalloc::MiMalloc;
@@ -49,6 +53,7 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    config_store::ensure_app_directories_and_migrate();
     let persisted_config_path = config_store::config_path();
     let (initial_config, config_load_error) =
         config_store::load_initial_config(&persisted_config_path);
@@ -58,6 +63,11 @@ fn main() {
     };
     let (mut client, dispatcher, core_endpoint) = create_control_bus(initial_snapshot.clone());
     let _log_guard = logging::init_logging(core_endpoint.log_publisher());
+    if initial_snapshot.config.telemetry_jsonl_enabled
+        && let Some(store) = telemetry::global_store()
+    {
+        store.set_jsonl_enabled(true);
+    }
     if let Some(error) = config_load_error {
         core_endpoint.emit_log(
             bgi_control::LogLevel::Error,
@@ -718,3 +728,4 @@ mod mask_hud_tests {
     }
 }
 mod script_host;
+mod script_modules;

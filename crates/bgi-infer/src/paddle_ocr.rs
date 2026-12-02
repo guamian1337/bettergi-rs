@@ -234,12 +234,37 @@ impl PaddleOcrEngine {
 
     /// Recognizes an already-cropped BGR or grayscale image without running detection.
     pub fn recognize_cropped_bgr_mat(&mut self, bgr: &Mat) -> Result<OcrResult, InferError> {
+        let span = tracing::debug_span!(
+            target: "bgi::vision",
+            "infer.paddle_ocr_cropped",
+            model = "paddle_ocr_rec",
+            kind = "ocr",
+            width = bgr.cols().max(0) as u32,
+            height = bgr.rows().max(0) as u32,
+            hits = tracing::field::Empty,
+            confidence = tracing::field::Empty,
+            text = tracing::field::Empty,
+            ok = tracing::field::Empty
+        );
+        let _guard = span.enter();
         self.ensure_loaded()?;
         let loaded = self.models.as_mut().unwrap();
-        let (text, score) = run_rec(&mut loaded.rec, bgr, &loaded.labels)?;
+        let (text, score) = match run_rec(&mut loaded.rec, bgr, &loaded.labels) {
+            Ok(v) => v,
+            Err(e) => {
+                span.record("ok", false);
+                return Err(e);
+            }
+        };
+        span.record("ok", true);
         if text.is_empty() || !score.is_finite() {
+            span.record("hits", 0_u64);
             return Ok(OcrResult::default());
         }
+        span.record("hits", 1_u64);
+        span.record("confidence", score as f64);
+        let preview: String = text.chars().take(120).collect();
+        span.record("text", preview.as_str());
         Ok(OcrResult {
             text: text.clone(),
             regions: vec![crate::OcrRegion {
@@ -254,10 +279,31 @@ impl PaddleOcrEngine {
     }
 
     pub fn recognize_bgr_mat(&mut self, bgr: &Mat) -> Result<OcrResult, InferError> {
+        let span = tracing::debug_span!(
+            target: "bgi::vision",
+            "infer.paddle_ocr",
+            model = "paddle_ocr",
+            kind = "ocr",
+            width = bgr.cols().max(0) as u32,
+            height = bgr.rows().max(0) as u32,
+            hits = tracing::field::Empty,
+            confidence = tracing::field::Empty,
+            text = tracing::field::Empty,
+            ok = tracing::field::Empty
+        );
+        let _guard = span.enter();
         self.ensure_loaded()?;
         let loaded = self.models.as_mut().unwrap();
-        let boxes = run_det(&mut loaded.det, bgr)?;
+        let boxes = match run_det(&mut loaded.det, bgr) {
+            Ok(b) => b,
+            Err(e) => {
+                span.record("ok", false);
+                return Err(e);
+            }
+        };
         if boxes.is_empty() {
+            span.record("ok", true);
+            span.record("hits", 0_u64);
             return Ok(OcrResult::default());
         }
 
@@ -284,8 +330,21 @@ impl PaddleOcrEngine {
             }
         }
 
+        let joined = texts.join("\n");
+        span.record("ok", true);
+        span.record("hits", regions.len() as u64);
+        if let Some(best) = regions
+            .iter()
+            .max_by(|a, b| a.score.total_cmp(&b.score))
+        {
+            span.record("confidence", best.score as f64);
+        }
+        if !joined.is_empty() {
+            let preview: String = joined.chars().take(120).collect();
+            span.record("text", preview.as_str());
+        }
         Ok(OcrResult {
-            text: texts.join("\n"),
+            text: joined,
             regions,
         })
     }

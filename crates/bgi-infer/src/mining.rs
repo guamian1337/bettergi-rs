@@ -28,6 +28,7 @@ pub struct MiningDetection {
 pub struct MiningDetector {
     model_path: PathBuf,
     session: Session,
+    min_confidence: f32,
 }
 
 impl MiningDetector {
@@ -35,15 +36,29 @@ impl MiningDetector {
         model_path: impl AsRef<Path>,
         ort_dll_path: Option<PathBuf>,
     ) -> Result<Self, InferError> {
+        Self::from_paths_with_confidence(model_path, ort_dll_path, ORE_CONFIDENCE)
+    }
+
+    pub fn from_paths_with_confidence(
+        model_path: impl AsRef<Path>,
+        ort_dll_path: Option<PathBuf>,
+        min_confidence: f32,
+    ) -> Result<Self, InferError> {
         let model_path = model_path.as_ref().to_path_buf();
         let env = get_or_init_ort_env(ort_dll_path.as_deref())?;
         let session = Session::builder(&env)
             .and_then(|builder| builder.with_intra_threads(2)?.commit_from_file(&model_path))
-            .map_err(|error| InferError::Runtime(format!("加载 bgi_mine 模型失败: {error}")))?;
+            .map_err(|error| {
+                InferError::Runtime(format!(
+                    "加载 YOLO 模型 {} 失败: {error}",
+                    model_path.display()
+                ))
+            })?;
         validate_session(&session)?;
         Ok(Self {
             model_path,
             session,
+            min_confidence: min_confidence.max(DEFAULT_CONFIDENCE),
         })
     }
 
@@ -52,7 +67,18 @@ impl MiningDetector {
     }
 
     pub fn detect_bgr(&mut self, bgr: &Mat) -> Result<Vec<MiningDetection>, InferError> {
+        let span = tracing::debug_span!(
+            target: "bgi::vision",
+            "infer.mining_yolo",
+            model = "yolo_mining",
+            kind = "yolo",
+            hits = tracing::field::Empty,
+            confidence = tracing::field::Empty,
+            ok = tracing::field::Empty
+        );
+        let _guard = span.enter();
         if bgr.empty() || bgr.typ() != CV_8UC3 {
+            span.record("ok", false);
             return Err(InferError::Runtime(
                 "采矿输入必须是非空 CV_8UC3 BGR 图像".into(),
             ));
@@ -70,7 +96,20 @@ impl MiningDetector {
         let (shape, values) = output
             .try_extract_tensor::<f32>()
             .map_err(|error| InferError::Runtime(format!("读取采矿模型输出失败: {error}")))?;
-        decode_output(shape, values, layout)
+        let res = decode_output(shape, values, layout, self.min_confidence);
+        match &res {
+            Ok(dets) => {
+                span.record("ok", true);
+                span.record("hits", dets.len() as u64);
+                if let Some(best) = dets.iter().max_by(|a, b| a.confidence.total_cmp(&b.confidence)) {
+                    span.record("confidence", best.confidence as f64);
+                }
+            }
+            Err(_) => {
+                span.record("ok", false);
+            }
+        }
+        res
     }
 }
 
@@ -203,6 +242,7 @@ fn decode_output(
     shape: &[i64],
     values: &[f32],
     layout: Letterbox,
+    min_confidence: f32,
 ) -> Result<Vec<MiningDetection>, InferError> {
     if shape != [1, 5, ANCHOR_COUNT as i64] || values.len() != 5 * ANCHOR_COUNT {
         return Err(InferError::Runtime(format!(
@@ -215,7 +255,7 @@ fn decode_output(
         let confidence = values[4 * ANCHOR_COUNT + anchor];
         if !confidence.is_finite()
             || confidence <= DEFAULT_CONFIDENCE
-            || confidence < ORE_CONFIDENCE
+            || confidence < min_confidence
         {
             continue;
         }
@@ -409,6 +449,7 @@ mod tests {
             &[1, 5, ANCHOR_COUNT as i64],
             &values,
             Letterbox::new(1920, 1080).unwrap(),
+            ORE_CONFIDENCE,
         )
         .unwrap();
         assert_eq!(result, vec![detection(930.0, 525.0, 60.0, 30.0, 0.70)]);
@@ -437,8 +478,8 @@ mod tests {
     #[test]
     fn decoder_rejects_wrong_shape_or_buffer_length() {
         let layout = Letterbox::new(1920, 1080).unwrap();
-        assert!(decode_output(&[1, 84, 8400], &vec![0.0; 84 * ANCHOR_COUNT], layout).is_err());
-        assert!(decode_output(&[1, 5, 8400], &[0.0], layout).is_err());
+        assert!(decode_output(&[1, 84, 8400], &vec![0.0; 84 * ANCHOR_COUNT], layout, ORE_CONFIDENCE).is_err());
+        assert!(decode_output(&[1, 5, 8400], &[0.0], layout, ORE_CONFIDENCE).is_err());
         assert!(Letterbox::new(0, 1080).is_err());
     }
 
@@ -450,5 +491,47 @@ mod tests {
         let mut detector = MiningDetector::from_paths(path, None).unwrap();
         let image = Mat::new_rows_cols_with_default(1080, 1920, CV_8UC3, Scalar::all(0.0)).unwrap();
         assert!(detector.detect_bgr(&image).unwrap().is_empty());
+    }
+
+    #[test]
+    fn real_bgi_tree_model_detects_petrified_tree_sample() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("Model")
+            .join("Domain");
+        let model = root.join("bgi_tree.onnx");
+        let sample = root.join("test_petrified_trees.jpg");
+        if !model.is_file() || !sample.is_file() {
+            return;
+        }
+        let mut detector =
+            MiningDetector::from_paths_with_confidence(&model, None, 0.35).unwrap();
+        let img = opencv::imgcodecs::imread(
+            &*sample.to_string_lossy(),
+            opencv::imgcodecs::IMREAD_COLOR,
+        )
+        .unwrap();
+        let dets = detector.detect_bgr(&img).unwrap();
+        assert!(
+            !dets.is_empty(),
+            "expected bgi_tree.onnx to detect petrified tree in {}",
+            sample.display()
+        );
+        let best = dets
+            .iter()
+            .max_by(|a, b| a.confidence.total_cmp(&b.confidence))
+            .unwrap();
+        println!(
+            "[bgi_tree test] hits={} best=({:.1},{:.1},{:.1}x{:.1}) conf={:.3}",
+            dets.len(),
+            best.x,
+            best.y,
+            best.width,
+            best.height,
+            best.confidence
+        );
+        assert!(best.confidence >= 0.35 && best.width > 10.0 && best.height > 10.0);
     }
 }

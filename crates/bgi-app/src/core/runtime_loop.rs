@@ -1,188 +1,17 @@
-use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+#[allow(unused_imports)]
+use super::*;
 
-use bgi_capture::{CapturedFrame, FrameBufferPool, enumerate_candidate_windows, frame_to_preview};
-use bgi_control::{
-    CoreCommand, CoreConfig, CoreEndpoint, LogLevel, RuntimeMetricsSnapshot, StageMetricsSnapshot,
-    TaskOutcome, TaskState, UiSnapshot,
-};
-use bgi_input::{RawInputHub, RawInputSignal};
-use tokio::sync::mpsc;
-
-use crate::capture_host::{ActiveCapturer, CapturePaceState, capture_frame, release_idle_capturer};
-use crate::commands::{handle_command, handle_raw_signal, stop_and_join_active_pathing};
-use crate::cv_service::CvOcrServices;
-use crate::pathing_host::PathingEvent;
-use crate::script_group::{GroupRunner, Step};
-use crate::task_runtime::{ActiveTask, accepts_event};
-use crate::trigger_runtime::{AutoPickExecutionContext, TriggerRuntime};
-use bgi_task::{
-    AUTO_PICK_MAX_OBSERVATION_AGE, AutoPickGateState, FrameScheduler, PipelineMetrics,
-    PipelineStage, UiCategory,
-};
-
-struct ActiveScript {
-    id: u64,
-    cancel: Arc<std::sync::atomic::AtomicBool>,
-}
-
-struct ScriptFinished {
-    id: u64,
-    result: Result<bgi_script::ScriptOutcome, bgi_script::ScriptError>,
-    elapsed_ms: u128,
-}
-
-struct PendingAutoPick {
-    frame_id: u64,
-    frame_size: (u32, u32),
-    hwnd: isize,
-    task_id: u64,
-    observed_at: std::time::Instant,
-    join: tokio::task::JoinHandle<Result<(Option<bgi_task::AutoPickPrompt>, Vec<bgi_pathing::OcrHit>), String>>,
-    started: std::time::Instant,
-    force: bool,
-}
-
-struct VisionStepOutput {
-    ui: Option<UiCategory>,
-    auto_eat: Option<bgi_task::AutoEatObservation>,
-    skip_option: Option<(i32, i32, String, Vec<String>)>,
-    skip_option_checked: bool,
-    black_screen: Option<(i32, i32)>,
-    quick_tp: Option<bgi_cv::quick_triggers::QuickTeleportProbe>,
-    skill_cd_probe: Option<(usize, Option<f64>)>,
-    skill_cd_team: Option<crate::cv_service::SkillCdTeamSnapshot>,
-    fishing_entry: bool,
-    map_mask_proj: Option<Option<bgi_pathing::BigMapProjection>>,
-    elapsed: Duration,
-}
-
-fn is_game_foreground(snapshot: &UiSnapshot) -> bool {
-    snapshot.selected_window.as_ref().is_some_and(|w| {
-        let active = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-        !active.is_invalid() && active == windows::Win32::Foundation::HWND(w.hwnd as *mut _)
-    })
-}
-
-struct PendingVision {
-    hwnd: Option<isize>,
-    foreground: bool,
-    join: tokio::task::JoinHandle<VisionStepOutput>,
-}
-
-pub struct CoreHandle {
-    join: Option<std::thread::JoinHandle<()>>,
-}
-
-impl CoreHandle {
-    pub fn join(mut self) {
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
-    }
-}
-
-pub fn spawn_core_actor(
-    core: CoreEndpoint,
-    initial_snapshot: UiSnapshot,
-    persisted_config_path: PathBuf,
-) -> CoreHandle {
-    let join = std::thread::Builder::new()
-        .name("bgi-core-rt".to_string())
-        .spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .expect("build tokio runtime");
-            rt.block_on(run_core_loop(core, initial_snapshot, persisted_config_path));
-        })
-        .expect("spawn core thread");
-
-    CoreHandle { join: Some(join) }
-}
-
-fn idle_or_previewing(preview_enabled: bool) -> TaskState {
-    if preview_enabled {
-        TaskState::Previewing
-    } else {
-        TaskState::Idle
-    }
-}
-
-fn stage_snapshot(stats: &bgi_task::scheduler::StageStats) -> StageMetricsSnapshot {
-    StageMetricsSnapshot {
-        samples: stats.samples,
-        total_ms: stats.total.as_secs_f32() * 1000.0,
-        max_ms: stats.max.as_secs_f32() * 1000.0,
-    }
-}
-
-fn metrics_snapshot(
-    scheduler: &FrameScheduler,
-    pipeline: &PipelineMetrics,
-) -> RuntimeMetricsSnapshot {
-    let stats = scheduler.stats();
-    RuntimeMetricsSnapshot {
-        submitted: stats.submitted,
-        completed: stats.completed,
-        dropped: stats.dropped,
-        deadline_hits: stats.deadline_hits,
-        deadline_misses: stats.deadline_misses,
-        deadline_hit_rate: stats.deadline_hit_rate(),
-        average_queue_delay_us: stats.average_queue_delay().as_micros() as u64,
-        max_queue_delay_us: stats.queue_delay_max_us as u64,
-        capture: stage_snapshot(pipeline.stage(PipelineStage::Capture)),
-        recognition: stage_snapshot(pipeline.stage(PipelineStage::Recognition)),
-        decision: stage_snapshot(pipeline.stage(PipelineStage::Decision)),
-        input: stage_snapshot(pipeline.stage(PipelineStage::Input)),
-    }
-}
-
-fn persist_config(
-    path: &Path,
-    previous: &CoreConfig,
-    current: &CoreConfig,
-    core: &CoreEndpoint,
-) -> Result<(), String> {
-    if previous == current {
-        return Ok(());
-    }
-    crate::config_store::save_config(path, current).map_err(|error| {
-        core.emit_log(
-            LogLevel::Error,
-            "Config",
-            format!("设置已在本次运行生效，但保存失败: {error}"),
-        );
-        error
-    })
-}
-
-async fn run_core_loop(
+pub(super) async fn run_core_loop(
     mut core: CoreEndpoint,
     initial_snapshot: UiSnapshot,
     persisted_config_path: PathBuf,
 ) {
     let mut snapshot = initial_snapshot;
 
-    if snapshot.config.pathing_dir.is_empty() {
-        for candidate in [
-            r"d:\bgiprro\bettergi-scripts-list\repo\pathing",
-            r"d:\bgiprro\better-genshin-impact\BetterGenshinImpact\User\AutoPathing",
-        ] {
-            if PathBuf::from(candidate).is_dir() {
-                snapshot.config.pathing_dir = candidate.to_string();
-                break;
-            }
-        }
-    }
-
-    if snapshot.config.assets_dir.is_empty() {
-        if let Some(found) = resolve_default_assets_dir() {
-            snapshot.config.assets_dir = found.to_string_lossy().into_owned();
-        }
+    if snapshot.config.assets_dir.is_empty()
+        && let Some(found) = resolve_default_assets_dir()
+    {
+        snapshot.config.assets_dir = found.to_string_lossy().into_owned();
     }
 
     let cv_ocr = Arc::new(Mutex::new(CvOcrServices::new(
@@ -250,10 +79,62 @@ async fn run_core_loop(
     }
 
     snapshot.fight_strategies = crate::fight_host::list_fight_strategies();
-    snapshot.domain_names = crate::domain_leyline::load_domains(Path::new(&snapshot.config.assets_dir))
+    let domains = crate::domain_leyline::load_domains(Path::new(&snapshot.config.assets_dir));
+    snapshot.domain_names = domains.iter().map(|d| d.name.clone()).collect();
+    snapshot.domain_catalog = domains
         .into_iter()
-        .map(|d| d.name)
+        .map(|d| bgi_control::DomainCatalogEntry {
+            name: d.name,
+            category: d.category,
+            country: d.country,
+            rewards: d.rewards,
+        })
         .collect();
+
+    let repos_dir = crate::config_store::repos_dir();
+    let (repo_tx, mut repo_rx) = mpsc::unbounded_channel::<RepoAsyncResult>();
+    {
+        let rdir = repos_dir.clone();
+        let udir = user_dir.clone();
+        let cfg = snapshot.config.script_repo.clone();
+        let rtx = repo_tx.clone();
+        tokio::spawn(async move {
+            let auto_upd = cfg.auto_update_subscribed;
+            let res = tokio::task::spawn_blocking(move || {
+                let mut msg = None;
+                let mut rescan = false;
+                if auto_upd
+                    && let Ok((ok, _fail)) =
+                        crate::script_repo::checkout::update_all_subscribed(&rdir, &udir, &cfg)
+                    && ok > 0
+                {
+                    rescan = true;
+                    msg = Some((
+                        LogLevel::Info,
+                        format!("启动自动更新完成：已更新 {ok} 个订阅脚本"),
+                    ));
+                }
+                let cat = crate::script_repo::index::build_repo_catalog_snapshot(
+                    &rdir,
+                    &udir,
+                    &cfg,
+                    false,
+                    String::new(),
+                );
+                RepoAsyncResult {
+                    catalog: cat,
+                    rescan_local: rescan,
+                    toast_log: msg,
+                    updated_config_time: None,
+                    add_to_group: None,
+                }
+            })
+            .await;
+            if let Ok(r) = res {
+                let _ = rtx.send(r);
+            }
+        });
+    }
 
     let mut group_runner = GroupRunner::new(&user_dir);
     // 当前正在执行的路径任务是否属于配置组（避免与手动寻路的 Finished 混淆）。
@@ -411,6 +292,51 @@ async fn run_core_loop(
             .map(tokio::time::Instant::from_std);
 
         tokio::select! {
+            Some(repo_res) = repo_rx.recv() => {
+                snapshot.repo_catalog = repo_res.catalog;
+                if let Some(ts) = repo_res.updated_config_time {
+                    let prev_cfg = snapshot.config.clone();
+                    snapshot.config.script_repo.last_update_epoch_secs = ts;
+                    let _ = persist_config(
+                        &persisted_config_path,
+                        &prev_cfg,
+                        &snapshot.config,
+                        &core,
+                    );
+                }
+                if repo_res.rescan_local {
+                    let (js_valid, js_invalid) =
+                        crate::script_group::list_js_scripts_with_diagnostics(&user_dir);
+                    snapshot.js_scripts = js_valid;
+                    snapshot.invalid_js_scripts = js_invalid;
+                    snapshot.fight_strategies = crate::fight_host::list_fight_strategies();
+                    if !snapshot.config.pathing_dir.is_empty() {
+                        let dir = snapshot.config.pathing_dir.clone();
+                        let tx = path_scan_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let started = std::time::Instant::now();
+                            let scanned = bgi_pathing::scan_path_directory(&dir, usize::MAX);
+                            let _ = tx.send((dir, scanned, started.elapsed().as_millis()));
+                        });
+                    }
+                }
+                if let Some((group_name, items)) = repo_res.add_to_group
+                    && !items.is_empty()
+                {
+                    if let Ok(added) = group_runner.batch_add_projects(&group_name, &items) {
+                        snapshot.script_groups = group_runner.summaries();
+                        core.emit_log(
+                            LogLevel::Info,
+                            "ScriptGroup",
+                            format!("已同步将 {added} 项加入配置组「{group_name}」"),
+                        );
+                    }
+                }
+                if let Some((lvl, msg)) = repo_res.toast_log {
+                    core.emit_log(lvl, "ScriptRepo", msg);
+                }
+                core.publish_snapshot(Arc::new(snapshot.clone()));
+            }
             Some((scanned_dir, scanned_paths, elapsed_ms)) = path_scan_rx.recv() => {
                 if scanned_dir == snapshot.config.pathing_dir {
                     snapshot.paths = scanned_paths;
@@ -447,669 +373,35 @@ async fn run_core_loop(
                 let previous_config = snapshot.config.clone();
 
                 // 配置组 / 异步文件导入 / JS 脚本命令由本层处理。
-                let group_cmd = match &env.cmd {
-                    CoreCommand::RefreshScriptGroups => Some("refresh".to_string()),
-                    CoreCommand::RefreshJsScripts => Some("refresh_js".to_string()),
-                    CoreCommand::OpenJsScriptDir => Some("open_js_dir".to_string()),
-                    CoreCommand::BrowseImportJsScriptDir => Some("browse_import_js".to_string()),
-                    CoreCommand::ImportJsScriptDirs { .. } => Some("import_js".to_string()),
-                    CoreCommand::SaveJsStandaloneSettings { folder_name, .. } => {
-                        Some(format!("save_js_settings:{folder_name}"))
-                    }
-                    CoreCommand::BrowsePathingDir => Some("browse_pathing_dir".to_string()),
-                    CoreCommand::OpenPathingDir => Some("open_pathing_dir".to_string()),
-                    CoreCommand::BrowseImportPathingFiles => {
-                        Some("browse_import_pathing".to_string())
-                    }
-                    CoreCommand::ImportPathingFiles { .. } => Some("import_pathing".to_string()),
-                    CoreCommand::StartJsScript { folder_name } => {
-                        Some(format!("start_js:{folder_name}"))
-                    }
-                    CoreCommand::StopActiveScript => Some("stop_active_script".to_string()),
-                    CoreCommand::StartKeyMouseScript { name } => {
-                        Some(format!("start_km:{name}"))
-                    }
-                    CoreCommand::StartKeyMouseRecording => Some("start_km_rec".to_string()),
-                    CoreCommand::StopKeyMouseRecording { .. } => Some("stop_km_rec".to_string()),
-                    CoreCommand::StartOneDragon(_) => Some("start_one_dragon".to_string()),
-                    CoreCommand::StartScriptGroup { name, from_index } => {
-                        Some(format!("start:{name}:{}", from_index.unwrap_or(-1)))
-                    }
-                    CoreCommand::StopScriptGroup => Some("stop".to_string()),
-                    CoreCommand::CreateScriptGroup { name } => Some(format!("create:{name}")),
-                    CoreCommand::DeleteScriptGroup { name } => Some(format!("delete:{name}")),
-                    CoreCommand::RenameScriptGroup { old_name, new_name } => {
-                        Some(format!("rename:{old_name}->{new_name}"))
-                    }
-                    CoreCommand::DuplicateScriptGroup {
-                        source_name,
-                        new_name,
-                    } => Some(format!("duplicate:{source_name}->{new_name}")),
-                    CoreCommand::AddScriptGroupProject { group, name, .. } => {
-                        Some(format!("add:{group}/{name}"))
-                    }
-                    CoreCommand::BatchAddScriptGroupProjects { group, items } => {
-                        Some(format!("batch_add:{group}:{}", items.len()))
-                    }
-                    CoreCommand::ToggleScriptGroupProject { group, index, .. } => {
-                        Some(format!("toggle:{group}/{index}"))
-                    }
-                    CoreCommand::MoveScriptGroupProject {
-                        group,
-                        index,
-                        target_index,
-                    } => Some(format!("move:{group}/{index}->{target_index}")),
-                    CoreCommand::UpdateScriptGroupProject { group, index, .. } => {
-                        Some(format!("update:{group}/{index}"))
-                    }
-                    CoreCommand::RemoveScriptGroupProject { group, index } => {
-                        Some(format!("remove:{group}/{index}"))
-                    }
-                    _ => None,
-                };
-                if let Some(action) = group_cmd {
-                    let result = match &env.cmd {
-                        CoreCommand::RefreshScriptGroups => group_runner
-                            .reload()
-                            .map(|_| {
-                                snapshot.script_groups = group_runner.summaries();
-                                let (js_valid, js_invalid) =
-                                    crate::script_group::list_js_scripts_with_diagnostics(
-                                        &user_dir,
-                                    );
-                                snapshot.js_scripts = js_valid;
-                                snapshot.invalid_js_scripts = js_invalid;
-                                snapshot.key_mouse_scripts =
-                                    crate::script_group::list_key_mouse_scripts(&user_dir);
-                                core.emit_log(
-                                    LogLevel::Info,
-                                    "ScriptGroup",
-                                    format!(
-                                        "已刷新 {} 个配置组、{} 个 JS 脚本、{} 个键鼠宏",
-                                        snapshot.script_groups.len(),
-                                        snapshot.js_scripts.len(),
-                                        snapshot.key_mouse_scripts.len(),
-                                    ),
-                                );
-                            })
-                            .map_err(|e| e.to_string()),
-                        CoreCommand::RefreshJsScripts => {
-                            let (js_valid, js_invalid) =
-                                crate::script_group::list_js_scripts_with_diagnostics(&user_dir);
-                            snapshot.js_scripts = js_valid;
-                            snapshot.invalid_js_scripts = js_invalid;
-                            snapshot.key_mouse_scripts =
-                                crate::script_group::list_key_mouse_scripts(&user_dir);
-                            core.emit_log(
-                                LogLevel::Info,
-                                "Script",
-                                format!(
-                                    "已扫描 {} 个 JS 脚本、{} 个键鼠宏（异常 {} 个）",
-                                    snapshot.js_scripts.len(),
-                                    snapshot.key_mouse_scripts.len(),
-                                    snapshot.invalid_js_scripts.len(),
-                                ),
-                            );
-                            Ok(())
-                        }
-                        CoreCommand::OpenJsScriptDir => {
-                            let dir = user_dir.join("JsScript");
-                            crate::shell_dialogs::open_dir_in_explorer(&dir).map(|_| {
-                                core.emit_log(
-                                    LogLevel::Info,
-                                    "Script",
-                                    format!("已打开 JS 脚本目录: {}", dir.display()),
-                                );
-                            })
-                        }
-                        CoreCommand::BrowseImportJsScriptDir => {
-                            let tx = dialog_tx.clone();
-                            let initial = Some(user_dir.join("JsScript"));
-                            let log_pub = core.log_publisher();
-                            tokio::spawn(async move {
-                                match tokio::task::spawn_blocking(move || {
-                                    crate::shell_dialogs::pick_folder(
-                                        "选择 JS 脚本项目文件夹（含 manifest.json）",
-                                        initial.as_deref(),
-                                    )
-                                })
-                                .await
-                                {
-                                    Ok(Ok(Some(folder))) => {
-                                        let _ = tx.send(CoreCommand::ImportJsScriptDirs {
-                                            paths: vec![folder.to_string_lossy().into_owned()],
-                                        });
-                                    }
-                                    Ok(Ok(None)) => {}
-                                    Ok(Err(e)) => {
-                                        log_pub.emit(LogLevel::Warn, "Script", e);
-                                    }
-                                    Err(e) => {
-                                        log_pub.emit(
-                                            LogLevel::Warn,
-                                            "Script",
-                                            format!("文件夹选择线程异常: {e}"),
-                                        );
-                                    }
-                                }
-                            });
-                            Ok(())
-                        }
-                        CoreCommand::ImportJsScriptDirs { paths } => {
-                            match crate::script_group::import_js_script_dirs(&user_dir, paths) {
-                                Ok(imported) => {
-                                    let (js_valid, js_invalid) =
-                                        crate::script_group::list_js_scripts_with_diagnostics(
-                                            &user_dir,
-                                        );
-                                    snapshot.js_scripts = js_valid;
-                                    snapshot.invalid_js_scripts = js_invalid;
-                                    core.emit_log(
-                                        LogLevel::Info,
-                                        "Script",
-                                        format!("已导入 {} 个 JS 脚本: {}", imported.len(), imported.join(", ")),
-                                    );
-                                    Ok(())
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                        CoreCommand::SaveJsStandaloneSettings {
-                            folder_name,
-                            settings,
-                        } => crate::script_group::save_standalone_js_settings(
-                            &user_dir,
-                            folder_name,
-                            settings,
-                        )
-                        .map(|_| {
-                            let (js_valid, js_invalid) =
-                                crate::script_group::list_js_scripts_with_diagnostics(&user_dir);
-                            snapshot.js_scripts = js_valid;
-                            snapshot.invalid_js_scripts = js_invalid;
-                            core.emit_log(
-                                LogLevel::Info,
-                                "Script",
-                                format!("已保存 JS 脚本「{folder_name}」参数设置"),
-                            );
-                        }),
-                        CoreCommand::BrowsePathingDir => {
-                            let tx = dialog_tx.clone();
-                            let initial = (!snapshot.config.pathing_dir.trim().is_empty())
-                                .then(|| PathBuf::from(&snapshot.config.pathing_dir));
-                            let log_pub = core.log_publisher();
-                            tokio::spawn(async move {
-                                match tokio::task::spawn_blocking(move || {
-                                    crate::shell_dialogs::pick_folder(
-                                        "选择地图追踪路径文件夹",
-                                        initial.as_deref(),
-                                    )
-                                })
-                                .await
-                                {
-                                    Ok(Ok(Some(folder))) => {
-                                        let _ = tx.send(CoreCommand::SetPathingDir(
-                                            folder.to_string_lossy().into_owned(),
-                                        ));
-                                    }
-                                    Ok(Ok(None)) => {}
-                                    Ok(Err(e)) => log_pub.emit(LogLevel::Warn, "Pathing", e),
-                                    Err(e) => log_pub.emit(
-                                        LogLevel::Warn,
-                                        "Pathing",
-                                        format!("目录选择线程异常: {e}"),
-                                    ),
-                                }
-                            });
-                            Ok(())
-                        }
-                        CoreCommand::OpenPathingDir => {
-                            let dir = if snapshot.config.pathing_dir.trim().is_empty() {
-                                user_dir.join("AutoPathing")
-                            } else {
-                                PathBuf::from(&snapshot.config.pathing_dir)
-                            };
-                            crate::shell_dialogs::open_dir_in_explorer(&dir).map(|_| {
-                                core.emit_log(
-                                    LogLevel::Info,
-                                    "Pathing",
-                                    format!("已打开路径目录: {}", dir.display()),
-                                );
-                            })
-                        }
-                        CoreCommand::BrowseImportPathingFiles => {
-                            let tx = dialog_tx.clone();
-                            let initial = (!snapshot.config.pathing_dir.trim().is_empty())
-                                .then(|| PathBuf::from(&snapshot.config.pathing_dir));
-                            let log_pub = core.log_publisher();
-                            tokio::spawn(async move {
-                                match tokio::task::spawn_blocking(move || {
-                                    crate::shell_dialogs::pick_json_files(
-                                        "选择要导入的地图追踪路线 (.json)",
-                                        initial.as_deref(),
-                                    )
-                                })
-                                .await
-                                {
-                                    Ok(Ok(files)) if !files.is_empty() => {
-                                        let paths = files
-                                            .into_iter()
-                                            .map(|p| p.to_string_lossy().into_owned())
-                                            .collect();
-                                        let _ = tx.send(CoreCommand::ImportPathingFiles { paths });
-                                    }
-                                    Ok(Ok(_)) => {}
-                                    Ok(Err(e)) => log_pub.emit(LogLevel::Warn, "Pathing", e),
-                                    Err(e) => log_pub.emit(
-                                        LogLevel::Warn,
-                                        "Pathing",
-                                        format!("文件选择线程异常: {e}"),
-                                    ),
-                                }
-                            });
-                            Ok(())
-                        }
-                        CoreCommand::ImportPathingFiles { paths } => {
-                            let dest = if snapshot.config.pathing_dir.trim().is_empty() {
-                                let auto_dir = user_dir.join("AutoPathing");
-                                snapshot.config.pathing_dir =
-                                    auto_dir.to_string_lossy().into_owned();
-                                let _ = persist_config(
-                                    &persisted_config_path,
-                                    &previous_config,
-                                    &snapshot.config,
-                                    &core,
-                                );
-                                auto_dir
-                            } else {
-                                PathBuf::from(&snapshot.config.pathing_dir)
-                            };
-                            match crate::script_group::import_pathing_files(&dest, paths) {
-                                Ok(count) => {
-                                    let scan_dir = dest.to_string_lossy().into_owned();
-                                    let scanned = tokio::task::spawn_blocking(move || {
-                                        bgi_pathing::scan_path_directory(scan_dir, usize::MAX)
-                                    })
-                                    .await
-                                    .unwrap_or_default();
-                                    snapshot.paths = scanned;
-                                    if snapshot.active_path_file.is_none() {
-                                        snapshot.active_path_file =
-                                            snapshot.paths.first().map(|p| p.file_path.clone());
-                                    }
-                                    core.emit_log(
-                                        LogLevel::Info,
-                                        "Pathing",
-                                        format!(
-                                            "已导入 {count} 条路线至 {}（当前共 {} 条）",
-                                            dest.display(),
-                                            snapshot.paths.len()
-                                        ),
-                                    );
-                                    Ok(())
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                        CoreCommand::StartJsScript { folder_name } => {
-                            if active_script.is_some()
-                                || active_pathing.is_some()
-                                || snapshot.task_state.is_task_active()
-                            {
-                                Err("已有任务或脚本正在运行，请先停止".to_string())
-                            } else {
-                                match crate::script_group::load_standalone_js(
-                                    &user_dir,
-                                    folder_name,
-                                ) {
-                                    Ok((project_dir, main, settings)) => advance_group_step(
-                                        Step::RunScript {
-                                            project_dir,
-                                            main,
-                                            settings,
-                                        },
-                                        &mut group_runner,
-                                        &mut snapshot,
-                                        &raw_hub,
-                                        &capturer,
-                                        &pool,
-                                        &mut frame_seq,
-                                        &mut dbg_seq,
-                                        &mut pace,
-                                        &cv_ocr,
-                                        &mut trigger_runtime,
-                                        &mut active_pathing,
-                                        &mut next_task_id,
-                                        &pathing_tx,
-                                        &mut active_script,
-                                        &script_tx,
-                                        &core,
-                                        &mut group_task_id,
-                                    )
-                                    .await,
-                                    Err(e) => Err(e),
-                                }
-                            }
-                        }
-                        CoreCommand::StartKeyMouseScript { name } => {
-                            if active_script.is_some()
-                                || active_pathing.is_some()
-                                || snapshot.task_state.is_task_active()
-                            {
-                                Err("已有任务或脚本正在运行，请先停止".to_string())
-                            } else {
-                                let km_dir = user_dir.join("KeyMouseScript");
-                                let mut path = km_dir.join(name);
-                                if !path.is_file() && !name.to_ascii_lowercase().ends_with(".json") {
-                                    path = km_dir.join(format!("{name}.json"));
-                                }
-                                if !path.is_file() {
-                                    Err(format!("找不到键鼠脚本: {}", path.display()))
-                                } else {
-                                    advance_group_step(
-                                        Step::RunKeyMouse {
-                                            name: name.clone(),
-                                            path,
-                                        },
-                                        &mut group_runner,
-                                        &mut snapshot,
-                                        &raw_hub,
-                                        &capturer,
-                                        &pool,
-                                        &mut frame_seq,
-                                        &mut dbg_seq,
-                                        &mut pace,
-                                        &cv_ocr,
-                                        &mut trigger_runtime,
-                                        &mut active_pathing,
-                                        &mut next_task_id,
-                                        &pathing_tx,
-                                        &mut active_script,
-                                        &script_tx,
-                                        &core,
-                                        &mut group_task_id,
-                                    )
-                                    .await
-                                }
-                            }
-                        }
-                        CoreCommand::StartKeyMouseRecording => {
-                            if km_recorder.is_active() {
-                                Err("键鼠宏正在录制中".to_string())
-                            } else {
-                                let hwnd = snapshot
-                                    .selected_window
-                                    .as_ref()
-                                    .map(|w| w.hwnd)
-                                    .unwrap_or(0);
-                                km_recorder.start(hwnd);
-                                snapshot.key_mouse_recording = true;
-                                core.emit_log(
-                                    LogLevel::Info,
-                                    "KeyMouseRecord",
-                                    "已开始录制全局键盘与鼠标操作",
-                                );
-                                Ok(())
-                            }
-                        }
-                        CoreCommand::StopKeyMouseRecording { name } => {
-                            if !km_recorder.is_active() {
-                                Err("当前未在录制键鼠宏".to_string())
-                            } else {
-                                match km_recorder.stop_and_save(&user_dir, name.as_deref()) {
-                                    Ok(saved) => {
-                                        snapshot.key_mouse_recording = false;
-                                        snapshot.key_mouse_scripts =
-                                            crate::script_group::list_key_mouse_scripts(&user_dir);
-                                        core.emit_log(
-                                            LogLevel::Info,
-                                            "KeyMouseRecord",
-                                            format!("已保存键鼠宏: {}", saved.display()),
-                                        );
-                                        Ok(())
-                                    }
-                                    Err(e) => {
-                                        snapshot.key_mouse_recording = false;
-                                        Err(e)
-                                    }
-                                }
-                            }
-                        }
-                        CoreCommand::StartOneDragon(cfg) => {
-                            let cfg = cfg.clone();
-                            snapshot.config.one_dragon = cfg.clone();
-                            let assets_dir = PathBuf::from(&snapshot.config.assets_dir);
-                            let user_dir_clone = user_dir.clone();
-                            let domain_cfg = snapshot.config.auto_domain.clone();
-                            let boss_cfg = snapshot.config.auto_boss.clone();
-                            let stygian_cfg = snapshot.config.auto_stygian.clone();
-                            let ley_line_cfg = snapshot.config.auto_ley_line.clone();
-                            let notif_cfg = snapshot.config.notification.clone();
-                            let log_pub = core.log_publisher();
-                            let requested = cfg.steps.iter().filter(|s| s.enabled).count().max(1) as u32;
-                            let title = format!("一条龙：{}", cfg.profile_name);
-                            crate::commands::spawn_host_task(
-                                &mut snapshot,
-                                &capturer,
-                                &pool,
-                                &cv_ocr,
-                                &mut trigger_runtime,
-                                &mut active_pathing,
-                                &mut next_task_id,
-                                &pathing_tx,
-                                "bgi-one-dragon",
-                                &title,
-                                "one_dragon",
-                                requested,
-                                move |host| {
-                                    crate::daily_suite::run_one_dragon(
-                                        host,
-                                        &assets_dir,
-                                        &user_dir_clone,
-                                        &cfg,
-                                        &domain_cfg,
-                                        &boss_cfg,
-                                        &stygian_cfg,
-                                        &ley_line_cfg,
-                                        &notif_cfg,
-                                        &log_pub,
-                                    )
-                                },
-                            )
-                        }
-                        CoreCommand::StopActiveScript => {
-                            if let Some(active) = active_script.take() {
-                                active.cancel.store(true, std::sync::atomic::Ordering::Release);
-                            }
-                            if group_runner.is_running() {
-                                group_runner.stop();
-                                group_task_id = None;
-                                snapshot.script_group_progress = None;
-                            }
-                            snapshot.active_script_name = None;
-                            trigger_runtime.set_task_mode(false);
-                            core.emit_log(LogLevel::Info, "Script", "已请求停止当前脚本");
-                            Ok(())
-                        }
-                        CoreCommand::StopScriptGroup => {
-                            if let Some(active) = active_script.take() {
-                                active.cancel.store(true, std::sync::atomic::Ordering::Release);
-                            }
-                            snapshot.active_script_name = None;
-                            group_runner.stop();
-                            trigger_runtime.set_task_mode(false);
-                            group_task_id = None;
-                            snapshot.script_group_progress = None;
-                            // 若当前路径任务属于配置组，一并停止。
-                            if active_pathing.is_some() {
-                                stop_and_join_active_pathing(
-                                    &mut snapshot,
-                                    &mut active_pathing,
-                                    &core,
-                                    "配置组已停止",
-                                )
-                                .await
-                                .ok();
-                                trigger_runtime.set_task_mode(false);
-                            }
-                            core.emit_log(LogLevel::Info, "ScriptGroup", "已停止配置组");
-                            Ok(())
-                        }
-                        CoreCommand::StartScriptGroup { name, from_index } => {
-                            if active_script.is_some() || active_pathing.is_some() || snapshot.task_state.is_task_active() {
-                                Err("已有任务或 JS 脚本在执行，无法启动配置组".to_string())
-                            } else {
-                                group_runner.set_pathing_root(resolve_pathing_root(&snapshot));
-                                match group_runner.start(name, *from_index) {
-                                    Ok(step) => {
-                                        snapshot.script_group_progress = group_runner.progress();
-                                        advance_group_step(
-                                            step,
-                                            &mut group_runner,
-                                            &mut snapshot,
-                                            &raw_hub,
-                                            &capturer,
-                                            &pool,
-                                            &mut frame_seq,
-                                            &mut dbg_seq,
-                                            &mut pace,
-                                            &cv_ocr,
-                                            &mut trigger_runtime,
-                                            &mut active_pathing,
-                                            &mut next_task_id,
-                                            &pathing_tx,
-                                            &mut active_script,
-                                            &script_tx,
-                                            &core,
-                                            &mut group_task_id,
-                                        )
-                                        .await
-                                    }
-                                    Err(error) => Err(error),
-                                }
-                            }
-                        }
-                        CoreCommand::CreateScriptGroup { name } => {
-                            group_runner
-                                .create_group(name)
-                                .map(|_| {
-                                    snapshot.script_groups = group_runner.summaries();
-                                    core.emit_log(
-                                        LogLevel::Info,
-                                        "ScriptGroup",
-                                        format!("已新建配置组「{name}」"),
-                                    );
-                                })
-                                .map_err(|e| e.to_string())
-                        }
-                        CoreCommand::DeleteScriptGroup { name } => {
-                            group_runner
-                                .delete_group(name)
-                                .map(|_| {
-                                    snapshot.script_groups = group_runner.summaries();
-                                    core.emit_log(
-                                        LogLevel::Info,
-                                        "ScriptGroup",
-                                        format!("已删除配置组「{name}」"),
-                                    );
-                                })
-                                .map_err(|e| e.to_string())
-                        }
-                        CoreCommand::RenameScriptGroup { old_name, new_name } => group_runner
-                            .rename_group(old_name, new_name)
-                            .map(|_| {
-                                snapshot.script_groups = group_runner.summaries();
-                                core.emit_log(
-                                    LogLevel::Info,
-                                    "ScriptGroup",
-                                    format!("已重命名配置组「{old_name}」->「{new_name}」"),
-                                );
-                            }),
-                        CoreCommand::DuplicateScriptGroup {
-                            source_name,
-                            new_name,
-                        } => group_runner
-                            .duplicate_group(source_name, new_name)
-                            .map(|_| {
-                                snapshot.script_groups = group_runner.summaries();
-                                core.emit_log(
-                                    LogLevel::Info,
-                                    "ScriptGroup",
-                                    format!("已复制配置组「{source_name}」->「{new_name}」"),
-                                );
-                            }),
-                        CoreCommand::AddScriptGroupProject {
-                            group,
-                            project_type,
-                            folder_name,
-                            name,
-                        } => group_runner
-                            .add_project(group, project_type, folder_name, name)
-                            .map(|_| {
-                                snapshot.script_groups = group_runner.summaries();
-                                core.emit_log(
-                                    LogLevel::Info,
-                                    "ScriptGroup",
-                                    format!("已往「{group}」添加项目「{name}」（{project_type}）"),
-                                );
-                            })
-                            .map_err(|e| e.to_string()),
-                        CoreCommand::BatchAddScriptGroupProjects { group, items } => group_runner
-                            .batch_add_projects(group, items)
-                            .map(|count| {
-                                snapshot.script_groups = group_runner.summaries();
-                                core.emit_log(
-                                    LogLevel::Info,
-                                    "ScriptGroup",
-                                    format!("已批量往「{group}」添加 {count} 个项目"),
-                                );
-                            }),
-                        CoreCommand::ToggleScriptGroupProject {
-                            group,
-                            index,
-                            enabled,
-                        } => group_runner
-                            .toggle_project(group, *index, *enabled)
-                            .map(|_| {
-                                snapshot.script_groups = group_runner.summaries();
-                            }),
-                        CoreCommand::MoveScriptGroupProject {
-                            group,
-                            index,
-                            target_index,
-                        } => group_runner
-                            .move_project(group, *index, *target_index)
-                            .map(|_| {
-                                snapshot.script_groups = group_runner.summaries();
-                            }),
-                        CoreCommand::UpdateScriptGroupProject {
-                            group,
-                            index,
-                            run_num,
-                            js_script_settings,
-                        } => group_runner
-                            .update_project(group, *index, *run_num, js_script_settings.clone())
-                            .map(|_| {
-                                snapshot.script_groups = group_runner.summaries();
-                                core.emit_log(
-                                    LogLevel::Info,
-                                    "ScriptGroup",
-                                    format!("已更新配置组「{group}」项目 #{index} 设置"),
-                                );
-                            }),
-                        CoreCommand::RemoveScriptGroupProject { group, index } => group_runner
-                            .remove_project(group, *index)
-                            .map(|_| {
-                                snapshot.script_groups = group_runner.summaries();
-                                core.emit_log(
-                                    LogLevel::Info,
-                                    "ScriptGroup",
-                                    format!("已从「{group}」删除项目序号 {index}"),
-                                );
-                            })
-                            .map_err(|e| e.to_string()),
-                        _ => Ok(()),
-                    };
+                if let Some(action) = group_commands::group_command_action(&env.cmd) {
+                    let result = group_commands::handle_group_command(
+                        &env.cmd,
+                        &mut snapshot,
+                        &raw_hub,
+                        &capturer,
+                        &pool,
+                        &mut frame_seq,
+                        &mut dbg_seq,
+                        &mut pace,
+                        &cv_ocr,
+                        &mut trigger_runtime,
+                        &mut active_pathing,
+                        &mut active_script,
+                        &mut next_task_id,
+                        &mut group_task_id,
+                        &pathing_tx,
+                        &script_tx,
+                        &dialog_tx,
+                        &core,
+                        &user_dir,
+                        &repos_dir,
+                        &repo_tx,
+                        &mut group_runner,
+                        &mut km_recorder,
+                        &persisted_config_path,
+                        &previous_config,
+                    )
+                    .await;
                     if let Err(ref err) = result {
                         core.emit_log(LogLevel::Warn, "ScriptGroup", format!("{action} 失败: {err}"));
                     }
@@ -1180,6 +472,26 @@ async fn run_core_loop(
                 }
                 let was_preview = snapshot.preview_enabled;
                 let was_capturing = snapshot.capturer_active;
+                if matches!(
+                    &sig,
+                    RawInputSignal::HotkeyTriggered {
+                        action: bgi_control::HotkeyAction::EmergencyStop,
+                        ..
+                    }
+                ) {
+                    if let Some(active) = active_script.take() {
+                        active.cancel.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    if group_runner.is_running() {
+                        group_runner.stop();
+                        group_task_id = None;
+                        snapshot.script_group_progress = None;
+                    }
+                    snapshot.active_script_name = None;
+                    for id in crate::html_mask_host::get_window_ids() {
+                        crate::html_mask_host::close_window(&id);
+                    }
+                }
                 let previous_config = snapshot.config.clone();
                 handle_raw_signal(
                     sig,
@@ -2231,418 +1543,4 @@ async fn run_core_loop(
     }
     drop(raw_hub);
     bgi_input::release_all_keys();
-}
-
-/// 解析配置组 Pathing 项目使用的路径根目录。
-fn resolve_pathing_root(snapshot: &UiSnapshot) -> String {
-    if !snapshot.config.pathing_dir.is_empty() {
-        return snapshot.config.pathing_dir.clone();
-    }
-    r"d:/bgiprro/better-genshin-impact/BetterGenshinImpact/User/AutoPathing".to_string()
-}
-
-/// 推进配置组的一步：RunPath 时启动路径任务；Unsupported/Done 时记日志并自动推进。
-#[allow(clippy::too_many_arguments)]
-async fn advance_group_step(
-    mut step: Step,
-    group_runner: &mut GroupRunner,
-    snapshot: &mut UiSnapshot,
-    raw_hub: &Option<bgi_input::RawInputHub>,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
-    pool: &Arc<FrameBufferPool>,
-    frame_seq: &mut u64,
-    dbg_seq: &mut u64,
-    pace: &mut CapturePaceState,
-    cv_ocr: &Arc<Mutex<CvOcrServices>>,
-    trigger_runtime: &mut TriggerRuntime,
-    active_pathing: &mut Option<ActiveTask>,
-    next_task_id: &mut u64,
-    pathing_tx: &mpsc::UnboundedSender<PathingEvent>,
-    active_script: &mut Option<ActiveScript>,
-    script_tx: &mpsc::UnboundedSender<ScriptFinished>,
-    core: &CoreEndpoint,
-    group_task_id: &mut Option<u64>,
-) -> Result<(), String> {
-    // 非 Pathing 项目：记录日志后自动推进，不占用任务槽。
-    loop {
-        match step {
-            Step::Unsupported { project_type } => {
-                core.emit_log(
-                    LogLevel::Warn,
-                    "ScriptGroup",
-                    format!("项目类型 {project_type} 暂不支持，跳过该项"),
-                );
-                step = group_runner.on_finished(false).unwrap_or(Step::Done);
-            }
-            Step::RunKeyMouse { name, path } => {
-                let Some(window) = snapshot.selected_window.as_ref() else {
-                    return Err("执行键鼠脚本前请先绑定游戏窗口".to_string());
-                };
-                let hwnd = window.hwnd;
-                let json = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("读取键鼠脚本 {} 失败: {e}", path.display()))?;
-                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let script_id = *next_task_id;
-                *next_task_id += 1;
-                *active_script = Some(ActiveScript {
-                    id: script_id,
-                    cancel: cancel.clone(),
-                });
-                snapshot.active_script_name = Some(format!("键鼠: {name}"));
-                trigger_runtime.set_task_mode(true);
-                core.emit_log(
-                    LogLevel::Info,
-                    "ScriptGroup",
-                    format!("开始执行键鼠脚本「{name}」"),
-                );
-                let finished_tx = script_tx.clone();
-                tokio::spawn(async move {
-                    let started = std::time::Instant::now();
-                    let run_res = tokio::task::spawn_blocking(move || {
-                        bgi_input::focus_window(hwnd);
-                        crate::script_host::play_key_mouse_standalone(hwnd, &cancel, &json)
-                    })
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r);
-                    let outcome = match run_res {
-                        Ok(()) => Ok(bgi_script::ScriptOutcome {
-                            completed: true,
-                            error: None,
-                            log_calls: 0,
-                            leaked_handles: 0,
-                        }),
-                        Err(err) if err.contains("取消") => Err(bgi_script::ScriptError::Cancelled),
-                        Err(err) => Ok(bgi_script::ScriptOutcome {
-                            completed: false,
-                            error: Some(err),
-                            log_calls: 0,
-                            leaked_handles: 0,
-                        }),
-                    };
-                    let _ = finished_tx.send(ScriptFinished {
-                        id: script_id,
-                        result: outcome,
-                        elapsed_ms: started.elapsed().as_millis(),
-                    });
-                });
-                snapshot.script_group_progress = group_runner.progress();
-                return Ok(());
-            }
-            Step::RunShell {
-                command,
-                disable,
-                timeout_secs,
-                output,
-            } => {
-                if disable || command.trim().is_empty() {
-                    core.emit_log(
-                        LogLevel::Warn,
-                        "ScriptGroup",
-                        "Shell 任务为空或已被禁用，跳过",
-                    );
-                    step = group_runner.on_finished(false).unwrap_or(Step::Done);
-                    continue;
-                }
-                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let script_id = *next_task_id;
-                *next_task_id += 1;
-                *active_script = Some(ActiveScript {
-                    id: script_id,
-                    cancel: cancel.clone(),
-                });
-                snapshot.active_script_name = Some(format!("Shell: {command}"));
-                core.emit_log(
-                    LogLevel::Info,
-                    "Shell",
-                    format!("执行 Shell: {command} (超时 {}s)", timeout_secs),
-                );
-                let finished_tx = script_tx.clone();
-                let log_pub = core.log_publisher();
-                tokio::spawn(async move {
-                    let started = std::time::Instant::now();
-                    let mut cmd = tokio::process::Command::new("cmd");
-                    cmd.args(["/C", &command]);
-                    #[cfg(windows)]
-                    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-                    let res = if timeout_secs <= 0 {
-                        cmd.spawn()
-                            .map(|_child| String::new())
-                            .map_err(|e| e.to_string())
-                    } else {
-                        let deadline = Duration::from_secs(timeout_secs.max(1) as u64);
-                        tokio::select! {
-                            out = tokio::time::timeout(deadline, cmd.output()) => match out {
-                                Ok(Ok(o)) if o.status.success() => {
-                                    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
-                                }
-                                Ok(Ok(o)) => Err(format!(
-                                    "Shell 退出码 {:?}: {}",
-                                    o.status.code(),
-                                    String::from_utf8_lossy(&o.stderr).trim()
-                                )),
-                                Ok(Err(e)) => Err(e.to_string()),
-                                Err(_) => Err(format!("Shell 执行超时 ({timeout_secs}s)")),
-                            },
-                            _ = async {
-                                while !cancel.load(std::sync::atomic::Ordering::Acquire) {
-                                    tokio::time::sleep(Duration::from_millis(80)).await;
-                                }
-                            } => Err("已取消".to_string()),
-                        }
-                    };
-                    if output && let Ok(ref text) = res {
-                        let trimmed = text.trim();
-                        if !trimmed.is_empty() {
-                            log_pub.emit(LogLevel::Info, "Shell", trimmed.to_string());
-                        }
-                    }
-                    let outcome = match res {
-                        Ok(_) => Ok(bgi_script::ScriptOutcome {
-                            completed: true,
-                            error: None,
-                            log_calls: 0,
-                            leaked_handles: 0,
-                        }),
-                        Err(e) if e == "已取消" => Err(bgi_script::ScriptError::Cancelled),
-                        Err(e) => Ok(bgi_script::ScriptOutcome {
-                            completed: false,
-                            error: Some(e),
-                            log_calls: 0,
-                            leaked_handles: 0,
-                        }),
-                    };
-                    let _ = finished_tx.send(ScriptFinished {
-                        id: script_id,
-                        result: outcome,
-                        elapsed_ms: started.elapsed().as_millis(),
-                    });
-                });
-                snapshot.script_group_progress = group_runner.progress();
-                return Ok(());
-            }
-            Step::RunScript {
-                project_dir,
-                main,
-                settings,
-            } => {
-                use crate::script_host::CoreHostKernel;
-                use bgi_script::{Engine, QuickJsEngine};
-
-                let script_run = bgi_script::ScriptRun {
-                    project_dir: project_dir.clone(),
-                    main: main.clone(),
-                    settings: match settings {
-                        serde_json::Value::Object(map) => {
-                            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-                        }
-                        _ => std::collections::BTreeMap::new(),
-                    },
-                    cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    allowed_methods: Vec::new(),
-                };
-                let cancel = script_run.cancel.clone();
-                let mut script_kernel = CoreHostKernel::new(
-                    core.log_publisher(),
-                    project_dir.clone(),
-                    cancel.clone(),
-                )
-                .with_notification_config(snapshot.config.notification.clone());
-                if let Some(window) = snapshot.selected_window.as_ref() {
-                    script_kernel = script_kernel.with_runtime(
-                        window.hwnd,
-                        window.process_name.clone(),
-                        snapshot.config.restore_focus_on_lost,
-                        snapshot.config.capture_mode,
-                        capturer.clone(),
-                        pool.clone(),
-                        cv_ocr.clone(),
-                        std::path::PathBuf::from(&snapshot.config.assets_dir),
-                        std::path::PathBuf::from(&snapshot.config.pathing_dir),
-                        pathing_tx.clone(),
-                        trigger_runtime.task_pauses(),
-                        trigger_runtime.task_leases(),
-                        crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
-                        snapshot.config.enable_e_skill_classify,
-                    );
-                }
-                let kernel = std::sync::Arc::new(script_kernel);
-                core.emit_log(
-                    LogLevel::Info,
-                    "ScriptGroup",
-                    format!("执行 JS 脚本「{}」", project_dir.display()),
-                );
-                let script_id = *next_task_id;
-                *next_task_id += 1;
-                *active_script = Some(ActiveScript {
-                    id: script_id,
-                    cancel: cancel.clone(),
-                });
-                let script_label = project_dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("JS")
-                    .to_string();
-                snapshot.active_script_name = Some(format!("JS: {script_label}"));
-                trigger_runtime.set_task_mode(true);
-                match crate::commands::load_auto_pick_config(&snapshot.config.assets_dir) {
-                    Ok(config) => trigger_runtime.set_auto_pick_config(Some(config)),
-                    Err(error) => {
-                        core.emit_log(
-                            LogLevel::Warn,
-                            "AutoPick",
-                            format!("JS 拾取配置加载失败，使用默认配置: {error}"),
-                        );
-                        trigger_runtime.set_auto_pick_config(Some(Default::default()));
-                    }
-                }
-                let finished_tx = script_tx.clone();
-                tokio::spawn(async move {
-                    let started = std::time::Instant::now();
-                    let result = QuickJsEngine.run(&script_run, kernel).await;
-                    let _ = finished_tx.send(ScriptFinished {
-                        id: script_id,
-                        result,
-                        elapsed_ms: started.elapsed().as_millis(),
-                    });
-                });
-                snapshot.script_group_progress = group_runner.progress();
-                return Ok(());
-            }
-            Step::Done => {
-                let group_name = group_runner.current_group_name().to_string();
-                group_runner.stop();
-                snapshot.script_group_progress = None;
-                *group_task_id = None;
-                core.emit_log(
-                    LogLevel::Info,
-                    "ScriptGroup",
-                    format!("配置组「{group_name}」执行结束"),
-                );
-                if snapshot.config.notification.include_task_events {
-                    crate::notifier::notify_async(
-                        snapshot.config.notification.clone(),
-                        core.log_publisher(),
-                        crate::notifier::NotificationPayload::new(
-                            "ScriptGroupEnd",
-                            "Success",
-                            format!("配置组「{group_name}」执行结束"),
-                        ),
-                    );
-                }
-                return Ok(());
-            }
-            Step::RunPath(path) => {
-                // 记录即将启动的任务 id，供 Finished 分支识别。
-                let requested_id = *next_task_id;
-                let previous_file = snapshot.active_path_file.clone();
-                snapshot.active_path_file = Some(path.clone());
-                let result = handle_command(
-                    CoreCommand::StartBasicPathing,
-                    snapshot,
-                    raw_hub,
-                    capturer,
-                    pool,
-                    frame_seq,
-                    dbg_seq,
-                    pace,
-                    cv_ocr,
-                    trigger_runtime,
-                    active_pathing,
-                    next_task_id,
-                    pathing_tx,
-                    core,
-                )
-                .await;
-                snapshot.active_path_file = previous_file;
-                if let Err(error) = result {
-                    snapshot.active_path_file = Some(path);
-                    return Err(error);
-                }
-                *group_task_id = Some(requested_id);
-                snapshot.script_group_progress = group_runner.progress();
-                return Ok(());
-            }
-        }
-    }
-}
-
-fn is_complete_assets_dir(dir: &Path) -> bool {
-    dir.join("Model").join("PaddleOCR").is_dir()
-        && dir.join("Templates").is_dir()
-        && dir.join("Config").join("Pick").is_dir()
-        && dir.join("Map").join("Teyvat").is_dir()
-}
-
-fn resolve_default_assets_dir() -> Option<PathBuf> {
-    let mut nuget_ready_candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
-        nuget_ready_candidates.push(exe_dir.join("assets"));
-        if let Some(repo_root) = exe_dir.parent().and_then(Path::parent) {
-            nuget_ready_candidates.push(repo_root.join("assets"));
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        nuget_ready_candidates.push(cwd.join("assets"));
-    }
-    for candidate in nuget_ready_candidates {
-        if is_complete_assets_dir(&candidate) {
-            return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
-        }
-    }
-    for legacy in [
-        r"d:\bgiprro\better-genshin-impact\BetterGenshinImpact\bin\Debug\net8.0-windows10.0.22621.0\Assets",
-        r"d:\bgiprro\bgi_publish_new\Assets",
-        r"Assets",
-    ] {
-        let p = PathBuf::from(legacy);
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-fn resolve_default_pathing_dir(user_dir: &Path) -> Option<PathBuf> {
-    let mut candidates = vec![user_dir.join("AutoPathing")];
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("User").join("AutoPathing"));
-    }
-    for legacy in [
-        r"d:\bgiprro\better-genshin-impact\BetterGenshinImpact\User\AutoPathing",
-        r"d:\bgiprro\better-genshin-impact\BetterGenshinImpact\bin\Debug\net8.0-windows10.0.22621.0\User\AutoPathing",
-        r"d:\bgiprro\bgi_publish_new\User\AutoPathing",
-    ] {
-        candidates.push(PathBuf::from(legacy));
-    }
-    for candidate in candidates {
-        if candidate.is_dir() {
-            return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
-        }
-    }
-    None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_complete_assets_dir;
-
-    #[test]
-    fn complete_assets_dir_requires_templates_and_all_nuget_subdirs() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("bgi_complete_assets_{nonce}"));
-        std::fs::create_dir_all(root.join("Model").join("PaddleOCR")).unwrap();
-        std::fs::create_dir_all(root.join("Templates")).unwrap();
-        std::fs::create_dir_all(root.join("Config").join("Pick")).unwrap();
-        assert!(!is_complete_assets_dir(&root));
-
-        std::fs::create_dir_all(root.join("Map").join("Teyvat")).unwrap();
-        assert!(is_complete_assets_dir(&root));
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

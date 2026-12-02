@@ -1,0 +1,11 @@
+# egui_kittest 配置（快照基线目录、像素容差）
+output_path = "tests/snapshots"
+
+# 逐像素 YIQ 颜色距离阈值；0.6 是 egui 自己的默认值，跨后端也基本稳定
+threshold = 0.6
+
+# 允许超出阈值的像素数量；0 = 任何像素不合格都失败
+max_failed_pixels = 0
+
+# run() 超出 max_steps 后继续步进多少步，用来报告「实际需要几步才稳定」
+diagnostic_max_steps = 100

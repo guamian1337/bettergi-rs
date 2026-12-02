@@ -121,10 +121,12 @@ pub fn check_fight_finish(
     }
 
     // ③ 旋转寻敌模式：Some(true)=结束 / Some(false)=有敌人 / None=没找到
+    // 与 C# AutoFightTask.CheckFightFinish 一致：此处传 is_end_check = false（retry_count 从 0 起，
+    // 才会执行首次编队检查与 rotation_count == 3 中键回正）。
     if config.rotate_find_enemy_enabled {
         match seek_and_fight(
             io,
-            true,
+            false,
             delay_time_ms,
             detect_delay_time_ms,
             config.rotary_factor,
@@ -173,7 +175,55 @@ pub fn check_fight_finish(
             return Ok(true);
         }
     }
+    if config.rotate_find_enemy_enabled {
+        move_forward_to_enemy(io);
+    }
     Ok(false)
+}
+
+/// `MoveForwardTask.MoveForwardAsync`（`AutoFightSeek.cs:30-221`）移植：
+/// 按首个敌人血条的画面区域与血条高度（≤6 视为远处）沿对应方向移动 1s 靠近敌人。
+pub fn move_forward_to_enemy(io: &mut dyn FightIo) {
+    let bars = io.find_blood_bars();
+    let Some(&(x, y, _, height)) = bars.first() else {
+        return;
+    };
+    let move_dir = |io: &mut dyn FightIo, vks: &[u16]| {
+        for &vk in vks {
+            io.key_down(vk);
+        }
+        io.sleep_ms(1000);
+        for &vk in vks {
+            io.key_up(vk);
+        }
+    };
+    if x < 580 || x > 1315 || y > 800 {
+        if height <= 6 {
+            if x < 500 && y < 800 {
+                move_dir(io, &[fight_vk::MOVE_FORWARD, fight_vk::MOVE_LEFT]);
+            } else if x > 1315 && y < 800 {
+                move_dir(io, &[fight_vk::MOVE_FORWARD, fight_vk::MOVE_RIGHT]);
+            } else if x < 500 && y > 800 {
+                move_dir(io, &[fight_vk::MOVE_BACKWARD, fight_vk::MOVE_LEFT]);
+            } else if x > 1315 && y > 800 {
+                move_dir(io, &[fight_vk::MOVE_BACKWARD, fight_vk::MOVE_RIGHT]);
+            } else if y < 800 {
+                move_dir(io, &[fight_vk::MOVE_FORWARD]);
+            } else if y > 800 {
+                move_dir(io, &[fight_vk::MOVE_BACKWARD]);
+            }
+        } else {
+            io.key_tap(fight_vk::MOVE_BACKWARD, 40);
+        }
+    } else if height > 6 {
+        io.key_tap(fight_vk::MOVE_BACKWARD, 40);
+    } else if x < 1315 && x > 500 && y < 800 && height > 2 {
+        move_dir(io, &[fight_vk::MOVE_FORWARD]);
+    } else if x < 1315 && x > 500 && y > 800 && height > 2 {
+        move_dir(io, &[fight_vk::MOVE_BACKWARD]);
+    } else {
+        io.key_tap(fight_vk::MOVE_BACKWARD, 40);
+    }
 }
 
 /// `AutoFightSeek.SeekAndFightAsync` 移植。
@@ -212,7 +262,8 @@ pub fn seek_and_fight(
                 io.key_tap(fight_vk::MOVE_FORWARD, 40);
             }
             if h > 2 && h < 7 {
-                // 远处敌人：主循环继续战斗（C# 会后台 MoveForward 接近）
+                // 远处敌人：按 MoveForwardTask 靠近后继续战斗
+                move_forward_to_enemy(io);
                 return Some(false);
             }
             if h > 6 && h < 25 {
