@@ -88,7 +88,7 @@ impl BgiAppUi {
                                 if snapshot.script_groups.is_empty() {
                                     ui.label(
                                         RichText::new("暂无配置组，请在上方新建或点击刷新")
-                                            .size(12.0)
+                                            .size(theme::text::BODY)
                                             .color(p.text_muted),
                                     );
                                 }
@@ -141,7 +141,7 @@ impl BgiAppUi {
                                                     "启用 {} / 共 {} 项",
                                                     group.enabled_count, group.project_count
                                                 ))
-                                                .size(11.0)
+                                                .size(theme::text::CAPTION)
                                                 .color(p.text_secondary),
                                             );
                                         })
@@ -219,7 +219,7 @@ impl BgiAppUi {
                 }
                 ui.label(
                     RichText::new("请先选择或新建一个配置组查看项目并启动。")
-                        .size(13.0)
+                        .size(theme::text::UI)
                         .color(p.text_secondary),
                 );
             });
@@ -286,7 +286,7 @@ impl BgiAppUi {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&group.name)
-                                        .size(15.0)
+                                        .size(theme::text::TITLE)
                                         .strong()
                                         .color(p.text_primary),
                                 )
@@ -297,7 +297,7 @@ impl BgiAppUi {
                                     "共 {} 个项目 · {} 个已启用",
                                     group.project_count, group.enabled_count
                                 ))
-                                .size(11.5)
+                                .size(theme::text::BODY)
                                 .color(p.text_secondary),
                             );
                         });
@@ -507,7 +507,7 @@ impl BgiAppUi {
                     if group.projects.is_empty() {
                         ui.label(
                             RichText::new("此配置组还没有项目，可点击上方“+ 批量添加项目”或前往脚本仓库订阅入组。")
-                                .size(12.5)
+                                .size(theme::text::UI)
                                 .color(p.text_muted),
                         );
                     }
@@ -559,7 +559,7 @@ impl BgiAppUi {
                                         ui.label(
                                             RichText::new(format!("#{}", project.index))
                                                 .monospace()
-                                                .size(12.0)
+                                                .size(theme::text::BODY)
                                                 .color(p.text_muted),
                                         );
                                         theme::badge(

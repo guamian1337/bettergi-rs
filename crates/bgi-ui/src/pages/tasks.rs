@@ -32,7 +32,7 @@ impl BgiAppUi {
                     theme::accent_card(ui, p.accent_amber, |ui| {
                         ui.label(
                             RichText::new("尚未绑定游戏窗口：请先在顶部工具栏选择目标游戏窗口。")
-                                .size(12.0)
+                                .size(theme::text::BODY)
                                 .color(p.accent_amber),
                         );
                     });
@@ -104,7 +104,7 @@ impl BgiAppUi {
                         );
                     }
                     ui.add_space(6.0);
-                    ui.label(RichText::new("超时(秒):").size(12.0).color(p.text_muted));
+                    ui.label(RichText::new("超时(秒):").size(theme::text::BODY).color(p.text_muted));
                     ui.add(
                         egui::DragValue::new(&mut self.auto_fight_timeout_secs_draft)
                             .range(10..=1800)
@@ -400,7 +400,7 @@ impl BgiAppUi {
                                 entry.rewards.join(" / ")
                             )
                         };
-                        ui.label(RichText::new(desc).size(11.5).color(p.text_muted));
+                        ui.label(RichText::new(desc).size(theme::text::BODY).color(p.text_muted));
                     }
                     ui.horizontal_wrapped(|ui| {
                         ui.label("队伍:");
@@ -1028,11 +1028,11 @@ impl BgiAppUi {
                                 snapshot.cv_debug.source_label,
                                 snapshot.cv_debug.elapsed_ms.unwrap_or(0.0)
                             ))
-                            .size(12.0)
+                            .size(theme::text::BODY)
                             .color(p.accent_sky),
                         );
                         if let Some(text) = &snapshot.cv_debug.ocr_text {
-                            ui.label(RichText::new(text).monospace().size(11.5));
+                            ui.label(RichText::new(text).monospace().size(theme::text::BODY));
                         }
                     }
                 },
@@ -1286,13 +1286,13 @@ impl BgiAppUi {
                 if let Some(profile) = &snapshot.last_character_profile {
                     ui.label(
                         RichText::new(&profile.summary)
-                            .size(12.5)
+                            .size(theme::text::UI)
                             .color(p.text_secondary),
                     );
                 } else {
                     ui.label(
                         RichText::new("秘境与周本刷取可直接在一键一条龙中编排。")
-                            .size(12.0)
+                            .size(theme::text::BODY)
                             .color(p.text_muted),
                     );
                 }
@@ -1339,21 +1339,21 @@ impl BgiAppUi {
                         "「{}」· 完成 {} 轮 · {} ms · 阶段 {}",
                         report.task_name, report.runs_completed, report.elapsed_ms, report.stage
                     ))
-                    .size(12.5)
+                    .size(theme::text::UI)
                     .color(p.text_secondary),
                 );
             });
             if let Some(index) = report.current_index {
                 ui.label(
                     RichText::new(format!("停止/失败点位: {}/{}", index, report.total_points))
-                        .size(12.0)
+                        .size(theme::text::BODY)
                         .color(p.text_muted),
                 );
             }
             if let Some(failure) = &report.failure {
                 ui.label(
                     RichText::new(failure)
-                        .size(12.5)
+                        .size(theme::text::UI)
                         .color(p.error_text()),
                 );
             }
@@ -1381,7 +1381,7 @@ impl BgiAppUi {
                     preview.skipped.five_star,
                     preview.skipped.overlapping
                 ))
-                .size(12.0)
+                .size(theme::text::BODY)
                 .color(p.text_secondary),
             );
             if let Some(failure) = &preview.failure {
@@ -1406,7 +1406,7 @@ impl BgiAppUi {
                                     c.confidence
                                 ))
                                 .monospace()
-                                .size(12.0),
+                                .size(theme::text::BODY),
                             );
                         }
                     });

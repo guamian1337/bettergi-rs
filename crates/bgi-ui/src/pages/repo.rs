@@ -18,7 +18,7 @@ impl BgiAppUi {
             // 1. 顶部紧凑工具栏卡片
             theme::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("渠道").size(12.0).color(p.text_secondary));
+                    ui.label(RichText::new("渠道").size(theme::text::BODY).color(p.text_secondary));
                     let channel_label = match self.repo_cfg_draft.selected_channel.as_str() {
                         "CNB" => "CNB 国内镜像",
                         "GitHub" => "GitHub",
@@ -111,14 +111,14 @@ impl BgiAppUi {
                     theme::hairline_divider(ui);
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("导入离线 ZIP").clicked() {
+                        if ui.add(theme::subtle_button(ui.ctx(), "导入离线 ZIP")).clicked() {
                             pending_cmd =
                                 Some(("导入离线仓库 ZIP", CoreCommand::BrowseImportRepoZip));
                         }
-                        if ui.button("订阅链接").clicked() {
+                        if ui.add(theme::subtle_button(ui.ctx(), "订阅链接")).clicked() {
                             self.repo_uri_modal_open = true;
                         }
-                        if ui.button("打开仓库目录").clicked() {
+                        if ui.add(theme::subtle_button(ui.ctx(), "打开仓库目录")).clicked() {
                             pending_cmd = Some(("打开 Repos 目录", CoreCommand::OpenReposDir));
                         }
                         if ui
@@ -143,7 +143,7 @@ impl BgiAppUi {
                             &mut self.repo_delete_local_on_unsub,
                             "取消订阅删本地",
                         );
-                        ui.label(RichText::new("入组").size(12.0).color(p.text_secondary));
+                        ui.label(RichText::new("入组").size(theme::text::BODY).color(p.text_secondary));
                         egui::ComboBox::from_id_salt("repo_target_group")
                             .width(120.0)
                             .selected_text(if self.path_target_group.is_empty() {
@@ -180,7 +180,7 @@ impl BgiAppUi {
                         if !catalog.progress_text.is_empty() {
                             ui.label(
                                 RichText::new(&catalog.progress_text)
-                                    .size(11.5)
+                                    .size(theme::text::BODY)
                                     .color(if updating {
                                         p.accent_sky
                                     } else {
@@ -205,7 +205,7 @@ impl BgiAppUi {
                                 catalog.subscribed_paths.len(),
                                 catalog.updatable_count
                             );
-                            ui.label(RichText::new(meta).size(11.5).color(p.text_muted));
+                            ui.label(RichText::new(meta).size(theme::text::BODY).color(p.text_muted));
                         }
                     });
                 }
@@ -255,14 +255,14 @@ impl BgiAppUi {
                                 ui.add_space(16.0);
                                 ui.label(
                                     RichText::new("本地 Repos/ 尚未拉取脚本仓库索引")
-                                        .size(15.0)
+                                        .size(theme::text::TITLE)
                                         .strong()
                                         .color(p.text_primary),
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new("仓库索引与订阅文件独立保存在 BetterGI-RS 目录中，支持在线拉取或拖入 .zip。")
-                                        .size(12.0)
+                                        .size(theme::text::BODY)
                                         .color(p.text_secondary),
                                 );
                                 ui.add_space(12.0);
@@ -425,7 +425,7 @@ impl BgiAppUi {
                             .id_salt("repo_entries_scroll")
                             .max_height(scroll_h)
                             .auto_shrink([false, false])
-                            .show_rows(ui, 60.0, filtered.len(), |ui, row_range| {
+                            .show_rows(ui, 48.0, filtered.len(), |ui, row_range| {
                                 ui.set_width(ui.available_width());
                                 if filtered.is_empty() {
                                     theme::empty_state(
@@ -446,7 +446,7 @@ impl BgiAppUi {
                                         self.repo_delete_local_on_unsub,
                                         pending_cmd,
                                     );
-                                    ui.add_space(4.0);
+                                    ui.add_space(theme::space::XS);
                                 }
                             });
                     });
@@ -461,6 +461,9 @@ impl BgiAppUi {
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 theme::card(ui, |ui| {
+                                    // 与右侧列表卡等高：否则左侧只包住内容，
+                                    // 右侧拖到窗口底部，两块卡片底边不齐。
+                                    ui.set_min_height((list_avail_h - 20.0).max(120.0));
                                     theme::card_title(ui, "目录分类");
                                     if let (Some(cat), false) =
                                         (cat_prefix, self.repo_folder_filter.is_empty())
@@ -558,7 +561,7 @@ impl BgiAppUi {
                 .show(ui.ctx(), |ui| {
                     ui.label(
                         RichText::new("粘贴 bettergi://script?import=... 订阅链接或 Base64 JSON 数组：")
-                            .size(12.5)
+                            .size(theme::text::UI)
                             .color(p.text_secondary),
                     );
                     ui.add_space(6.0);
@@ -627,8 +630,11 @@ impl BgiAppUi {
                     p.border_subtle
                 },
             ))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(10, 7))
+            .corner_radius(CornerRadius::same(theme::radius::BLOCK))
+            .inner_margin(Margin::symmetric(
+                theme::PAD_CARD_ALT.0,
+                theme::PAD_CARD_ALT.1,
+            ))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 theme::split_row(
@@ -642,7 +648,7 @@ impl BgiAppUi {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&entry.name)
-                                            .size(13.5)
+                                            .size(theme::text::UI)
                                             .strong()
                                             .color(p.text_primary),
                                     )
@@ -652,7 +658,7 @@ impl BgiAppUi {
                                 if !entry.version.is_empty() {
                                     ui.label(
                                         RichText::new(format!("v{}", entry.version))
-                                            .size(11.0)
+                                            .size(theme::text::CAPTION)
                                             .color(p.text_muted),
                                     );
                                 }
@@ -691,7 +697,7 @@ impl BgiAppUi {
                             };
                             let desc_resp = ui.add(
                                 egui::Label::new(
-                                    RichText::new(&meta_line).size(11.5).color(p.text_secondary),
+                                    RichText::new(&meta_line).size(theme::text::BODY).color(p.text_secondary),
                                 )
                                 .truncate(),
                             );

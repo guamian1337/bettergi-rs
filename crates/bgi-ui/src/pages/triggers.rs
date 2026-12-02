@@ -181,7 +181,7 @@ impl BgiAppUi {
                     "快速跳过对话文本",
                     "对话播放期间按设定间隔自动按空格推进；关闭后仅保留自动选选项",
                     |ui| {
-                        ui.label(RichText::new("ms").size(12.0).color(p.text_muted));
+                        ui.label(RichText::new("ms").size(theme::text::BODY).color(p.text_muted));
                         let resp = ui.add(
                             egui::DragValue::new(&mut self.auto_skip_interval_ms_draft)
                                 .range(80..=2000)
@@ -190,7 +190,7 @@ impl BgiAppUi {
                         if resp.changed() && !resp.has_focus() {
                             skip_opts_changed = true;
                         }
-                        ui.label(RichText::new("推进间隔").size(12.0).color(p.text_muted));
+                        ui.label(RichText::new("推进间隔").size(theme::text::BODY).color(p.text_muted));
                         ui.add_space(8.0);
                         if ui
                             .checkbox(&mut self.auto_skip_quick_advance_draft, "快速跳过对话")
@@ -265,7 +265,7 @@ impl BgiAppUi {
                                 .hint_text("优先关键词(分号分隔)"),
                         );
                         ui.add_space(6.0);
-                        ui.label(RichText::new("ms").size(12.0).color(p.text_muted));
+                        ui.label(RichText::new("ms").size(theme::text::BODY).color(p.text_muted));
                         let resp = ui.add(
                             egui::DragValue::new(&mut self.auto_skip_option_delay_ms_draft)
                                 .range(0..=3000)
@@ -274,7 +274,7 @@ impl BgiAppUi {
                         if resp.changed() && !resp.has_focus() {
                             skip_opts_changed = true;
                         }
-                        ui.label(RichText::new("选前延迟").size(12.0).color(p.text_muted));
+                        ui.label(RichText::new("选前延迟").size(theme::text::BODY).color(p.text_muted));
                     },
                 );
             },
@@ -324,21 +324,21 @@ impl BgiAppUi {
                         if ui.add(theme::primary_button("应用设置")).clicked() {
                             eat_opts_changed = true;
                         }
-                        ui.label(RichText::new("ms").size(12.0).color(p.text_muted));
+                        ui.label(RichText::new("ms").size(theme::text::BODY).color(p.text_muted));
                         ui.add(
                             egui::DragValue::new(&mut self.auto_eat_revive_cooldown_ms_draft)
                                 .range(500..=15_000)
                                 .speed(50),
                         );
-                        ui.label(RichText::new("复活冷却").size(12.0).color(p.text_muted));
+                        ui.label(RichText::new("复活冷却").size(theme::text::BODY).color(p.text_muted));
                         ui.add_space(8.0);
-                        ui.label(RichText::new("ms").size(12.0).color(p.text_muted));
+                        ui.label(RichText::new("ms").size(theme::text::BODY).color(p.text_muted));
                         ui.add(
                             egui::DragValue::new(&mut self.auto_eat_recover_cooldown_ms_draft)
                                 .range(300..=10_000)
                                 .speed(50),
                         );
-                        ui.label(RichText::new("吃药冷却").size(12.0).color(p.text_muted));
+                        ui.label(RichText::new("吃药冷却").size(theme::text::BODY).color(p.text_muted));
                     },
                 );
             },
@@ -402,15 +402,15 @@ impl BgiAppUi {
                         if ui.add(theme::primary_button("应用设置")).clicked() {
                             tp_opts_changed = true;
                         }
-                        ui.label(RichText::new("ms").size(12.0).color(p.text_muted));
+                        ui.label(RichText::new("ms").size(theme::text::BODY).color(p.text_muted));
                         ui.add(
                             egui::DragValue::new(&mut self.quick_teleport_wait_panel_delay_ms_draft)
                                 .range(40..=1500)
                                 .speed(10),
                         );
-                        ui.label(RichText::new("弹出等待").size(12.0).color(p.text_muted));
+                        ui.label(RichText::new("弹出等待").size(theme::text::BODY).color(p.text_muted));
                         ui.add_space(8.0);
-                        ui.label(RichText::new("ms").size(12.0).color(p.text_muted));
+                        ui.label(RichText::new("ms").size(theme::text::BODY).color(p.text_muted));
                         ui.add(
                             egui::DragValue::new(
                                 &mut self.quick_teleport_list_click_delay_ms_draft,
@@ -418,7 +418,7 @@ impl BgiAppUi {
                             .range(0..=1500)
                             .speed(10),
                         );
-                        ui.label(RichText::new("列表延迟").size(12.0).color(p.text_muted));
+                        ui.label(RichText::new("列表延迟").size(theme::text::BODY).color(p.text_muted));
                     },
                 );
             },
@@ -594,7 +594,7 @@ impl BgiAppUi {
                     RichText::new(
                         "自定义标记 JSON（可选数组：[{\"name\":\"晶蝶\",\"x\":120,\"y\":-340}]）：",
                     )
-                    .size(12.0)
+                    .size(theme::text::BODY)
                     .color(p.text_muted),
                 );
                 ui.add(
@@ -693,7 +693,7 @@ impl BgiAppUi {
                             ui.label(RichText::new(&lease.name).strong().color(p.text_primary));
                             ui.label(
                                 RichText::new(lease.options.to_string())
-                                    .size(12.0)
+                                    .size(theme::text::BODY)
                                     .color(p.text_secondary),
                             );
                         });

@@ -73,7 +73,7 @@ pub(crate) fn render_settings_ui_controls(
                     ui.label(
                         RichText::new(label)
                             .strong()
-                            .size(12.5)
+                            .size(theme::text::UI)
                             .color(p.text_secondary),
                     );
                 }

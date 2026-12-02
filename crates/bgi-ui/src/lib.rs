@@ -971,7 +971,7 @@ impl BgiAppUi {
                                             } else {
                                                 "点击右上角“开捕”开启游戏画面捕获与置顶监控"
                                             })
-                                            .size(12.0)
+                                            .size(theme::text::BODY)
                                             .color(p.text_muted),
                                         )
                                         .wrap(),

@@ -41,7 +41,7 @@ impl BgiAppUi {
 
                     ui.label(
                         RichText::new("BetterGI")
-                            .size(16.0)
+                            .size(theme::text::DISPLAY)
                             .strong()
                             .color(p.text_primary),
                     );
@@ -246,7 +246,7 @@ impl BgiAppUi {
                     .show(ui, |ui| {
                                 ui.label(
                                     RichText::new("日常运行")
-                                        .size(11.0)
+                                        .size(theme::text::CAPTION)
                                         .strong()
                                         .color(p.text_muted),
                                 );
@@ -301,7 +301,7 @@ impl BgiAppUi {
                                 ui.add_space(10.0);
                                 ui.label(
                                     RichText::new("仓库与编排")
-                                        .size(11.0)
+                                        .size(theme::text::CAPTION)
                                         .strong()
                                         .color(p.text_muted),
                                 );
@@ -359,7 +359,7 @@ impl BgiAppUi {
                                 ui.add_space(10.0);
                                 ui.label(
                                     RichText::new("系统与诊断")
-                                        .size(11.0)
+                                        .size(theme::text::CAPTION)
                                         .strong()
                                         .color(p.text_muted),
                                 );
@@ -418,17 +418,17 @@ impl BgiAppUi {
                                         ui.spacing_mut().item_spacing.y = 1.5;
                                         ui.label(
                                             RichText::new(cap_line)
-                                                .size(11.0)
+                                                .size(theme::text::CAPTION)
                                                 .strong()
                                                 .color(cap_color),
                                         );
                                         ui.label(
                                             RichText::new(win_line)
-                                                .size(11.0)
+                                                .size(theme::text::CAPTION)
                                                 .color(p.text_primary),
                                         );
                                         ui.label(
-                                            RichText::new(hk_line).size(11.0).color(hk_color),
+                                            RichText::new(hk_line).size(theme::text::CAPTION).color(hk_color),
                                         );
                                     });
                                 });
@@ -459,7 +459,7 @@ impl BgiAppUi {
                             ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
                         ui.painter().circle_filled(dot_r.center(), 3.5, accent);
                         ui.add(
-                            egui::Label::new(RichText::new(msg).size(12.5).color(text_color))
+                            egui::Label::new(RichText::new(msg).size(theme::text::UI).color(text_color))
                                 .truncate(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -495,7 +495,7 @@ impl BgiAppUi {
                     ui.add(
                         egui::Label::new(
                             RichText::new(format!("当前执行：{text}"))
-                                .size(14.0)
+                                .size(theme::text::TITLE)
                                 .strong()
                                 .color(p.text_primary),
                         )
@@ -566,7 +566,7 @@ impl BgiAppUi {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new("BetterGI · 更好的原神")
-                                            .size(17.0)
+                                            .size(theme::text::DISPLAY)
                                             .strong()
                                             .color(p.text_primary),
                                     );
@@ -594,7 +594,7 @@ impl BgiAppUi {
                                 });
                                 ui.label(
                                     RichText::new("启动截图器后，实时触发器与游戏内悬浮遮罩即可生效")
-                                        .size(11.5)
+                                        .size(theme::text::BODY)
                                         .color(p.text_secondary),
                                 );
                             });
@@ -702,7 +702,7 @@ impl BgiAppUi {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         ui.label(
                             RichText::new("实时触发")
-                                .size(13.0)
+                                .size(theme::text::UI)
                                 .strong()
                                 .color(p.text_primary),
                         );
@@ -781,7 +781,7 @@ impl BgiAppUi {
                                     snapshot.repo_catalog.subscribed_paths.len(),
                                     snapshot.repo_catalog.updatable_count
                                 ))
-                                .size(11.5)
+                                .size(theme::text::BODY)
                                 .color(p.text_secondary),
                             );
                             ui.add_space(4.0);
@@ -801,7 +801,7 @@ impl BgiAppUi {
                                         .filter(|s| s.enabled)
                                         .count()
                                 ))
-                                .size(11.5)
+                                .size(theme::text::BODY)
                                 .color(p.text_secondary),
                             );
                             ui.add_space(4.0);
@@ -819,7 +819,7 @@ impl BgiAppUi {
                                     snapshot.script_groups.len(),
                                     snapshot.paths.len()
                                 ))
-                                .size(11.5)
+                                .size(theme::text::BODY)
                                 .color(p.text_secondary),
                             );
                             ui.add_space(4.0);
@@ -840,7 +840,7 @@ impl BgiAppUi {
                                 RichText::new(
                                     "自动战斗、秘境、地脉花、首领讨伐、烹饪、砍树与钓鱼",
                                 )
-                                .size(11.5)
+                                .size(theme::text::BODY)
                                 .color(p.text_secondary),
                             );
                             ui.add_space(4.0);
@@ -876,7 +876,7 @@ impl BgiAppUi {
                                 if recent.is_empty() {
                                     ui.label(
                                         RichText::new("暂无日志，启动截图器后这里会显示实时动态")
-                                            .size(11.5)
+                                            .size(theme::text::BODY)
                                             .color(p.text_muted),
                                     );
                                 }
@@ -892,7 +892,7 @@ impl BgiAppUi {
                                                 "{} · {}",
                                                 entry.target, entry.message
                                             ))
-                                            .size(11.5)
+                                            .size(theme::text::BODY)
                                             .color(color),
                                         )
                                         .truncate(),
@@ -959,12 +959,12 @@ impl BgiAppUi {
                                             ui.horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new(label)
-                                                        .size(11.5)
+                                                        .size(theme::text::BODY)
                                                         .color(p.text_muted),
                                                 );
                                                 ui.label(
                                                     RichText::new(value)
-                                                        .size(11.5)
+                                                        .size(theme::text::BODY)
                                                         .strong()
                                                         .color(p.text_primary),
                                                 );

@@ -86,7 +86,7 @@ impl BgiAppUi {
                 let label_cell = |ui: &mut egui::Ui, text: &str| {
                     ui.add_sized(
                         Vec2::new(label_w, 22.0),
-                        egui::Label::new(RichText::new(text).size(12.5)),
+                        egui::Label::new(RichText::new(text).size(theme::text::UI)),
                     );
                 };
 
@@ -668,7 +668,7 @@ impl BgiAppUi {
                     RichText::new(
                         "• 若游戏以管理员权限运行，请同步以管理员身份运行 BetterGI-RS，否则全局热键与模拟输入会被系统 UIPI 拦截。",
                     )
-                    .size(12.5)
+                    .size(theme::text::UI)
                     .color(p.text_secondary),
                 );
                 ui.add_space(4.0);
@@ -676,13 +676,13 @@ impl BgiAppUi {
                     RichText::new(
                         "• 点击「托盘」或关闭主窗口时，将释放主界面渲染上下文以降低内存占用，后台任务与游戏遮罩保持运行。",
                     )
-                    .size(12.5)
+                    .size(theme::text::UI)
                     .color(p.text_secondary),
                 );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new("• 战斗策略支持 .txt 文本格式与 .json 策略文件，均自动从 User/AutoFight 扫描加载。")
-                        .size(12.5)
+                        .size(theme::text::UI)
                         .color(p.text_secondary),
                 );
             },
@@ -945,7 +945,7 @@ impl BgiAppUi {
                                 egui::ScrollArea::vertical()
                                     .max_height(220.0)
                                     .show(ui, |ui| {
-                                        ui.label(RichText::new(text).monospace().size(12.0));
+                                        ui.label(RichText::new(text).monospace().size(theme::text::BODY));
                                     });
                             }
                         }

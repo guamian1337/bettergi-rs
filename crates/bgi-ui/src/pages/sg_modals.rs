@@ -137,7 +137,7 @@ impl BgiAppUi {
                                                             "{folder_label} · {} 点位",
                                                             p.waypoint_count
                                                         ))
-                                                        .size(11.5)
+                                                        .size(theme::text::BODY)
                                                         .color(theme::palette(ui.ctx()).text_muted),
                                                     );
                                                     ui.add(
@@ -246,7 +246,7 @@ impl BgiAppUi {
                                                 "v{} ({})",
                                                 js.version, js.folder_name
                                             ))
-                                            .size(11.5)
+                                            .size(theme::text::BODY)
                                             .color(theme::palette(ui.ctx()).text_muted),
                                         );
                                         if js.has_settings {
@@ -367,7 +367,7 @@ impl BgiAppUi {
                     _ => {
                         ui.label(
                             RichText::new("适用于 Shell 命令或手动指定相对路径：")
-                                .size(12.5)
+                                .size(theme::text::UI)
                                 .color(theme::palette(ui.ctx()).text_secondary),
                         );
                         ui.add_space(6.0);
@@ -513,7 +513,7 @@ impl BgiAppUi {
                         if modal.controls.is_empty() {
                             ui.label(
                                 RichText::new("此项目未定义 settings.json 参数控件。")
-                                    .size(12.5)
+                                    .size(theme::text::UI)
                                     .color(theme::palette(ui.ctx()).text_muted),
                             );
                         } else {

@@ -6,6 +6,59 @@ pub const ACCENT_BLUE: Color32 = Color32::from_rgb(37, 99, 235);
 pub const ACCENT_GREEN_BTN: Color32 = Color32::from_rgb(21, 128, 61);
 pub const ACCENT_RED: Color32 = Color32::from_rgb(220, 56, 56);
 
+/// 设计 token —— 全站排版尺度的唯一来源。
+///
+/// 页面里不要再写 `12.0` / `add_space(7.0)` 这类魔法数字：取值一旦分散，
+/// 节奏就没有规律，用户看到的“这里紧那里松”本质是尺度不统一。
+pub mod space {
+    /// 4 · 行内元素之间
+    pub const XS: f32 = 4.0;
+    /// 6 · 紧凑控件之间
+    pub const S: f32 = 6.0;
+    /// 8 · 控件与说明之间、卡片之间
+    pub const M: f32 = 8.0;
+    /// 12 · 分组之间
+    pub const L: f32 = 12.0;
+    /// 16 · 区块之间
+    pub const XL: f32 = 16.0;
+    /// 24 · 页面级分隔
+    pub const XXL: f32 = 24.0;
+}
+
+/// 字号尺度：5 档，够用且能形成层级。
+pub mod text {
+    /// 11 · 徽标、单位、辅助说明
+    pub const CAPTION: f32 = 11.0;
+    /// 12 · 正文、列表副标题
+    pub const BODY: f32 = 12.0;
+    /// 13 · 控件、按钮、列表主文本
+    pub const UI: f32 = 13.0;
+    /// 15 · 卡片/区块标题
+    pub const TITLE: f32 = 15.0;
+    /// 18 · 指标数字
+    pub const DISPLAY: f32 = 18.0;
+}
+
+/// 圆角：只保留两档，外层卡片 8、内层块 6。
+pub mod radius {
+    pub const CARD: u8 = 8;
+    pub const BLOCK: u8 = 6;
+}
+
+/// 常用尺寸。
+pub mod size {
+    /// 列表行高：两行文字（13 + 12）加 12 上下留白
+    pub const LIST_ROW_H: f32 = 46.0;
+    /// 设置页右侧控件保底宽度
+    pub const CONTROL_MIN_W: f32 = 220.0;
+    /// 列表行左右内缩
+    pub const ROW_PAD_X: f32 = 12.0;
+}
+
+/// 卡片内边距（水平, 垂直）。
+pub const PAD_CARD: (i8, i8) = (12, 10);
+pub const PAD_CARD_ALT: (i8, i8) = (10, 8);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeMode {
     #[default]
@@ -217,8 +270,8 @@ pub fn card_frame(ctx: &egui::Context) -> egui::Frame {
     let frame = egui::Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, p.border_subtle))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 8));
+        .corner_radius(CornerRadius::same(radius::CARD))
+        .inner_margin(Margin::symmetric(PAD_CARD.0, PAD_CARD.1));
     // 浅色主题里 `#FFF` 卡片与 `#EBEFF5` 画布的明度差很小，只靠 1px 描边分不开层级，
     // 补一层极浅投影；深色主题本身对比够，不需要（投影在深色上反而发脏）。
     if p.dark {
@@ -238,8 +291,8 @@ pub fn card_alt_frame(ctx: &egui::Context) -> egui::Frame {
     let frame = egui::Frame::new()
         .fill(p.bg_card_alt)
         .stroke(Stroke::new(1.0, p.border_subtle))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(9, 6));
+        .corner_radius(CornerRadius::same(radius::BLOCK))
+        .inner_margin(Margin::symmetric(PAD_CARD_ALT.0, PAD_CARD_ALT.1));
     if p.dark {
         frame
     } else {
@@ -257,8 +310,8 @@ pub fn accent_card_frame(ctx: &egui::Context, accent: Color32) -> egui::Frame {
     egui::Frame::new()
         .fill(p.soft_tint(accent))
         .stroke(Stroke::new(1.0, p.border_tint(accent)))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 7))
+        .corner_radius(CornerRadius::same(radius::CARD))
+        .inner_margin(Margin::symmetric(PAD_CARD.0, PAD_CARD.1))
 }
 
 pub fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -291,22 +344,22 @@ pub fn section_card(
     let p = palette(ui.ctx());
     card(ui, |ui| {
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(title).size(14.0).strong().color(p.text_primary));
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(title).size(text::TITLE).strong().color(p.text_primary));
             if !subtitle.is_empty() {
-                ui.label(RichText::new(subtitle).size(11.5).color(p.text_secondary));
+                ui.label(RichText::new(subtitle).size(text::BODY).color(p.text_secondary));
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(space::M);
         hairline_divider(ui);
-        ui.add_space(5.0);
+        ui.add_space(space::M);
         add_contents(ui);
     });
 }
 
 pub fn card_title(ui: &mut egui::Ui, title: &str) {
     let p = palette(ui.ctx());
-    ui.label(RichText::new(title).size(14.5).strong().color(p.text_primary));
+    ui.label(RichText::new(title).size(text::TITLE).strong().color(p.text_primary));
 }
 
 pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
@@ -318,7 +371,7 @@ pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
             // 必须截断而不是换行：窄窗口下 `ui.label` 会把每个字折成一行，
             // 徽标会变成一根竖着的字条（真机 800px 逻辑宽度下出现过）。
             ui.add(
-                egui::Label::new(RichText::new(text).size(11.5).color(fg))
+                egui::Label::new(RichText::new(text).size(text::BODY).color(fg))
                     .truncate()
                     .selectable(false),
             )
@@ -337,7 +390,7 @@ pub fn keycap_badge(ui: &mut egui::Ui, text: &str) {
             ui.label(
                 RichText::new(text)
                     .monospace()
-                    .size(12.0)
+                    .size(text::BODY)
                     .strong()
                     .color(p.accent_sky),
             );
@@ -363,7 +416,7 @@ pub fn status_pill_fit(ui: &mut egui::Ui, dot_color: Color32, text: &str, max_w:
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
                 ui.painter().circle_filled(rect.center(), 3.6, dot_color);
                 ui.add(
-                    egui::Label::new(RichText::new(text).size(12.0).color(p.text_primary))
+                    egui::Label::new(RichText::new(text).size(text::BODY).color(p.text_primary))
                         .truncate(),
                 )
                 .on_hover_text(text);
@@ -653,12 +706,12 @@ pub fn segmented_tabs<T: Copy + PartialEq>(
                 for &(val, label) in items {
                     let selected = *current == val;
                     let btn = if selected {
-                        egui::Button::new(RichText::new(label).size(12.5).strong().color(Color32::WHITE))
+                        egui::Button::new(RichText::new(label).size(text::UI).strong().color(Color32::WHITE))
                             .fill(p.accent_blue)
                             .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(6))
                     } else {
-                        egui::Button::new(RichText::new(label).size(12.5).color(p.text_secondary))
+                        egui::Button::new(RichText::new(label).size(text::UI).color(p.text_secondary))
                             .fill(Color32::TRANSPARENT)
                             .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(6))
@@ -730,7 +783,7 @@ pub fn expander_card(
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add(
                     egui::Label::new(
-                        RichText::new(title).size(14.5).strong().color(p.text_primary),
+                        RichText::new(title).size(text::TITLE).strong().color(p.text_primary),
                     )
                     .truncate(),
                 )
@@ -739,7 +792,7 @@ pub fn expander_card(
                     // 允许多行：副标题是这条触发器的能力说明，截断后用户就不知道它做什么了。
                     ui.add(
                         egui::Label::new(
-                            RichText::new(subtitle).size(12.0).color(p.text_secondary),
+                            RichText::new(subtitle).size(text::BODY).color(p.text_secondary),
                         )
                         .wrap(),
                     );
@@ -784,8 +837,8 @@ pub fn metric_tile(
     egui::Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, p.border_subtle))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(14, 11))
+        .corner_radius(CornerRadius::same(radius::CARD))
+        .inner_margin(Margin::symmetric(PAD_CARD.0, PAD_CARD.1))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -796,10 +849,10 @@ pub fn metric_tile(
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(RichText::new(label).size(11.5).color(p.text_muted));
-                    ui.label(RichText::new(value).size(16.0).strong().color(p.text_primary));
+                    ui.label(RichText::new(label).size(text::BODY).color(p.text_muted));
+                    ui.label(RichText::new(value).size(text::DISPLAY).strong().color(p.text_primary));
                     if !sub.is_empty() {
-                        ui.label(RichText::new(sub).size(11.5).color(p.text_secondary));
+                        ui.label(RichText::new(sub).size(text::BODY).color(p.text_secondary));
                     }
                 });
             });
@@ -811,10 +864,10 @@ pub fn empty_state(ui: &mut egui::Ui, title: &str, desc: &str) {
     card(ui, |ui| {
         ui.vertical_centered(|ui| {
             ui.add_space(16.0);
-            ui.label(RichText::new(title).size(14.5).strong().color(p.text_secondary));
+            ui.label(RichText::new(title).size(text::TITLE).strong().color(p.text_secondary));
             if !desc.is_empty() {
                 ui.add_space(4.0);
-                ui.label(RichText::new(desc).size(12.0).color(p.text_muted));
+                ui.label(RichText::new(desc).size(text::BODY).color(p.text_muted));
             }
             ui.add_space(16.0);
         });
@@ -895,6 +948,132 @@ pub fn hairline_divider(ui: &mut egui::Ui) {
     }
 }
 
+/// 列表容器：一个卡片包住多行，行与行靠 1px 分隔线区隔。
+///
+/// 替代「每行一张 `card_alt`」的写法：后者每行一圈边框 + 每行一个间距，
+/// 行高随内容浮动，看上去像一堆便签而不是一个列表。
+pub fn list_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    card_frame(ui.ctx()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        add_contents(ui);
+    });
+}
+
+/// 列表行：等高、整行 hover 高亮、底部分隔线；左侧自适应、右侧动作列固定宽。
+///
+/// `last = true` 时不画分隔线（最后一行贴着卡片圆角）。
+pub fn list_row(
+    ui: &mut egui::Ui,
+    right_w: f32,
+    last: bool,
+    left: impl FnOnce(&mut egui::Ui),
+    right: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let p = palette(ui.ctx());
+    let full_w = ui.available_width();
+    let row_h = size::LIST_ROW_H;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(full_w, row_h), egui::Sense::hover());
+
+    if resp.hovered() && ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(radius::BLOCK), p.bg_hover);
+    }
+
+    let inner = rect.shrink2(Vec2::new(size::ROW_PAD_X, 6.0));
+    // 两个子区域用显式 rect，不用 `allocate_ui_with_layout`：后者按内容实际宽度
+    // 推进光标，左侧文字短时右侧动作列会跟着左移，永远贴不到行尾。
+    let left_w = (inner.width() - right_w - space::M).max(80.0);
+    let left_rect =
+        egui::Rect::from_min_size(inner.min, Vec2::new(left_w, inner.height()));
+    let mut left_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    left_ui.spacing_mut().item_spacing.x = space::S;
+    left(&mut left_ui);
+
+    if right_w > 0.0 {
+        let right_rect = egui::Rect::from_min_size(
+            Pos2::new(inner.right() - right_w, inner.min.y),
+            Vec2::new(right_w, inner.height()),
+        );
+        let mut right_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        right_ui.spacing_mut().item_spacing.x = space::S;
+        right(&mut right_ui);
+    }
+
+    if !last && ui.is_rect_visible(rect) {
+        let y = rect.bottom();
+        ui.painter().line_segment(
+            [
+                Pos2::new(rect.left() + size::ROW_PAD_X, y),
+                Pos2::new(rect.right() - size::ROW_PAD_X, y),
+            ],
+            Stroke::new(1.0, p.border_subtle),
+        );
+    }
+    resp
+}
+
+/// 列表行的两行文本（主标题 + 次要说明），主标题截断、说明截断并保留 hover 全文。
+pub fn list_row_text(ui: &mut egui::Ui, title: &str, desc: &str, desc_color: Color32) {
+    let p = palette(ui.ctx());
+    ui.spacing_mut().item_spacing.y = 2.0;
+    ui.add(
+        egui::Label::new(RichText::new(title).size(text::UI).color(p.text_primary)).truncate(),
+    )
+    .on_hover_text(title);
+    if !desc.is_empty() {
+        ui.add(
+            egui::Label::new(RichText::new(desc).size(text::BODY).color(desc_color)).truncate(),
+        )
+        .on_hover_text(desc);
+    }
+}
+
+/// 工具栏：左侧筛选区、右侧主操作区。
+///
+/// 与「一行平铺所有按钮」的区别：主操作与次要操作有固定位置，窗口变窄时
+/// 左侧筛选先换行，右侧操作不会被挤成碎片。
+pub fn toolbar(
+    ui: &mut egui::Ui,
+    left: impl FnOnce(&mut egui::Ui),
+    right: impl FnOnce(&mut egui::Ui),
+) {
+    let narrow = ui.available_width() < 760.0;
+    if narrow {
+        ui.horizontal_wrapped(|ui| left(ui));
+        ui.add_space(space::S);
+        ui.horizontal_wrapped(|ui| right(ui));
+    } else {
+        ui.horizontal(|ui| {
+            left(ui);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+        });
+    }
+}
+
+/// 工具栏里的竖分隔线（左右两组操作之间的视觉停顿）。
+pub fn toolbar_sep(ui: &mut egui::Ui) {
+    let p = palette(ui.ctx());
+    let h = 18.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, h), egui::Sense::hover());
+    let x = rect.center().x;
+    ui.painter().line_segment(
+        [
+            Pos2::new(x, rect.center().y - h / 2.0 + 2.0),
+            Pos2::new(x, rect.center().y + h / 2.0 - 2.0),
+        ],
+        Stroke::new(1.0, p.border_subtle),
+    );
+}
+
 pub fn setting_row(ui: &mut egui::Ui, title: &str, desc: &str, right: impl FnOnce(&mut egui::Ui)) {
     let p = palette(ui.ctx());
     // 窄窗口下「左标题 / 右控件」会互相挤压：标题被压成多行、开关被压成一条缝。
@@ -902,9 +1081,9 @@ pub fn setting_row(ui: &mut egui::Ui, title: &str, desc: &str, right: impl FnOnc
     if ui.available_width() < 460.0 {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
-            ui.label(RichText::new(title).size(13.5).color(p.text_primary));
+            ui.label(RichText::new(title).size(text::UI).color(p.text_primary));
             if !desc.is_empty() {
-                ui.label(RichText::new(desc).size(11.5).color(p.text_muted));
+                ui.label(RichText::new(desc).size(text::BODY).color(p.text_muted));
             }
             ui.add_space(2.0);
             ui.horizontal(|ui| right(ui));
@@ -913,16 +1092,16 @@ pub fn setting_row(ui: &mut egui::Ui, title: &str, desc: &str, right: impl FnOnc
     }
     ui.horizontal(|ui| {
         // 给右侧控件保底 220px，避免长描述把控件挤没
-        let left_max = (ui.available_width() - 220.0).max(160.0);
+        let left_max = (ui.available_width() - size::CONTROL_MIN_W).max(160.0);
         ui.allocate_ui_with_layout(
             Vec2::new(left_max, 0.0),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.set_max_width(left_max);
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new(title).size(13.5).color(p.text_primary));
+                ui.label(RichText::new(title).size(text::UI).color(p.text_primary));
                 if !desc.is_empty() {
-                    ui.label(RichText::new(desc).size(11.5).color(p.text_muted));
+                    ui.label(RichText::new(desc).size(text::BODY).color(p.text_muted));
                 }
             },
         );

@@ -235,7 +235,48 @@ fn sample_snapshot() -> UiSnapshot {
         }],
         user_settings: serde_json::json!({ "mode": "all" }),
     }];
-    snap.key_mouse_scripts = vec!["每日委托连点".to_string(), "钓鱼循环".to_string()];
+    // 多几条数据才能看出列表的列对齐与行距（只有一行时任何布局都"看着没问题"）。
+    snap.js_scripts.push(bgi_control::JsScriptSummary {
+        folder_name: "AutoDomain".to_string(),
+        name: "自动秘境".to_string(),
+        version: "1.4.0".to_string(),
+        description: "按配置的顺序循环刷取秘境，支持原粹树脂不足时自动停止".to_string(),
+        has_settings: true,
+        controls: vec![],
+        user_settings: serde_json::Value::Null,
+    });
+    snap.js_scripts.push(bgi_control::JsScriptSummary {
+        folder_name: "AutoLeyLine".to_string(),
+        name: "自动地脉花".to_string(),
+        version: "0.9.2".to_string(),
+        description: "自动寻路到地脉花并领取奖励".to_string(),
+        has_settings: false,
+        controls: vec![],
+        user_settings: serde_json::Value::Null,
+    });
+    snap.js_scripts.push(bgi_control::JsScriptSummary {
+        folder_name: "WoodGather".to_string(),
+        name: "自动砍树".to_string(),
+        version: "3.11.0".to_string(),
+        description: "沿路线采集木材与食材，背包满时自动清理".to_string(),
+        has_settings: true,
+        controls: vec![],
+        user_settings: serde_json::Value::Null,
+    });
+    snap.js_scripts.push(bgi_control::JsScriptSummary {
+        folder_name: "FishSteady".to_string(),
+        name: "稳定钓鱼".to_string(),
+        version: "1.0.0".to_string(),
+        description: "按张力条节奏提竿".to_string(),
+        has_settings: false,
+        controls: vec![],
+        user_settings: serde_json::Value::Null,
+    });
+    snap.key_mouse_scripts = vec![
+        "每日委托连点".to_string(),
+        "钓鱼循环".to_string(),
+        "尘歌壶收菜".to_string(),
+    ];
 
     snap.task_state = TaskState::Pathing {
         task_id: 42,

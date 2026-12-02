@@ -33,7 +33,7 @@ impl BgiAppUi {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(format!("当前路线：{}", path_item.name))
-                                            .size(14.0)
+                                            .size(theme::text::TITLE)
                                             .strong()
                                             .color(p.text_primary),
                                     )
@@ -47,7 +47,7 @@ impl BgiAppUi {
                                             path_item.supported_count,
                                             rel
                                         ))
-                                        .size(11.5)
+                                        .size(theme::text::BODY)
                                         .color(p.text_secondary),
                                     )
                                     .truncate(),
@@ -57,7 +57,7 @@ impl BgiAppUi {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new("尚未选择路线 · 请在下方选择或去仓库订阅")
-                                            .size(13.0)
+                                            .size(theme::text::UI)
                                             .strong()
                                             .color(p.text_secondary),
                                     )
@@ -120,7 +120,7 @@ impl BgiAppUi {
                     ui.add_space(4.0);
 
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("连续轮数").size(12.0).color(p.text_secondary));
+                        ui.label(RichText::new("连续轮数").size(theme::text::BODY).color(p.text_secondary));
                         let runs_resp = ui.add_enabled(
                             !task_active,
                             egui::DragValue::new(&mut self.pathing_runs_draft)
@@ -144,7 +144,7 @@ impl BgiAppUi {
                             );
                         }
 
-                        ui.label(RichText::new("轮间延迟").size(12.0).color(p.text_secondary));
+                        ui.label(RichText::new("轮间延迟").size(theme::text::BODY).color(p.text_secondary));
                         let delay_resp = ui.add_enabled(
                             !task_active,
                             egui::DragValue::new(&mut self.pathing_loop_delay_ms_draft)
@@ -247,14 +247,14 @@ impl BgiAppUi {
                                 ui.add_space(14.0);
                                 ui.label(
                                     RichText::new("当前本地还没有地图追踪路线")
-                                        .size(15.0)
+                                        .size(theme::text::TITLE)
                                         .strong()
                                         .color(p.text_primary),
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new("可以从脚本仓库订阅路线，或直接导入 / 拖入本地 .json 路线文件。")
-                                        .size(12.0)
+                                        .size(theme::text::BODY)
                                         .color(p.text_secondary),
                                 );
                                 ui.add_space(10.0);
@@ -406,7 +406,7 @@ impl BgiAppUi {
                         }
                         ui.label(
                             RichText::new(format!("{total_filtered}/{}", snapshot.paths.len()))
-                                .size(11.5)
+                                .size(theme::text::BODY)
                                 .color(p.text_secondary),
                         );
                     });
@@ -426,7 +426,7 @@ impl BgiAppUi {
                             if total_filtered == 0 {
                                 ui.label(
                                     RichText::new("当前筛选下没有路线，可调整搜索词或拖拽 .json 到窗口导入。")
-                                        .size(12.0)
+                                        .size(theme::text::BODY)
                                         .color(p.text_muted),
                                 );
                                 return;
@@ -783,7 +783,7 @@ impl BgiAppUi {
                                                 ui.add(
                                                     egui::Label::new(
                                                         RichText::new(&subtitle)
-                                                            .size(11.5)
+                                                            .size(theme::text::BODY)
                                                             .color(p.text_muted),
                                                     )
                                                     .truncate(),
