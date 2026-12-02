@@ -18,9 +18,9 @@ use bgi_control::{
     AutoPickListMode, AutoSkipOptionMode, AutoStygianConfig, BatchScriptGroupProject, CaptureMode,
     ControlClient, CoreCommand, CoreEvent, DomainCategory, HtmlMaskConfig, JsScriptSummary,
     JsSettingControlSummary, LogEntry, LogLevel, MAX_LOG_HISTORY, MacroConfig, MapMaskConfig,
-    NotificationConfig, OneDragonConfig, OneDragonStepItem, OneDragonStepKind, PathSummary,
-    RepoEntrySummary, ScriptGroupProjectSummary, ScriptRepoConfig, SkillCdConfig, TaskLimitsConfig,
-    TaskState, UiSnapshot, UseRedeemCodeConfig,
+    NotificationConfig, OneDragonStepKind, PathSummary, RepoEntrySummary,
+    ScriptGroupProjectSummary, ScriptRepoConfig, SkillCdConfig, TaskLimitsConfig, TaskState,
+    UiSnapshot, UseRedeemCodeConfig,
 };
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, TextureHandle, TextureOptions, Vec2};
 use tokio::sync::oneshot;
@@ -103,7 +103,6 @@ const BOSS_GROUPS: &[(&str, &[&str])] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
     Home,
-    OneDragon,
     Triggers,
     Tasks,
     Repo,
@@ -178,7 +177,7 @@ enum SettingsModalTarget {
     GroupProject {
         group: String,
         index: i32,
-        is_js: bool,
+        has_params: bool,
     },
 }
 
@@ -318,8 +317,7 @@ pub struct BgiAppUi {
     auto_boss_draft: AutoBossConfig,
     auto_stygian_draft: AutoStygianConfig,
     redeem_codes_draft: UseRedeemCodeConfig,
-    one_dragon_draft: OneDragonConfig,
-    one_dragon_group_pick: String,
+    sg_expanded_children: std::collections::HashSet<String>,
     map_mask_draft: MapMaskConfig,
     html_mask_draft: HtmlMaskConfig,
     trigger_map_expanded: bool,
@@ -452,8 +450,7 @@ impl BgiAppUi {
             auto_boss_draft: AutoBossConfig::default(),
             auto_stygian_draft: AutoStygianConfig::default(),
             redeem_codes_draft: UseRedeemCodeConfig::default(),
-            one_dragon_draft: OneDragonConfig::default(),
-            one_dragon_group_pick: String::new(),
+            sg_expanded_children: std::collections::HashSet::new(),
             map_mask_draft: MapMaskConfig::default(),
             html_mask_draft: HtmlMaskConfig::default(),
             trigger_map_expanded: false,
@@ -641,18 +638,17 @@ impl BgiAppUi {
         }
 
         self.render_top_bar(ui, client, &snapshot, &mut shell_action);
-        self.render_sidebar(ui, &snapshot);
+        self.render_top_nav(ui, &snapshot);
         self.render_status_footer(ui);
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(p.bg_canvas)
-                    .inner_margin(Margin::symmetric(10, 8)),
+                    .inner_margin(Margin::symmetric(14, 10)),
             )
             .show(ui, |ui| match self.active_tab {
                 NavTab::Home => self.render_home_tab(ui, client, &snapshot),
-                NavTab::OneDragon => self.render_one_dragon_tab(ui, client, &snapshot),
                 NavTab::Triggers => self.render_triggers_tab(ui, client, &snapshot),
                 NavTab::Tasks => self.render_tasks_tab(ui, client, &snapshot),
                 NavTab::Repo => self.render_repo_tab(ui, client, &snapshot),
@@ -720,7 +716,6 @@ impl BgiAppUi {
         self.auto_boss_draft = snapshot.config.auto_boss.clone();
         self.auto_stygian_draft = snapshot.config.auto_stygian.clone();
         self.redeem_codes_draft = snapshot.config.redeem_codes.clone();
-        self.one_dragon_draft = snapshot.config.one_dragon.clone();
         self.map_mask_draft = snapshot.config.map_mask.clone();
         self.html_mask_draft = snapshot.config.html_mask.clone();
         self.fishing_dry_run_draft = snapshot.config.fishing_dry_run;

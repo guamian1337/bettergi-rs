@@ -89,11 +89,6 @@ impl CombatVisionState {
             failure_dumps: FailureDumpState::default(),
         }
     }
-
-    /// 注入遮罩 sink（`Arc<MaskDrawingBoard>`）。业务线程 `set` 只写不等待 UI。
-    pub(crate) fn set_mask(&mut self, mask: Option<std::sync::Arc<bgi_mask::MaskDrawingBoard>>) {
-        self.mask = mask;
-    }
 }
 
 use bgi_mask::MaskSink as _;

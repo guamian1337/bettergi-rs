@@ -279,6 +279,11 @@ pub enum CoreCommand {
         run_num: i32,
         js_script_settings: Option<serde_json::Value>,
     },
+    /// 配置组：更新组级选项（如完成后推送通知）。
+    UpdateScriptGroupOptions {
+        group: String,
+        notify_on_complete: bool,
+    },
     /// 配置组：删除一个项目（按索引）。
     RemoveScriptGroupProject {
         group: String,

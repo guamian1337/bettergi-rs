@@ -1377,6 +1377,7 @@ pub(crate) async fn handle_command(
         | CoreCommand::ToggleScriptGroupProject { .. }
         | CoreCommand::MoveScriptGroupProject { .. }
         | CoreCommand::UpdateScriptGroupProject { .. }
+        | CoreCommand::UpdateScriptGroupOptions { .. }
         | CoreCommand::RemoveScriptGroupProject { .. }
         | CoreCommand::BrowsePathingDir
         | CoreCommand::OpenPathingDir

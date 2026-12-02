@@ -279,6 +279,50 @@ pub enum OneDragonStepKind {
 }
 
 impl OneDragonStepKind {
+    pub fn as_builtin_key(&self) -> Option<&'static str> {
+        match self {
+            Self::ClaimMail => Some("ClaimMail"),
+            Self::CraftCondensedResin => Some("CraftCondensedResin"),
+            Self::Expedition => Some("Expedition"),
+            Self::AutoDomain => Some("AutoDomain"),
+            Self::AutoBoss => Some("AutoBoss"),
+            Self::AutoStygian => Some("AutoStygian"),
+            Self::AutoLeyLine => Some("AutoLeyLine"),
+            Self::ClaimDailyRewards => Some("ClaimDailyRewards"),
+            Self::SereniteaPot => Some("SereniteaPot"),
+            Self::ScriptGroup(_) => None,
+        }
+    }
+
+    pub fn from_builtin_key(key: &str) -> Option<Self> {
+        match key {
+            "ClaimMail" => Some(Self::ClaimMail),
+            "CraftCondensedResin" => Some(Self::CraftCondensedResin),
+            "Expedition" => Some(Self::Expedition),
+            "AutoDomain" => Some(Self::AutoDomain),
+            "AutoBoss" => Some(Self::AutoBoss),
+            "AutoStygian" => Some(Self::AutoStygian),
+            "AutoLeyLine" => Some(Self::AutoLeyLine),
+            "ClaimDailyRewards" => Some(Self::ClaimDailyRewards),
+            "SereniteaPot" => Some(Self::SereniteaPot),
+            _ => None,
+        }
+    }
+
+    pub fn all_builtin() -> &'static [Self] {
+        &[
+            Self::ClaimMail,
+            Self::CraftCondensedResin,
+            Self::Expedition,
+            Self::AutoDomain,
+            Self::AutoBoss,
+            Self::AutoStygian,
+            Self::AutoLeyLine,
+            Self::ClaimDailyRewards,
+            Self::SereniteaPot,
+        ]
+    }
+
     pub fn default_name(&self) -> String {
         match self {
             Self::ClaimMail => "领取邮件".to_string(),

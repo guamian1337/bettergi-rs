@@ -297,6 +297,7 @@ pub(super) async fn advance_group_step(
                 return Ok(());
             }
             Step::Done => {
+                let notify = group_runner.current_notify_on_complete();
                 let group_name = group_runner.current_group_name().to_string();
                 group_runner.stop();
                 snapshot.script_group_progress = None;
@@ -306,7 +307,7 @@ pub(super) async fn advance_group_step(
                     "ScriptGroup",
                     format!("配置组「{group_name}」执行结束"),
                 );
-                if snapshot.config.notification.include_task_events {
+                if notify || snapshot.config.notification.include_task_events {
                     crate::notifier::notify_async(
                         snapshot.config.notification.clone(),
                         core.log_publisher(),
@@ -317,6 +318,62 @@ pub(super) async fn advance_group_step(
                         ),
                     );
                 }
+                return Ok(());
+            }
+            Step::RunBuiltin {
+                name,
+                kind,
+                settings,
+            } => {
+                let requested_id = *next_task_id;
+                let assets_dir = PathBuf::from(&snapshot.config.assets_dir);
+                let domain_cfg =
+                    merge_builtin_cfg(snapshot.config.auto_domain.clone(), settings.as_ref());
+                let boss_cfg =
+                    merge_builtin_cfg(snapshot.config.auto_boss.clone(), settings.as_ref());
+                let stygian_cfg =
+                    merge_builtin_cfg(snapshot.config.auto_stygian.clone(), settings.as_ref());
+                let ley_line_cfg =
+                    merge_builtin_cfg(snapshot.config.auto_ley_line.clone(), settings.as_ref());
+                let guild_country = settings
+                    .as_ref()
+                    .and_then(|v| v.get("country"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("蒙德")
+                    .to_string();
+                let log_pub = core.log_publisher();
+                let title = format!("配置组日常：{name}");
+                crate::commands::spawn_host_task(
+                    snapshot,
+                    capturer,
+                    pool,
+                    cv_ocr,
+                    trigger_runtime,
+                    active_pathing,
+                    next_task_id,
+                    pathing_tx,
+                    "bgi-group-builtin",
+                    &title,
+                    "script_group_builtin",
+                    1,
+                    move |host| {
+                        crate::daily_suite::run_builtin_step(
+                            host,
+                            &assets_dir,
+                            &kind,
+                            &domain_cfg,
+                            &boss_cfg,
+                            &stygian_cfg,
+                            &ley_line_cfg,
+                            &guild_country,
+                            &log_pub,
+                        )?;
+                        Ok(1)
+                    },
+                )?;
+                *group_task_id = Some(requested_id);
+                snapshot.script_group_progress = group_runner.progress();
                 return Ok(());
             }
             Step::RunPath(path) => {
@@ -352,4 +409,33 @@ pub(super) async fn advance_group_step(
             }
         }
     }
+}
+
+fn merge_builtin_cfg<T: serde::Serialize + serde::de::DeserializeOwned>(
+    base: T,
+    overrides: Option<&serde_json::Value>,
+) -> T {
+    let Some(serde_json::Value::Object(ov_map)) = overrides else {
+        return base;
+    };
+    let Ok(mut base_val) = serde_json::to_value(&base) else {
+        return base;
+    };
+    let Some(base_map) = base_val.as_object_mut() else {
+        return base;
+    };
+    for (k, v) in ov_map {
+        let coerced = match (base_map.get(k), v) {
+            (Some(serde_json::Value::Number(_)), serde_json::Value::String(s)) => {
+                if let Ok(n) = s.trim().parse::<u64>() {
+                    serde_json::Value::Number(n.into())
+                } else {
+                    continue;
+                }
+            }
+            _ => v.clone(),
+        };
+        base_map.insert(k.clone(), coerced);
+    }
+    serde_json::from_value(base_val).unwrap_or(base)
 }

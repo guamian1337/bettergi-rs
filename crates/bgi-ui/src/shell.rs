@@ -10,12 +10,12 @@ impl BgiAppUi {
         shell_action: &mut UiShellAction,
     ) {
         let p = theme::palette(ui.ctx());
-        egui::Panel::top("bgi_top_bar")
+        let resp = egui::Panel::top("bgi_top_bar")
             .frame(
                 egui::Frame::new()
                     .fill(p.bg_topbar)
-                    .stroke(Stroke::new(1.0, p.border_subtle))
-                    .inner_margin(Margin::symmetric(10, 6)),
+                    .stroke(Stroke::NONE)
+                    .inner_margin(Margin::symmetric(14, 7)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -119,6 +119,180 @@ impl BgiAppUi {
                     });
                 });
             });
+        let r = resp.response.rect;
+        ui.painter().hline(
+            r.left()..=r.right(),
+            r.bottom(),
+            Stroke::new(1.0, p.border_subtle),
+        );
+    }
+
+    pub(crate) fn render_top_nav(&mut self, ui: &mut egui::Ui, snapshot: &UiSnapshot) {
+        let p = theme::palette(ui.ctx());
+        let enabled_triggers = [
+            self.pathing_auto_pick_draft,
+            self.auto_skip_draft,
+            self.auto_eat_draft,
+            self.quick_teleport_draft,
+            self.auto_fishing_trigger_draft,
+        ]
+        .into_iter()
+        .filter(|v| *v)
+        .count();
+        let trigger_badge = format!("{enabled_triggers}/5");
+        let group_badge = snapshot.script_groups.len().to_string();
+        let path_badge = snapshot.paths.len().to_string();
+        let repo_updatable = snapshot.repo_catalog.updatable_count;
+        let repo_subscribed = snapshot.repo_catalog.subscribed_paths.len();
+        let repo_badge_str = if repo_updatable > 0 {
+            format!("+{repo_updatable}")
+        } else if repo_subscribed > 0 {
+            repo_subscribed.to_string()
+        } else {
+            String::new()
+        };
+        let repo_badge_opt = (!repo_badge_str.is_empty()).then_some(repo_badge_str.as_str());
+        let repo_dot = if snapshot.repo_catalog.updating {
+            Some(p.accent_sky)
+        } else if repo_updatable > 0 {
+            Some(p.accent_amber)
+        } else {
+            None
+        };
+
+        let resp = egui::Panel::top("bgi_nav")
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg_sidebar)
+                    .stroke(Stroke::NONE)
+                    .inner_margin(Margin::symmetric(12, 5)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 4.0);
+
+                    for (tab, icon, label, badge_opt, dot_opt) in [
+                        (
+                            NavTab::Home,
+                            theme::NavIcon::Home,
+                            "启动主页",
+                            None,
+                            snapshot.capturer_active.then_some(p.accent_green),
+                        ),
+                        (
+                            NavTab::Triggers,
+                            theme::NavIcon::Triggers,
+                            "实时触发",
+                            Some(trigger_badge.as_str()),
+                            None,
+                        ),
+                        (
+                            NavTab::Tasks,
+                            theme::NavIcon::Tasks,
+                            "独立任务",
+                            None,
+                            snapshot
+                                .task_state
+                                .is_task_active()
+                                .then_some(p.accent_amber),
+                        ),
+                    ] {
+                        if theme::nav_button(
+                            ui,
+                            self.active_tab == tab,
+                            icon,
+                            label,
+                            badge_opt,
+                            dot_opt,
+                        )
+                        .clicked()
+                        {
+                            self.active_tab = tab;
+                        }
+                    }
+
+                    theme::toolbar_sep(ui);
+
+                    for (tab, icon, label, badge_opt, dot_opt) in [
+                        (
+                            NavTab::Repo,
+                            theme::NavIcon::Repo,
+                            "脚本仓库",
+                            repo_badge_opt,
+                            repo_dot,
+                        ),
+                        (
+                            NavTab::ScriptGroup,
+                            theme::NavIcon::ScriptGroup,
+                            "配置组",
+                            Some(group_badge.as_str()),
+                            snapshot
+                                .script_group_progress
+                                .as_ref()
+                                .map(|_| p.accent_amber),
+                        ),
+                        (
+                            NavTab::Pathing,
+                            theme::NavIcon::Pathing,
+                            "地图追踪",
+                            Some(path_badge.as_str()),
+                            None,
+                        ),
+                        (
+                            NavTab::Scripts,
+                            theme::NavIcon::Scripts,
+                            "脚本与宏",
+                            None,
+                            snapshot
+                                .active_script_name
+                                .as_ref()
+                                .map(|_| p.accent_amber),
+                        ),
+                    ] {
+                        if theme::nav_button(
+                            ui,
+                            self.active_tab == tab,
+                            icon,
+                            label,
+                            badge_opt,
+                            dot_opt,
+                        )
+                        .clicked()
+                        {
+                            self.active_tab = tab;
+                        }
+                    }
+
+                    theme::toolbar_sep(ui);
+
+                    for (tab, icon, label) in [
+                        (NavTab::Capture, theme::NavIcon::Capture, "捕获与诊断"),
+                        (NavTab::Input, theme::NavIcon::Input, "热键与输入"),
+                        (NavTab::Logs, theme::NavIcon::Logs, "运行日志"),
+                        (NavTab::Settings, theme::NavIcon::Settings, "系统设置"),
+                    ] {
+                        if theme::nav_button(
+                            ui,
+                            self.active_tab == tab,
+                            icon,
+                            label,
+                            None,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            self.active_tab = tab;
+                        }
+                    }
+                });
+            });
+        let r = resp.response.rect;
+        ui.painter().hline(
+            r.left()..=r.right(),
+            r.bottom(),
+            Stroke::new(1.0, p.border_subtle),
+        );
     }
 
     pub(crate) fn render_window_picker(
@@ -175,266 +349,6 @@ impl BgiAppUi {
                 self.send_cmd(client, "刷新窗口", CoreCommand::RefreshWindows);
             }
         });
-    }
-
-    pub(crate) fn render_sidebar(&mut self, ui: &mut egui::Ui, snapshot: &UiSnapshot) {
-        let p = theme::palette(ui.ctx());
-        let enabled_triggers = [
-            self.pathing_auto_pick_draft,
-            self.auto_skip_draft,
-            self.auto_eat_draft,
-            self.quick_teleport_draft,
-            self.auto_fishing_trigger_draft,
-        ]
-        .into_iter()
-        .filter(|v| *v)
-        .count();
-        let trigger_badge = format!("{enabled_triggers}/5");
-        let group_badge = snapshot.script_groups.len().to_string();
-        let path_badge = snapshot.paths.len().to_string();
-        let repo_updatable = snapshot.repo_catalog.updatable_count;
-        let repo_subscribed = snapshot.repo_catalog.subscribed_paths.len();
-        let repo_badge_str = if repo_updatable > 0 {
-            format!("+{repo_updatable}")
-        } else if repo_subscribed > 0 {
-            repo_subscribed.to_string()
-        } else {
-            String::new()
-        };
-        let repo_badge_opt = (!repo_badge_str.is_empty()).then_some(repo_badge_str.as_str());
-        let repo_dot = if snapshot.repo_catalog.updating {
-            Some(p.accent_sky)
-        } else if repo_updatable > 0 {
-            Some(p.accent_amber)
-        } else {
-            None
-        };
-
-        egui::Panel::left("bgi_nav")
-            .resizable(false)
-            .default_size(160.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg_sidebar)
-                    .stroke(Stroke::new(1.0, p.border_subtle))
-                    .inner_margin(Margin::symmetric(8, 8)),
-            )
-            .show(ui, |ui| {
-                // 侧栏布局：导航用 `ScrollArea::max_height` 显式限高，状态卡用 `Area` 定位到
-                // 底部。同一层 Ui 上连续 `Panel::bottom` + `CentralPanel` 不会互相让位
-                //（两者都读 `available_rect_before_wrap`），矮窗口下状态卡会盖住「系统设置」。
-                let full = ui.max_rect();
-                // 状态卡贴窗口底边：用 `screen_rect` 而不是侧栏自己的 rect——后者在不同
-                // 窗口高度下拿到的 bottom 并不等于可视区底部（曾导致卡片压住导航末项）。
-                let card_h = 70.0;
-                let card_top = ui.ctx().content_rect().bottom() - 8.0 - card_h;
-                // 导航 12 项约 500px + 卡片 70px：工作区不足约 570px 时状态卡会和导航抢位置，直接隐藏
-                //（这几项信息在顶栏状态胶囊里也看得到）。
-                let show_status = (card_top - full.top()) >= 570.0;
-                let nav_h = if show_status {
-                    (card_top - 8.0 - full.top()).max(80.0)
-                } else {
-                    full.height()
-                };
-
-                egui::ScrollArea::vertical()
-                    .id_salt("sidebar_nav_scroll")
-                    .max_height(nav_h)
-                    // 高度方向允许收缩：`auto_shrink[1]=false` 会把最小高度顶到
-                    // `available_height`，从而无视 `max_height`，内容就溢出到状态卡上。
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("日常运行")
-                                        .size(theme::text::CAPTION)
-                                        .strong()
-                                        .color(p.text_muted),
-                                );
-                                ui.add_space(2.0);
-                                for (tab, icon, label, badge_opt, dot_opt) in [
-                                    (
-                                        NavTab::Home,
-                                        theme::NavIcon::Home,
-                                        "启动主页",
-                                        None,
-                                        snapshot.capturer_active.then_some(p.accent_green),
-                                    ),
-                                    (
-                                        NavTab::OneDragon,
-                                        theme::NavIcon::OneDragon,
-                                        "一条龙",
-                                        None,
-                                        None,
-                                    ),
-                                    (
-                                        NavTab::Triggers,
-                                        theme::NavIcon::Triggers,
-                                        "实时触发",
-                                        Some(trigger_badge.as_str()),
-                                        None,
-                                    ),
-                                    (
-                                        NavTab::Tasks,
-                                        theme::NavIcon::Tasks,
-                                        "独立任务",
-                                        None,
-                                        snapshot
-                                            .task_state
-                                            .is_task_active()
-                                            .then_some(p.accent_amber),
-                                    ),
-                                ] {
-                                    if theme::nav_button(
-                                        ui,
-                                        self.active_tab == tab,
-                                        icon,
-                                        label,
-                                        badge_opt,
-                                        dot_opt,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.active_tab = tab;
-                                    }
-                                }
-
-                                ui.add_space(10.0);
-                                ui.label(
-                                    RichText::new("仓库与编排")
-                                        .size(theme::text::CAPTION)
-                                        .strong()
-                                        .color(p.text_muted),
-                                );
-                                ui.add_space(2.0);
-                                for (tab, icon, label, badge_opt, dot_opt) in [
-                                    (
-                                        NavTab::Repo,
-                                        theme::NavIcon::Repo,
-                                        "脚本仓库",
-                                        repo_badge_opt,
-                                        repo_dot,
-                                    ),
-                                    (
-                                        NavTab::ScriptGroup,
-                                        theme::NavIcon::ScriptGroup,
-                                        "配置组",
-                                        Some(group_badge.as_str()),
-                                        snapshot
-                                            .script_group_progress
-                                            .as_ref()
-                                            .map(|_| p.accent_amber),
-                                    ),
-                                    (
-                                        NavTab::Pathing,
-                                        theme::NavIcon::Pathing,
-                                        "地图追踪",
-                                        Some(path_badge.as_str()),
-                                        None,
-                                    ),
-                                    (
-                                        NavTab::Scripts,
-                                        theme::NavIcon::Scripts,
-                                        "脚本与宏",
-                                        None,
-                                        snapshot
-                                            .active_script_name
-                                            .as_ref()
-                                            .map(|_| p.accent_amber),
-                                    ),
-                                ] {
-                                    if theme::nav_button(
-                                        ui,
-                                        self.active_tab == tab,
-                                        icon,
-                                        label,
-                                        badge_opt,
-                                        dot_opt,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.active_tab = tab;
-                                    }
-                                }
-
-                                ui.add_space(10.0);
-                                ui.label(
-                                    RichText::new("系统与诊断")
-                                        .size(theme::text::CAPTION)
-                                        .strong()
-                                        .color(p.text_muted),
-                                );
-                                ui.add_space(2.0);
-                                for (tab, icon, label) in [
-                                    (NavTab::Capture, theme::NavIcon::Capture, "捕获与诊断"),
-                                    (NavTab::Input, theme::NavIcon::Input, "热键与输入"),
-                                    (NavTab::Logs, theme::NavIcon::Logs, "运行日志"),
-                                    (NavTab::Settings, theme::NavIcon::Settings, "系统设置"),
-                                ] {
-                                    if theme::nav_button(
-                                        ui,
-                                        self.active_tab == tab,
-                                        icon,
-                                        label,
-                                        None,
-                                        None,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.active_tab = tab;
-                                    }
-                                }
-                                ui.add_space(6.0);
-                    });
-
-                if show_status {
-                    let (cap_line, cap_color) = if snapshot.capturer_active {
-                        ("截图器: 运行中", p.accent_green)
-                    } else {
-                        ("截图器: 未启动", p.text_muted)
-                    };
-                    let win_line = snapshot
-                        .selected_window
-                        .as_ref()
-                        .map(|w| format!("窗口: {}x{}", w.width, w.height))
-                        .unwrap_or_else(|| "窗口: 未绑定".to_string());
-                    let (hk_line, hk_color) = if snapshot.raw_input_active {
-                        ("热键: 监听中", p.accent_green)
-                    } else {
-                        ("热键: 未就绪", p.accent_amber)
-                    };
-                    egui::Area::new(egui::Id::new("bgi_nav_status"))
-                        .fixed_pos(egui::pos2(full.left(), card_top))
-                        .order(egui::Order::Middle)
-                        .show(ui.ctx(), |ui| {
-                            ui.set_width(full.width());
-                            egui::Frame::new()
-                                .fill(p.bg_card)
-                                .stroke(Stroke::new(1.0, p.border_subtle))
-                                .corner_radius(CornerRadius::same(7))
-                                .inner_margin(Margin::symmetric(8, 5))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 1.5;
-                                        ui.label(
-                                            RichText::new(cap_line)
-                                                .size(theme::text::CAPTION)
-                                                .strong()
-                                                .color(cap_color),
-                                        );
-                                        ui.label(
-                                            RichText::new(win_line)
-                                                .size(theme::text::CAPTION)
-                                                .color(p.text_primary),
-                                        );
-                                        ui.label(
-                                            RichText::new(hk_line).size(theme::text::CAPTION).color(hk_color),
-                                        );
-                                    });
-                                });
-                        });
-                }
-            });
     }
 
     pub(crate) fn render_status_footer(&mut self, ui: &mut egui::Ui) {
@@ -791,22 +705,24 @@ impl BgiAppUi {
                         });
                         ui.add_space(6.0);
                         theme::card(ui, |ui| {
-                            theme::card_title(ui, "一键一条龙");
+                            theme::card_title(ui, "配置组与一条龙");
+                            let total_enabled: usize = snapshot
+                                .script_groups
+                                .iter()
+                                .map(|g| g.enabled_count)
+                                .sum();
                             ui.label(
                                 RichText::new(format!(
-                                    "已启用 {} 个日常编排步骤，支持断点续跑",
-                                    this.one_dragon_draft
-                                        .steps
-                                        .iter()
-                                        .filter(|s| s.enabled)
-                                        .count()
+                                    "共 {} 个父配置组 · 已启用 {} 个子项（含日常与脚本）",
+                                    snapshot.script_groups.len(),
+                                    total_enabled
                                 ))
                                 .size(theme::text::BODY)
                                 .color(p.text_secondary),
                             );
                             ui.add_space(4.0);
-                            if ui.add(theme::primary_button("进入一条龙")).clicked() {
-                                this.active_tab = NavTab::OneDragon;
+                            if ui.add(theme::primary_button("进入配置组")).clicked() {
+                                this.active_tab = NavTab::ScriptGroup;
                             }
                         });
                     },

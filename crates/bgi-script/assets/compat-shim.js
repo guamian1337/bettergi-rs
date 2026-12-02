@@ -726,26 +726,44 @@
       }
     };
 
+    const describeLocatorTarget = () => {
+      if (candidateTexts) {
+        return `识别任意文字[${candidateTexts.join("|")}]`;
+      }
+      if (typeof target === "string") {
+        return `识别文字[${target}]`;
+      }
+      return "识别元素";
+    };
+
+    const describeFirstHit = (results) => {
+      const first = results && results[0];
+      if (!first) return "none";
+      const text = typeof first.text === "string" && first.text.length > 0 ? ` text=${first.text}` : "";
+      const score = typeof first.score === "number" ? ` score=${first.score.toFixed(3)}` : "";
+      return `(${first.x},${first.y},${first.width}x${first.height})${score}${text}`;
+    };
+
     const waitForImpl = async (timeout) => {
       const actualTimeout = timeout != null ? Number(timeout) : timeoutMs;
       const interval = Math.max(1, retryIntervalMs);
       const retryCount = Math.max(1, Math.floor(actualTimeout / interval));
+      const label = describeLocatorTarget();
       for (let i = 0; i < retryCount; i++) {
         const results = probe(true);
         if (results.length > 0) {
+          if (i > 0) {
+            sync("log.debug", [`[BvLocator] waitFor 命中 ${label}，重试=${i}次，first=${describeFirstHit(results)}`]);
+          }
           return results;
         }
         if (retryAction) {
+          sync("log.debug", [`[BvLocator] waitFor 未命中 ${label}，第 ${i + 1} 次执行 retryAction`]);
           await retryAction(results);
         }
         disposeList(results);
         await globals.sleep(interval);
       }
-      const label = candidateTexts
-        ? `识别任意文字[${candidateTexts.join("|")}]`
-        : typeof target === "string"
-          ? `识别文字[${target}]`
-          : "识别元素";
       throw new Error(`${label}在 ${actualTimeout}ms 后超时未出现！`);
     };
 
@@ -753,12 +771,17 @@
       const actualTimeout = timeout != null ? Number(timeout) : timeoutMs;
       const interval = Math.max(1, retryIntervalMs);
       const retryCount = Math.max(1, Math.floor(actualTimeout / interval));
+      const label = describeLocatorTarget();
       for (let i = 0; i < retryCount; i++) {
         const results = probe(true);
         if (results.length === 0) {
+          if (i > 0) {
+            sync("log.debug", [`[BvLocator] waitForDisappear 已消失 ${label}，共重试=${i}次`]);
+          }
           return;
         }
         if (retryAction) {
+          sync("log.debug", [`[BvLocator] waitForDisappear 仍存在 ${label}，第 ${i + 1} 次，hits=${results.length} first=${describeFirstHit(results)}`]);
           await retryAction(results);
         }
         disposeList(results);

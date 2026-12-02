@@ -200,8 +200,16 @@ impl ScriptHostRuntime {
             .to_path_buf()
     }
 
+    fn resolve_asset(&self, relative: &str) -> PathBuf {
+        let in_assets = self.assets_dir.join(relative);
+        if in_assets.exists() {
+            return in_assets;
+        }
+        self.game_root().join(relative)
+    }
+
     fn template(&self, relative: &str) -> Result<Mat, HostError> {
-        let path = self.game_root().join(relative);
+        let path = self.resolve_asset(relative);
         let mut cache = self.template_cache.lock().unwrap();
         if let Some(mat) = cache.get(&path) {
             return mat

@@ -17,12 +17,6 @@ pub mod space {
     pub const S: f32 = 6.0;
     /// 8 · 控件与说明之间、卡片之间
     pub const M: f32 = 8.0;
-    /// 12 · 分组之间
-    pub const L: f32 = 12.0;
-    /// 16 · 区块之间
-    pub const XL: f32 = 16.0;
-    /// 24 · 页面级分隔
-    pub const XXL: f32 = 24.0;
 }
 
 /// 字号尺度：5 档，够用且能形成层级。
@@ -70,6 +64,7 @@ pub enum ThemeMode {
 pub struct Palette {
     pub dark: bool,
     pub bg_canvas: Color32,
+    #[allow(dead_code)]
     pub bg_sidebar: Color32,
     pub bg_topbar: Color32,
     pub bg_card: Color32,
@@ -93,15 +88,15 @@ impl Palette {
     pub const fn dark() -> Self {
         Self {
             dark: true,
-            bg_canvas: Color32::from_rgb(15, 19, 28),
-            bg_sidebar: Color32::from_rgb(20, 25, 36),
-            bg_topbar: Color32::from_rgb(20, 25, 36),
-            bg_card: Color32::from_rgb(25, 32, 46),
-            bg_card_alt: Color32::from_rgb(31, 40, 58),
+            bg_canvas: Color32::from_rgb(16, 20, 29),
+            bg_sidebar: Color32::from_rgb(21, 26, 37),
+            bg_topbar: Color32::from_rgb(21, 26, 37),
+            bg_card: Color32::from_rgb(25, 31, 44),
+            bg_card_alt: Color32::from_rgb(31, 39, 55),
             bg_input: Color32::from_rgb(17, 22, 32),
-            bg_hover: Color32::from_rgb(39, 50, 72),
-            border_subtle: Color32::from_rgb(44, 54, 76),
-            border_strong: Color32::from_rgb(64, 79, 110),
+            bg_hover: Color32::from_rgb(39, 49, 70),
+            border_subtle: Color32::from_rgb(41, 50, 69),
+            border_strong: Color32::from_rgb(58, 71, 98),
             text_primary: Color32::from_rgb(238, 242, 248),
             text_secondary: Color32::from_rgb(148, 163, 184),
             text_muted: Color32::from_rgb(100, 116, 139),
@@ -117,15 +112,15 @@ impl Palette {
     pub const fn light() -> Self {
         Self {
             dark: false,
-            bg_canvas: Color32::from_rgb(235, 239, 245),
-            bg_sidebar: Color32::from_rgb(248, 250, 252),
+            bg_canvas: Color32::from_rgb(245, 247, 250),
+            bg_sidebar: Color32::from_rgb(255, 255, 255),
             bg_topbar: Color32::from_rgb(255, 255, 255),
             bg_card: Color32::from_rgb(255, 255, 255),
-            bg_card_alt: Color32::from_rgb(241, 245, 249),
+            bg_card_alt: Color32::from_rgb(248, 250, 252),
             bg_input: Color32::from_rgb(255, 255, 255),
-            bg_hover: Color32::from_rgb(226, 232, 240),
-            border_subtle: Color32::from_rgb(215, 223, 235),
-            border_strong: Color32::from_rgb(196, 208, 224),
+            bg_hover: Color32::from_rgb(236, 241, 248),
+            border_subtle: Color32::from_rgb(228, 233, 242),
+            border_strong: Color32::from_rgb(203, 213, 225),
             text_primary: Color32::from_rgb(15, 23, 42),
             text_secondary: Color32::from_rgb(71, 85, 105),
             text_muted: Color32::from_rgb(100, 116, 139),
@@ -446,7 +441,6 @@ pub fn subtle_button<'a>(ctx: &egui::Context, label: &'a str) -> egui::Button<'a
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavIcon {
     Home,
-    OneDragon,
     Triggers,
     Tasks,
     ScriptGroup,
@@ -477,15 +471,6 @@ fn paint_nav_icon(painter: &egui::Painter, rect: Rect, icon: NavIcon, color: Col
                 Pos2::new(c.x + r * 0.65, c.y + r * 0.85),
             );
             painter.rect_stroke(body, CornerRadius::same(1), stroke, StrokeKind::Middle);
-        }
-        NavIcon::OneDragon => {
-            for (dy, w) in [(-r * 0.55, r * 0.9), (0.0, r * 0.9), (r * 0.55, r * 0.55)] {
-                painter.line_segment(
-                    [Pos2::new(c.x - r * 0.85, c.y + dy), Pos2::new(c.x + w, c.y + dy)],
-                    stroke,
-                );
-            }
-            painter.circle_filled(Pos2::new(c.x + r * 0.78, c.y + r * 0.55), 2.0, color);
         }
         NavIcon::Triggers => {
             let pts = [
@@ -611,7 +596,36 @@ pub fn nav_button(
     active_dot: Option<Color32>,
 ) -> egui::Response {
     let p = palette(ui.ctx());
-    let desired = Vec2::new(ui.available_width(), 34.0);
+    let text_color = if selected {
+        if p.dark { p.text_primary } else { p.accent_blue }
+    } else {
+        p.text_secondary
+    };
+    let font = egui::FontId::proportional(12.0);
+    let label_galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), text_color);
+
+    let pad_x = 7.0;
+    let icon_w = 12.0;
+    let gap = 4.0;
+    let dot_w = if active_dot.is_some() { 9.0 } else { 0.0 };
+    let badge_galley = badge_text.map(|b| {
+        ui.painter().layout_no_wrap(
+            b.to_owned(),
+            egui::FontId::proportional(10.0),
+            if selected {
+                text_color
+            } else {
+                p.text_secondary
+            },
+        )
+    });
+    let badge_w = badge_galley
+        .as_ref()
+        .map_or(0.0, |g| g.size().x + 10.0);
+    let total_w = pad_x * 2.0 + icon_w + gap + label_galley.size().x + dot_w + badge_w;
+    let desired = Vec2::new(total_w, 26.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let fill = if selected {
@@ -619,22 +633,22 @@ pub fn nav_button(
                 p.accent_blue.r(),
                 p.accent_blue.g(),
                 p.accent_blue.b(),
-                if p.dark { 46 } else { 26 },
+                if p.dark { 44 } else { 24 },
             )
         } else if resp.hovered() {
             p.bg_hover
         } else {
             Color32::TRANSPARENT
         };
-        ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
-        if selected {
-            let bar = Rect::from_min_size(
-                Pos2::new(rect.min.x + 2.0, rect.min.y + 7.0),
-                Vec2::new(3.0, rect.height() - 14.0),
-            );
-            ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent_blue);
-        }
-        let text_color = if selected {
+        let stroke = if selected {
+            Stroke::new(1.0, p.border_tint(p.accent_blue))
+        } else {
+            Stroke::NONE
+        };
+        ui.painter()
+            .rect(rect, CornerRadius::same(radius::BLOCK), fill, stroke, StrokeKind::Inside);
+
+        let cur_text_color = if selected {
             if p.dark { p.text_primary } else { p.accent_blue }
         } else if resp.hovered() {
             p.text_primary
@@ -642,48 +656,58 @@ pub fn nav_button(
             p.text_secondary
         };
 
+        let mut x = rect.min.x + pad_x;
         let icon_rect = Rect::from_center_size(
-            Pos2::new(rect.min.x + 19.0, rect.center().y),
-            Vec2::splat(14.0),
+            Pos2::new(x + icon_w * 0.5, rect.center().y),
+            Vec2::splat(icon_w),
         );
-        paint_nav_icon(ui.painter(), icon_rect, icon, text_color);
+        paint_nav_icon(ui.painter(), icon_rect, icon, cur_text_color);
+        x += icon_w + gap;
 
-        ui.painter().text(
-            Pos2::new(rect.min.x + 33.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            label,
-            egui::FontId::proportional(13.5),
-            text_color,
+        ui.painter().galley(
+            Pos2::new(x, rect.center().y - label_galley.size().y * 0.5),
+            label_galley.clone(),
+            cur_text_color,
         );
+        x += label_galley.size().x;
 
-        let mut right_x = rect.max.x - 10.0;
         if let Some(dot) = active_dot {
+            x += 4.0;
             ui.painter()
-                .circle_filled(Pos2::new(right_x - 3.0, rect.center().y), 3.2, dot);
-            right_x -= 12.0;
+                .circle_filled(Pos2::new(x + 2.5, rect.center().y), 2.5, dot);
+            x += 5.0;
         }
-        if let Some(btext) = badge_text {
-            // 按字符数估宽：`str::len()` 是字节数，CJK 徽标（如「启用」）会被算宽一倍
-            let chars = btext.chars().count() as f32;
-            let bw = (chars * 6.5 + 10.0).max(24.0);
+        if let Some(bg) = badge_galley {
+            x += 4.0;
+            let bw = bg.size().x + 6.0;
             let badge_rect = Rect::from_center_size(
-                Pos2::new(right_x - bw * 0.5, rect.center().y),
-                Vec2::new(bw, 17.0),
+                Pos2::new(x + bw * 0.5, rect.center().y),
+                Vec2::new(bw, 16.0),
             );
+            let badge_fill = if selected {
+                Color32::from_rgba_unmultiplied(
+                    p.accent_blue.r(),
+                    p.accent_blue.g(),
+                    p.accent_blue.b(),
+                    if p.dark { 70 } else { 32 },
+                )
+            } else {
+                p.bg_card_alt
+            };
             ui.painter()
-                .rect_filled(badge_rect, CornerRadius::same(8), p.bg_card_alt);
-            ui.painter().text(
-                badge_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                btext,
-                egui::FontId::proportional(10.5),
-                p.text_secondary,
+                .rect_filled(badge_rect, CornerRadius::same(7), badge_fill);
+            ui.painter().galley(
+                Pos2::new(
+                    badge_rect.center().x - bg.size().x * 0.5,
+                    badge_rect.center().y - bg.size().y * 0.5,
+                ),
+                bg,
+                cur_text_color,
             );
         }
     }
-    // 自绘控件默认没有 AccessKit 节点：屏幕阅读器读不到，kittest 的 `get_by_label` 也点不到
     resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
     });
     resp
 }
@@ -1019,22 +1043,6 @@ pub fn list_row(
         );
     }
     resp
-}
-
-/// 列表行的两行文本（主标题 + 次要说明），主标题截断、说明截断并保留 hover 全文。
-pub fn list_row_text(ui: &mut egui::Ui, title: &str, desc: &str, desc_color: Color32) {
-    let p = palette(ui.ctx());
-    ui.spacing_mut().item_spacing.y = 2.0;
-    ui.add(
-        egui::Label::new(RichText::new(title).size(text::UI).color(p.text_primary)).truncate(),
-    )
-    .on_hover_text(title);
-    if !desc.is_empty() {
-        ui.add(
-            egui::Label::new(RichText::new(desc).size(text::BODY).color(desc_color)).truncate(),
-        )
-        .on_hover_text(desc);
-    }
 }
 
 /// 工具栏：左侧筛选区、右侧主操作区。

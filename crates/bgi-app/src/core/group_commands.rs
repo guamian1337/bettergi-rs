@@ -58,6 +58,9 @@ pub(super) fn group_command_action(cmd: &CoreCommand) -> Option<String> {
                     CoreCommand::UpdateScriptGroupProject { group, index, .. } => {
                         Some(format!("update:{group}/{index}"))
                     }
+                    CoreCommand::UpdateScriptGroupOptions { group, .. } => {
+                        Some(format!("update_opts:{group}"))
+                    }
                     CoreCommand::RemoveScriptGroupProject { group, index } => {
                         Some(format!("remove:{group}/{index}"))
                     }
@@ -721,6 +724,19 @@ pub(super) async fn handle_group_command(
                                     LogLevel::Info,
                                     "ScriptGroup",
                                     format!("已更新配置组「{group}」项目 #{index} 设置"),
+                                );
+                            }),
+                        CoreCommand::UpdateScriptGroupOptions {
+                            group,
+                            notify_on_complete,
+                        } => group_runner
+                            .update_group_options(group, *notify_on_complete)
+                            .map(|_| {
+                                snapshot.script_groups = group_runner.summaries();
+                                core.emit_log(
+                                    LogLevel::Info,
+                                    "ScriptGroup",
+                                    format!("已更新配置组「{group}」选项"),
                                 );
                             }),
                         CoreCommand::RemoveScriptGroupProject { group, index } => group_runner

@@ -36,6 +36,10 @@ pub enum ProjectType {
     Pathing,
     #[serde(rename = "Shell")]
     Shell,
+    #[serde(rename = "Builtin")]
+    Builtin,
+    #[serde(rename = "ScriptGroup")]
+    ScriptGroup,
     /// C# 里未知类型会走到 `TypeDesc` 的默认值；保留原字符串避免丢数据。
     #[serde(untagged)]
     Unknown(String),
@@ -48,6 +52,8 @@ impl ProjectType {
             Self::KeyMouse => "KeyMouse",
             Self::Pathing => "Pathing",
             Self::Shell => "Shell",
+            Self::Builtin => "Builtin",
+            Self::ScriptGroup => "ScriptGroup",
             Self::Unknown(s) => s,
         }
     }
@@ -284,6 +290,8 @@ pub struct ScriptGroup {
     pub name: String,
     pub config: ScriptGroupConfig,
     pub projects: Vec<ScriptGroupProject>,
+    #[serde(default)]
+    pub notify_on_complete: bool,
     /// C# `NextFlag` 标了 JsonIgnore，这里同样不序列化。
     #[serde(skip)]
     pub next_flag: bool,

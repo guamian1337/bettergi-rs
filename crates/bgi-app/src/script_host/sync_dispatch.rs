@@ -272,7 +272,10 @@ impl CoreHostKernel {
                 match name.as_str() {
                     "keyDown" => bgi_input::key_down(vk),
                     "keyUp" => bgi_input::key_up(vk),
-                    _ => bgi_input::key_tap(vk, 25),
+                    _ => {
+                        tracing::debug!(target: "bgi::script", vk, "JS keyPress");
+                        bgi_input::key_tap(vk, 25);
+                    }
                 }
                 Ok(Value::Null)
             }

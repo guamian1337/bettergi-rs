@@ -122,6 +122,8 @@ pub struct ScriptGroupSummary {
     pub index: i32,
     pub project_count: usize,
     pub enabled_count: usize,
+    #[serde(default)]
+    pub notify_on_complete: bool,
     /// 项目明细（序号 / 名称 / 类型 / 是否启用），供 UI 展示与删除。
     #[serde(default)]
     pub projects: Vec<ScriptGroupProjectSummary>,

@@ -468,9 +468,7 @@ impl CoreHostKernel {
             )
             .map_err(|e| HostError::Runtime("minimap".into(), e))?
             .ok_or_else(|| HostError::Runtime("minimap".into(), "无法确定当前位置".into()))?;
-        let path = runtime
-            .game_root()
-            .join("GameTask/AutoTrackPath/Assets/tp.json");
+        let path = runtime.resolve_asset("GameTask/AutoTrackPath/Assets/tp.json");
         let text = std::fs::read_to_string(&path)
             .map_err(|e| HostError::Io(format!("{}: {e}", path.display())))?;
         let file: TpFile = serde_json::from_str(&text)

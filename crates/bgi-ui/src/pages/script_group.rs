@@ -372,19 +372,41 @@ impl BgiAppUi {
                     .add_enabled(!is_running, theme::primary_button("+ 批量添加项目"))
                     .clicked()
                 {
+                    if self.sg_picker_tab > 3 {
+                        self.sg_picker_tab = 0;
+                    }
                     self.sg_picker_open = true;
                 }
-                if ui.button("去脚本仓库").clicked() {
-                    self.path_target_group = group.name.clone();
-                    self.active_tab = NavTab::Repo;
+                if ui
+                    .add_enabled(!is_running, theme::subtle_button(ui.ctx(), "+ 内置日常"))
+                    .clicked()
+                {
+                    self.sg_picker_tab = 4;
+                    self.sg_picker_open = true;
                 }
-                if ui.button("去地图追踪").clicked() {
-                    self.path_target_group = group.name.clone();
-                    self.active_tab = NavTab::Pathing;
+                if ui
+                    .add_enabled(!is_running, theme::subtle_button(ui.ctx(), "+ 子配置组"))
+                    .clicked()
+                {
+                    self.sg_picker_tab = 5;
+                    self.sg_picker_open = true;
                 }
-                if ui.button("去脚本与宏").clicked() {
-                    self.path_target_group = group.name.clone();
-                    self.active_tab = NavTab::Scripts;
+                let mut notify = group.notify_on_complete;
+                if ui
+                    .add_enabled(
+                        !is_running,
+                        egui::Checkbox::new(&mut notify, "完成后推送通知"),
+                    )
+                    .changed()
+                {
+                    self.send_cmd(
+                        client,
+                        "更新配置组通知选项",
+                        CoreCommand::UpdateScriptGroupOptions {
+                            group: group.name.clone(),
+                            notify_on_complete: notify,
+                        },
+                    );
                 }
                 ui.separator();
                 if ui.button("复制").clicked() {
@@ -513,19 +535,28 @@ impl BgiAppUi {
                     }
                     let proj_count = group.projects.len();
                     let mut pending_cmd: Option<(&'static str, CoreCommand)> = None;
-                    let mut open_settings_proj: Option<ScriptGroupProjectSummary> = None;
+                    let mut open_settings_target: Option<(String, ScriptGroupProjectSummary)> =
+                        None;
+                    let mut jump_to_group: Option<String> = None;
                     for (pos, project) in group.projects.iter().enumerate() {
                         let (type_fg, type_bg) = match project.project_type.as_str() {
                             "Pathing" => (p.accent_sky, p.soft_tint(p.accent_sky)),
                             "Javascript" => (p.accent_amber, p.soft_tint(p.accent_amber)),
                             "KeyMouse" => (p.accent_purple, p.soft_tint(p.accent_purple)),
+                            "Builtin" => (p.accent_green, p.soft_tint(p.accent_green)),
+                            "ScriptGroup" => (p.accent_blue, p.soft_tint(p.accent_blue)),
                             _ => (p.text_secondary, p.bg_card_alt),
                         };
+                        let is_child_group = project.project_type == "ScriptGroup";
+                        let expand_key = format!("{}#{}", group.name, project.index);
+                        let is_expanded =
+                            is_child_group && self.sg_expanded_children.contains(&expand_key);
                         let hover_detail = if project.folder_name.is_empty() {
                             project.name.clone()
                         } else {
                             format!("{} ({})", project.name, project.folder_name)
                         };
+                        let right_panel_w = if is_child_group { 320.0 } else { 250.0 };
                         egui::Frame::new()
                             .fill(p.bg_card_alt)
                             .corner_radius(CornerRadius::same(6))
@@ -536,7 +567,7 @@ impl BgiAppUi {
                                 let mut right_cmd: Option<(&'static str, CoreCommand)> = None;
                                 theme::split_row(
                                     ui,
-                                    250.0,
+                                    right_panel_w,
                                     |ui| {
                                         let mut enabled = project.enabled;
                                         if ui
@@ -636,11 +667,33 @@ impl BgiAppUi {
                                                 },
                                             ));
                                         }
+                                        if is_child_group {
+                                            let exp_lbl = if is_expanded { "收起" } else { "展开" };
+                                            if ui
+                                                .add(theme::subtle_button(ui.ctx(), exp_lbl))
+                                                .on_hover_text("展开/收起子配置组内的项目")
+                                                .clicked()
+                                            {
+                                                if is_expanded {
+                                                    self.sg_expanded_children.remove(&expand_key);
+                                                } else {
+                                                    self.sg_expanded_children.insert(expand_key.clone());
+                                                }
+                                            }
+                                            if ui
+                                                .add(theme::subtle_button(ui.ctx(), "编辑子组"))
+                                                .on_hover_text("跳转到该子配置组进行编排")
+                                                .clicked()
+                                            {
+                                                jump_to_group = Some(project.name.clone());
+                                            }
+                                        }
                                         if ui
                                             .add_enabled(!is_running, theme::subtle_button(ui.ctx(), "参数"))
                                             .clicked()
                                         {
-                                            open_settings_proj = Some(project.clone());
+                                            open_settings_target =
+                                                Some((group.name.clone(), project.clone()));
                                         }
                                         let down = ui
                                             .add_enabled(
@@ -689,11 +742,112 @@ impl BgiAppUi {
                                 if let Some(cmd) = left_cmd.or(right_cmd) {
                                     pending_cmd = Some(cmd);
                                 }
+                                if is_expanded {
+                                    ui.add_space(4.0);
+                                    ui.indent(format!("child_indent_{expand_key}"), |ui| {
+                                        if let Some(child_group) = snapshot
+                                            .script_groups
+                                            .iter()
+                                            .find(|g| g.name == project.name)
+                                        {
+                                            if child_group.projects.is_empty() {
+                                                ui.label(
+                                                    RichText::new("（子配置组暂无项目）")
+                                                        .size(theme::text::CAPTION)
+                                                        .color(p.text_muted),
+                                                );
+                                            } else {
+                                                for cp in &child_group.projects {
+                                                    let cp_name = if cp
+                                                        .project_type
+                                                        .eq_ignore_ascii_case("Javascript")
+                                                        && !cp.folder_name.is_empty()
+                                                    {
+                                                        cp.folder_name.as_str()
+                                                    } else {
+                                                        cp.name.as_str()
+                                                    };
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(if cp.enabled {
+                                                                "●"
+                                                            } else {
+                                                                "○"
+                                                            })
+                                                            .size(theme::text::CAPTION)
+                                                            .color(if cp.enabled {
+                                                                p.accent_green
+                                                            } else {
+                                                                p.text_muted
+                                                            }),
+                                                        );
+                                                        theme::badge(
+                                                            ui,
+                                                            &cp.project_type,
+                                                            p.text_secondary,
+                                                            p.bg_card,
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(cp_name)
+                                                                .size(theme::text::BODY)
+                                                                .color(if cp.enabled {
+                                                                    p.text_primary
+                                                                } else {
+                                                                    p.text_muted
+                                                                }),
+                                                        );
+                                                        if cp.js_script_settings.is_some() {
+                                                            theme::badge(
+                                                                ui,
+                                                                "已配参",
+                                                                p.accent_amber,
+                                                                p.soft_tint(p.accent_amber),
+                                                            );
+                                                        }
+                                                        if (cp
+                                                            .project_type
+                                                            .eq_ignore_ascii_case("Javascript")
+                                                            || cp
+                                                                .project_type
+                                                                .eq_ignore_ascii_case("Builtin"))
+                                                            && ui
+                                                                .add_enabled(
+                                                                    !is_running,
+                                                                    theme::subtle_button(
+                                                                        ui.ctx(),
+                                                                        "独立参数",
+                                                                    ),
+                                                                )
+                                                                .clicked()
+                                                        {
+                                                            open_settings_target = Some((
+                                                                child_group.name.clone(),
+                                                                cp.clone(),
+                                                            ));
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        } else {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "找不到子配置组「{}」",
+                                                    project.name
+                                                ))
+                                                .size(theme::text::CAPTION)
+                                                .color(p.error_text()),
+                                            );
+                                        }
+                                    });
+                                }
                             });
                         ui.add_space(4.0);
                     }
-                    if let Some(proj) = open_settings_proj {
-                        self.open_group_project_settings(&group.name, &proj, snapshot);
+                    if let Some((grp_name, proj)) = open_settings_target {
+                        self.open_group_project_settings(&grp_name, &proj, snapshot);
+                    }
+                    if let Some(target) = jump_to_group {
+                        self.selected_script_group = target;
                     }
                     if let Some((label, cmd)) = pending_cmd {
                         self.send_cmd(client, label, cmd);

@@ -1,14 +1,20 @@
 #[allow(unused_imports)]
 use super::*;
 
+#[derive(Debug, Clone, Copy)]
+struct QueuedEntry {
+    group_idx: usize,
+    project_idx: usize,
+}
+
 #[derive(Debug)]
 pub struct GroupRunner {
     store: GroupStore,
     groups: Vec<ScriptGroup>,
     /// 当前组名。
     group_name: String,
-    /// 当前待执行的项目（原始序号，索引到 group.projects）。
-    queue: Vec<usize>,
+    /// 展开后的待执行队列（支持父子嵌套）。
+    queue: Vec<QueuedEntry>,
     /// queue 游标。
     cursor: usize,
     /// 当前项目已完成的轮次（RunNum）。
@@ -120,6 +126,9 @@ impl GroupRunner {
             .position(|g| g.name == group_name)
             .ok_or_else(|| format!("找不到配置组「{group_name}」"))?;
         let project_type = parse_project_type(project_type)?;
+        if project_type == ProjectType::ScriptGroup && name == group_name {
+            return Err("配置组不能将自身添加为子配置组".into());
+        }
         let next_index = self.groups[pos]
             .projects
             .iter()
@@ -361,30 +370,57 @@ impl GroupRunner {
         Ok(())
     }
 
-    /// 启动一个组。返回第一步动作。
-    pub fn start(&mut self, name: &str, from_index: Option<i32>) -> Result<Step, String> {
-        let group = self
+    /// 更新组级选项（如完成后推送通知）。
+    pub fn update_group_options(
+        &mut self,
+        group_name: &str,
+        notify_on_complete: bool,
+    ) -> Result<(), String> {
+        let pos = self
             .groups
             .iter()
-            .find(|g| g.name == name)
+            .position(|g| g.name == group_name)
+            .ok_or_else(|| format!("找不到配置组「{group_name}」"))?;
+        self.groups[pos].notify_on_complete = notify_on_complete;
+        self.store.save(&self.groups[pos])?;
+        Ok(())
+    }
+
+    /// 当 `User/ScriptGroup` 为空时，自动将旧版 `OneDragonConfig` 迁移为默认配置组。
+    pub fn migrate_one_dragon_if_empty(
+        &mut self,
+        cfg: &bgi_control::OneDragonConfig,
+    ) -> Result<bool, String> {
+        if !self.groups.is_empty() {
+            return Ok(false);
+        }
+        let group = one_dragon_to_script_group(cfg, 1);
+        self.store.save(&group)?;
+        self.groups.push(group);
+        Ok(true)
+    }
+
+    pub fn current_notify_on_complete(&self) -> bool {
+        self.groups
+            .iter()
+            .find(|g| g.name == self.group_name)
+            .is_some_and(|g| g.notify_on_complete)
+    }
+
+    /// 启动一个组。返回第一步动作。
+    pub fn start(&mut self, name: &str, from_index: Option<i32>) -> Result<Step, String> {
+        let root_idx = self
+            .groups
+            .iter()
+            .position(|g| g.name == name)
             .ok_or_else(|| format!("找不到配置组「{name}」"))?;
         let start_pos = from_index
-            .and_then(|idx| group.projects.iter().position(|p| p.index == idx))
+            .and_then(|idx| self.groups[root_idx].projects.iter().position(|p| p.index == idx))
             .unwrap_or(0);
 
         let mut queue = Vec::new();
-        for pos in start_pos..group.projects.len() {
-            let project = &group.projects[pos];
-            if !project.is_enabled() {
-                continue;
-            }
-            match should_skip(group, project, &self.store) {
-                Some(reason) => {
-                    tracing::info!("配置组跳过 {}：{reason}", project.name);
-                }
-                None => queue.push(pos),
-            }
-        }
+        let mut visiting = std::collections::HashSet::new();
+        self.expand_group(root_idx, start_pos, &mut visiting, &mut queue, 0)?;
 
         self.group_name = name.to_string();
         self.queue = queue;
@@ -396,13 +432,62 @@ impl GroupRunner {
         self.prepare_current()
     }
 
+    fn expand_group(
+        &self,
+        group_idx: usize,
+        start_pos: usize,
+        visiting: &mut std::collections::HashSet<String>,
+        queue: &mut Vec<QueuedEntry>,
+        depth: usize,
+    ) -> Result<(), String> {
+        const MAX_NESTING_DEPTH: usize = 8;
+        if depth > MAX_NESTING_DEPTH {
+            return Err("配置组嵌套层级过深（超过 8 层）".into());
+        }
+        let group = &self.groups[group_idx];
+        if !visiting.insert(group.name.clone()) {
+            return Err(format!("检测到配置组循环引用：「{}」", group.name));
+        }
+
+        for pos in start_pos..group.projects.len() {
+            let project = &group.projects[pos];
+            if !project.is_enabled() {
+                continue;
+            }
+            if project.project_type == ProjectType::ScriptGroup {
+                let child_idx = self
+                    .groups
+                    .iter()
+                    .position(|g| g.name == project.name)
+                    .ok_or_else(|| format!("找不到引用的子配置组「{}」", project.name))?;
+                let runs = project.run_num.max(1);
+                for _ in 0..runs {
+                    self.expand_group(child_idx, 0, visiting, queue, depth + 1)?;
+                }
+                continue;
+            }
+            match should_skip(group, project, &self.store) {
+                Some(reason) => {
+                    tracing::info!("配置组跳过 {}：{reason}", project.name);
+                }
+                None => queue.push(QueuedEntry {
+                    group_idx,
+                    project_idx: pos,
+                }),
+            }
+        }
+
+        visiting.remove(&group.name);
+        Ok(())
+    }
+
     /// 准备当前项目：判断类型、写断点标记。
     fn prepare_current(&mut self) -> Result<Step, String> {
-        let Some(&pos) = self.queue.get(self.cursor) else {
+        let Some(&entry) = self.queue.get(self.cursor) else {
             return Ok(Step::Done);
         };
-        let group = &self.groups[self.group_name_index()];
-        let project = &group.projects[pos];
+        let group = &self.groups[entry.group_idx];
+        let project = &group.projects[entry.project_idx];
         self.current_folder = project.folder_name.clone();
         self.current_project_name = project.name.clone();
         self.current_type = project.project_type.as_str().to_string();
@@ -506,17 +591,19 @@ impl GroupRunner {
                     output,
                 })
             }
-            ProjectType::Unknown(_) => Ok(Step::Unsupported {
+            ProjectType::Builtin => {
+                let kind = bgi_control::OneDragonStepKind::from_builtin_key(&project.folder_name)
+                    .ok_or_else(|| format!("未知的内置日常任务: {}", project.folder_name))?;
+                Ok(Step::RunBuiltin {
+                    name: project.name.clone(),
+                    kind,
+                    settings: project.js_script_settings_object.clone(),
+                })
+            }
+            ProjectType::ScriptGroup | ProjectType::Unknown(_) => Ok(Step::Unsupported {
                 project_type: self.current_type.clone(),
             }),
         }
-    }
-
-    fn group_name_index(&self) -> usize {
-        self.groups
-            .iter()
-            .position(|g| g.name == self.group_name)
-            .unwrap_or(0)
     }
 
     /// 解析 Pathing 项目到实际文件：优先 folder/name 拼接，再尝试直接文件名。
@@ -580,7 +667,8 @@ impl GroupRunner {
             tracing::warn!("写入执行记录失败: {error}");
         }
 
-        let run_num = self.groups[self.group_name_index()].projects[self.queue[self.cursor]]
+        let entry = self.queue[self.cursor];
+        let run_num = self.groups[entry.group_idx].projects[entry.project_idx]
             .run_num
             .max(1);
         if success && self.current_run < run_num {
@@ -633,6 +721,12 @@ pub enum Step {
         disable: bool,
         timeout_secs: i64,
         output: bool,
+    },
+    /// 执行一个内置日常任务（支持独立参数覆盖）。
+    RunBuiltin {
+        name: String,
+        kind: bgi_control::OneDragonStepKind,
+        settings: Option<Value>,
     },
     /// 类型不支持时记日志后推进。
     #[allow(dead_code)]

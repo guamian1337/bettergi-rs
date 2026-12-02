@@ -169,15 +169,7 @@ struct WgcInitPayload {
 
 unsafe impl Send for WgcInitPayload {}
 
-struct PendingGpuSlot {
-    slot: usize,
-    used_cs: bool,
-    out_w: u32,
-    out_h: u32,
-    frame_ts: i64,
-}
-
-/// Self-written WGC backend: FFmpeg lifecycle/thread-affinity + Sunshine 2-slot zero-D3D arrival + double-buffered non-blocking GPU BGR24 packing.
+/// Self-written WGC backend: FFmpeg lifecycle/thread-affinity + Sunshine 2-slot zero-D3D arrival + on-demand synchronous GPU BGR24 packing.
 pub struct WgcCapturer {
     hwnd: HWND,
     d3d_device: ID3D11Device,
@@ -192,8 +184,6 @@ pub struct WgcCapturer {
     current_gen: u64,
     packer: GpuBgr24Packer,
     roi_packer: GpuBgr24Packer,
-    next_slot: usize,
-    pending_gpu: Option<PendingGpuSlot>,
     scratch_roi: Vec<u8>,
     cached_bgr: Vec<u8>,
     cached_w: u32,
@@ -292,8 +282,6 @@ impl WgcCapturer {
             current_gen: 1,
             packer,
             roi_packer,
-            next_slot: 0,
-            pending_gpu: None,
             scratch_roi: Vec::new(),
             cached_bgr: Vec::new(),
             cached_w: 0,
@@ -351,7 +339,7 @@ impl WgcCapturer {
             "CPU-BGR24"
         };
         format!(
-            "self-wgc(Pool=2, PingPong, {bgr_mode}), adapter={}, min_interval={} (soft={}ms), arrivals={}, copied={}, recreates={}, throttled_skips={}",
+            "self-wgc(Pool=2, SyncReadback, {bgr_mode}), adapter={}, min_interval={} (soft={}ms), arrivals={}, copied={}, recreates={}, throttled_skips={}",
             adapter,
             self.os_interval_desc,
             self.shared.telemetry.interval_ms.load(Ordering::Relaxed),
@@ -374,7 +362,7 @@ impl WgcCapturer {
         Ok((w, h, buf))
     }
 
-    /// Captures full frame in BGR24 using double-buffered non-blocking GPU readback (`DO_NOT_WAIT`),
+    /// Captures full frame in BGR24 via on-demand synchronous GPU readback,
     /// returning `(width, height, buffer, reused)`.
     pub fn capture_bgr_ex(
         &mut self,
@@ -389,39 +377,6 @@ impl WgcCapturer {
         }
 
         let now = Instant::now();
-        let mut got_fresh_frame = false;
-
-        // 1. Complete any previously submitted GPU pack/readback slot non-blockingly (`DO_NOT_WAIT`).
-        if let Some(pending) = self.pending_gpu.take() {
-            let wait_first = self.cached_w == 0;
-            if self.packer.try_map_staged_bgr24(
-                &self.d3d_context,
-                pending.used_cs,
-                pending.slot,
-                wait_first,
-                pending.out_w,
-                pending.out_h,
-                &mut self.cached_bgr,
-            )? {
-                self.cached_w = pending.out_w;
-                self.cached_h = pending.out_h;
-                self.last_ts = pending.frame_ts;
-                self.shared
-                    .telemetry
-                    .copied_frames
-                    .fetch_add(1, Ordering::Relaxed);
-                got_fresh_frame = true;
-            } else {
-                // GPU is still busy rendering/copying; never block the game's frame!
-                self.pending_gpu = Some(pending);
-                if self.cached_w > 0 {
-                    let (w, h, buf) = self.checkout_cached_full(pool);
-                    return Ok((w, h, buf, true));
-                }
-                return Err(CaptureError::FrameNotReady);
-            }
-        }
-
         let soft_interval = self.shared.telemetry.interval_ms.load(Ordering::Relaxed);
         let stage_interval_ms = effective_stage_interval_ms(soft_interval);
         if !bypass_soft_throttle
@@ -433,10 +388,10 @@ impl WgcCapturer {
                 .throttled_skips
                 .fetch_add(1, Ordering::Relaxed);
             let (w, h, buf) = self.checkout_cached_full(pool);
-            return Ok((w, h, buf, !got_fresh_frame));
+            return Ok((w, h, buf, true));
         }
 
-        // 2. Pull newest frame from mailbox (only block up to FRAME_WAIT_TIMEOUT on cold-start `cached_w == 0`).
+        // Pull newest frame from mailbox (only block up to FRAME_WAIT_TIMEOUT on cold-start `cached_w == 0`).
         let deadline = Instant::now() + FRAME_WAIT_TIMEOUT;
         let need_wait = self.cached_w == 0;
         if let Some((frame, frame_gen)) = self.take_produced_frame(need_wait, deadline)? {
@@ -444,7 +399,7 @@ impl WgcCapturer {
                 let _ = frame.Close();
                 if self.cached_w > 0 {
                     let (w, h, buf) = self.checkout_cached_full(pool);
-                    return Ok((w, h, buf, !got_fresh_frame));
+                    return Ok((w, h, buf, true));
                 }
                 return Err(CaptureError::FrameNotReady);
             }
@@ -471,10 +426,9 @@ impl WgcCapturer {
             if frame_ts != 0 && frame_ts == self.last_ts && self.cached_w > 0 {
                 let _ = frame.Close();
                 let (w, h, buf) = self.checkout_cached_full(pool);
-                return Ok((w, h, buf, !got_fresh_frame));
+                return Ok((w, h, buf, true));
             }
 
-            let slot = self.next_slot;
             let staged = match extract_frame_texture(&frame) {
                 Ok(src_tex) => {
                     let mut src_desc = D3D11_TEXTURE2D_DESC::default();
@@ -496,7 +450,7 @@ impl WgcCapturer {
                                     width: out_w,
                                     height: out_h,
                                 },
-                                slot,
+                                0,
                             )
                             .map(|used_cs| (used_cs, out_w, out_h))
                     }
@@ -507,44 +461,30 @@ impl WgcCapturer {
             drop(frame);
 
             let (used_cs, out_w, out_h) = staged?;
-            self.next_slot ^= 1;
-
-            if self.cached_w == 0 {
-                // Cold-start first frame: read immediately so initial preview/detection has pixels.
-                self.packer.try_map_staged_bgr24(
-                    &self.d3d_context,
-                    used_cs,
-                    slot,
-                    true,
-                    out_w,
-                    out_h,
-                    &mut self.cached_bgr,
-                )?;
-                self.cached_w = out_w;
-                self.cached_h = out_h;
-                self.last_ts = frame_ts;
-                self.last_capture_at = Some(now);
-                self.shared
-                    .telemetry
-                    .copied_frames
-                    .fetch_add(1, Ordering::Relaxed);
-                let (w, h, buf) = self.checkout_cached_full(pool);
-                return Ok((w, h, buf, false));
-            }
-
-            self.pending_gpu = Some(PendingGpuSlot {
-                slot,
+            self.packer.try_map_staged_bgr24(
+                &self.d3d_context,
                 used_cs,
+                0,
+                true,
                 out_w,
                 out_h,
-                frame_ts,
-            });
+                &mut self.cached_bgr,
+            )?;
+            self.cached_w = out_w;
+            self.cached_h = out_h;
+            self.last_ts = frame_ts;
             self.last_capture_at = Some(now);
+            self.shared
+                .telemetry
+                .copied_frames
+                .fetch_add(1, Ordering::Relaxed);
+            let (w, h, buf) = self.checkout_cached_full(pool);
+            return Ok((w, h, buf, false));
         }
 
         if self.cached_w > 0 {
             let (w, h, buf) = self.checkout_cached_full(pool);
-            Ok((w, h, buf, !got_fresh_frame))
+            Ok((w, h, buf, true))
         } else {
             Err(CaptureError::FrameNotReady)
         }
@@ -726,8 +666,6 @@ impl WgcCapturer {
         self.cap_size = cap_size;
         self.client_offsets = offsets;
         self.current_gen = new_gen;
-        self.pending_gpu = None;
-        self.next_slot = 0;
         self.packer.reset_buffers();
         self.roi_packer.reset_buffers();
         self.cached_bgr.clear();
@@ -805,7 +743,6 @@ impl Drop for WgcCapturer {
         if let Some(handle) = self.thread_handle.take() {
             let _ = handle.join();
         }
-        self.pending_gpu = None;
         self.packer.reset_buffers();
         self.roi_packer.reset_buffers();
     }

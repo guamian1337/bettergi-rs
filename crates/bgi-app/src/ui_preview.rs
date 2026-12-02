@@ -26,7 +26,6 @@ use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 fn routes() -> Vec<(&'static str, NavTab, usize)> {
     vec![
         ("01-home", NavTab::Home, 0),
-        ("02-one-dragon", NavTab::OneDragon, 0),
         ("03-triggers-basic", NavTab::Triggers, 0),
         ("04-triggers-overlay", NavTab::Triggers, 1),
         ("05-triggers-leases", NavTab::Triggers, 2),
@@ -123,6 +122,7 @@ fn sample_snapshot() -> UiSnapshot {
             name: "日常一条龙".to_string(),
             project_count: 3,
             enabled_count: 2,
+            notify_on_complete: false,
             projects: vec![
                 ScriptGroupProjectSummary {
                     index: 0,
@@ -158,6 +158,7 @@ fn sample_snapshot() -> UiSnapshot {
             name: "周本".to_string(),
             project_count: 1,
             enabled_count: 1,
+            notify_on_complete: false,
             projects: vec![ScriptGroupProjectSummary {
                 index: 0,
                 name: "周本-散兵.json".to_string(),
@@ -428,7 +429,6 @@ fn render_route(
     );
 
     // 三帧：第 1 帧建字形图集，第 2 帧让 Panel / ScrollArea 尺寸收敛，第 3 帧出图。
-    let mut clipped = Vec::new();
     for frame_idx in 0..3 {
         let raw = egui::RawInput {
             screen_rect: Some(screen_rect),
@@ -451,7 +451,7 @@ fn render_route(
         }
         // egui 的 TexturesDelta 在 Drop 时断言「必须被消费」，否则 panic
         out.textures_delta.clear();
-        clipped = egui_ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        let clipped = egui_ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         if frame_idx < 2 {
             continue;
         }
@@ -552,7 +552,6 @@ fn frame_stats(rgba: &[u8]) -> (f32, usize) {
 
 #[derive(Debug, Clone, Copy)]
 struct Shot {
-    rgba_len: usize,
     luma: f32,
     colors: usize,
 }
@@ -582,7 +581,6 @@ fn render_and_save(
     let img = image::RgbaImage::from_raw(w, h, rgba).expect("rgba buffer size");
     img.save(file).expect("save png");
     Shot {
-        rgba_len: (w * h * 4) as usize,
         luma,
         colors,
     }
@@ -726,7 +724,7 @@ fn render_resolution_matrix_offscreen() {
 #[ignore = "renders one UI page offscreen (fast iteration)"]
 fn render_single_page_offscreen() {
     let tab = match std::env::var("BGI_SHOT_TAB").unwrap_or_else(|_| "home".into()).as_str() {
-        "one-dragon" => NavTab::OneDragon,
+        "one-dragon" => NavTab::ScriptGroup,
         "triggers" => NavTab::Triggers,
         "tasks" => NavTab::Tasks,
         "repo" => NavTab::Repo,

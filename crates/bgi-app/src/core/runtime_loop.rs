@@ -137,6 +137,9 @@ pub(super) async fn run_core_loop(
     }
 
     let mut group_runner = GroupRunner::new(&user_dir);
+    if let Err(err) = group_runner.migrate_one_dragon_if_empty(&snapshot.config.one_dragon) {
+        tracing::warn!("迁移默认一条龙到配置组失败: {err}");
+    }
     // 当前正在执行的路径任务是否属于配置组（避免与手动寻路的 Finished 混淆）。
     let mut group_task_id: Option<u64> = None;
     snapshot.script_groups = group_runner.summaries();

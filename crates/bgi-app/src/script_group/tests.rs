@@ -400,3 +400,86 @@ fn js_diagnostics_and_standalone_settings_persist() {
     assert_eq!(loaded["fast"], false);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parent_child_groups_expand_builtin_and_independent_js_settings() {
+    let dir = temp_dir("parent-child-js");
+    let js_dir = dir.join("JsScript/demo_js");
+    fs::create_dir_all(&js_dir).unwrap();
+    fs::write(
+        js_dir.join("manifest.json"),
+        r#"{"manifest_version":1,"name":"演示脚本","version":"1.0","description":"","main":"main.js","settings_ui":"settings.json"}"#,
+    )
+    .unwrap();
+    fs::write(
+        js_dir.join("settings.json"),
+        r#"[{"name":"mode","type":"select","label":"模式","options":["safe","fast"],"default":"safe"}]"#,
+    )
+    .unwrap();
+
+    let mut runner = GroupRunner::new(&dir);
+    runner.create_group("子组").unwrap();
+    runner
+        .add_project("子组", "Javascript", "demo_js", "main.js")
+        .unwrap();
+    runner
+        .update_project("子组", 1, 1, Some(serde_json::json!({"mode": "fast"})))
+        .unwrap();
+
+    runner.create_group("父一条龙").unwrap();
+    runner
+        .add_project("父一条龙", "Builtin", "ClaimMail", "领取邮件")
+        .unwrap();
+    runner
+        .add_project("父一条龙", "ScriptGroup", "", "子组")
+        .unwrap();
+    runner
+        .add_project("父一条龙", "Javascript", "demo_js", "main.js")
+        .unwrap();
+    runner
+        .update_project("父一条龙", 3, 1, Some(serde_json::json!({"mode": "safe"})))
+        .unwrap();
+
+    let step1 = runner.start("父一条龙", None).unwrap();
+    assert_eq!(
+        step1,
+        Step::RunBuiltin {
+            name: "领取邮件".into(),
+            kind: bgi_control::OneDragonStepKind::ClaimMail,
+            settings: None,
+        }
+    );
+
+    let step2 = runner.on_finished(true).unwrap();
+    match step2 {
+        Step::RunScript { settings, .. } => assert_eq!(settings["mode"], "fast"),
+        other => panic!("expected child RunScript, got {other:?}"),
+    }
+
+    let step3 = runner.on_finished(true).unwrap();
+    match step3 {
+        Step::RunScript { settings, .. } => assert_eq!(settings["mode"], "safe"),
+        other => panic!("expected parent RunScript, got {other:?}"),
+    }
+
+    assert_eq!(runner.on_finished(true).unwrap(), Step::Done);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn child_group_cycle_detection_and_one_dragon_migration() {
+    let dir = temp_dir("cycle-and-migrate");
+    let mut runner = GroupRunner::new(&dir);
+    let legacy = bgi_control::OneDragonConfig::default();
+    assert!(runner.migrate_one_dragon_if_empty(&legacy).unwrap());
+    assert!(!runner.migrate_one_dragon_if_empty(&legacy).unwrap());
+    assert_eq!(runner.summaries()[0].name, "默认日常");
+
+    runner.create_group("A").unwrap();
+    runner.create_group("B").unwrap();
+    runner.add_project("A", "ScriptGroup", "", "B").unwrap();
+    runner.add_project("B", "ScriptGroup", "", "A").unwrap();
+    let err = runner.start("A", None).unwrap_err();
+    assert!(err.contains("循环引用"), "unexpected err: {err}");
+    let _ = fs::remove_dir_all(&dir);
+}

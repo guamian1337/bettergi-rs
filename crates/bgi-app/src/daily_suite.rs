@@ -25,6 +25,7 @@ use crate::script_group::{ProjectType, ScriptGroup};
 const VK_F: u16 = 0x46;
 const VK_F1: u16 = 0x70;
 const VK_ESCAPE: u16 = 0x1B;
+const VK_SPACE: u16 = 0x20;
 
 /// 对齐 C# `AutoBossData.CountryToBosses`。
 #[allow(dead_code)]
@@ -624,14 +625,101 @@ fn step_craft_condensed_resin(host: &mut CorePathingHost) -> Result<(), String> 
     Ok(())
 }
 
-/// 探索派遣（基于当前画面识别“全部领取”->“再次派遣”，若在凯瑟琳旁先按 F）。
-fn step_expedition(host: &mut CorePathingHost) -> Result<(), String> {
-    host.ensure_focus()?;
-    if ocr_find_text(host, [0.54, 0.35, 0.84, 0.72], &["凯瑟琳", "探索派遣"])?.is_some() {
-        host.key_tap(VK_F, 50);
-        host.sleep_ms(900);
+/// 传送并走到冒险家协会（凯瑟琳）旁；若当前视野内已可直接与凯瑟琳交互则跳过传送。
+fn go_to_katheryne(
+    host: &mut CorePathingHost,
+    assets_dir: &Path,
+    country: &str,
+) -> Result<(), String> {
+    if ocr_find_text(
+        host,
+        [0.54, 0.35, 0.84, 0.72],
+        &["凯瑟琳", "探索派遣", "每日委托"],
+    )?
+    .is_some()
+    {
+        return Ok(());
     }
-    if let Some((_, ex, ey)) = ocr_find_text(host, [0.55, 0.30, 0.90, 0.85], &["探索派遣"])? {
+
+    let json_dir = assets_dir.join("GameTask/Common/Element/Assets/Json");
+    let preferred = json_dir.join(format!("冒险家协会_{country}.json"));
+    let fallback = json_dir.join("冒险家协会_蒙德.json");
+    let path = if preferred.is_file() {
+        preferred
+    } else if fallback.is_file() {
+        fallback
+    } else {
+        return Err(format!(
+            "未找到冒险家协会路线文件: {}",
+            preferred.display()
+        ));
+    };
+
+    host.on_log(
+        LogLevel::Info,
+        format!("前往冒险家协会（{}）：{}", country, path.display()),
+    );
+    let (_, ps) = bgi_pathing::load_path_file(&path)
+        .map_err(|e| format!("加载冒险家协会路线失败: {e}"))?;
+    PathExecutor::run(host, &path.display().to_string(), &ps)?;
+    host.sleep_ms(600);
+    Ok(())
+}
+
+/// 与凯瑟琳交互并推进开场白，直到右侧对话选项出现。
+fn open_katheryne_dialog(host: &mut CorePathingHost) -> Result<bool, String> {
+    const OPTIONS: &[&str] = &["领取「每日委托」", "每日委托", "探索派遣", "再见"];
+    let mut interacted = false;
+    for _ in 0..3 {
+        if ocr_find_text(host, [0.55, 0.30, 0.90, 0.85], OPTIONS)?.is_some() {
+            return Ok(true);
+        }
+        if ocr_find_text(host, [0.54, 0.35, 0.84, 0.72], &["凯瑟琳", "探索派遣"])?.is_some() {
+            host.key_tap(VK_F, 50);
+            host.sleep_ms(700);
+            interacted = true;
+            break;
+        }
+        host.key_tap(VK_F, 50);
+        host.sleep_ms(500);
+    }
+    if !interacted
+        && ocr_find_text(host, [0.55, 0.30, 0.90, 0.85], OPTIONS)?.is_some()
+    {
+        return Ok(true);
+    }
+    for _ in 0..8 {
+        if ocr_find_text(host, [0.55, 0.30, 0.90, 0.85], OPTIONS)?.is_some() {
+            return Ok(true);
+        }
+        host.key_tap(VK_SPACE, 50);
+        host.sleep_ms(350);
+    }
+    Ok(ocr_find_text(host, [0.55, 0.30, 0.90, 0.85], OPTIONS)?.is_some())
+}
+
+/// 关闭凯瑟琳对话选项页并回到主界面。
+fn close_katheryne_dialog(host: &mut CorePathingHost) -> Result<(), String> {
+    host.key_tap(VK_ESCAPE, 50);
+    host.sleep_ms(500);
+    if let Some((_, bx, by)) = ocr_find_text(host, [0.55, 0.30, 0.90, 0.88], &["再见"])? {
+        host.mouse_left_click_client(bx, by);
+        host.sleep_ms(500);
+    }
+    Ok(())
+}
+
+/// 探索派遣（前往凯瑟琳旁 -> 按 F -> 点击“探索派遣”->“全部领取”->“再次派遣”-> 退出对话）。
+fn step_expedition(
+    host: &mut CorePathingHost,
+    assets_dir: &Path,
+    country: &str,
+) -> Result<(), String> {
+    host.ensure_focus()?;
+    go_to_katheryne(host, assets_dir, country)?;
+    if open_katheryne_dialog(host)?
+        && let Some((_, ex, ey)) = ocr_find_text(host, [0.55, 0.30, 0.90, 0.85], &["探索派遣"])?
+    {
         host.mouse_left_click_client(ex, ey);
         host.sleep_ms(1000);
     }
@@ -643,14 +731,20 @@ fn step_expedition(host: &mut CorePathingHost) -> Result<(), String> {
         host.mouse_left_click_client(ax, ay);
         host.sleep_ms(600);
     }
-    host.key_tap(VK_ESCAPE, 50);
-    host.sleep_ms(400);
-    Ok(())
+    close_katheryne_dialog(host)
 }
 
-/// 领取每日历练点/冒险之证奖励并尝试向凯瑟琳领“每日委托”奖励。
-fn step_claim_daily_rewards(host: &mut CorePathingHost) -> Result<(), String> {
+/// 对齐 C# `GoToAdventurersGuildTask`：
+/// 1. F1 领取历练点奖励；
+/// 2. 传送并走到冒险家协会凯瑟琳旁；
+/// 3. 按 F 对话 -> 点击「领取『每日委托』奖励」-> 处理确认弹窗并退出对话。
+fn step_claim_daily_rewards(
+    host: &mut CorePathingHost,
+    assets_dir: &Path,
+    country: &str,
+) -> Result<(), String> {
     host.ensure_focus()?;
+    // 1. F1 领取历练点奖励
     host.key_tap(VK_F1, 50);
     host.sleep_ms(1100);
     if let Some((_, wx, wy)) = ocr_find_text(host, [0.08, 0.12, 0.30, 0.65], &["委托"])? {
@@ -664,18 +758,73 @@ fn step_claim_daily_rewards(host: &mut CorePathingHost) -> Result<(), String> {
         }
     }
     host.key_tap(VK_ESCAPE, 50);
-    host.sleep_ms(400);
-    if ocr_find_text(host, [0.54, 0.35, 0.84, 0.72], &["凯瑟琳"])?.is_some() {
-        host.key_tap(VK_F, 50);
-        host.sleep_ms(900);
-        if let Some((_, dx, dy)) =
+    host.sleep_ms(500);
+
+    // 2. 传送并前往冒险家协会凯瑟琳
+    go_to_katheryne(host, assets_dir, country)?;
+
+    // 3. 按 F 与凯瑟琳对话并跳过开场白，等待右侧选项出现
+    if open_katheryne_dialog(host)?
+        && let Some((_, dx, dy)) =
             ocr_find_text(host, [0.55, 0.30, 0.90, 0.85], &["领取「每日委托」", "每日委托"])?
+    {
+        host.on_log(LogLevel::Info, "ClaimDailyRewards: 点击领取「每日委托」奖励".into());
+        host.mouse_left_click_client(dx, dy);
+        host.sleep_ms(800);
+        // 6.2 每日提示确认弹窗
+        if let Some((_, cx, cy)) =
+            ocr_find_text(host, [0.35, 0.50, 0.80, 0.85], &["确认", "确定"])?
         {
-            host.mouse_left_click_client(dx, dy);
-            host.sleep_ms(900);
+            host.mouse_left_click_client(cx, cy);
+            host.sleep_ms(600);
         }
+        // 快进对话与奖励结算，回到主界面
+        for _ in 0..6 {
+            host.click_1080p(960, 540);
+            host.sleep_ms(350);
+        }
+        close_katheryne_dialog(host)?;
     }
     Ok(())
+}
+
+/// 执行单个内置日常任务步骤（供「配置组/一条龙」统一调度）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_builtin_step(
+    host: &mut CorePathingHost,
+    assets_dir: &Path,
+    kind: &OneDragonStepKind,
+    domain_cfg: &AutoDomainConfig,
+    boss_cfg: &AutoBossConfig,
+    stygian_cfg: &AutoStygianConfig,
+    ley_line_cfg: &AutoLeyLineConfig,
+    guild_country: &str,
+    log_pub: &LogPublisher,
+) -> Result<(), String> {
+    match kind {
+        OneDragonStepKind::ClaimMail => step_claim_mail(host),
+        OneDragonStepKind::CraftCondensedResin => step_craft_condensed_resin(host),
+        OneDragonStepKind::Expedition => step_expedition(host, assets_dir, guild_country),
+        OneDragonStepKind::AutoDomain => run_auto_domain(host, assets_dir, domain_cfg).map(|_| ()),
+        OneDragonStepKind::AutoBoss => run_auto_boss(host, assets_dir, boss_cfg).map(|_| ()),
+        OneDragonStepKind::AutoStygian => run_auto_stygian(host, stygian_cfg).map(|_| ()),
+        OneDragonStepKind::AutoLeyLine => {
+            run_auto_ley_line(host, assets_dir, ley_line_cfg).map(|_| ())
+        }
+        OneDragonStepKind::ClaimDailyRewards => {
+            step_claim_daily_rewards(host, assets_dir, guild_country)
+        }
+        OneDragonStepKind::SereniteaPot => crate::quick_tasks::run_quick_serenitea_pot(
+            host.hwnd,
+            host.mode,
+            &host.capturer,
+            &host.pool,
+            &host.cv_ocr,
+            &host.cancel,
+            log_pub,
+        ),
+        OneDragonStepKind::ScriptGroup(_) => Ok(()),
+    }
 }
 
 /// 一条龙有序调度入口（对齐 C# `OneDragonFlowViewModel.OnOneKeyExecute`）。
@@ -718,7 +867,7 @@ pub(crate) fn run_one_dragon(
         match &step.kind {
             OneDragonStepKind::ClaimMail => step_claim_mail(host)?,
             OneDragonStepKind::CraftCondensedResin => step_craft_condensed_resin(host)?,
-            OneDragonStepKind::Expedition => step_expedition(host)?,
+            OneDragonStepKind::Expedition => step_expedition(host, assets_dir, "蒙德")?,
             OneDragonStepKind::AutoDomain => {
                 let _ = run_auto_domain(host, assets_dir, domain_cfg)?;
             }
@@ -731,7 +880,9 @@ pub(crate) fn run_one_dragon(
             OneDragonStepKind::AutoLeyLine => {
                 let _ = run_auto_ley_line(host, assets_dir, ley_line_cfg)?;
             }
-            OneDragonStepKind::ClaimDailyRewards => step_claim_daily_rewards(host)?,
+            OneDragonStepKind::ClaimDailyRewards => {
+                step_claim_daily_rewards(host, assets_dir, "蒙德")?
+            }
             OneDragonStepKind::SereniteaPot => {
                 crate::quick_tasks::run_quick_serenitea_pot(
                     host.hwnd,
@@ -795,7 +946,10 @@ pub(crate) fn run_one_dragon(
                                     }
                                 }
                             }
-                            ProjectType::Javascript | ProjectType::Unknown(_) => {
+                            ProjectType::Javascript
+                            | ProjectType::Builtin
+                            | ProjectType::ScriptGroup
+                            | ProjectType::Unknown(_) => {
                                 host.on_log(
                                     LogLevel::Info,
                                     format!(

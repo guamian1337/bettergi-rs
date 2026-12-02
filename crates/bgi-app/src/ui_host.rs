@@ -896,6 +896,7 @@ mod ui_preview_tests {
             name: "日常一条龙".to_string(),
             project_count: 2,
             enabled_count: 2,
+            notify_on_complete: false,
             projects: vec![
                 ScriptGroupProjectSummary {
                     index: 0,

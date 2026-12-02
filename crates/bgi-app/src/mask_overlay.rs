@@ -17,7 +17,7 @@
 use std::num::NonZeroIsize;
 use std::sync::Arc;
 
-use bgi_mask::egui_wgpu::{EguiWgpuMaskRenderer, render_offscreen};
+use bgi_mask::egui_wgpu::EguiWgpuMaskRenderer;
 use bgi_mask::{GameWindowState, MaskDrawingBoard, MaskWindowState, PxSize, RectPxI32};
 
 use egui_wgpu::wgpu;
@@ -80,7 +80,6 @@ pub struct MaskOverlay {
     dpi_scale: f32,
     visible: bool,
     was_game_active: bool,
-    click_through: bool,
     game_bounds: Option<RectPxI32>,
     ppp_override: Option<f32>,
 }
@@ -319,7 +318,6 @@ impl MaskOverlay {
             dpi_scale,
             visible: false,
             was_game_active: false,
-            click_through: true,
             game_bounds: None,
             ppp_override: None,
         };
@@ -342,9 +340,11 @@ impl MaskOverlay {
         Ok(overlay)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn hwnd(&self) -> HWND {
         self.hwnd
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn mode(&self) -> MaskOverlayMode {
         self.mode
     }
@@ -353,24 +353,6 @@ impl MaskOverlay {
     }
     pub fn size_px(&self) -> (u32, u32) {
         (self.width_px, self.height_px)
-    }
-
-    /// `set_click_through`. C# `WindowClickThroughBehavior`.
-    pub fn set_click_through(&mut self, click_through: bool) {
-        self.click_through = click_through;
-        unsafe {
-            let cur = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
-            let new = if click_through {
-                cur | WS_EX_TRANSPARENT.0
-            } else {
-                cur & !WS_EX_TRANSPARENT.0
-            };
-            let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, new as isize);
-        }
-    }
-
-    pub fn set_ppp_override(&mut self, ppp: Option<f32>) {
-        self.ppp_override = ppp;
     }
 
     fn ppp(&self) -> f32 {
@@ -847,22 +829,6 @@ impl MaskOverlay {
                 (rect.bottom - rect.top) as f32 / dpi,
             ),
         }
-    }
-
-    /// 离屏：`MaskSnapshot` → PNG/RGBA。`render_offscreen`.
-    pub async fn render_offscreen_png(
-        &mut self,
-        snap: &bgi_mask::MaskSnapshot,
-        size: PxSize,
-        force_fallback_adapter: bool,
-    ) -> Result<bgi_mask::OffscreenImage, bgi_mask::MaskError> {
-        render_offscreen(
-            snap,
-            size,
-            bgi_mask::PxFormat::Rgba8,
-            force_fallback_adapter,
-        )
-        .await
     }
 }
 

@@ -23,11 +23,19 @@ impl BgiAppUi {
             .resizable(true)
             .default_size(Vec2::new(660.0, 500.0))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (tab_idx, label) in [
                         (0usize, format!("地图路线 ({})", snapshot.paths.len())),
                         (1usize, format!("JS 脚本 ({})", snapshot.js_scripts.len())),
                         (2usize, format!("键鼠宏 ({})", snapshot.key_mouse_scripts.len())),
+                        (4usize, "内置日常 (9)".to_string()),
+                        (
+                            5usize,
+                            format!(
+                                "子配置组 ({})",
+                                snapshot.script_groups.len().saturating_sub(1)
+                            ),
+                        ),
                         (3usize, "Shell / 手动".to_string()),
                     ] {
                         if ui
@@ -364,6 +372,118 @@ impl BgiAppUi {
                             self.sg_picker_open = false;
                         }
                     }
+                    4 => {
+                        ui.label(
+                            RichText::new("选择要加入此配置组的内置日常任务（与一条龙共享执行器）：")
+                                .size(theme::text::UI)
+                                .color(theme::palette(ui.ctx()).text_secondary),
+                        );
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("sg_picker_builtin_scroll")
+                            .max_height(360.0)
+                            .show(ui, |ui| {
+                                for kind in OneDragonStepKind::all_builtin() {
+                                    let label = kind.default_name();
+                                    let key = kind.as_builtin_key().unwrap_or("");
+                                    theme::card_alt(ui, |ui| {
+                                        theme::split_row(
+                                            ui,
+                                            90.0,
+                                            |ui| {
+                                                ui.label(RichText::new(&label).strong());
+                                                ui.label(
+                                                    RichText::new(key)
+                                                        .size(theme::text::CAPTION)
+                                                        .color(theme::palette(ui.ctx()).text_muted),
+                                                );
+                                            },
+                                            |ui| {
+                                                if ui
+                                                    .add(theme::primary_button("+ 添加"))
+                                                    .clicked()
+                                                {
+                                                    self.send_cmd(
+                                                        client,
+                                                        "添加内置日常",
+                                                        CoreCommand::AddScriptGroupProject {
+                                                            group: target_group.clone(),
+                                                            project_type: "Builtin".to_string(),
+                                                            folder_name: key.to_string(),
+                                                            name: label.clone(),
+                                                        },
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                            });
+                    }
+                    5 => {
+                        ui.label(
+                            RichText::new("将其他配置组作为子项嵌入当前父配置组（执行时自动展开，禁止循环引用）：")
+                                .size(theme::text::UI)
+                                .color(theme::palette(ui.ctx()).text_secondary),
+                        );
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("sg_picker_child_group_scroll")
+                            .max_height(360.0)
+                            .show(ui, |ui| {
+                                let mut any = false;
+                                for g in &snapshot.script_groups {
+                                    if g.name == target_group {
+                                        continue;
+                                    }
+                                    any = true;
+                                    theme::card_alt(ui, |ui| {
+                                        theme::split_row(
+                                            ui,
+                                            110.0,
+                                            |ui| {
+                                                ui.label(RichText::new(&g.name).strong());
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "启用 {} / 共 {} 项",
+                                                        g.enabled_count, g.project_count
+                                                    ))
+                                                    .size(theme::text::CAPTION)
+                                                    .color(theme::palette(ui.ctx()).text_muted),
+                                                );
+                                            },
+                                            |ui| {
+                                                if ui
+                                                    .add(theme::primary_button("+ 引用子组"))
+                                                    .clicked()
+                                                {
+                                                    self.send_cmd(
+                                                        client,
+                                                        "添加子配置组",
+                                                        CoreCommand::AddScriptGroupProject {
+                                                            group: target_group.clone(),
+                                                            project_type: "ScriptGroup".to_string(),
+                                                            folder_name: String::new(),
+                                                            name: g.name.clone(),
+                                                        },
+                                                    );
+                                                    self.sg_picker_open = false;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                                if !any {
+                                    ui.label(
+                                        RichText::new("暂无其他可引用的配置组，请先在左侧新建另一个配置组。")
+                                            .size(theme::text::UI)
+                                            .color(theme::palette(ui.ctx()).text_muted),
+                                    );
+                                }
+                            });
+                    }
                     _ => {
                         ui.label(
                             RichText::new("适用于 Shell 命令或手动指定相对路径：")
@@ -446,20 +566,28 @@ impl BgiAppUi {
         project: &ScriptGroupProjectSummary,
         snapshot: &UiSnapshot,
     ) {
-        let matched_js = if project.project_type == "Javascript" {
-            snapshot.js_scripts.iter().find(|js| {
+        let (controls, mut merged_values, has_params) = if project.project_type == "Javascript" {
+            let matched_js = snapshot.js_scripts.iter().find(|js| {
                 (!project.folder_name.is_empty() && js.folder_name == project.folder_name)
                     || js.name == project.name
-            })
+            });
+            let controls = matched_js.map(|js| js.controls.clone()).unwrap_or_default();
+            let values = matched_js
+                .map(|js| js.user_settings.clone())
+                .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+            let has = !controls.is_empty();
+            (controls, values, has)
+        } else if project.project_type == "Builtin" {
+            let (controls, values) = builtin_controls_and_values(&project.folder_name, snapshot);
+            let has = !controls.is_empty();
+            (controls, values, has)
         } else {
-            None
+            (
+                Vec::new(),
+                serde_json::Value::Object(Default::default()),
+                false,
+            )
         };
-        let controls = matched_js
-            .map(|js| js.controls.clone())
-            .unwrap_or_default();
-        let mut merged_values = matched_js
-            .map(|js| js.user_settings.clone())
-            .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
         if let (Some(base), Some(serde_json::Value::Object(saved))) = (
             merged_values.as_object_mut(),
             project.js_script_settings.as_ref(),
@@ -473,7 +601,7 @@ impl BgiAppUi {
             target: SettingsModalTarget::GroupProject {
                 group: group.to_string(),
                 index: project.index,
-                is_js: project.project_type == "Javascript",
+                has_params,
             },
             controls,
             values: merged_values,
@@ -512,7 +640,7 @@ impl BgiAppUi {
                     .show(ui, |ui| {
                         if modal.controls.is_empty() {
                             ui.label(
-                                RichText::new("此项目未定义 settings.json 参数控件。")
+                                RichText::new("此项目暂无额外参数，可直接在上方调整执行次数。")
                                     .size(theme::text::UI)
                                     .color(theme::palette(ui.ctx()).text_muted),
                             );
@@ -545,9 +673,9 @@ impl BgiAppUi {
                                 SettingsModalTarget::GroupProject {
                                     group,
                                     index,
-                                    is_js,
+                                    has_params,
                                 } => {
-                                    let js_settings = if *is_js && !modal.controls.is_empty() {
+                                    let js_settings = if *has_params && !modal.controls.is_empty() {
                                         Some(modal.values.clone())
                                     } else {
                                         None
@@ -573,5 +701,120 @@ impl BgiAppUi {
             self.settings_modal = Some(modal);
         }
     }
+}
 
+fn ctrl_text(name: &str, label: &str, default: &str) -> JsSettingControlSummary {
+    JsSettingControlSummary {
+        name: name.to_string(),
+        control_type: "input-text".to_string(),
+        label: label.to_string(),
+        default: Some(serde_json::Value::String(default.to_string())),
+        options: Vec::new(),
+    }
+}
+
+fn ctrl_select(
+    name: &str,
+    label: &str,
+    default: &str,
+    options: Vec<String>,
+) -> JsSettingControlSummary {
+    JsSettingControlSummary {
+        name: name.to_string(),
+        control_type: "select".to_string(),
+        label: label.to_string(),
+        default: Some(serde_json::Value::String(default.to_string())),
+        options,
+    }
+}
+
+fn ctrl_check(name: &str, label: &str, default: bool) -> JsSettingControlSummary {
+    JsSettingControlSummary {
+        name: name.to_string(),
+        control_type: "checkbox".to_string(),
+        label: label.to_string(),
+        default: Some(serde_json::Value::Bool(default)),
+        options: Vec::new(),
+    }
+}
+
+fn builtin_controls_and_values(
+    key: &str,
+    snapshot: &UiSnapshot,
+) -> (Vec<JsSettingControlSummary>, serde_json::Value) {
+    let mut strategy_opts = vec![String::new()];
+    strategy_opts.extend(snapshot.fight_strategies.iter().cloned());
+
+    let controls = match key {
+        "AutoDomain" => {
+            let c = &snapshot.config.auto_domain;
+            vec![
+                ctrl_text("domain_name", "秘境名称（留空则自动识别）", &c.domain_name),
+                ctrl_text("rounds", "刷取轮数（0=耗尽树脂）", &c.rounds.to_string()),
+                ctrl_text("party_name", "进本前切队名称（留空不切）", &c.party_name),
+                ctrl_select("strategy", "战斗策略（留空=全局）", &c.strategy, strategy_opts),
+                ctrl_check("prefer_condensed", "优先使用浓缩树脂", c.prefer_condensed),
+                ctrl_check("use_transient_resin", "允许使用须臾树脂", c.use_transient_resin),
+                ctrl_check("use_fragile_resin", "允许使用脆弱树脂", c.use_fragile_resin),
+                ctrl_check("auto_salvage", "结束后自动分解圣遗物", c.auto_salvage),
+            ]
+        }
+        "AutoBoss" => {
+            let c = &snapshot.config.auto_boss;
+            vec![
+                ctrl_text("country", "国家/地区", &c.country),
+                ctrl_text("boss_name", "首领名称", &c.boss_name),
+                ctrl_select("strategy", "战斗策略（留空=全局）", &c.strategy, strategy_opts),
+                ctrl_text("rounds", "讨伐轮数", &c.rounds.to_string()),
+                ctrl_check("specify_run_count", "按指定轮数执行", c.specify_run_count),
+                ctrl_check(
+                    "return_to_statue_after_each",
+                    "每轮后回七天神像",
+                    c.return_to_statue_after_each,
+                ),
+            ]
+        }
+        "AutoLeyLine" => {
+            let c = &snapshot.config.auto_ley_line;
+            vec![
+                ctrl_text("country", "国家/地区", &c.country),
+                ctrl_select(
+                    "ley_line_type",
+                    "地脉花类型",
+                    &c.ley_line_type,
+                    vec!["启示之花".to_string(), "藏金之花".to_string()],
+                ),
+                ctrl_text("count", "刷取次数", &c.count.to_string()),
+                ctrl_select("strategy", "战斗策略（留空=全局）", &c.strategy, strategy_opts),
+                ctrl_text("timeout_secs", "单次超时（秒）", &c.timeout_secs.to_string()),
+                ctrl_check("prefer_condensed", "优先使用浓缩树脂", c.prefer_condensed),
+            ]
+        }
+        "AutoStygian" => {
+            let c = &snapshot.config.auto_stygian;
+            vec![
+                ctrl_select("strategy", "战斗策略（留空=全局）", &c.strategy, strategy_opts),
+                ctrl_text("rounds", "挑战轮数", &c.rounds.to_string()),
+                ctrl_check("prefer_condensed", "优先使用浓缩树脂", c.prefer_condensed),
+            ]
+        }
+        "ClaimDailyRewards" | "Expedition" => {
+            vec![ctrl_select(
+                "country",
+                "冒险家协会地区（凯瑟琳）",
+                "蒙德",
+                vec![
+                    "蒙德".to_string(),
+                    "璃月".to_string(),
+                    "稻妻".to_string(),
+                    "须弥".to_string(),
+                    "枫丹".to_string(),
+                    "挪德卡莱".to_string(),
+                ],
+            )]
+        }
+        _ => Vec::new(),
+    };
+    let values = default_values_from_controls(&controls);
+    (controls, values)
 }

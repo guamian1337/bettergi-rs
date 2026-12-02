@@ -396,6 +396,7 @@ pub fn group_summaries(groups: &[ScriptGroup]) -> Vec<bgi_control::ScriptGroupSu
             index: g.index,
             project_count: g.projects.len(),
             enabled_count: g.projects.iter().filter(|p| p.is_enabled()).count(),
+            notify_on_complete: g.notify_on_complete,
             projects: g
                 .projects
                 .iter()
@@ -411,6 +412,57 @@ pub fn group_summaries(groups: &[ScriptGroup]) -> Vec<bgi_control::ScriptGroupSu
                 .collect(),
         })
         .collect()
+}
+
+/// 将旧版 `OneDragonConfig` 转换为标准 `ScriptGroup`，保留步骤顺序与启停状态。
+pub fn one_dragon_to_script_group(cfg: &bgi_control::OneDragonConfig, index: i32) -> ScriptGroup {
+    let name = if cfg.profile_name.trim().is_empty() {
+        "默认日常".to_string()
+    } else {
+        cfg.profile_name.trim().to_string()
+    };
+    let projects = cfg
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(idx, step)| {
+            let (project_type, folder_name, proj_name) = match &step.kind {
+                bgi_control::OneDragonStepKind::ScriptGroup(group_name) => (
+                    ProjectType::ScriptGroup,
+                    String::new(),
+                    group_name.clone(),
+                ),
+                other => (
+                    ProjectType::Builtin,
+                    other.as_builtin_key().unwrap_or("ClaimMail").to_string(),
+                    if step.name.trim().is_empty() {
+                        other.default_name()
+                    } else {
+                        step.name.clone()
+                    },
+                ),
+            };
+            ScriptGroupProject {
+                index: (idx + 1) as i32,
+                name: proj_name,
+                folder_name,
+                project_type,
+                status: if step.enabled {
+                    "Enabled".to_string()
+                } else {
+                    "Disabled".to_string()
+                },
+                ..Default::default()
+            }
+        })
+        .collect();
+    ScriptGroup {
+        index,
+        name,
+        notify_on_complete: cfg.notify_on_complete,
+        projects,
+        ..Default::default()
+    }
 }
 
 /// HashMap 兼容 C# 的按名索引（保留给后续优先级插队使用）。

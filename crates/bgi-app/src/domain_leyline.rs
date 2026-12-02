@@ -907,23 +907,75 @@ fn try_claim_domain_reward(
     }
 
     span.record("out_of_resin", true);
+    host.key_tap(VK_ESCAPE, 40);
+    host.sleep_ms(400);
     Ok(false)
 }
 
 fn exit_domain_cleanly(host: &mut CorePathingHost) -> Result<(), String> {
-    for _ in 0..8 {
+    // 1. 若当前在奖励结算页，优先点击底部「退出秘境 / 离开秘境 / 退出挑战」按钮
+    //    注意排除底部倒计时提示「xxx秒后自动退出」，避免误点倒计时条后直接返回。
+    for _ in 0..4 {
         if host.is_cancelled() {
             return Err("已取消".into());
         }
-        if let Some((_, ex, ey)) =
-            ocr_find_text(host, [0.15, 0.72, 0.85, 0.96], &["退出秘境", "退出挑战", "退出"])?
-        {
-            host.mouse_left_click_client(ex, ey);
+        let hits = host.capture_ocr_roi(0.12, 0.70, 0.88, 0.96).unwrap_or_default();
+        if let Some(btn) = hits.iter().find(|h| {
+            !h.text.contains("自动")
+                && !h.text.contains("秒")
+                && ["退出秘境", "离开秘境", "退出挑战"]
+                    .iter()
+                    .any(|kw| h.text.contains(kw))
+        }) {
+            host.on_log(
+                LogLevel::Info,
+                format!("AutoDomain: 点击结算页「{}」({}, {})", btn.text, btn.center_x, btn.center_y),
+            );
+            host.mouse_left_click_client(btn.center_x, btn.center_y);
+            host.sleep_ms(400);
+            if let Some((_, cx, cy)) =
+                ocr_find_text(host, [0.35, 0.50, 0.80, 0.85], &["确认", "确定", "离开"])?
+            {
+                host.mouse_left_click_client(cx, cy);
+            }
             let _ = wait_for_loading_to_clear(host, 18);
             return Ok(());
         }
-        host.sleep_ms(350);
+        host.sleep_ms(300);
     }
+
+    // 2. 兜底：不在结算页时逐次按 ESC（避免连按两次把刚弹出的确认框关掉）
+    host.on_log(
+        LogLevel::Info,
+        "AutoDomain: 未检测到结算页退出按钮，尝试 ESC 呼出退出确认".into(),
+    );
+    for _ in 0..3 {
+        if host.is_cancelled() {
+            return Err("已取消".into());
+        }
+        host.key_tap(VK_ESCAPE, 50);
+        host.sleep_ms(700);
+        let hits = host.capture_ocr_roi(0.35, 0.50, 0.80, 0.85).unwrap_or_default();
+        if let Some(btn) = hits.iter().find(|h| {
+            !h.text.contains("自动")
+                && !h.text.contains("秒")
+                && ["确认", "确定", "离开秘境", "退出秘境"]
+                    .iter()
+                    .any(|kw| h.text.contains(kw))
+        }) {
+            host.on_log(
+                LogLevel::Info,
+                format!("AutoDomain: 点击退出确认「{}」({}, {})", btn.text, btn.center_x, btn.center_y),
+            );
+            host.mouse_left_click_client(btn.center_x, btn.center_y);
+            let _ = wait_for_loading_to_clear(host, 18);
+            return Ok(());
+        }
+    }
+    host.on_log(
+        LogLevel::Warn,
+        "AutoDomain: 未能确认点击退出秘境弹窗".into(),
+    );
     Ok(())
 }
 
@@ -1185,6 +1237,7 @@ fn run_auto_domain_inner(
             host.sleep_ms(400);
         }
         if !continued {
+            let _ = exit_domain_cleanly(host);
             break;
         }
         round += 1;

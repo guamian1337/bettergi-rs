@@ -59,6 +59,7 @@ pub struct TemplateMapLayer {
     /// `Resident` 模式解码完成后即释放（None）。
     gray_bytes: Option<Arc<Vec<u8>>>,
     /// 精匹配 ROI 边界裁剪所需的灰度图尺寸，解码前即可用。
+    #[cfg_attr(not(test), allow(dead_code))]
     gray_size: (i32, i32),
 }
 

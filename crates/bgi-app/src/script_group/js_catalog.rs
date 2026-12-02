@@ -141,11 +141,6 @@ pub fn list_js_scripts_with_diagnostics(
     (out, invalid)
 }
 
-/// 扫描 `User/JsScript` 下的独立 JS 脚本项目列表。
-pub fn list_js_scripts(user_dir: &Path) -> Vec<bgi_control::JsScriptSummary> {
-    list_js_scripts_with_diagnostics(user_dir).0
-}
-
 /// 导入一个或多个 `.json` 路线文件或路线文件夹到 `dest_root`。
 pub fn import_pathing_files(dest_root: &Path, inputs: &[String]) -> Result<usize, String> {
     if inputs.is_empty() {
@@ -333,9 +328,11 @@ pub(super) fn parse_project_type(raw: &str) -> Result<ProjectType, String> {
         "keymouse" | "键鼠" => ProjectType::KeyMouse,
         "pathing" | "地图追踪" | "寻路" => ProjectType::Pathing,
         "shell" => ProjectType::Shell,
+        "builtin" | "内置日常" => ProjectType::Builtin,
+        "scriptgroup" | "group" | "配置组" | "子配置组" => ProjectType::ScriptGroup,
         other => {
             return Err(format!(
-                "未知项目类型「{other}」，可选 Javascript/KeyMouse/Pathing/Shell"
+                "未知项目类型「{other}」，可选 Javascript/KeyMouse/Pathing/Shell/Builtin/ScriptGroup"
             ));
         }
     };
