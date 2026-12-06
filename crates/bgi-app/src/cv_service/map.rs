@@ -15,6 +15,35 @@ impl CvOcrServices {
             .filter(|s| !s.is_empty());
     }
 
+    pub(crate) fn active_map_kind(&self) -> SceneMapKind {
+        self.active_map
+    }
+
+    pub(crate) fn set_active_map(&mut self, map_name: &str) {
+        let next = SceneMapKind::from_name(map_name).unwrap_or_else(|| {
+            self.log_pub.emit(
+                LogLevel::Warn,
+                "CV",
+                format!("未知地图名「{map_name}」，回退使用 Teyvat"),
+            );
+            SceneMapKind::Teyvat
+        });
+        if self.active_map != next {
+            self.active_map = next;
+            self.last_minimap_pos = None;
+            self.consecutive_minimap_template_misses = 0;
+            self.log_pub.emit(
+                LogLevel::Info,
+                "CV",
+                format!(
+                    "切换活动场景地图 -> {} ({})",
+                    next.display_name(),
+                    next.as_str()
+                ),
+            );
+        }
+    }
+
     pub(super) fn uses_sift_minimap(&self) -> bool {
         self.minimap_match_method
             .as_deref()
@@ -76,7 +105,20 @@ impl CvOcrServices {
             return Ok(None);
         }
         let hint = prev_override.or(self.last_minimap_pos);
-        let mut located = if self.uses_sift_minimap() {
+        let mut located = if !self.active_map.is_teyvat() {
+            let kind = self.active_map;
+            let mut hit = self
+                .ensure_submap(kind)?
+                .locate_minimap(&minimap_bgr, hint)
+                .map_err(|e| e.to_string())?;
+            if hit.is_none() && hint.is_some() {
+                hit = self
+                    .ensure_submap(kind)?
+                    .locate_minimap(&minimap_bgr, None)
+                    .map_err(|e| e.to_string())?;
+            }
+            hit
+        } else if self.uses_sift_minimap() {
             self.ensure_minimap_sift()?
                 .locate(&minimap_bgr, hint)
                 .map_err(|e| e.to_string())?
@@ -85,7 +127,7 @@ impl CvOcrServices {
                 .locate(&minimap_bgr, hint, 2)
                 .map_err(|e| e.to_string())?
         };
-        if located.is_none() && hint.is_some() && prev_override.is_some() {
+        if self.active_map.is_teyvat() && located.is_none() && hint.is_some() && prev_override.is_some() {
             self.log_pub.emit(
                 LogLevel::Debug,
                 "CV",
@@ -101,7 +143,7 @@ impl CvOcrServices {
                     .map_err(|e| e.to_string())?
             };
         }
-        if located.is_none() && !self.uses_sift_minimap() {
+        if self.active_map.is_teyvat() && located.is_none() && !self.uses_sift_minimap() {
             self.consecutive_minimap_template_misses =
                 self.consecutive_minimap_template_misses.saturating_add(1);
             if self.consecutive_minimap_template_misses >= 3
@@ -161,7 +203,12 @@ impl CvOcrServices {
         let started = Instant::now();
         let full_bgr =
             frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
-        let res = self.ensure_sift()?.locate_big_map_rect(&full_bgr);
+        let res = if !self.active_map.is_teyvat() {
+            let kind = self.active_map;
+            self.ensure_submap(kind)?.locate_big_map_rect(&full_bgr)
+        } else {
+            self.ensure_sift()?.locate_big_map_rect(&full_bgr)
+        };
         let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
         match res {
             Ok(m) => {
@@ -319,7 +366,12 @@ impl CvOcrServices {
         let started = Instant::now();
         let full_bgr =
             frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
-        let res = self.ensure_sift()?.locate_big_map_rect(&full_bgr);
+        let res = if !self.active_map.is_teyvat() {
+            let kind = self.active_map;
+            self.ensure_submap(kind)?.locate_big_map_rect(&full_bgr)
+        } else {
+            self.ensure_sift()?.locate_big_map_rect(&full_bgr)
+        };
         let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
         let m = match res {
             Ok(v) => v,

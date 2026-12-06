@@ -7,7 +7,7 @@ use bgi_control::{CvDebugResult, LogLevel, LogPublisher};
 use bgi_cv::artifact_salvage::{
     ArtifactSalvageMatcher, ArtifactSalvageObservation, resize_card_for_icon,
 };
-use bgi_cv::assets::{AssetCatalog, nuget_teyvat_map_dir, teyvat_map_dir_override};
+use bgi_cv::assets::{AssetCatalog, teyvat_map_dir_override};
 use bgi_cv::attribute_page::attribute_tab_ocr_image;
 use bgi_cv::auto_pick_templates::{AutoPickObservation, AutoPickPromptMatcher};
 use bgi_cv::auto_wood_templates::{AutoWoodMatcher, AutoWoodObservation, AutoWoodProbes};
@@ -24,7 +24,7 @@ use bgi_cv::reward_cards::{
     REWARD_BAND_ROI_1080P, RewardCountPreparation, detect_reward_card_rects, prepare_reward_card,
 };
 use bgi_cv::reward_templates::RewardTemplateMatcher;
-use bgi_cv::sift_map::{BigMapSiftMatcher, MiniMapSiftLocalizer};
+use bgi_cv::sift_map::{BigMapSiftMatcher, MiniMapSiftLocalizer, SceneMapKind, SubMapSiftMatcher};
 use bgi_cv::teyvat_minimap::{FineGrayMode, LayerLoadScope, TeyvatMiniMapLocalizer};
 use bgi_cv::ui_templates::{
     MotionStatus as CvMotionStatus, ScreenProbe, UiScreenMatcher, UiScreenProbes, UiTemplateMatcher,
@@ -101,6 +101,8 @@ pub(crate) struct CvOcrServices {
     minimap: Option<TeyvatMiniMapLocalizer>,
     minimap_sift: Option<MiniMapSiftLocalizer>,
     minimap_match_method: Option<String>,
+    active_map: SceneMapKind,
+    submap_matchers: std::collections::HashMap<SceneMapKind, SubMapSiftMatcher>,
     orient: Option<MiniMapPreprocessor>,
     ui_matcher: Option<UiTemplateMatcher>,
     ui_screens: Option<UiScreenMatcher>,
@@ -157,6 +159,8 @@ impl CvOcrServices {
             minimap: None,
             minimap_sift: None,
             minimap_match_method: None,
+            active_map: SceneMapKind::Teyvat,
+            submap_matchers: std::collections::HashMap::new(),
             orient: None,
             ui_matcher: None,
             ui_screens: None,
@@ -692,13 +696,41 @@ impl CvOcrServices {
         self.assets.root()
     }
 
-    /// Teyvat map directory. Prefer explicit override, then NuGet `BetterGI.Assets.Map 1.0.28`,
+    /// Teyvat map directory. Prefer explicit `BGI_MAP_ASSETS_DIR` override,
     /// then `AssetCatalog`, then `assets_root/Map/Teyvat`.
     fn teyvat_map_dir(&self) -> PathBuf {
         teyvat_map_dir_override()
-            .or_else(nuget_teyvat_map_dir)
             .or_else(|| self.assets.map("Teyvat").ok())
             .unwrap_or_else(|| self.assets_root().join("Map").join("Teyvat"))
+    }
+
+    fn submap_dir(&self, kind: SceneMapKind) -> PathBuf {
+        self.assets
+            .map(kind.as_str())
+            .unwrap_or_else(|_| self.assets_root().join("Map").join(kind.as_str()))
+    }
+
+    fn ensure_submap(&mut self, kind: SceneMapKind) -> Result<&mut SubMapSiftMatcher, String> {
+        if !self.submap_matchers.contains_key(&kind) {
+            let dir = self.submap_dir(kind);
+            let started = Instant::now();
+            let mut matcher = SubMapSiftMatcher::new(kind, &dir, Duration::from_secs(180))
+                .map_err(|e| e.to_string())?;
+            matcher.ensure_loaded().map_err(|e| e.to_string())?;
+            self.log_pub.emit(
+                LogLevel::Info,
+                "CV",
+                format!(
+                    "已加载子地图 {}({}) SIFT 特征库: {} 层 ({:.0}ms)",
+                    kind.display_name(),
+                    kind.as_str(),
+                    matcher.loaded_layer_count(),
+                    started.elapsed().as_secs_f32() * 1000.0
+                ),
+            );
+            self.submap_matchers.insert(kind, matcher);
+        }
+        Ok(self.submap_matchers.get_mut(&kind).unwrap())
     }
 
 
@@ -748,6 +780,7 @@ impl CvOcrServices {
         self.combat_classifier_last_used = None;
         self.ocr = None;
         self.last_minimap_pos = None;
+        self.submap_matchers.clear();
     }
 
     pub(crate) fn unload_idle(&mut self) -> Vec<&'static str> {
@@ -761,6 +794,11 @@ impl CvOcrServices {
             && mm_sift.unload_if_idle()
         {
             unloaded.push("TeyvatMiniMapSift");
+        }
+        for matcher in self.submap_matchers.values_mut() {
+            if matcher.unload_if_idle() {
+                unloaded.push(matcher.kind().as_str());
+            }
         }
         if let Some(ocr) = self.ocr.as_mut() {
             let was_loaded = ocr.is_loaded();

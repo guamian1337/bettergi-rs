@@ -7,6 +7,7 @@ mod theme;
 #[cfg(test)]
 mod tests;
 
+use pages::pathing::PathPreviewCache;
 use path_cache::*;
 use settings_controls::*;
 
@@ -16,7 +17,8 @@ use std::sync::Arc;
 use bgi_control::{
     AutoBossConfig, AutoDomainConfig, AutoFightConfig, AutoLeyLineConfig, AutoMusicGameConfig,
     AutoPickListMode, AutoSkipOptionMode, AutoStygianConfig, BatchScriptGroupProject, CaptureMode,
-    ControlClient, CoreCommand, CoreEvent, DomainCategory, HtmlMaskConfig, JsScriptSummary,
+    ControlClient, CoreCommand, CoreEvent, DomainCategory, GenshinStartConfig, HtmlMaskConfig,
+    JsScriptSummary,
     JsSettingControlSummary, LogEntry, LogLevel, MAX_LOG_HISTORY, MacroConfig, MapMaskConfig,
     NotificationConfig, OneDragonStepKind, PathSummary, RepoEntrySummary,
     ScriptGroupProjectSummary, ScriptRepoConfig, SkillCdConfig, TaskLimitsConfig, TaskState,
@@ -226,6 +228,8 @@ pub struct BgiAppUi {
     repo_uri_modal_open: bool,
     repo_delete_local_on_unsub: bool,
     repo_cfg_draft: ScriptRepoConfig,
+    genshin_start_draft: GenshinStartConfig,
+    last_synced_genshin_path: String,
     restore_focus_on_lost_draft: bool,
     map_gray_mode_draft: String,
     enable_e_skill_classify_draft: bool,
@@ -278,6 +282,8 @@ pub struct BgiAppUi {
     test_vk: u16,
     home_capture_expanded: bool,
     pathing_options_expanded: bool,
+    pathing_preview_expanded: bool,
+    pathing_preview_cache: Option<PathPreviewCache>,
     repo_tools_expanded: bool,
     sg_create_expanded: bool,
     trigger_pick_expanded: bool,
@@ -323,6 +329,7 @@ pub struct BgiAppUi {
     trigger_map_expanded: bool,
     trigger_html_expanded: bool,
     km_record_name_draft: String,
+    frame_record_path_draft: String,
     notification_draft: NotificationConfig,
 }
 
@@ -359,6 +366,8 @@ impl BgiAppUi {
             repo_uri_modal_open: false,
             repo_delete_local_on_unsub: true,
             repo_cfg_draft: ScriptRepoConfig::default(),
+            genshin_start_draft: GenshinStartConfig::default(),
+            last_synced_genshin_path: String::new(),
             restore_focus_on_lost_draft: false,
             map_gray_mode_draft: "lazy".to_string(),
             enable_e_skill_classify_draft: false,
@@ -411,6 +420,8 @@ impl BgiAppUi {
             test_vk: 0x7B, // F12
             home_capture_expanded: false,
             pathing_options_expanded: false,
+            pathing_preview_expanded: false,
+            pathing_preview_cache: None,
             repo_tools_expanded: false,
             sg_create_expanded: false,
             trigger_pick_expanded: false,
@@ -456,6 +467,7 @@ impl BgiAppUi {
             trigger_map_expanded: false,
             trigger_html_expanded: false,
             km_record_name_draft: String::new(),
+            frame_record_path_draft: "log/replay/frames.bgi".to_string(),
             notification_draft: NotificationConfig::default(),
         }
     }
@@ -726,6 +738,8 @@ impl BgiAppUi {
         self.map_gray_mode_draft = snapshot.config.map_gray_mode.clone();
         self.enable_e_skill_classify_draft = snapshot.config.enable_e_skill_classify;
         self.repo_cfg_draft = snapshot.config.script_repo.clone();
+        self.genshin_start_draft = snapshot.config.genshin_start.clone();
+        self.last_synced_genshin_path = snapshot.config.genshin_start.install_path.clone();
         self.drafts_initialized = true;
     }
 

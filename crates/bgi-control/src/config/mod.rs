@@ -154,6 +154,8 @@ pub struct CoreConfig {
     pub notification: NotificationConfig,
     #[serde(default)]
     pub script_repo: ScriptRepoConfig,
+    #[serde(default)]
+    pub genshin_start: GenshinStartConfig,
     pub hotkeys: Vec<HotkeyBinding>,
 }
 
@@ -285,6 +287,7 @@ impl Default for CoreConfig {
             pip_enabled: false,
             notification: NotificationConfig::default(),
             script_repo: ScriptRepoConfig::default(),
+            genshin_start: GenshinStartConfig::default(),
             hotkeys: vec![
                 HotkeyBinding {
                     action: HotkeyAction::StartStopPathing,

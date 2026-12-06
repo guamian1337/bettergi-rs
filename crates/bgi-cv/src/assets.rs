@@ -323,12 +323,6 @@ pub fn validate_relative_path(path: impl AsRef<Path>) -> Result<(), AssetError> 
     Ok(())
 }
 
-/// NuGet package id for BetterGI's map assets (lowercase on-disk directory name).
-pub const BETTERGI_ASSETS_MAP_PACKAGE: &str = "bettergi.assets.map";
-/// BetterGI `BetterGI.Assets.Map` version preferred by the Rust version.
-pub const BETTERGI_ASSETS_MAP_VERSION: &str = "1.0.28";
-/// Content directory inside `BetterGI.Assets.Map`.
-pub const BETTERGI_ASSETS_MAP_CONTENT_DIR: &str = "contentFiles/any/any/Assets";
 /// Environment override pointing at an `Assets` root, `Map`, `Teyvat`, or the package root.
 pub const BGI_MAP_ASSETS_DIR_ENV: &str = "BGI_MAP_ASSETS_DIR";
 
@@ -339,40 +333,7 @@ pub fn teyvat_map_dir_override() -> Option<PathBuf> {
         .and_then(|v| teyvat_map_dir_from(PathBuf::from(v)))
 }
 
-/// Returns NuGet-cached `BetterGI.Assets.Map` 1.0.28 `Assets/Map/Teyvat` when present.
-///
-/// The package contains map materials only; it is not a complete BetterGI `Assets` root
-/// (`index.json`, `Model`, `Templates`, ... are absent), so callers should keep using
-/// `AssetCatalog` for non-map assets and only replace the Teyvat map directory.
-pub fn nuget_teyvat_map_dir() -> Option<PathBuf> {
-    for base in nuget_packages_dirs() {
-        let root = base
-            .join(BETTERGI_ASSETS_MAP_PACKAGE)
-            .join(BETTERGI_ASSETS_MAP_VERSION)
-            .join(BETTERGI_ASSETS_MAP_CONTENT_DIR);
-        if let Some(dir) = teyvat_map_dir_from(root) {
-            return Some(dir);
-        }
-    }
-    None
-}
-
-/// NuGet global-packages folders, in preference order.
-pub fn nuget_packages_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(v) = std::env::var_os("NUGET_PACKAGES").filter(|v| !v.is_empty()) {
-        push_unique_path(&mut dirs, PathBuf::from(v));
-    }
-    if let Some(v) = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .filter(|v| !v.is_empty())
-    {
-        push_unique_path(&mut dirs, PathBuf::from(v).join(".nuget").join("packages"));
-    }
-    dirs
-}
-
-/// Normalizes a user/NuGet path to `.../Map/Teyvat` if it looks like Teyvat map materials.
+/// Normalizes a user path to `.../Map/Teyvat` if it looks like Teyvat map materials.
 pub fn teyvat_map_dir_from(root: impl Into<PathBuf>) -> Option<PathBuf> {
     let root = root.into();
     let candidates = [
@@ -398,12 +359,6 @@ fn is_teyvat_map_dir(path: &Path) -> bool {
             || path.join("layer_map_info.json").is_file()
             || path.join("path_map_info.json").is_file()
             || path.join("template_match_studio_mapback.json").is_file())
-}
-
-fn push_unique_path(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
-    if !dirs.iter().any(|d| d == &dir) {
-        dirs.push(dir);
-    }
 }
 
 fn ensure_contained_file(path: &Path, root: &Path) -> Result<(), AssetError> {

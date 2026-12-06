@@ -693,9 +693,10 @@ mod tests {
 
     #[test]
     fn rec_only_reads_white_cooldown_digits_on_tiny_crop() {
-        let assets = std::path::PathBuf::from(
-            r"d:\bgiprro\better-genshin-impact\BetterGenshinImpact\bin\Debug\net8.0-windows10.0.22621.0\Assets",
-        );
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets");
         if !assets.join("Model").join("PaddleOCR").exists() {
             return;
         }

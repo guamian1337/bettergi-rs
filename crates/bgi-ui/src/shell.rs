@@ -523,12 +523,25 @@ impl BgiAppUi {
                                         CoreCommand::SetCapturerActive(false),
                                     );
                                 }
-                            } else if ui.add(theme::success_button("启动")).clicked() {
-                                this.send_cmd(
-                                    client,
-                                    "启动截图器",
-                                    CoreCommand::SetCapturerActive(true),
-                                );
+                            } else {
+                                if ui.add(theme::success_button("启动")).clicked() {
+                                    this.send_cmd(
+                                        client,
+                                        "启动截图器",
+                                        CoreCommand::SetCapturerActive(true),
+                                    );
+                                }
+                                if ui
+                                    .add(theme::subtle_button(ui.ctx(), "启动原神"))
+                                    .on_hover_text("自动拉起原神客户端、绑定窗口并开启自动开门")
+                                    .clicked()
+                                {
+                                    this.send_cmd(
+                                        client,
+                                        "启动原神",
+                                        CoreCommand::LaunchGenshinGame,
+                                    );
+                                }
                             }
                             let exp_label = if this.home_capture_expanded {
                                 "收起"

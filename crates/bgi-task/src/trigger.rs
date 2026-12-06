@@ -23,6 +23,8 @@ pub struct TriggerSpec {
     pub exclusive: bool,
     pub background: bool,
     pub supported_ui: UiCategory,
+    /// 为 true 时豁免任务模式隔离与 PauseController 暂停（如战斗 CD 监测触发器）。
+    pub ignore_pause: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,7 +169,13 @@ impl TriggerDispatcher {
     pub fn has_triggers(&self) -> bool {
         match self.mode {
             TriggerMode::Config => self.slots.iter().any(|slot| slot.spec.enabled),
-            TriggerMode::Task => !self.leases.snapshot().is_empty(),
+            TriggerMode::Task => {
+                !self.leases.snapshot().is_empty()
+                    || self
+                        .slots
+                        .iter()
+                        .any(|slot| slot.spec.ignore_pause && slot.spec.enabled)
+            }
         }
     }
 
@@ -249,12 +257,13 @@ impl TriggerDispatcher {
             self.ui = frame.ui;
             self.ui_changed_at = Some(now);
         }
-        if self.pauses.is_paused() {
-            return Ok(Vec::new());
-        }
+        let paused = self.pauses.is_paused();
 
         let mut runnable: Vec<usize> = (0..self.slots.len())
-            .filter(|&index| self.slots[index].active)
+            .filter(|&index| {
+                let slot = &self.slots[index];
+                slot.active && (!paused || slot.spec.ignore_pause)
+            })
             .collect();
         runnable.sort_by(|&left, &right| {
             self.slots[right]
@@ -359,14 +368,18 @@ impl TriggerDispatcher {
         let mut signal = None;
         for slot in &mut self.slots {
             slot.spec = slot.trigger.spec();
-            let (should_be_active, options, lease_id) = match self.mode {
-                TriggerMode::Config => (slot.spec.enabled, Value::Null, None),
-                TriggerMode::Task => leases
-                    .iter()
-                    .rev()
-                    .find(|lease| lease.name == slot.spec.name)
-                    .map(|lease| (true, lease.options.clone(), Some(lease.id)))
-                    .unwrap_or((false, Value::Null, None)),
+            let (should_be_active, options, lease_id) = if slot.spec.ignore_pause {
+                (slot.spec.enabled, Value::Null, None)
+            } else {
+                match self.mode {
+                    TriggerMode::Config => (slot.spec.enabled, Value::Null, None),
+                    TriggerMode::Task => leases
+                        .iter()
+                        .rev()
+                        .find(|lease| lease.name == slot.spec.name)
+                        .map(|lease| (true, lease.options.clone(), Some(lease.id)))
+                        .unwrap_or((false, Value::Null, None)),
+                }
             };
             if should_be_active != slot.active || lease_id != slot.lease_id {
                 if slot.active {
@@ -446,6 +459,7 @@ mod tests {
                     exclusive: false,
                     background: false,
                     supported_ui: UiCategory::Gameplay,
+                    ignore_pause: false,
                 },
                 events: events.clone(),
                 behavior: Behavior::Record,
@@ -485,6 +499,7 @@ mod tests {
                     exclusive: false,
                     background: false,
                     supported_ui: UiCategory::Gameplay,
+                    ignore_pause: false,
                 },
                 events: events.clone(),
                 behavior: Behavior::Fail,
@@ -580,6 +595,7 @@ mod tests {
                     exclusive: false,
                     background: false,
                     supported_ui: UiCategory::Gameplay,
+                    ignore_pause: false,
                 },
                 events: events.clone(),
                 behavior: Behavior::Record,
@@ -823,5 +839,27 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn ignore_pause_trigger_runs_during_task_mode_and_pause() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut normal = RecordingTrigger::new("normal", 10, &events);
+        normal.spec.supported_ui = UiCategory::Unknown;
+        let mut combat_cd = RecordingTrigger::new("combat_cd", 0, &events);
+        combat_cd.spec.supported_ui = UiCategory::Unknown;
+        combat_cd.spec.ignore_pause = true;
+
+        let mut dispatcher = TriggerDispatcher::new(TriggerMode::Config);
+        dispatcher
+            .replace_triggers(vec![Box::new(normal), Box::new(combat_cd)])
+            .unwrap();
+        dispatcher.set_mode(TriggerMode::Task);
+        let _pause = dispatcher.pauses().pause().unwrap();
+
+        assert!(dispatcher.has_triggers());
+        let decisions = dispatcher.tick(&frame(true), Instant::now()).unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].trigger, "combat_cd");
     }
 }

@@ -104,10 +104,20 @@ impl CoreHostKernel {
                 "genshin.tp" => {
                     let x = Self::arg_f64(args.as_slice(), 0)?;
                     let y = Self::arg_f64(args.as_slice(), 1)?;
+                    let map_name = args
+                        .get(3)
+                        .and_then(Value::as_str)
+                        .or_else(|| args.get(2).and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Teyvat")
+                        .to_string();
                     let runtime = required_runtime(runtime)?;
                     run_blocking(move || {
                         let mut host = runtime.pathing_host(next_task_id, cancel);
+                        bgi_pathing::PathingHost::set_active_map(&mut host, &map_name);
                         let result = TpTask::teleport(&mut host, x, y);
+                        bgi_pathing::PathingHost::set_active_map(&mut host, "Teyvat");
                         bgi_input::release_all_keys();
                         result.map_err(|e| HostError::Runtime("genshin.tp".into(), e))
                     })

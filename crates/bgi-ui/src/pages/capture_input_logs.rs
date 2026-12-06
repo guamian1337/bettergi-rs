@@ -118,6 +118,77 @@ impl BgiAppUi {
                             );
                         }
                     });
+
+                    ui.add_space(5.0);
+                    theme::hairline_divider(ui);
+                    ui.add_space(5.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("帧录制/回放:").strong());
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.frame_record_path_draft)
+                                .hint_text("留空自动生成 log/replay/frames_*.bgi")
+                                .desired_width(220.0),
+                        );
+                        if snapshot.frame_recording {
+                            if ui.add(theme::danger_button("停止帧录制")).clicked() {
+                                self.send_cmd(
+                                    client,
+                                    "停止帧录制",
+                                    CoreCommand::StopFrameRecording,
+                                );
+                            }
+                            theme::badge(
+                                ui,
+                                "录制中",
+                                p.accent_red,
+                                p.soft_tint(p.accent_red),
+                            );
+                        } else if ui
+                            .add(theme::subtle_button(ui.ctx(), "开始帧录制"))
+                            .on_hover_text(
+                                "在开启实时预览或运行任务前点此开始录制；任务/预览期间捕获到的帧会写入文件",
+                            )
+                            .clicked()
+                        {
+                            self.send_cmd(
+                                client,
+                                "开始帧录制",
+                                CoreCommand::StartFrameRecording(
+                                    self.frame_record_path_draft.trim().to_string(),
+                                ),
+                            );
+                        }
+
+                        ui.separator();
+                        if snapshot.frame_replaying {
+                            if ui.add(theme::danger_button("停止回放")).clicked() {
+                                self.send_cmd(
+                                    client,
+                                    "停止帧回放",
+                                    CoreCommand::StopFrameReplay,
+                                );
+                            }
+                            theme::badge(
+                                ui,
+                                "回放中",
+                                p.accent_sky,
+                                p.soft_tint(p.accent_sky),
+                            );
+                        } else if ui
+                            .add(theme::subtle_button(ui.ctx(), "加载帧回放"))
+                            .on_hover_text("从上方路径读取录制文件，代替实时窗口画面供预览与离线测试")
+                            .clicked()
+                        {
+                            self.send_cmd(
+                                client,
+                                "开始帧回放",
+                                CoreCommand::StartFrameReplay(
+                                    self.frame_record_path_draft.trim().to_string(),
+                                ),
+                            );
+                        }
+                    });
                 });
 
                 ui.add_space(8.0);

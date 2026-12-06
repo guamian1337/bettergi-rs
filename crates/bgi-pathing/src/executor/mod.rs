@@ -262,6 +262,16 @@ pub trait PathingHost {
     fn on_progress(&mut self, current_index: usize, total_points: usize);
     fn on_checkpoint(&mut self, _checkpoint: &PathingCheckpoint) {}
     fn on_log(&mut self, level: LogLevel, message: String);
+    /// 当前寻路/传送目标场景地图名（如 `"Teyvat"` / `"Enkanomiya"` / `"TheChasm"` 等）。
+    fn active_map_name(&self) -> &str {
+        "Teyvat"
+    }
+    /// 切换当前 CV 定位器所用的场景地图。
+    fn set_active_map(&mut self, _map_name: &str) {}
+    /// 当前游戏窗口客户区尺寸（用于大地图尚未 SIFT 命中时的地区抽屉点击）。
+    fn viewport_size(&self) -> (u32, u32) {
+        (1920, 1080)
+    }
 }
 
 struct KeyReleaseGuard<'a, H: PathingHost + ?Sized> {
@@ -278,6 +288,7 @@ impl<H: PathingHost + ?Sized> Drop for KeyReleaseGuard<'_, H> {
     fn drop(&mut self) {
         self.host.release_all_keys();
         self.host.set_map_match_method(None);
+        self.host.set_active_map("Teyvat");
     }
 }
 
@@ -320,6 +331,7 @@ impl PathExecutor {
         );
         host.focus_game_window();
         host.reset_minimap_prev_pos();
+        host.set_active_map(&task.info.map_name);
         host.set_map_match_method(task.info.map_match_method.as_deref());
 
         let guard = KeyReleaseGuard::new(host);

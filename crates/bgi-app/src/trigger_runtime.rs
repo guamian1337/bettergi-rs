@@ -54,8 +54,6 @@ pub(crate) struct TriggerRuntime {
     pending_auto_fishing: bool,
     auto_skip_settings: Arc<AutoSkipRuntimeSettings>,
     auto_eat_settings: Arc<AutoEatRuntimeSettings>,
-    task_skip_lease: Option<TriggerLease>,
-    task_eat_lease: Option<TriggerLease>,
 }
 
 impl TriggerRuntime {
@@ -84,8 +82,6 @@ impl TriggerRuntime {
             pending_auto_fishing: false,
             auto_skip_settings: auto_skip_settings.clone(),
             auto_eat_settings: auto_eat_settings.clone(),
-            task_skip_lease: None,
-            task_eat_lease: None,
         };
         runtime
             .install(install_builtin_triggers_with_settings(
@@ -365,39 +361,17 @@ impl TriggerRuntime {
     }
 
     pub(crate) fn set_builtin_config(&mut self, auto_skip: bool, auto_eat: bool) {
-        let skip_changed = self.auto_skip != auto_skip;
-        let eat_changed = self.auto_eat != auto_eat;
         self.auto_skip = auto_skip;
         self.auto_eat = auto_eat;
         self.dispatcher
             .set_enabled(&[builtin_triggers::AUTO_SKIP_TRIGGER_NAME], auto_skip);
         self.dispatcher
             .set_enabled(&[builtin_triggers::AUTO_EAT_TRIGGER_NAME], auto_eat);
-        if self.dispatcher.mode() == TriggerMode::Task {
-            if skip_changed {
-                self.set_task_builtin_lease(builtin_triggers::AUTO_SKIP_TRIGGER_NAME, auto_skip);
-            }
-            if eat_changed {
-                self.set_task_builtin_lease(builtin_triggers::AUTO_EAT_TRIGGER_NAME, auto_eat);
-            }
-        }
     }
 
-    fn set_task_builtin_lease(&mut self, name: &str, enabled: bool) {
-        let slot = if name == builtin_triggers::AUTO_SKIP_TRIGGER_NAME {
-            &mut self.task_skip_lease
-        } else {
-            &mut self.task_eat_lease
-        };
-        slot.take();
-        if enabled {
-            *slot = Some(
-                self.dispatcher
-                    .leases()
-                    .lease(name, serde_json::Value::Null)
-                    .expect("task lease overflow"),
-            );
-        }
+    pub(crate) fn set_combat_cd_enabled(&mut self, enabled: bool) {
+        self.dispatcher
+            .set_enabled(&[builtin_triggers::COMBAT_CD_TRIGGER_NAME], enabled);
     }
 
     pub(crate) fn set_auto_eat_observation(&mut self, observation: bgi_task::AutoEatObservation) {
@@ -487,14 +461,6 @@ impl TriggerRuntime {
             &[builtin_triggers::AUTO_PICK_TRIGGER_NAME],
             !enabled && self.standalone_auto_pick,
         );
-        self.set_task_builtin_lease(
-            builtin_triggers::AUTO_SKIP_TRIGGER_NAME,
-            enabled && self.auto_skip,
-        );
-        self.set_task_builtin_lease(
-            builtin_triggers::AUTO_EAT_TRIGGER_NAME,
-            enabled && self.auto_eat,
-        );
     }
 
     pub(crate) fn request_pathing(
@@ -534,8 +500,27 @@ impl TriggerRuntime {
         if self.recorder.is_some() {
             return Err("帧录制已在进行".into());
         }
-        self.recorder = Some(FrameRecorder::create(path).map_err(|e| e.to_string())?);
+        let raw = path.as_ref();
+        let target = if raw.as_os_str().is_empty() {
+            let secs = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            std::path::PathBuf::from(format!("log/replay/frames_{secs}.bgi"))
+        } else {
+            raw.to_path_buf()
+        };
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建帧录制目录失败: {e}"))?;
+        }
+        self.recorder = Some(FrameRecorder::create(target).map_err(|e| e.to_string())?);
         Ok(())
+    }
+
+    pub(crate) fn is_recording(&self) -> bool {
+        self.recorder.is_some()
     }
 
     pub(crate) fn stop_recording(&mut self) -> Result<(), String> {
@@ -746,7 +731,6 @@ mod tests {
 
     #[test]
     fn builtin_switches_preserve_state_and_follow_task_mode() {
-        use builtin_triggers::{AUTO_EAT_TRIGGER_NAME, AUTO_SKIP_TRIGGER_NAME};
         let mut runtime = TriggerRuntime::new(true, true);
         let mut context = frame(1, true);
         context.ui = UiCategory::Talk;
@@ -778,41 +762,23 @@ mod tests {
         );
 
         runtime.set_task_mode(true);
-        let names: Vec<_> = runtime
-            .task_leases()
-            .snapshot()
-            .into_iter()
-            .map(|lease| lease.name)
-            .collect();
-        assert_eq!(names, [AUTO_SKIP_TRIGGER_NAME, AUTO_EAT_TRIGGER_NAME]);
+        // 对齐 C# TaskTriggerDispatcher.BeginTask：进入任务模式后，全局 AutoSkip/AutoEat 自动停用，
+        // 仅允许任务自身显式租约或 ignore_pause=true 的常驻触发器运行。
+        assert!(runtime.task_leases().snapshot().is_empty());
+        assert!(!runtime.has_triggers());
+        assert!(tick(&mut runtime, 15, true).is_empty());
+
+        // 预留的 CombatCd 常驻触发器不受任务模式与 PauseController 暂停影响。
+        runtime.set_combat_cd_enabled(true);
+        let _pause = runtime.task_pauses().pause().unwrap();
         assert!(runtime.has_triggers());
-        let eat_lease_id = runtime
-            .task_leases()
-            .snapshot()
-            .into_iter()
-            .find(|lease| lease.name == AUTO_EAT_TRIGGER_NAME)
-            .unwrap()
-            .id;
-        runtime.set_builtin_config(false, true);
-        let names: Vec<_> = runtime
-            .task_leases()
-            .snapshot()
-            .into_iter()
-            .map(|lease| lease.name)
-            .collect();
-        assert_eq!(names, [AUTO_EAT_TRIGGER_NAME]);
-        assert_eq!(
-            runtime
-                .task_leases()
-                .snapshot()
-                .into_iter()
-                .find(|lease| lease.name == AUTO_EAT_TRIGGER_NAME)
-                .unwrap()
-                .id,
-            eat_lease_id
-        );
+        assert!(tick(&mut runtime, 16, true).is_empty());
+        drop(_pause);
+        runtime.set_combat_cd_enabled(false);
+
         runtime.set_task_mode(false);
         assert!(runtime.task_leases().snapshot().is_empty());
+        assert!(runtime.has_triggers());
     }
 
     #[test]

@@ -765,11 +765,14 @@ mod tests {
     use super::*;
 
     fn teyvat_map_dir_for_tests() -> PathBuf {
-        crate::assets::teyvat_map_dir_override()
-            .or_else(crate::assets::nuget_teyvat_map_dir)
-            .unwrap_or_else(|| {
-                Path::new(r"d:\bgiprro\bgi_publish_new\Assets\Map\Teyvat").to_path_buf()
-            })
+        crate::assets::teyvat_map_dir_override().unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("assets")
+                .join("Map")
+                .join("Teyvat")
+        })
     }
 
     #[test]

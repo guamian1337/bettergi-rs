@@ -265,6 +265,41 @@ pub const TEYVAT_COUNTRY_ANCHORS: &[CountryAnchor] = &[
     },
 ];
 
+/// 判断地图名是否为提瓦特大陆（空字符串也按提瓦特处理）。
+pub fn is_teyvat_map(map_name: &str) -> bool {
+    let trimmed = map_name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("Teyvat")
+        || trimmed == "提瓦特"
+        || trimmed == "提瓦特大陆"
+}
+
+/// 非提瓦特子地图在游戏大地图右侧地区抽屉中的名称与 OCR 匹配别名。
+pub fn submap_switch_aliases(map_name: &str) -> Option<(&'static str, &'static [&'static str])> {
+    let trimmed = map_name.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "thechasm" | "the_chasm" | "chasm" => {
+            Some(("层岩巨渊·地下矿区", &["层岩巨渊", "地下矿区"]))
+        }
+        "enkanomiya" => Some(("渊下宫", &["渊下宫", "渊下宮"])),
+        "seaofbygoneeras" | "sea_of_bygone_eras" => Some(("旧日之海", &["旧日之海"])),
+        "ancientsacredmountain" | "ancient_sacred_mountain" => Some(("远古圣山", &["远古圣山"])),
+        "templeofspace" | "temple_of_space" => Some(("空之神殿", &["空之神殿", "空间神殿"])),
+        "mooncanon" | "moon_canon" => Some(("霜月", &["霜月", "月之典"])),
+        _ => match trimmed {
+            "层岩巨渊" | "层岩巨渊·地下矿区" | "地下矿区" => {
+                Some(("层岩巨渊·地下矿区", &["层岩巨渊", "地下矿区"]))
+            }
+            "渊下宫" | "渊下宮" => Some(("渊下宫", &["渊下宫", "渊下宮"])),
+            "旧日之海" => Some(("旧日之海", &["旧日之海"])),
+            "远古圣山" => Some(("远古圣山", &["远古圣山"])),
+            "空之神殿" | "空间神殿" => Some(("空之神殿", &["空之神殿", "空间神殿"])),
+            "霜月" | "月之典" => Some(("霜月", &["霜月", "月之典"])),
+            _ => None,
+        },
+    }
+}
+
 pub fn should_switch_country(
     current_center: Option<(f64, f64)>,
     target_x: f64,

@@ -641,7 +641,7 @@ fn go_to_katheryne(
         return Ok(());
     }
 
-    let json_dir = assets_dir.join("GameTask/Common/Element/Assets/Json");
+    let json_dir = resolve_game_task_dir(assets_dir).join("Common/Element/Assets/Json");
     let preferred = json_dir.join(format!("冒险家协会_{country}.json"));
     let fallback = json_dir.join("冒险家协会_蒙德.json");
     let path = if preferred.is_file() {
@@ -717,6 +717,7 @@ fn step_expedition(
 ) -> Result<(), String> {
     host.ensure_focus()?;
     go_to_katheryne(host, assets_dir, country)?;
+    let _pause = host.pauses.pause().map_err(|e| e.to_string())?;
     if open_katheryne_dialog(host)?
         && let Some((_, ex, ey)) = ocr_find_text(host, [0.55, 0.30, 0.90, 0.85], &["探索派遣"])?
     {
@@ -763,7 +764,8 @@ fn step_claim_daily_rewards(
     // 2. 传送并前往冒险家协会凯瑟琳
     go_to_katheryne(host, assets_dir, country)?;
 
-    // 3. 按 F 与凯瑟琳对话并跳过开场白，等待右侧选项出现
+    // 3. 按 F 与凯瑟琳对话并跳过开场白，等待右侧选项出现（全程暂停 AutoSkip/AutoPick 防抢点）
+    let _pause = host.pauses.pause().map_err(|e| e.to_string())?;
     if open_katheryne_dialog(host)?
         && let Some((_, dx, dy)) =
             ocr_find_text(host, [0.55, 0.30, 0.90, 0.85], &["领取「每日委托」", "每日委托"])?

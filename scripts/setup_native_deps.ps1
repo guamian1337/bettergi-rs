@@ -1,5 +1,5 @@
 param(
-    [string]$OrtSourceDir = "d:\bgiprro\bgi_publish_new\runtimes\win-x64\native",
+    [string]$OrtSourceDir = "",
     [switch]$DownloadOpenCv,
     [switch]$SyncNuGetAssets
 )
@@ -12,20 +12,24 @@ $OpenCvVendorDir = Join-Path $VendorDir "opencv"
 
 New-Item -ItemType Directory -Force -Path $OrtVendorDir | Out-Null
 
-# 1. Copy ONNX Runtime dynamic library for ort (`load-dynamic`)
-$ortDll = Join-Path $OrtSourceDir "onnxruntime.dll"
-if (Test-Path $ortDll) {
-    Copy-Item $ortDll (Join-Path $OrtVendorDir "onnxruntime.dll") -Force
-    Write-Host "[OK] Copied onnxruntime.dll to $OrtVendorDir"
-} else {
-    Write-Warning "onnxruntime.dll not found at $ortDll"
-}
-
-foreach ($extra in @("DirectML.dll")) {
-    $p = Join-Path $OrtSourceDir $extra
-    if (Test-Path $p) {
-        Copy-Item $p (Join-Path $OrtVendorDir $extra) -Force
+# 1. Copy ONNX Runtime dynamic library for ort (`load-dynamic`) when -OrtSourceDir is provided
+if (-not [string]::IsNullOrWhiteSpace($OrtSourceDir)) {
+    $ortDll = Join-Path $OrtSourceDir "onnxruntime.dll"
+    if (Test-Path $ortDll) {
+        Copy-Item $ortDll (Join-Path $OrtVendorDir "onnxruntime.dll") -Force
+        Write-Host "[OK] Copied onnxruntime.dll to $OrtVendorDir"
+    } else {
+        Write-Warning "onnxruntime.dll not found at $ortDll"
     }
+
+    foreach ($extra in @("DirectML.dll")) {
+        $p = Join-Path $OrtSourceDir $extra
+        if (Test-Path $p) {
+            Copy-Item $p (Join-Path $OrtVendorDir $extra) -Force
+        }
+    }
+} elseif (-not (Test-Path (Join-Path $OrtVendorDir "onnxruntime.dll"))) {
+    Write-Warning "onnxruntime.dll not found in $OrtVendorDir (pass -OrtSourceDir <path> to copy it)"
 }
 
 # Also place copies beside debug/release targets if target dir exists

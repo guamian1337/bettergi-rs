@@ -535,6 +535,28 @@ impl PathingHost for CorePathingHost {
             .set_minimap_match_method(method.map(str::to_string));
     }
 
+    fn active_map_name(&self) -> &str {
+        self.cv_ocr.lock().unwrap().active_map_kind().as_str()
+    }
+
+    fn set_active_map(&mut self, map_name: &str) {
+        self.cv_ocr.lock().unwrap().set_active_map(map_name);
+    }
+
+    fn viewport_size(&self) -> (u32, u32) {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+        let mut rect = RECT::default();
+        if unsafe { GetClientRect(HWND(self.hwnd as *mut core::ffi::c_void), &mut rect) }.is_ok() {
+            let w = (rect.right - rect.left).max(0) as u32;
+            let h = (rect.bottom - rect.top).max(0) as u32;
+            if w > 0 && h > 0 {
+                return (w, h);
+            }
+        }
+        (1920, 1080)
+    }
+
     fn sleep_ms(&mut self, ms: u64) {
         let slice = 25u64;
         let mut rem = ms;
@@ -678,10 +700,35 @@ impl PathingHost for CorePathingHost {
         }))
     }
 
-    /// 路径动作 `linnea_mining`：复用采矿任务的瞄准闭环。
-    ///
-    /// 角色切换不在本层：路径里请先自行切到莉奈娅，否则识别不到 ore 会按"未找到目标"返回错误。
+    /// 路径动作 `linnea_mining`：先自动识别队伍并切换至莉奈娅，再复用采矿任务的瞄准闭环。
     fn run_linnea_mining(&mut self, params: Option<&str>) -> Result<(), String> {
+        let mut team = match crate::fight_host::recognize_team_with_retry(self) {
+            Ok(recognition) => crate::combat_vision::avatars_from_team(&recognition),
+            Err(err) => {
+                self.on_log(
+                    LogLevel::Error,
+                    format!("linnea_mining: 队伍识别未初始化成功，跳过采矿: {err}"),
+                );
+                return Ok(());
+            }
+        };
+        let Some(linnea_idx) = team
+            .iter()
+            .position(|a| a.name == "莉奈娅" || a.name.eq_ignore_ascii_case("Linnea"))
+        else {
+            self.on_log(LogLevel::Error, "linnea_mining: 队伍中未找到莉奈娅！".into());
+            return Ok(());
+        };
+        if !bgi_task::fight::engine::try_switch(self, &mut team[linnea_idx], 4, false)
+            .unwrap_or_else(|err| {
+                self.on_log(LogLevel::Error, format!("linnea_mining: 切人到莉奈娅失败: {err}"));
+                false
+            })
+        {
+            return Ok(());
+        }
+        self.sleep_ms(500);
+
         let (mine_count, scan_rounds) = bgi_task::parse_linnea_mining_params(params);
         let config = MiningRunConfig {
             mine_count,

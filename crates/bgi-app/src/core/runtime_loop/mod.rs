@@ -1,0 +1,675 @@
+﻿mod capture_tick;
+mod recognition_tick;
+mod task_events;
+mod vision_events;
+
+#[allow(unused_imports)]
+use super::*;
+
+pub(super) struct LoopCtx<'a> {
+    pub snapshot: &'a mut UiSnapshot,
+    pub persisted_config_path: &'a PathBuf,
+    pub cv_ocr: &'a Arc<Mutex<CvOcrServices>>,
+    pub raw_hub: &'a Option<RawInputHub>,
+    pub group_runner: &'a mut GroupRunner,
+    pub group_task_id: &'a mut Option<u64>,
+    pub pool: &'a Arc<FrameBufferPool>,
+    pub trigger_runtime: &'a mut TriggerRuntime,
+    pub capturer: &'a Arc<Mutex<ActiveCapturer>>,
+    pub pathing_tx: &'a mpsc::UnboundedSender<PathingEvent>,
+    pub script_tx: &'a mpsc::UnboundedSender<ScriptFinished>,
+    pub active_script: &'a mut Option<ActiveScript>,
+    pub active_pathing: &'a mut Option<ActiveTask>,
+    pub next_task_id: &'a mut u64,
+    pub frame_seq: &'a mut u64,
+    pub dbg_seq: &'a mut u64,
+    pub pace: &'a mut CapturePaceState,
+    pub next_capture_at: &'a mut tokio::time::Instant,
+    pub scheduler: &'a mut FrameScheduler,
+    pub pending_frames: &'a mut VecDeque<(u64, Option<u64>, CapturedFrame, std::time::Instant)>,
+    pub pipeline: &'a mut PipelineMetrics,
+    pub last_ui: &'a mut UiCategory,
+    pub last_ui_classification: &'a mut tokio::time::Instant,
+    pub pending_auto_pick: &'a mut Option<PendingAutoPick>,
+    pub last_talk_seen_at: &'a mut Option<std::time::Instant>,
+    pub last_auto_skip_option_probe: &'a mut std::time::Instant,
+    pub option_first_seen_at: &'a mut Option<std::time::Instant>,
+    pub game_loading: &'a mut crate::game_loading::GameLoadingSession,
+    pub last_option_click_at: &'a mut std::time::Instant,
+    pub last_black_click_at: &'a mut std::time::Instant,
+    pub last_tp_candidate_click_at: &'a mut Option<std::time::Instant>,
+    pub last_tp_teleport_click_at: &'a mut std::time::Instant,
+    pub quick_tp_cooldown_until: &'a mut std::time::Instant,
+    pub skill_cd_state: &'a mut crate::skill_cd::SkillCdTriggerState,
+    pub last_auto_fishing_launch: &'a mut std::time::Instant,
+    pub last_map_mask_probe: &'a mut std::time::Instant,
+    pub cached_map_markers: &'a mut Option<(bgi_control::MapMaskConfig, Vec<crate::overlay_features::MapMarker>)>,
+    pub km_recorder: &'a mut crate::quick_tasks::KeyMouseRecorder,
+    pub pending_vision: &'a mut Option<PendingVision>,
+    pub last_preview_sent: &'a mut tokio::time::Instant,
+    pub force_trigger_eval: &'a mut bool,
+    pub auto_pick_matcher_cache: &'a Arc<Mutex<Option<bgi_cv::auto_pick_templates::AutoPickPromptMatcher>>>,
+    pub core: &'a CoreEndpoint,
+}
+
+enum SelectAction {
+    None,
+    Raw(RawInputSignal),
+    Script(ScriptFinished),
+    Pathing(PathingEvent),
+    AutoPick(vision_events::AutoPickJoinResult),
+    Vision(Result<VisionStepOutput, tokio::task::JoinError>),
+    RecognitionTick,
+    CaptureTick,
+}
+
+pub(super) async fn run_core_loop(
+    mut core: CoreEndpoint,
+    initial_snapshot: UiSnapshot,
+    persisted_config_path: PathBuf,
+) {
+    let mut snapshot = initial_snapshot;
+
+    if snapshot.config.assets_dir.is_empty()
+        && let Some(found) = resolve_default_assets_dir()
+    {
+        snapshot.config.assets_dir = found.to_string_lossy().into_owned();
+    }
+
+    let cv_ocr = Arc::new(Mutex::new(CvOcrServices::new(
+        PathBuf::from(&snapshot.config.assets_dir),
+        core.log_publisher(),
+        bgi_cv::teyvat_minimap::FineGrayMode::parse(&snapshot.config.map_gray_mode),
+    )));
+
+    let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<RawInputSignal>();
+    let raw_hub = match RawInputHub::start(snapshot.config.hotkeys.clone(), move |sig| {
+        let _ = raw_tx.send(sig);
+    }) {
+        Ok(hub) => {
+            snapshot.raw_input_active = true;
+            core.emit_log(
+                LogLevel::Info,
+                "RawInputHub",
+                "进程级单例 RawInputHub 已就绪 (已启用 hDevice==NULL 回环过滤)",
+            );
+            Some(hub)
+        }
+        Err(e) => {
+            snapshot.raw_input_active = false;
+            snapshot.raw_input_error = Some(e.to_string());
+            core.emit_log(LogLevel::Error, "RawInputHub", e.to_string());
+            None
+        }
+    };
+
+    snapshot.available_windows = enumerate_candidate_windows(&snapshot.config.preferred_process);
+    if let Some(pref) = snapshot
+        .available_windows
+        .iter()
+        .find(|w| {
+            w.process_name
+                .eq_ignore_ascii_case(&snapshot.config.preferred_process)
+        })
+        .cloned()
+    {
+        snapshot.selected_window = Some(pref);
+    }
+
+    // 配置组执行器：User 目录与 config_store 一致（exe 父目录/User）。
+    let user_dir = persisted_config_path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+
+    if snapshot.config.pathing_dir.is_empty()
+        && let Some(default_dir) = resolve_default_pathing_dir(&user_dir)
+    {
+        snapshot.config.pathing_dir = default_dir.to_string_lossy().into_owned();
+    }
+
+    let (path_scan_tx, mut path_scan_rx) =
+        mpsc::unbounded_channel::<(String, Vec<bgi_control::PathSummary>, u128)>();
+    if !snapshot.config.pathing_dir.is_empty() {
+        let dir = snapshot.config.pathing_dir.clone();
+        let tx = path_scan_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let scanned = bgi_pathing::scan_path_directory(&dir, usize::MAX);
+            let _ = tx.send((dir, scanned, started.elapsed().as_millis()));
+        });
+    }
+
+    snapshot.fight_strategies = crate::fight_host::list_fight_strategies();
+    let domains = crate::domain_leyline::load_domains(Path::new(&snapshot.config.assets_dir));
+    snapshot.domain_names = domains.iter().map(|d| d.name.clone()).collect();
+    snapshot.domain_catalog = domains
+        .into_iter()
+        .map(|d| bgi_control::DomainCatalogEntry {
+            name: d.name,
+            category: d.category,
+            country: d.country,
+            rewards: d.rewards,
+        })
+        .collect();
+
+    let repos_dir = crate::config_store::repos_dir();
+    let (repo_tx, mut repo_rx) = mpsc::unbounded_channel::<RepoAsyncResult>();
+    {
+        let rdir = repos_dir.clone();
+        let udir = user_dir.clone();
+        let cfg = snapshot.config.script_repo.clone();
+        let rtx = repo_tx.clone();
+        tokio::spawn(async move {
+            let auto_upd = cfg.auto_update_subscribed;
+            let res = tokio::task::spawn_blocking(move || {
+                let mut msg = None;
+                let mut rescan = false;
+                if auto_upd
+                    && let Ok((ok, _fail)) =
+                        crate::script_repo::checkout::update_all_subscribed(&rdir, &udir, &cfg)
+                    && ok > 0
+                {
+                    rescan = true;
+                    msg = Some((
+                        LogLevel::Info,
+                        format!("启动自动更新完成：已更新 {ok} 个订阅脚本"),
+                    ));
+                }
+                let cat = crate::script_repo::index::build_repo_catalog_snapshot(
+                    &rdir,
+                    &udir,
+                    &cfg,
+                    false,
+                    String::new(),
+                );
+                RepoAsyncResult {
+                    catalog: cat,
+                    rescan_local: rescan,
+                    toast_log: msg,
+                    updated_config_time: None,
+                    add_to_group: None,
+                }
+            })
+            .await;
+            if let Ok(r) = res {
+                let _ = rtx.send(r);
+            }
+        });
+    }
+
+    let mut group_runner = GroupRunner::new(&user_dir);
+    if let Err(err) = group_runner.migrate_one_dragon_if_empty(&snapshot.config.one_dragon) {
+        tracing::warn!("迁移默认一条龙到配置组失败: {err}");
+    }
+    // 当前正在执行的路径任务是否属于配置组（避免与手动寻路的 Finished 混淆）。
+    let mut group_task_id: Option<u64> = None;
+    snapshot.script_groups = group_runner.summaries();
+    let (js_valid, js_invalid) = crate::script_group::list_js_scripts_with_diagnostics(&user_dir);
+    snapshot.js_scripts = js_valid;
+    snapshot.invalid_js_scripts = js_invalid;
+    snapshot.key_mouse_scripts = crate::script_group::list_key_mouse_scripts(&user_dir);
+
+    core.publish_snapshot(Arc::new(snapshot.clone()));
+    core.emit_log(
+        LogLevel::Info,
+        "Core",
+        format!(
+            "BetterGI-RS 核心启动完成：候选窗口 {} 个，配置组 {} 个，JS {} 个，战斗策略 {} 个，路线正在后台加载，Assets={}",
+            snapshot.available_windows.len(),
+            snapshot.script_groups.len(),
+            snapshot.js_scripts.len(),
+            snapshot.fight_strategies.len(),
+            snapshot.config.assets_dir
+        ),
+    );
+
+    let pool = Arc::new(FrameBufferPool::new(4));
+    let mut trigger_runtime =
+        TriggerRuntime::new(snapshot.config.auto_skip, snapshot.config.auto_eat);
+    trigger_runtime.set_auto_skip_options(
+        snapshot.config.auto_skip_quick_advance,
+        snapshot.config.auto_skip_interval_ms,
+    );
+    trigger_runtime.set_auto_eat_options(
+        snapshot.config.auto_eat_recover_cooldown_ms,
+        snapshot.config.auto_eat_revive_cooldown_ms,
+    );
+    trigger_runtime.set_quick_teleport_enabled(snapshot.config.quick_teleport);
+    trigger_runtime.set_auto_fishing_trigger(snapshot.config.auto_fishing_trigger);
+    trigger_runtime.set_combat_cd_enabled(snapshot.config.skill_cd.enabled);
+    crate::commands::sync_standalone_auto_pick(&snapshot, &mut trigger_runtime, &core);
+    let capturer: Arc<Mutex<ActiveCapturer>> = Arc::new(Mutex::new(None));
+    let (pathing_tx, mut pathing_rx) = mpsc::unbounded_channel::<PathingEvent>();
+    let (script_tx, mut script_rx) = mpsc::unbounded_channel::<ScriptFinished>();
+    let mut active_script: Option<ActiveScript> = None;
+    let mut active_pathing: Option<ActiveTask> = None;
+    let mut next_task_id = 1u64;
+    let mut frame_seq = 0u64;
+    let mut dbg_seq = 0u64;
+    let mut pace = CapturePaceState::new();
+    let mut next_capture_at = tokio::time::Instant::now();
+    let mut idle_gc_interval = tokio::time::interval(Duration::from_secs(5));
+    let mut scheduler = FrameScheduler::new(Duration::from_millis(50), 4);
+    let mut pending_frames: VecDeque<(u64, Option<u64>, CapturedFrame, std::time::Instant)> =
+        VecDeque::new();
+    let mut pipeline = PipelineMetrics::default();
+    let mut last_ui = UiCategory::Unknown;
+    let mut last_ui_classification = tokio::time::Instant::now() - Duration::from_secs(1);
+    let mut pending_auto_pick: Option<PendingAutoPick> = None;
+    let mut last_talk_seen_at: Option<std::time::Instant> = None;
+    let mut last_auto_skip_option_probe = std::time::Instant::now() - Duration::from_secs(1);
+    let mut option_first_seen_at: Option<std::time::Instant> = None;
+    let mut game_loading = crate::game_loading::GameLoadingSession::default();
+    let mut last_option_click_at = std::time::Instant::now() - Duration::from_secs(1);
+    let mut last_black_click_at = std::time::Instant::now() - Duration::from_secs(2);
+    let mut last_tp_candidate_click_at: Option<std::time::Instant> = None;
+    let mut last_tp_teleport_click_at = std::time::Instant::now() - Duration::from_secs(1);
+    let mut quick_tp_cooldown_until = std::time::Instant::now();
+    let mut skill_cd_state = crate::skill_cd::SkillCdTriggerState::default();
+    let mut prev_skill_cd_enabled = snapshot.config.skill_cd.enabled;
+    let mut last_auto_fishing_launch = std::time::Instant::now() - Duration::from_secs(5);
+    let mut last_map_mask_probe = std::time::Instant::now() - Duration::from_secs(2);
+    let mut cached_map_markers: Option<(
+        bgi_control::MapMaskConfig,
+        Vec<crate::overlay_features::MapMarker>,
+    )> = None;
+    let mut km_recorder = crate::quick_tasks::KeyMouseRecorder::default();
+    let mut km_poll_interval = tokio::time::interval(Duration::from_millis(16));
+    let mut pending_vision: Option<PendingVision> = None;
+    let mut last_preview_sent = tokio::time::Instant::now() - Duration::from_secs(1);
+    let mut force_trigger_eval = false;
+    let auto_pick_matcher_cache = cv_ocr.lock().unwrap().auto_pick_matcher_cache();
+
+    let (dialog_tx, mut dialog_rx) = mpsc::unbounded_channel::<CoreCommand>();
+
+    loop {
+        if active_pathing.is_none()
+            && !snapshot.task_state.is_task_active()
+            && trigger_runtime.has_pending_pathing()
+        {
+            let (name, file_path) = trigger_runtime
+                .take_pathing_request()
+                .expect("pending pathing checked");
+            snapshot.active_path_file = Some(file_path);
+            let result = handle_command(
+                CoreCommand::StartBasicPathing,
+                &mut snapshot,
+                &raw_hub,
+                &capturer,
+                &pool,
+                &mut frame_seq,
+                &mut dbg_seq,
+                &mut pace,
+                &cv_ocr,
+                &mut trigger_runtime,
+                &mut active_pathing,
+                &mut next_task_id,
+                &pathing_tx,
+                &core,
+            )
+            .await;
+            if let Err(error) = result {
+                core.emit_log(
+                    LogLevel::Warn,
+                    "Trigger",
+                    format!("启动请求任务 {name} 失败: {error}"),
+                );
+            }
+        }
+        let skill_cd_toggled = prev_skill_cd_enabled != snapshot.config.skill_cd.enabled;
+        prev_skill_cd_enabled = snapshot.config.skill_cd.enabled;
+        if skill_cd_toggled {
+            trigger_runtime.set_combat_cd_enabled(prev_skill_cd_enabled);
+        }
+        let triggers_active = trigger_runtime.has_triggers();
+        let trigger_leases = trigger_runtime.lease_status();
+        let frame_recording = trigger_runtime.is_recording();
+        let frame_replaying = trigger_runtime.is_replaying();
+        if triggers_active != snapshot.triggers_active
+            || trigger_leases != snapshot.trigger_leases
+            || frame_recording != snapshot.frame_recording
+            || frame_replaying != snapshot.frame_replaying
+            || skill_cd_toggled
+        {
+            if (triggers_active && !snapshot.triggers_active) || (skill_cd_toggled && prev_skill_cd_enabled) {
+                force_trigger_eval = true;
+            }
+            snapshot.triggers_active = triggers_active;
+            snapshot.trigger_leases = trigger_leases;
+            snapshot.frame_recording = frame_recording;
+            snapshot.frame_replaying = frame_replaying;
+            if let Ok(mut cap_guard) = capturer.try_lock() {
+                crate::capture_host::sync_capturer_interval(&snapshot, &mut cap_guard, &core);
+            }
+            core.publish_snapshot(Arc::new(snapshot.clone()));
+        }
+        let capture_needed = snapshot.preview_enabled
+            || snapshot.capturer_active
+            || (snapshot.triggers_active && snapshot.task_state.is_task_active())
+            || trigger_runtime.is_replaying();
+        let preview_period = Duration::from_millis(
+            (1000 / snapshot.config.preview_fps.clamp(1, 60)).max(16) as u64,
+        );
+        let triggers_running = (snapshot.triggers_active || snapshot.config.skill_cd.enabled)
+            && (snapshot.capturer_active || snapshot.task_state.is_task_active());
+        let preview_interval = if triggers_running || trigger_runtime.is_replaying() {
+            if snapshot.preview_enabled {
+                preview_period.min(Duration::from_millis(50))
+            } else {
+                Duration::from_millis(50)
+            }
+        } else {
+            preview_period
+        };
+
+        let next_recognition_at = scheduler
+            .next_deadline()
+            .map(tokio::time::Instant::from_std);
+
+        let select_action = tokio::select! {
+            Some(repo_res) = repo_rx.recv() => {
+                snapshot.repo_catalog = repo_res.catalog;
+                if let Some(ts) = repo_res.updated_config_time {
+                    let prev_cfg = snapshot.config.clone();
+                    snapshot.config.script_repo.last_update_epoch_secs = ts;
+                    let _ = persist_config(
+                        &persisted_config_path,
+                        &prev_cfg,
+                        &snapshot.config,
+                        &core,
+                    );
+                }
+                if repo_res.rescan_local {
+                    let (js_valid, js_invalid) =
+                        crate::script_group::list_js_scripts_with_diagnostics(&user_dir);
+                    snapshot.js_scripts = js_valid;
+                    snapshot.invalid_js_scripts = js_invalid;
+                    snapshot.fight_strategies = crate::fight_host::list_fight_strategies();
+                    if !snapshot.config.pathing_dir.is_empty() {
+                        let dir = snapshot.config.pathing_dir.clone();
+                        let tx = path_scan_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let started = std::time::Instant::now();
+                            let scanned = bgi_pathing::scan_path_directory(&dir, usize::MAX);
+                            let _ = tx.send((dir, scanned, started.elapsed().as_millis()));
+                        });
+                    }
+                }
+                if let Some((group_name, items)) = repo_res.add_to_group
+                    && !items.is_empty()
+                {
+                    if let Ok(added) = group_runner.batch_add_projects(&group_name, &items) {
+                        snapshot.script_groups = group_runner.summaries();
+                        core.emit_log(
+                            LogLevel::Info,
+                            "ScriptGroup",
+                            format!("已同步将 {added} 项加入配置组「{group_name}」"),
+                        );
+                    }
+                }
+                if let Some((lvl, msg)) = repo_res.toast_log {
+                    core.emit_log(lvl, "ScriptRepo", msg);
+                }
+                core.publish_snapshot(Arc::new(snapshot.clone()));
+                SelectAction::None
+            }
+            Some((scanned_dir, scanned_paths, elapsed_ms)) = path_scan_rx.recv() => {
+                if scanned_dir == snapshot.config.pathing_dir {
+                    snapshot.paths = scanned_paths;
+                    if snapshot.active_path_file.is_none() {
+                        snapshot.active_path_file = snapshot.paths.first().map(|p| p.file_path.clone());
+                    }
+                    core.emit_log(
+                        LogLevel::Info,
+                        "Pathing",
+                        format!(
+                            "后台路线扫描完成：{} 条（耗时 {} ms）",
+                            snapshot.paths.len(),
+                            elapsed_ms
+                        ),
+                    );
+                    core.publish_snapshot(Arc::new(snapshot.clone()));
+                }
+                SelectAction::None
+            }
+            maybe_env = async {
+                tokio::select! {
+                    env = core.cmd_rx.recv() => env,
+                    cmd = dialog_rx.recv() => cmd.map(|cmd| {
+                        let (reply, _) = tokio::sync::oneshot::channel();
+                        bgi_control::CommandEnvelope { cmd, reply }
+                    }),
+                }
+            } => {
+                let Some(env) = maybe_env else {
+                    break;
+                };
+                let was_preview = snapshot.preview_enabled;
+                let was_capturing = snapshot.capturer_active;
+                let is_shutdown = matches!(env.cmd, CoreCommand::ShutdownCore);
+                let previous_config = snapshot.config.clone();
+
+                // 配置组 / 异步文件导入 / JS 脚本命令由本层处理。
+                if let Some(action) = group_commands::group_command_action(&env.cmd) {
+                    let result = group_commands::handle_group_command(
+                        &env.cmd,
+                        &mut snapshot,
+                        &raw_hub,
+                        &capturer,
+                        &pool,
+                        &mut frame_seq,
+                        &mut dbg_seq,
+                        &mut pace,
+                        &cv_ocr,
+                        &mut trigger_runtime,
+                        &mut active_pathing,
+                        &mut active_script,
+                        &mut next_task_id,
+                        &mut group_task_id,
+                        &pathing_tx,
+                        &script_tx,
+                        &dialog_tx,
+                        &core,
+                        &user_dir,
+                        &repos_dir,
+                        &repo_tx,
+                        &mut group_runner,
+                        &mut km_recorder,
+                        &persisted_config_path,
+                        &previous_config,
+                    )
+                    .await;
+                    if let Err(ref err) = result {
+                        core.emit_log(LogLevel::Warn, "ScriptGroup", format!("{action} 失败: {err}"));
+                    }
+                    let _ = env.reply.send(result);
+                    core.publish_snapshot(Arc::new(snapshot.clone()));
+                    continue;
+                }
+
+                let mut result = handle_command(
+                    env.cmd,
+                    &mut snapshot,
+                    &raw_hub,
+                    &capturer,
+                    &pool,
+                    &mut frame_seq,
+                    &mut dbg_seq,
+                    &mut pace,
+                    &cv_ocr,
+                    &mut trigger_runtime,
+                    &mut active_pathing,
+                    &mut next_task_id,
+                    &pathing_tx,
+                    &core,
+                ).await;
+                if result.is_ok() {
+                    result = persist_config(
+                        &persisted_config_path,
+                        &previous_config,
+                        &snapshot.config,
+                        &core,
+                    );
+                }
+                if (!was_preview && snapshot.preview_enabled)
+                    || (!was_capturing && snapshot.capturer_active)
+                    || previous_config.preview_fps != snapshot.config.preview_fps
+                {
+                    pace.reset();
+                    next_capture_at = tokio::time::Instant::now();
+                }
+                if !was_capturing && snapshot.capturer_active {
+                    game_loading.start(
+                        snapshot.config.genshin_start.auto_enter_game_enabled,
+                        &snapshot.config.genshin_start.install_path,
+                    );
+                    if game_loading.is_active() {
+                        core.emit_log(
+                            LogLevel::Info,
+                            "GameLoading",
+                            "自动开门已就绪：将在 5 分钟内自动识别并点击进入游戏 / 空月祝福",
+                        );
+                    }
+                } else if was_capturing && !snapshot.capturer_active {
+                    game_loading.stop();
+                }
+                if let Ok(mut cap_guard) = capturer.try_lock() {
+                    crate::capture_host::sync_capturer_interval(&snapshot, &mut cap_guard, &core);
+                }
+                if let Err(ref err) = result {
+                    core.emit_log(LogLevel::Warn, "Core", format!("指令执行失败: {err}"));
+                }
+                let _ = env.reply.send(result);
+                core.publish_snapshot(Arc::new(snapshot.clone()));
+                if is_shutdown {
+                    break;
+                }
+                SelectAction::None
+            }
+            Some(sig) = raw_rx.recv() => SelectAction::Raw(sig),
+            Some(finished) = script_rx.recv() => SelectAction::Script(finished),
+            Some(pev) = pathing_rx.recv() => SelectAction::Pathing(pev),
+            result = async {
+                let join = &mut pending_auto_pick.as_mut().expect("guarded job").join;
+                std::future::poll_fn(|cx| std::pin::Pin::new(&mut *join).poll(cx)).await
+            }, if pending_auto_pick.is_some() => SelectAction::AutoPick(result),
+            vision_res = async {
+                let join = &mut pending_vision.as_mut().expect("guarded vision").join;
+                std::future::poll_fn(|cx| std::pin::Pin::new(&mut *join).poll(cx)).await
+            }, if pending_vision.is_some() => SelectAction::Vision(vision_res),
+            _ = tokio::time::sleep_until(next_recognition_at.unwrap_or(tokio::time::Instant::now())), if next_recognition_at.is_some() => SelectAction::RecognitionTick,
+            _ = tokio::time::sleep_until(next_capture_at), if capture_needed => SelectAction::CaptureTick,
+            _ = km_poll_interval.tick(), if km_recorder.is_active() => {
+                km_recorder.poll_mouse();
+                SelectAction::None
+            }
+            _ = idle_gc_interval.tick() => {
+                snapshot.runtime_metrics = metrics_snapshot(&scheduler, &pipeline);
+                core.publish_snapshot(Arc::new(snapshot.clone()));
+                let unloaded = {
+                    let mut guard = cv_ocr.lock().unwrap();
+                    guard.unload_idle()
+                };
+                if !unloaded.is_empty() {
+                    core.emit_log(
+                        LogLevel::Info,
+                        "IdleUnload",
+                        format!("空闲超时已自动卸载缓存: {}", unloaded.join(", ")),
+                    );
+                }
+                SelectAction::None
+            }
+        };
+
+        if !matches!(select_action, SelectAction::None) {
+            let mut ctx = LoopCtx {
+                snapshot: &mut snapshot,
+                persisted_config_path: &persisted_config_path,
+                cv_ocr: &cv_ocr,
+                raw_hub: &raw_hub,
+                group_runner: &mut group_runner,
+                group_task_id: &mut group_task_id,
+                pool: &pool,
+                trigger_runtime: &mut trigger_runtime,
+                capturer: &capturer,
+                pathing_tx: &pathing_tx,
+                script_tx: &script_tx,
+                active_script: &mut active_script,
+                active_pathing: &mut active_pathing,
+                next_task_id: &mut next_task_id,
+                frame_seq: &mut frame_seq,
+                dbg_seq: &mut dbg_seq,
+                pace: &mut pace,
+                next_capture_at: &mut next_capture_at,
+                scheduler: &mut scheduler,
+                pending_frames: &mut pending_frames,
+                pipeline: &mut pipeline,
+                last_ui: &mut last_ui,
+                last_ui_classification: &mut last_ui_classification,
+                pending_auto_pick: &mut pending_auto_pick,
+                last_talk_seen_at: &mut last_talk_seen_at,
+                last_auto_skip_option_probe: &mut last_auto_skip_option_probe,
+                option_first_seen_at: &mut option_first_seen_at,
+                game_loading: &mut game_loading,
+                last_option_click_at: &mut last_option_click_at,
+                last_black_click_at: &mut last_black_click_at,
+                last_tp_candidate_click_at: &mut last_tp_candidate_click_at,
+                last_tp_teleport_click_at: &mut last_tp_teleport_click_at,
+                quick_tp_cooldown_until: &mut quick_tp_cooldown_until,
+                skill_cd_state: &mut skill_cd_state,
+                last_auto_fishing_launch: &mut last_auto_fishing_launch,
+                last_map_mask_probe: &mut last_map_mask_probe,
+                cached_map_markers: &mut cached_map_markers,
+                km_recorder: &mut km_recorder,
+                pending_vision: &mut pending_vision,
+                last_preview_sent: &mut last_preview_sent,
+                force_trigger_eval: &mut force_trigger_eval,
+                auto_pick_matcher_cache: &auto_pick_matcher_cache,
+                core: &core,
+            };
+            match select_action {
+                SelectAction::None => {}
+                SelectAction::Raw(sig) => capture_tick::process_raw_signal(sig, &mut ctx).await,
+                SelectAction::Script(finished) => {
+                    task_events::handle_script_finished(finished, &mut ctx).await;
+                }
+                SelectAction::Pathing(pev) => {
+                    task_events::handle_pathing_event(pev, &mut ctx).await;
+                }
+                SelectAction::AutoPick(result) => {
+                    vision_events::handle_auto_pick_result(result, &mut ctx);
+                }
+                SelectAction::Vision(vision_res) => {
+                    vision_events::handle_vision_result(vision_res, &mut ctx).await;
+                }
+                SelectAction::RecognitionTick => {
+                    recognition_tick::handle_recognition_tick(&mut ctx).await;
+                }
+                SelectAction::CaptureTick => {
+                    capture_tick::handle_capture_tick(
+                        preview_period,
+                        preview_interval,
+                        triggers_running,
+                        &mut ctx,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(mut active) = active_pathing.take() {
+        active.request_stop();
+        if let Some(join) = active.take_join() {
+            let _ = join.join();
+        }
+    }
+    if let Err(err) = trigger_runtime.stop_recording() {
+        core.emit_log(LogLevel::Warn, "Replay", format!("保存帧录制失败: {err}"));
+    }
+    if let Ok(mut guard) = capturer.lock() {
+        *guard = None;
+    }
+    drop(raw_hub);
+    bgi_input::release_all_keys();
+}

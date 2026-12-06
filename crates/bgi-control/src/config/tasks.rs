@@ -263,6 +263,34 @@ pub struct UseRedeemCodeConfig {
     pub codes_text: String,
 }
 
+/// 原神自动启动与自动进入游戏（开门）配置（对齐 C# `GenshinStartConfig`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GenshinStartConfig {
+    /// 启动截图器时若未发现游戏窗口，自动联动启动原神本体。
+    pub linked_start_enabled: bool,
+    /// 启动截图器后自动识别登录/开门界面、适龄提示与空月祝福，进入大世界或 5 分钟后自停。
+    pub auto_enter_game_enabled: bool,
+    /// 原神可执行文件（`YuanShen.exe` / `GenshinImpact.exe`）路径，留空时自动探测。
+    pub install_path: String,
+    /// 启动命令行参数（如 `-popupwindow -screen-width 1920 -screen-height 1080`）。
+    pub start_args: String,
+    /// 启动游戏前自动关闭原神 HDR 注册表键（`WINDOWS_HDR_ON_h3132281285`）。
+    pub auto_disable_hdr: bool,
+}
+
+impl Default for GenshinStartConfig {
+    fn default() -> Self {
+        Self {
+            linked_start_enabled: true,
+            auto_enter_game_enabled: true,
+            install_path: String::new(),
+            start_args: String::new(),
+            auto_disable_hdr: true,
+        }
+    }
+}
+
 /// 一条龙内置步骤种类。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OneDragonStepKind {

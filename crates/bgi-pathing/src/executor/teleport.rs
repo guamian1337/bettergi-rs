@@ -4,8 +4,8 @@ use bgi_control::LogLevel;
 
 use crate::planner::{
     CountryAnchor, compute_bigmap_drag, distance_2d, estimate_bigmap_zoom_level,
-    is_bigmap_click_in_safe_zone, normalize_region_ocr_text, predict_post_zoom_click,
-    project_bigmap_click, should_switch_country,
+    is_bigmap_click_in_safe_zone, is_teyvat_map, normalize_region_ocr_text,
+    predict_post_zoom_click, project_bigmap_click, should_switch_country, submap_switch_aliases,
 };
 
 use super::{
@@ -27,7 +27,7 @@ impl TpTask {
         );
         host.focus_game_window();
 
-        let bigmap = Self::ensure_bigmap_open(host)?;
+        let bigmap = Self::ensure_bigmap_open(host, tp_x, tp_y)?;
         if let Err(err) = Self::select_and_confirm_teleport(host, bigmap, tp_x, tp_y) {
             host.key_tap(VK_ESCAPE, 40);
             host.sleep_ms(300);
@@ -106,7 +106,10 @@ impl TpTask {
     ) -> Result<(), String> {
         let cur_x = ((bigmap.projection.game_tl_x + bigmap.projection.game_br_x) * 0.5) as f64;
         let cur_y = ((bigmap.projection.game_tl_y + bigmap.projection.game_br_y) * 0.5) as f64;
-        if let Some(anchor) = should_switch_country(Some((cur_x, cur_y)), tp_x, tp_y) {
+        let is_teyvat = is_teyvat_map(host.active_map_name());
+        if is_teyvat
+            && let Some(anchor) = should_switch_country(Some((cur_x, cur_y)), tp_x, tp_y)
+        {
             let w = bigmap.projection.frame_width;
             let h = bigmap.projection.frame_height;
             host.on_log(
@@ -352,8 +355,11 @@ impl TpTask {
 
     fn ensure_bigmap_open<H: PathingHost + ?Sized>(
         host: &mut H,
+        tp_x: f64,
+        tp_y: f64,
     ) -> Result<BigMapObservation, String> {
-        for attempt in 0..4 {
+        let mut tried_area_switch = false;
+        for attempt in 0..5 {
             if host.is_cancelled() {
                 return Err("已取消".to_string());
             }
@@ -365,7 +371,8 @@ impl TpTask {
                     host.on_log(
                         LogLevel::Info,
                         format!(
-                            "TpTask: 大地图 SIFT 定位成功 (attempt={}, inliers={}, center=({cx:.1}, {cy:.1}))",
+                            "TpTask: 大地图 SIFT 定位成功 (map={}, attempt={}, inliers={}, center=({cx:.1}, {cy:.1}))",
+                            host.active_map_name(),
                             attempt + 1,
                             bm.inliers,
                         ),
@@ -386,8 +393,9 @@ impl TpTask {
                     host.on_log(
                         LogLevel::Debug,
                         format!(
-                            "TpTask: 第 {} 次检测大地图未匹配，尝试打开、切回地表图层或缩放地图",
-                            attempt + 1
+                            "TpTask: 第 {} 次检测大地图未匹配 (map={})，尝试打开、切图或缩放地图",
+                            attempt + 1,
+                            host.active_map_name()
                         ),
                     );
                 }
@@ -401,17 +409,64 @@ impl TpTask {
 
             if attempt == 0 {
                 host.key_tap(VK_M, 50);
-            } else {
-                host.mouse_wheel(-5);
+                host.sleep_ms(850);
+                continue;
             }
+
+            // 打开大地图后仍未命中当前目标地图（常见于提瓦特 <-> 渊下宫/层岩/旧日之海/远古圣山/空之神殿/霜月跨图传送）：
+            // 通过右下角地区列表切换到目标地图或最近国家。
+            if !tried_area_switch {
+                tried_area_switch = true;
+                let map_name = host.active_map_name().to_string();
+                let (w, h) = host.viewport_size();
+                if let Some((display_name, aliases)) = submap_switch_aliases(&map_name) {
+                    host.on_log(
+                        LogLevel::Info,
+                        format!("TpTask: 当前不在子地图 [{display_name}]，尝试通过地区抽屉切换"),
+                    );
+                    if Self::switch_area_by_aliases(host, display_name, aliases, w, h)? {
+                        host.sleep_ms(500);
+                        continue;
+                    }
+                } else if is_teyvat_map(&map_name)
+                    && let Some(anchor) = should_switch_country(None, tp_x, tp_y)
+                {
+                    host.on_log(
+                        LogLevel::Info,
+                        format!(
+                            "TpTask: 大地图未匹配提瓦特，尝试通过地区抽屉切回 [{}]",
+                            anchor.name
+                        ),
+                    );
+                    if Self::switch_country_map(host, anchor, w, h)? {
+                        host.sleep_ms(500);
+                        continue;
+                    }
+                }
+            }
+
+            host.mouse_wheel(-5);
             host.sleep_ms(850);
         }
-        Err("TpTask: 打开大地图后仍无法通过 SIFT 定位当前视图".to_string())
+        Err(format!(
+            "TpTask: 打开大地图后仍无法通过 SIFT 定位当前视图 (map={})",
+            host.active_map_name()
+        ))
     }
 
     fn switch_country_map<H: PathingHost + ?Sized>(
         host: &mut H,
         anchor: &CountryAnchor,
+        frame_width: u32,
+        frame_height: u32,
+    ) -> Result<bool, String> {
+        Self::switch_area_by_aliases(host, anchor.name, anchor.aliases, frame_width, frame_height)
+    }
+
+    fn switch_area_by_aliases<H: PathingHost + ?Sized>(
+        host: &mut H,
+        display_name: &str,
+        raw_aliases: &[&str],
         frame_width: u32,
         frame_height: u32,
     ) -> Result<bool, String> {
@@ -425,15 +480,13 @@ impl TpTask {
         host.on_log(
             LogLevel::Info,
             format!(
-                "TpTask: 点击右下角地区按钮 ({btn_x},{btn_y}) (视口 {frame_width}x{frame_height}, scale={scale:.2}) 寻找 [{}]",
-                anchor.name
+                "TpTask: 点击右下角地区按钮 ({btn_x},{btn_y}) (视口 {frame_width}x{frame_height}, scale={scale:.2}) 寻找 [{display_name}]"
             ),
         );
         host.mouse_left_click_client(btn_x, btn_y);
         host.sleep_ms(120);
 
-        let aliases: Vec<String> = anchor
-            .aliases
+        let aliases: Vec<String> = raw_aliases
             .iter()
             .map(|a| normalize_region_ocr_text(a))
             .collect();
@@ -458,8 +511,8 @@ impl TpTask {
                 host.on_log(
                     LogLevel::Info,
                     format!(
-                        "TpTask: OCR 命中地区 [{}] -> '{}' ({}, {})，点击切换",
-                        anchor.name, hit.text, hit.center_x, hit.center_y
+                        "TpTask: OCR 命中地区 [{display_name}] -> '{}' ({}, {})，点击切换",
+                        hit.text, hit.center_x, hit.center_y
                     ),
                 );
                 host.mouse_left_click_client(hit.center_x, hit.center_y);
@@ -472,8 +525,8 @@ impl TpTask {
         host.on_log(
             LogLevel::Warn,
             format!(
-                "TpTask: 切换地区 [{}] 未在右侧菜单识别到匹配项，OCR候选: {:?}，将回退直接拖拽地图",
-                anchor.name, last_candidates
+                "TpTask: 切换地区 [{display_name}] 未在右侧菜单识别到匹配项，OCR候选: {:?}，将回退直接拖拽地图",
+                last_candidates
             ),
         );
         // Close region drawer if still open before falling back to dragging.

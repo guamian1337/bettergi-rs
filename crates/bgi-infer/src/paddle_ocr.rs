@@ -87,15 +87,21 @@ pub(crate) fn find_ort_dll(preferred: Option<&Path>) -> Option<PathBuf> {
         if beside.exists() {
             return Some(beside);
         }
-    }
-    for fallback in [
-        r"d:\bgiprro\bettergi-rs\vendor\ort\onnxruntime.dll",
-        r"d:\bgiprro\bgi_publish_new\runtimes\win-x64\native\onnxruntime.dll",
-    ] {
-        let p = Path::new(fallback);
-        if p.exists() {
-            return Some(p.to_path_buf());
+        for ancestor in dir.ancestors().take(4) {
+            let vendored = ancestor.join("vendor").join("ort").join("onnxruntime.dll");
+            if vendored.exists() {
+                return Some(vendored);
+            }
         }
+    }
+    let manifest_vendor = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("vendor")
+        .join("ort")
+        .join("onnxruntime.dll");
+    if manifest_vendor.exists() {
+        return Some(manifest_vendor);
     }
     None
 }
@@ -881,7 +887,13 @@ mod tests {
 
     #[test]
     fn recognizes_paddle_ocr_test_image_and_unloads_idle() {
-        let root = Path::new(r"d:\bgiprro\bgi_publish_new\Assets\Model\PaddleOCR");
+        let root_buf = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("Model")
+            .join("PaddleOCR");
+        let root = root_buf.as_path();
         let Some(paths) = PaddleOcrPaths::from_model_root(root, None) else {
             return;
         };
@@ -954,9 +966,13 @@ mod tests {
 
     #[test]
     fn recognizes_paddle_ocr_v6_model_and_rec_only() {
-        let root = Path::new(
-            r"d:\bgiprro\better-genshin-impact\BetterGenshinImpact\bin\Debug\net8.0-windows10.0.22621.0\Assets\Model\PaddleOCR",
-        );
+        let root_buf = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("Model")
+            .join("PaddleOCR");
+        let root = root_buf.as_path();
         let Some(paths) = PaddleOcrPaths::from_model_root(root, None) else {
             return;
         };

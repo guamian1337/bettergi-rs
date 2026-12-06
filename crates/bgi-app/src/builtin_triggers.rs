@@ -15,6 +15,8 @@ pub(super) const AUTO_SKIP_TRIGGER_NAME: &str = "AutoSkip";
 pub(super) const AUTO_EAT_TRIGGER_NAME: &str = "AutoEat";
 pub(super) const QUICK_TELEPORT_TRIGGER_NAME: &str = "QuickTeleport";
 pub(super) const AUTO_FISHING_TRIGGER_NAME: &str = "AutoFishing";
+/// 战斗 CD 监测触发器（预留常驻通道：`ignore_pause: true`，不受任务模式与 PauseController 暂停影响）。
+pub(super) const COMBAT_CD_TRIGGER_NAME: &str = "CombatCd";
 
 #[derive(Debug)]
 pub(super) struct AutoSkipRuntimeSettings {
@@ -74,6 +76,7 @@ impl Trigger for PathRequestTrigger {
             exclusive: false,
             background: false,
             supported_ui: UiCategory::Unknown,
+            ignore_pause: false,
         }
     }
 
@@ -119,6 +122,7 @@ impl Trigger for AutoPickTrigger {
             exclusive: false,
             background: false,
             supported_ui: UiCategory::Unknown,
+            ignore_pause: false,
         }
     }
 
@@ -227,6 +231,7 @@ impl Trigger for AutoSkipTrigger {
             exclusive: false,
             background: false,
             supported_ui: UiCategory::Talk,
+            ignore_pause: false,
         }
     }
 
@@ -289,6 +294,7 @@ impl Trigger for AutoEatTrigger {
             exclusive: false,
             background: false,
             supported_ui: UiCategory::Gameplay,
+            ignore_pause: false,
         }
     }
 
@@ -345,6 +351,7 @@ impl Trigger for QuickTeleportTrigger {
             exclusive: false,
             background: false,
             supported_ui: UiCategory::Unknown,
+            ignore_pause: false,
         }
     }
 
@@ -396,7 +403,36 @@ pub(super) fn install_builtin_triggers_with_settings(
         Box::new(AutoEatTrigger::new(auto_eat, auto_eat_settings)),
         Box::new(QuickTeleportTrigger::default()),
         Box::new(AutoFishingTrigger::default()),
+        Box::new(CombatCdTrigger::default()),
     ]
+}
+
+/// 预留给战斗 CD 监测的常驻触发器：`ignore_pause = true` 确保在任务隔离与输入暂停期间仍保持活跃。
+#[derive(Debug, Default)]
+pub(super) struct CombatCdTrigger {
+    enabled: bool,
+}
+
+impl Trigger for CombatCdTrigger {
+    fn spec(&self) -> TriggerSpec {
+        TriggerSpec {
+            name: COMBAT_CD_TRIGGER_NAME.into(),
+            priority: 30,
+            enabled: self.enabled,
+            exclusive: false,
+            background: false,
+            supported_ui: UiCategory::Unknown,
+            ignore_pause: true,
+        }
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    fn on_capture(&mut self, _frame: &FrameContext<'_>) -> Result<Vec<Decision>, RuntimeError> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -414,6 +450,7 @@ impl Trigger for AutoFishingTrigger {
             exclusive: false,
             background: false,
             supported_ui: UiCategory::Unknown,
+            ignore_pause: false,
         }
     }
 

@@ -201,6 +201,10 @@ pub struct UiSnapshot {
     #[serde(default)]
     pub key_mouse_recording: bool,
     #[serde(default)]
+    pub frame_recording: bool,
+    #[serde(default)]
+    pub frame_replaying: bool,
+    #[serde(default)]
     pub active_script_name: Option<String>,
     #[serde(default)]
     pub domain_names: Vec<String>,

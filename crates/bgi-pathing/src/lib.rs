@@ -372,9 +372,9 @@ const ACTION_CAPABILITIES: &[ActionCapability] = &[
     ActionCapability {
         code: "linnea_mining",
         phase: ActionPhase::After,
-        support: ActionSupport::Partial,
+        support: ActionSupport::Implemented,
         waypoint: WaypointConstraint::Any,
-        parameters: "mines=N,rounds=M (mines do not switch characters yet)",
+        parameters: "自动切人至莉奈娅 + YOLO 瞄准挖矿 (mines=N,rounds=M)",
     },
     ActionCapability {
         code: "fishing",

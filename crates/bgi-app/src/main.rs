@@ -8,6 +8,7 @@ mod daily_suite;
 mod domain_leyline;
 mod fight_host;
 mod fishing_host;
+mod game_loading;
 mod logging;
 mod html_mask_host;
 mod http_client;

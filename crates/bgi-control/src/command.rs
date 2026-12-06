@@ -314,6 +314,10 @@ pub enum CoreCommand {
     TestNotification {
         channel: String,
     },
+    SetGenshinStartConfig(GenshinStartConfig),
+    DetectGenshinInstallPath,
+    BrowseGenshinInstallPath,
+    LaunchGenshinGame,
     OpenLogDir,
     EmergencyStop,
     ShutdownCore,

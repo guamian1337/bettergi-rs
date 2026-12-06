@@ -1,9 +1,7 @@
 use super::*;
 
 fn fixture() -> &'static str {
-    include_str!(
-        "../../../../../better-genshin-impact/BetterGenshinImpact/bin/Debug/net8.0-windows10.0.22621.0/User/ScriptGroup/1.json"
-    )
+    include_str!("fixtures/1.json")
 }
 
 #[test]
@@ -127,9 +125,11 @@ fn schedule_marker_round_trips() {
 
 #[test]
 fn group_store_loads_all_real_csharp_groups() {
-    let dir = Path::new(
-        "../../../../better-genshin-impact/BetterGenshinImpact/bin/Debug/net8.0-windows10.0.22621.0/User",
-    );
+    let dir_buf = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("User");
+    let dir = dir_buf.as_path();
     if !dir.exists() {
         return;
     }

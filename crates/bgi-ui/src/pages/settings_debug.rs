@@ -73,6 +73,95 @@ impl BgiAppUi {
 
         ui.add_space(10.0);
 
+        if self.last_synced_genshin_path != snapshot.config.genshin_start.install_path {
+            self.genshin_start_draft.install_path =
+                snapshot.config.genshin_start.install_path.clone();
+            self.last_synced_genshin_path = snapshot.config.genshin_start.install_path.clone();
+        }
+        theme::section_card(
+            ui,
+            "原神自动启动与进入游戏",
+            "配置联动启动原神客户端、自动开门（适龄提示/点击进入/空月祝福）及启动前关闭 HDR",
+            |ui| {
+                let card_w = ui.available_width();
+                let label_w = 118.0;
+                let input_w = (card_w - label_w - 258.0).clamp(130.0, 360.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut self.genshin_start_draft.linked_start_enabled,
+                        "启动截图器时自动联动启动原神",
+                    );
+                    ui.checkbox(
+                        &mut self.genshin_start_draft.auto_enter_game_enabled,
+                        "自动进入游戏（开门 / 空月祝福）",
+                    );
+                    ui.checkbox(
+                        &mut self.genshin_start_draft.auto_disable_hdr,
+                        "启动前自动关闭原神 HDR",
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add_sized(
+                        Vec2::new(label_w, 22.0),
+                        egui::Label::new(RichText::new("原神安装路径:").size(theme::text::UI)),
+                    );
+                    ui.add_sized(
+                        [input_w, 22.0],
+                        egui::TextEdit::singleline(&mut self.genshin_start_draft.install_path)
+                            .hint_text("留空则自动探测 YuanShen.exe / GenshinImpact.exe")
+                            .desired_width(input_w),
+                    );
+                    if ui.add(theme::subtle_button(ui.ctx(), "自动探测")).clicked() {
+                        self.send_cmd(
+                            client,
+                            "自动探测原神路径",
+                            CoreCommand::DetectGenshinInstallPath,
+                        );
+                    }
+                    if ui.add(theme::subtle_button(ui.ctx(), "浏览...")).clicked() {
+                        self.send_cmd(
+                            client,
+                            "浏览原神可执行文件",
+                            CoreCommand::BrowseGenshinInstallPath,
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add_sized(
+                        Vec2::new(label_w, 22.0),
+                        egui::Label::new(RichText::new("游戏启动参数:").size(theme::text::UI)),
+                    );
+                    ui.add_sized(
+                        [input_w, 22.0],
+                        egui::TextEdit::singleline(&mut self.genshin_start_draft.start_args)
+                            .hint_text("例: -popupwindow -screen-width 1920 -screen-height 1080")
+                            .desired_width(input_w),
+                    );
+                    if ui.add(theme::primary_button("保存启动配置")).clicked() {
+                        self.send_cmd(
+                            client,
+                            "保存原神启动配置",
+                            CoreCommand::SetGenshinStartConfig(self.genshin_start_draft.clone()),
+                        );
+                    }
+                    if ui.add(theme::success_button("立即启动原神")).clicked() {
+                        self.send_cmd(
+                            client,
+                            "启动原神",
+                            CoreCommand::LaunchGenshinGame,
+                        );
+                    }
+                });
+            },
+        );
+
+        ui.add_space(10.0);
+
         theme::section_card(
             ui,
             "目录与资源路径",
