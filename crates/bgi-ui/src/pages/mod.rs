@@ -1,9 +1,10 @@
 pub(crate) mod capture_input_logs;
+pub(crate) mod cv_debug;
 pub(crate) mod pathing;
 pub(crate) mod repo;
 pub(crate) mod script_group;
 pub(crate) mod scripts;
-pub(crate) mod settings_debug;
+pub(crate) mod settings;
 pub(crate) mod sg_modals;
 pub(crate) mod tasks;
 pub(crate) mod triggers;
