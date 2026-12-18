@@ -144,6 +144,15 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
             && !snapshot.task_state.is_task_active()
             && active_script.is_none()
             && last_auto_fishing_launch.elapsed() >= Duration::from_secs(3);
+        if !snapshot.config.map_mask.enabled
+            || !game_foreground
+            || matches!(
+                last_ui,
+                UiCategory::Gameplay | UiCategory::Loading | UiCategory::Talk
+            )
+        {
+            crate::overlay_features::clear_map_mask();
+        }
         let want_map_mask = snapshot.config.map_mask.enabled
             && game_foreground
             && !matches!(

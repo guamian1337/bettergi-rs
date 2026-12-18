@@ -1,0 +1,251 @@
+import { Theme } from "theme.slint";
+import { LineEdit, CheckBox } from "std-widgets.slint";
+
+export component BgiButton inherits Rectangle {
+    in property <string> label;
+    in property <string> variant: "subtle"; // primary, success, danger, subtle
+    in property <bool> enabled: true;
+    in property <bool> compact: false;
+    callback clicked();
+
+    height: compact ? 26px : 30px;
+    min-width: compact ? 54px : 68px;
+    border-radius: Theme.radius-block;
+    border-width: variant == "subtle" ? 1px : 0px;
+    border-color: touch.has-hover ? Theme.accent-sky : Theme.border-strong;
+    background: !enabled ? Theme.bg-card-alt :
+                variant == "primary" ? (touch.has-hover ? Theme.accent-blue-hover : Theme.accent-blue) :
+                variant == "success" ? (touch.has-hover ? Theme.accent-green-hover : Theme.accent-green-btn) :
+                variant == "danger"  ? (touch.has-hover ? Theme.accent-red-hover : Theme.accent-red) :
+                (touch.has-hover ? Theme.bg-subtle-btn-hover : Theme.bg-subtle-btn);
+
+    HorizontalLayout {
+        padding-left: compact ? 8px : 12px;
+        padding-right: compact ? 8px : 12px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: compact ? Theme.font-body : Theme.font-ui;
+            font-weight: variant == "subtle" ? 500 : 600;
+            color: !root.enabled ? Theme.text-muted :
+                   (variant == "subtle" ? Theme.text-primary : #ffffff);
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component BgiBadge inherits Rectangle {
+    in property <string> label;
+    in property <color> text-color: Theme.accent-sky;
+    in property <color> bg-color: Theme.soft-sky;
+
+    height: 20px;
+    border-radius: 10px;
+    background: bg-color;
+
+    HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 7px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: Theme.font-caption;
+            font-weight: 600;
+            color: root.text-color;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component BgiCard inherits Rectangle {
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in property <bool> alt: false;
+
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    background: alt ? Theme.bg-card-alt : Theme.bg-card;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        if root.title != "" : VerticalLayout {
+            spacing: 2px;
+            Text {
+                text: root.title;
+                font-size: Theme.font-title;
+                font-weight: 600;
+                color: Theme.text-primary;
+            }
+            if root.subtitle != "" : Text {
+                text: root.subtitle;
+                font-size: Theme.font-body;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+        }
+
+        @children
+    }
+}
+
+export component BgiToggleRow inherits Rectangle {
+    in property <string> title;
+    in property <string> description: "";
+    in-out property <bool> checked;
+    callback toggled(bool);
+
+    min-height: description == "" ? 32px : 44px;
+    border-radius: Theme.radius-block;
+    background: touch.has-hover ? Theme.bg-hover : transparent;
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        spacing: 10px;
+        alignment: space-between;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.title;
+                font-size: Theme.font-ui;
+                font-weight: 500;
+                color: Theme.text-primary;
+            }
+            if root.description != "" : Text {
+                text: root.description;
+                font-size: Theme.font-caption;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+        }
+
+        // Custom switch pill
+        Rectangle {
+            width: 38px;
+            height: 20px;
+            border-radius: 10px;
+            background: root.checked ? Theme.accent-blue : Theme.border-strong;
+            y: (parent.height - self.height) / 2;
+
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                background: #ffffff;
+                x: root.checked ? 21px : 3px;
+                y: 3px;
+                animate x { duration: 120ms; }
+            }
+        }
+    }
+}
+
+export component BgiInputRow inherits HorizontalLayout {
+    in property <string> label;
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <length> label-width: 140px;
+    callback edited(string);
+    callback accepted(string);
+
+    spacing: 8px;
+    alignment: stretch;
+
+    Text {
+        text: root.label;
+        width: root.label-width;
+        font-size: Theme.font-ui;
+        color: Theme.text-secondary;
+        vertical-alignment: center;
+    }
+
+    LineEdit {
+        horizontal-stretch: 1;
+        text <=> root.text;
+        placeholder-text: root.placeholder;
+        font-size: Theme.font-ui;
+        edited(val) => { root.edited(val); }
+        accepted(val) => { root.accepted(val); }
+    }
+}
+
+export component BgiSubTab inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+
+    height: 28px;
+    border-radius: Theme.radius-block;
+    background: active ? Theme.accent-blue : (touch.has-hover ? Theme.bg-hover : Theme.bg-card-alt);
+    border-width: active ? 0px : 1px;
+    border-color: Theme.border-subtle;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: Theme.font-ui;
+            font-weight: active ? 600 : 500;
+            color: active ? #ffffff : Theme.text-primary;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component BgiStatBox inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <color> value-color: Theme.text-primary;
+
+    border-radius: Theme.radius-block;
+    background: Theme.bg-card-alt;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 3px;
+        Text {
+            text: root.label;
+            font-size: Theme.font-caption;
+            color: Theme.text-secondary;
+        }
+        Text {
+            text: root.value;
+            font-size: Theme.font-title;
+            font-weight: 700;
+            color: root.value-color;
+            overflow: elide;
+        }
+    }
+}

@@ -129,10 +129,10 @@ fn rgba_premultiplied_and_asset_scale() {
     assert_eq!(csharp_trunc(-1.7), -1);
 }
 
-#[cfg(feature = "egui")]
+#[cfg(feature = "software")]
 #[test]
 fn offscreen_render_rect_produces_png_and_transparent_clear() {
-    // **离屏**：无窗口 wgpu::Instance + force_fallback_adapter(WARP) + RENDER_ATTACHMENT|COPY_SRC + readback -> RGBA8 + PNG。
+    // 离屏软件渲染（tiny-skia + ab_glyph），零 GPU/窗口依赖 -> RGBA8 + PNG。
     let snap = MaskSnapshot {
         version: 1,
         entries: vec![MaskEntry {
@@ -147,16 +147,7 @@ fn offscreen_render_rect_produces_png_and_transparent_clear() {
         metrics: MaskMetrics::default(),
         target: PxSize::new(64, 64),
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let img = rt
-        .block_on(crate::egui_wgpu::render_offscreen(
-            &snap,
-            PxSize::new(64, 64),
-            crate::PxFormat::Rgba8,
-            true,
-        ))
+    let img = crate::software::render_offscreen(&snap, PxSize::new(64, 64), crate::PxFormat::Rgba8)
         .expect("offscreen render");
     assert_eq!(img.width, 64);
     assert_eq!(img.height, 64);
@@ -171,4 +162,46 @@ fn offscreen_render_rect_produces_png_and_transparent_clear() {
     let p = dir.join("bgi_mask_offscreen_test.png");
     img.save_png(&p).unwrap();
     assert!(p.exists());
+}
+
+#[test]
+fn mask_board_isolates_kind_sorts_by_z_index_and_clears_prefix() {
+    let b = MaskDrawingBoard::new();
+    let r = MaskShape::Rect {
+        bounds: RectPx::new(0.0, 0.0, 10.0, 10.0),
+        stroke: None,
+    };
+    b.set(MaskGroup::feature("shared").with_z_index(30), vec![r.clone()]);
+    b.set(MaskGroup::recognition("shared").with_z_index(10), vec![r.clone()]);
+    b.set(MaskGroup::feature("map").with_z_index(-10), vec![r.clone()]);
+
+    let snap = b.snapshot();
+    assert_eq!(snap.entries.len(), 3);
+    assert_eq!(snap.entries[0].group.name, "map");
+    assert_eq!(snap.entries[1].group.kind, MaskKind::Recognition);
+    assert_eq!(snap.entries[2].group.kind, MaskKind::Feature);
+
+    // Clearing recognition("shared") must not remove feature("shared")
+    b.clear(&MaskGroup::recognition("shared"));
+    let snap2 = b.snapshot();
+    assert_eq!(snap2.entries.len(), 2);
+    assert!(snap2
+        .entries
+        .iter()
+        .any(|e| e.group.kind == MaskKind::Feature && e.group.name == "shared"));
+
+    // clear_prefix only removes matching kind + prefix
+    b.set(MaskGroup::recognition("script.a"), vec![r.clone()]);
+    b.set(MaskGroup::recognition("script.b"), vec![r.clone()]);
+    b.set(MaskGroup::feature("script.keep"), vec![r]);
+    assert!(b.clear_prefix(MaskKind::Recognition, "script."));
+    let snap3 = b.snapshot();
+    assert!(!snap3
+        .entries
+        .iter()
+        .any(|e| e.group.kind == MaskKind::Recognition && e.group.name.starts_with("script.")));
+    assert!(snap3
+        .entries
+        .iter()
+        .any(|e| e.group.kind == MaskKind::Feature && e.group.name == "script.keep"));
 }

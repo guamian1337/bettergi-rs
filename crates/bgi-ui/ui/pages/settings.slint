@@ -1,0 +1,233 @@
+import { Theme } from "../theme.slint";
+import { BgiButton, BgiCard, BgiToggleRow, BgiInputRow, BgiSubTab, BgiStatBox } from "../components.slint";
+import { ScrollView, ComboBox } from "std-widgets.slint";
+
+export component SettingsPage inherits VerticalLayout {
+    in-out property <int> sub-tab: 0; // 0=常规设置, 1=性能与超时, 2=消息通知, 3=关于
+
+    // General
+    in-out property <bool> dark-theme: true;
+    in-out property <string> preferred-process;
+    in-out property <string> assets-dir;
+    in-out property <bool> restore-focus-on-lost;
+    in-out property <int> map-gray-mode-idx; // 0=lazy, 1=resident
+    in-out property <bool> enable-e-skill-classify;
+    in-out property <bool> telemetry-jsonl-enabled;
+
+    // Performance & Limits
+    in property <string> runtime-metrics-summary;
+    in-out property <string> limit-reward-clicks;
+    in-out property <string> limit-reward-timeout;
+    in-out property <string> limit-chest-timeout;
+    in-out property <string> limit-wood-timeout;
+    in-out property <string> limit-fishing-timeout;
+    in-out property <string> limit-mining-timeout;
+    in-out property <string> limit-mining-shots;
+
+    // Notifications
+    in-out property <bool> notify-allow-js-http;
+    in-out property <bool> notify-js-enabled;
+    in-out property <bool> notify-include-task-events;
+    in-out property <string> notify-server-tz-offset;
+    in-out property <bool> notify-webhook-enabled;
+    in-out property <string> notify-webhook-url;
+    in-out property <bool> notify-discord-enabled;
+    in-out property <string> notify-discord-url;
+    in-out property <bool> notify-feishu-enabled;
+    in-out property <string> notify-feishu-url;
+    in-out property <bool> notify-bark-enabled;
+    in-out property <string> notify-bark-endpoint;
+    in-out property <string> notify-bark-keys;
+    in-out property <bool> notify-telegram-enabled;
+    in-out property <string> notify-telegram-token;
+    in-out property <string> notify-telegram-chat-id;
+
+    callback toggle-theme(bool);
+    callback save-general-settings();
+    callback toggle-telemetry(bool);
+    callback open-traces-dir();
+    callback save-task-limits();
+    callback save-notification-config();
+    callback test-notification(string);
+
+    padding: 14px;
+    spacing: 10px;
+
+    HorizontalLayout {
+        spacing: 6px;
+        BgiSubTab { label: "常规设置"; active: root.sub-tab == 0; clicked => { root.sub-tab = 0; } }
+        BgiSubTab { label: "性能与超时"; active: root.sub-tab == 1; clicked => { root.sub-tab = 1; } }
+        BgiSubTab { label: "消息通知"; active: root.sub-tab == 2; clicked => { root.sub-tab = 2; } }
+        BgiSubTab { label: "关于"; active: root.sub-tab == 3; clicked => { root.sub-tab = 3; } }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    ScrollView {
+        vertical-stretch: 1;
+        VerticalLayout {
+            spacing: 12px;
+            padding-right: 6px;
+
+            if root.sub-tab == 0 : VerticalLayout {
+                spacing: 12px;
+
+                BgiCard {
+                    title: "外观与基础配置";
+                    BgiToggleRow {
+                        title: "深色主题 (Dark Mode)";
+                        description: "切换 BetterGI-RS 的深色/浅色界面主题";
+                        checked <=> root.dark-theme;
+                        toggled(v) => { root.toggle-theme(v); }
+                    }
+                    BgiInputRow {
+                        label: "首选游戏进程名";
+                        text <=> root.preferred-process;
+                        placeholder: "YuanShen.exe";
+                        accepted(_) => { root.save-general-settings(); }
+                    }
+                    BgiInputRow {
+                        label: "资源目录 (assets)";
+                        text <=> root.assets-dir;
+                        placeholder: "留空使用默认 assets 目录";
+                        accepted(_) => { root.save-general-settings(); }
+                    }
+                    BgiToggleRow {
+                        title: "失焦时自动激活游戏窗口";
+                        description: "关闭时采用软暂停等待切回游戏窗口";
+                        checked <=> root.restore-focus-on-lost;
+                        toggled(_) => { root.save-general-settings(); }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "小地图灰度缓存"; width: 140px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+                        ComboBox {
+                            width: 240px;
+                            model: ["lazy (按需 LRU，省 ~430MB)", "resident (全量常驻内存)"];
+                            current-index <=> root.map-gray-mode-idx;
+                            selected(_) => { root.save-general-settings(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    BgiToggleRow {
+                        title: "启用 E 技能状态分类器";
+                        checked <=> root.enable-e-skill-classify;
+                        toggled(_) => { root.save-general-settings(); }
+                    }
+                    BgiToggleRow {
+                        title: "开启全量因果遥测 JSONL 录制";
+                        checked <=> root.telemetry-jsonl-enabled;
+                        toggled(v) => { root.toggle-telemetry(v); }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        BgiButton { label: "打开 Traces 目录"; compact: true; clicked => { root.open-traces-dir(); } }
+                        BgiButton { label: "保存常规设置"; variant: "primary"; compact: true; clicked => { root.save-general-settings(); } }
+                    }
+                }
+            }
+
+            if root.sub-tab == 1 : VerticalLayout {
+                spacing: 12px;
+                BgiCard {
+                    title: "运行时管线指标";
+                    Text {
+                        text: root.runtime-metrics-summary != "" ? root.runtime-metrics-summary : "暂无管线指标采样。";
+                        font-size: Theme.font-ui;
+                        color: Theme.accent-sky;
+                        wrap: word-wrap;
+                    }
+                }
+                BgiCard {
+                    title: "任务超时与安全上限 (TaskLimits)";
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow { horizontal-stretch: 1; label: "领奖最大点击"; text <=> root.limit-reward-clicks; }
+                        BgiInputRow { horizontal-stretch: 1; label: "领奖总超时 (ms)"; text <=> root.limit-reward-timeout; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow { horizontal-stretch: 1; label: "开箱总超时 (ms)"; text <=> root.limit-chest-timeout; }
+                        BgiInputRow { horizontal-stretch: 1; label: "砍树总超时 (ms)"; text <=> root.limit-wood-timeout; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow { horizontal-stretch: 1; label: "钓鱼总超时 (ms)"; text <=> root.limit-fishing-timeout; }
+                        BgiInputRow { horizontal-stretch: 1; label: "采矿总超时 (ms)"; text <=> root.limit-mining-timeout; }
+                    }
+                    BgiInputRow { label: "采矿最大射击次数"; text <=> root.limit-mining-shots; }
+                    HorizontalLayout {
+                        alignment: end;
+                        BgiButton { label: "保存超时与上限"; variant: "primary"; compact: true; clicked => { root.save-task-limits(); } }
+                    }
+                }
+            }
+
+            if root.sub-tab == 2 : VerticalLayout {
+                spacing: 12px;
+                BgiCard {
+                    title: "全局推送与权限设置";
+                    BgiToggleRow { title: "允许 JS 脚本发起 HTTP 请求"; checked <=> root.notify-allow-js-http; }
+                    BgiToggleRow { title: "允许 JS 脚本发送外部通知"; checked <=> root.notify-js-enabled; }
+                    BgiToggleRow { title: "包含任务事件通知"; checked <=> root.notify-include-task-events; }
+                    BgiInputRow { label: "服务器时区偏移 (分钟)"; text <=> root.notify-server-tz-offset; placeholder: "480 (UTC+8)"; }
+                }
+
+                BgiCard {
+                    title: "通知通道配置";
+                    BgiToggleRow { title: "通用 Webhook"; checked <=> root.notify-webhook-enabled; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow { horizontal-stretch: 1; label: "Webhook URL"; text <=> root.notify-webhook-url; }
+                        BgiButton { label: "测试"; compact: true; clicked => { root.test-notification("webhook"); } }
+                    }
+
+                    BgiToggleRow { title: "Discord Webhook"; checked <=> root.notify-discord-enabled; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow { horizontal-stretch: 1; label: "Discord URL"; text <=> root.notify-discord-url; }
+                        BgiButton { label: "测试"; compact: true; clicked => { root.test-notification("discord"); } }
+                    }
+
+                    BgiToggleRow { title: "飞书 Webhook"; checked <=> root.notify-feishu-enabled; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow { horizontal-stretch: 1; label: "飞书 URL"; text <=> root.notify-feishu-url; }
+                        BgiButton { label: "测试"; compact: true; clicked => { root.test-notification("feishu"); } }
+                    }
+
+                    BgiToggleRow { title: "Bark 推送"; checked <=> root.notify-bark-enabled; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow { horizontal-stretch: 1; label: "Bark 端点"; text <=> root.notify-bark-endpoint; }
+                        BgiInputRow { horizontal-stretch: 1; label: "Device Keys"; label-width: 90px; text <=> root.notify-bark-keys; }
+                        BgiButton { label: "测试"; compact: true; clicked => { root.test-notification("bark"); } }
+                    }
+
+                    BgiToggleRow { title: "Telegram Bot"; checked <=> root.notify-telegram-enabled; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow { horizontal-stretch: 1; label: "Bot Token"; text <=> root.notify-telegram-token; }
+                        BgiInputRow { horizontal-stretch: 1; label: "Chat ID"; label-width: 70px; text <=> root.notify-telegram-chat-id; }
+                        BgiButton { label: "测试"; compact: true; clicked => { root.test-notification("telegram"); } }
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        BgiButton { label: "保存全部通知配置"; variant: "primary"; compact: true; clicked => { root.save-notification-config(); } }
+                    }
+                }
+            }
+
+            if root.sub-tab == 3 : BgiCard {
+                title: "关于 BetterGI-RS";
+                Text {
+                    text: "BetterGI-RS v0.67.0\n\nUI 渲染引擎：Slint 1.19 (FemtoVG / Software)\n遮罩渲染后端：tiny-skia + ab_glyph 纯软件透明分层窗口\n许可证：GPL-3.0-only";
+                    font-size: Theme.font-ui;
+                    color: Theme.text-primary;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

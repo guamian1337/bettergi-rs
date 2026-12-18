@@ -614,7 +614,8 @@ fn render_overlay(
         });
     }
 
-    let group = MaskGroup::feature(SKILL_CD_OVERLAY_KEY);
+    let group = MaskGroup::feature(SKILL_CD_OVERLAY_KEY)
+        .with_z_index(crate::overlay_features::Z_SKILL_CD);
     if shapes.is_empty() {
         board.clear(&group);
     } else {

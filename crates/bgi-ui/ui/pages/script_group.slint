@@ -1,0 +1,201 @@
+import { Theme, ScriptGroupItem, GroupProjectItem } from "../theme.slint";
+import { BgiButton, BgiCard, BgiToggleRow, BgiBadge } from "../components.slint";
+import { ScrollView, LineEdit } from "std-widgets.slint";
+
+export component ScriptGroupPage inherits HorizontalLayout {
+    in property <[ScriptGroupItem]> groups;
+    in property <string> selected-group-name;
+    in-out property <bool> selected-group-notify;
+    in property <[GroupProjectItem]> selected-projects;
+    in property <string> progress-text;
+    in property <bool> group-running;
+    in-out property <string> new-group-name;
+    in-out property <string> rename-group-draft;
+
+    callback refresh-groups();
+    callback select-group(string);
+    callback create-group(string);
+    callback rename-group(string, string);
+    callback duplicate-group(string, string);
+    callback delete-group(string);
+    callback start-group(string, int); // index < 0 表示从头开始
+    callback stop-group();
+    callback set-group-notify(string, bool);
+    callback toggle-project(string, int, bool);
+    callback move-project(string, int, int);
+    callback edit-project(string, int);
+    callback remove-project(string, int);
+
+    padding: 14px;
+    spacing: 12px;
+
+    // Left: groups list
+    BgiCard {
+        width: 280px;
+        title: "配置组列表";
+
+        HorizontalLayout {
+            spacing: 6px;
+            LineEdit {
+                horizontal-stretch: 1;
+                text <=> root.new-group-name;
+                placeholder-text: "新配置组名称...";
+                accepted(v) => { root.create-group(v); }
+            }
+            BgiButton {
+                label: "新建";
+                variant: "primary";
+                compact: true;
+                clicked => { root.create-group(root.new-group-name); }
+            }
+            BgiButton {
+                label: "刷新";
+                compact: true;
+                clicked => { root.refresh-groups(); }
+            }
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 4px;
+                for g in root.groups : Rectangle {
+                    border-radius: Theme.radius-block;
+                    background: g.selected ? Theme.soft-blue : (touch.has-hover ? Theme.bg-hover : Theme.bg-card-alt);
+                    border-width: 1px;
+                    border-color: g.selected ? Theme.accent-blue : Theme.border-subtle;
+                    height: 46px;
+
+                    touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.select-group(g.name); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 6px;
+                        alignment: space-between;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text { text: g.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; overflow: elide; }
+                            Text { text: "启用 " + g.enabled-count + " / 共 " + g.project-count + " 项"; font-size: Theme.font-caption; color: Theme.text-secondary; }
+                        }
+                    }
+                }
+                if root.groups.length == 0 : Text {
+                    text: "暂无配置组，请在上方输入名称新建。";
+                    font-size: Theme.font-body;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    // Right: group details
+    BgiCard {
+        horizontal-stretch: 1;
+        title: root.selected-group-name != "" ? ("配置组 · " + root.selected-group-name) : "请选择左侧配置组";
+
+        if root.progress-text != "" : Rectangle {
+            border-radius: Theme.radius-block;
+            background: Theme.soft-sky;
+            border-width: 1px;
+            border-color: Theme.accent-sky;
+            HorizontalLayout {
+                padding: 8px;
+                spacing: 8px;
+                Text { text: root.progress-text; font-size: Theme.font-ui; font-weight: 600; color: Theme.accent-sky; horizontal-stretch: 1; vertical-alignment: center; }
+                BgiButton { label: "停止并保留断点"; variant: "danger"; compact: true; clicked => { root.stop-group(); } }
+            }
+        }
+
+        if root.selected-group-name != "" : VerticalLayout {
+            spacing: 8px;
+            vertical-stretch: 1;
+
+            HorizontalLayout {
+                spacing: 6px;
+                BgiButton {
+                    label: root.group-running ? "停止运行" : "从头运行";
+                    variant: root.group-running ? "danger" : "success";
+                    compact: true;
+                    clicked => {
+                        if root.group-running {
+                            root.stop-group();
+                        } else {
+                            root.start-group(root.selected-group-name, -1);
+                        }
+                    }
+                }
+                LineEdit {
+                    width: 180px;
+                    text <=> root.rename-group-draft;
+                    placeholder-text: "输入新名称用于重命名/复制";
+                }
+                BgiButton { label: "重命名"; compact: true; clicked => { root.rename-group(root.selected-group-name, root.rename-group-draft); } }
+                BgiButton { label: "复制"; compact: true; clicked => { root.duplicate-group(root.selected-group-name, root.rename-group-draft); } }
+                BgiButton { label: "删除组"; variant: "danger"; compact: true; clicked => { root.delete-group(root.selected-group-name); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            BgiToggleRow {
+                title: "执行完成后发送外部通知";
+                checked <=> root.selected-group-notify;
+                toggled(v) => { root.set-group-notify(root.selected-group-name, v); }
+            }
+
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 5px;
+                    padding-right: 6px;
+                    for proj[idx] in root.selected-projects : Rectangle {
+                        border-radius: Theme.radius-block;
+                        background: Theme.bg-card-alt;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        HorizontalLayout {
+                            padding: 8px;
+                            spacing: 8px;
+                            BgiButton {
+                                label: proj.enabled ? "启用" : "禁用";
+                                variant: proj.enabled ? "success" : "subtle";
+                                compact: true;
+                                clicked => { root.toggle-project(root.selected-group-name, proj.index, !proj.enabled); }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text { text: (idx + 1) + ". " + proj.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; overflow: elide; }
+                                    BgiBadge { label: proj.project-type; }
+                                    BgiBadge { label: "x" + proj.run-num; text-color: Theme.text-secondary; bg-color: Theme.bg-card; }
+                                }
+                                if proj.folder-name != "" : Text {
+                                    text: proj.folder-name;
+                                    font-size: Theme.font-caption;
+                                    color: Theme.text-muted;
+                                    overflow: elide;
+                                }
+                            }
+                            BgiButton { label: "从此运行"; compact: true; clicked => { root.start-group(root.selected-group-name, proj.index); } }
+                            BgiButton { label: "上移"; compact: true; enabled: idx > 0; clicked => { root.move-project(root.selected-group-name, proj.index, proj.index - 1); } }
+                            BgiButton { label: "下移"; compact: true; enabled: idx + 1 < root.selected-projects.length; clicked => { root.move-project(root.selected-group-name, proj.index, proj.index + 1); } }
+                            BgiButton { label: "配置"; compact: true; clicked => { root.edit-project(root.selected-group-name, proj.index); } }
+                            BgiButton { label: "移除"; variant: "danger"; compact: true; clicked => { root.remove-project(root.selected-group-name, proj.index); } }
+                        }
+                    }
+                    if root.selected-projects.length == 0 : Text {
+                        text: "该配置组暂无项目。可在「地图追踪」或「脚本管理」页面中添加项目到配置组。";
+                        font-size: Theme.font-body;
+                        color: Theme.text-muted;
+                    }
+                }
+            }
+        }
+    }
+}

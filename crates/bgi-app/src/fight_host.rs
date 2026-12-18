@@ -966,6 +966,7 @@ pub(crate) fn run_fight_with_config(
     cfg: &AutoFightConfig,
     strategy_override: Option<&str>,
 ) -> Result<(), String> {
+    let _combat_mask_guard = crate::combat_vision::CombatMaskGuard;
     let strategy = strategy_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -994,6 +995,7 @@ pub(crate) fn run_domain_fight_with_config(
     cfg: &AutoFightConfig,
     strategy_override: Option<&str>,
 ) -> Result<(), String> {
+    let _combat_mask_guard = crate::combat_vision::CombatMaskGuard;
     let strategy = strategy_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1062,6 +1064,7 @@ pub(crate) fn run_combat_script_action(
     script: &str,
     default_avatar: Option<&str>,
 ) -> Result<(), String> {
+    let _combat_mask_guard = crate::combat_vision::CombatMaskGuard;
     let parsed = parse_context(script, false, default_avatar)?;
     if parsed.commands.is_empty() {
         return Ok(());

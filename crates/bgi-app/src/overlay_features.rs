@@ -5,9 +5,19 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use bgi_control::{HtmlMaskConfig, MapMaskConfig};
-use bgi_mask::{MaskGroup, MaskShape, MaskSink, Pt, RectPx, Rgba, Stroke, TextStyle};
+use bgi_mask::{MaskGroup, MaskKind, MaskShape, MaskSink, Pt, RectPx, Rgba, Stroke, TextStyle};
+
+/// 遮罩图层显式渲染层级（值越大越靠上）。
+pub(crate) const Z_MAP_MASK: i32 = -10;
+pub(crate) const Z_COMBAT: i32 = 0;
+pub(crate) const Z_CUSTOM_HTML: i32 = 10;
+pub(crate) const Z_JS_MASK: i32 = 20;
+pub(crate) const Z_SKILL_CD: i32 = 30;
+pub(crate) const Z_HUD_OVERLAY: i32 = 40;
 use bgi_pathing::BigMapProjection;
 use serde::Deserialize;
 
@@ -192,7 +202,10 @@ pub(crate) fn update_map_mask(proj: &BigMapProjection, markers: &[MapMarker]) {
         }
     }
 
-    global_mask_board().set(MaskGroup::feature("MapMask"), shapes);
+    global_mask_board().set(
+        MaskGroup::feature("MapMask").with_z_index(Z_MAP_MASK),
+        shapes,
+    );
 }
 
 pub(crate) fn clear_map_mask() {
@@ -249,7 +262,7 @@ pub(crate) fn strip_html_lines(raw: &str) -> Vec<String> {
 }
 
 pub(crate) fn sync_custom_html_mask(cfg: &HtmlMaskConfig, frame_size: (u32, u32)) {
-    let group = MaskGroup::feature("CustomHtmlMask");
+    let group = MaskGroup::feature("CustomHtmlMask").with_z_index(Z_CUSTOM_HTML);
     if !cfg.enabled {
         global_mask_board().clear(&group);
         return;
@@ -260,7 +273,8 @@ pub(crate) fn sync_custom_html_mask(cfg: &HtmlMaskConfig, frame_size: (u32, u32)
         return;
     }
     let scale = (frame_size.1.max(720) as f32 / 1080.0).clamp(0.7, 2.2);
-    render_lines_card(group, &lines, 24.0 * scale, 24.0 * scale, scale);
+    // 避开左上角 combat.team（y≈8..120）及左下角 hud.overlay
+    render_lines_card(group, &lines, 24.0 * scale, 148.0 * scale, scale);
 }
 
 fn render_lines_card(
@@ -297,6 +311,8 @@ fn render_lines_card(
 }
 
 static JS_MASK_LAYERS: Mutex<Option<HashMap<String, Vec<MaskShape>>>> = Mutex::new(None);
+/// 单调递增代数：任何新的 JS 遮罩写入或全清都会递增，自动取消未到期的延迟清理。
+static JS_MASK_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn group_name_for_js(group: &str) -> String {
     let g = group.trim();
@@ -307,32 +323,87 @@ fn group_name_for_js(group: &str) -> String {
     }
 }
 
+fn html_group_name_for_js(group: &str) -> String {
+    let g = group.trim();
+    if g.is_empty() {
+        "JsMaskHtml_default".to_string()
+    } else {
+        format!("JsMaskHtml_{g}")
+    }
+}
+
 pub(crate) fn js_mask_add_shape(group: &str, shape: MaskShape) {
+    JS_MASK_GENERATION.fetch_add(1, Ordering::AcqRel);
     let key = group_name_for_js(group);
     let mut guard = JS_MASK_LAYERS.lock().unwrap();
     let map = guard.get_or_insert_with(HashMap::new);
     let list = map.entry(key.clone()).or_default();
     list.push(shape);
-    global_mask_board().set(MaskGroup::feature(key), list.clone());
+    global_mask_board().set(
+        MaskGroup::feature(key).with_z_index(Z_JS_MASK),
+        list.clone(),
+    );
 }
 
 pub(crate) fn js_mask_set_html(group: &str, html: &str) {
-    let key = group_name_for_js(group);
+    JS_MASK_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let html_key = html_group_name_for_js(group);
     let lines = strip_html_lines(html);
     if lines.is_empty() {
-        js_mask_clear(group);
+        global_mask_board().clear(&MaskGroup::feature(html_key));
         return;
     }
-    render_lines_card(MaskGroup::feature(key), &lines, 24.0, 24.0, 1.0);
+    // 独立于 JsMask_{group} 图形组，且默认错开左上角 CustomHtmlMask / combat.team
+    render_lines_card(
+        MaskGroup::feature(html_key).with_z_index(Z_JS_MASK),
+        &lines,
+        360.0,
+        24.0,
+        1.0,
+    );
 }
 
 pub(crate) fn js_mask_clear(group: &str) {
+    JS_MASK_GENERATION.fetch_add(1, Ordering::AcqRel);
     let key = group_name_for_js(group);
+    let html_key = html_group_name_for_js(group);
     let mut guard = JS_MASK_LAYERS.lock().unwrap();
     if let Some(map) = guard.as_mut() {
         map.remove(&key);
     }
-    global_mask_board().clear(&MaskGroup::feature(key));
+    let board = global_mask_board();
+    board.clear(&MaskGroup::feature(key));
+    board.clear(&MaskGroup::feature(html_key));
+}
+
+/// 立即清理所有 JS 脚本绘制的图形组与 HTML 文本卡片组。
+pub(crate) fn js_mask_clear_all() {
+    JS_MASK_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let mut guard = JS_MASK_LAYERS.lock().unwrap();
+    if let Some(map) = guard.as_mut() {
+        map.clear();
+    }
+    let board = global_mask_board();
+    board.clear_prefix(MaskKind::Feature, "JsMask_");
+    board.clear_prefix(MaskKind::Feature, "JsMaskHtml_");
+}
+
+/// 单脚本正常结束后的短时 TTL 自动清理；若期间有新的 JS 遮罩写入则自动取消。
+pub(crate) fn js_mask_schedule_auto_clear(delay: Duration) {
+    let generation = JS_MASK_GENERATION.load(Ordering::Acquire);
+    let _ = std::thread::Builder::new()
+        .name("bgi-js-mask-ttl".into())
+        .spawn(move || {
+            std::thread::sleep(delay);
+            if JS_MASK_GENERATION.load(Ordering::Acquire) == generation {
+                js_mask_clear_all();
+            }
+        });
+}
+
+/// 清理 JS `region.drawSelf` 写入的 `script.*` 识别框。
+pub(crate) fn clear_script_recognition_masks() {
+    global_mask_board().clear_prefix(MaskKind::Recognition, "script.");
 }
 
 #[cfg(test)]

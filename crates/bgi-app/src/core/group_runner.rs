@@ -226,6 +226,8 @@ pub(super) async fn advance_group_step(
                     );
                 }
                 let kernel = std::sync::Arc::new(script_kernel);
+                crate::overlay_features::clear_script_recognition_masks();
+                crate::overlay_features::js_mask_clear_all();
                 core.emit_log(
                     LogLevel::Info,
                     "ScriptGroup",

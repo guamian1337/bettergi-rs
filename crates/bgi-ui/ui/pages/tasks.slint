@@ -1,0 +1,388 @@
+import { Theme, OneDragonStepRow } from "../theme.slint";
+import { BgiButton, BgiCard, BgiToggleRow, BgiInputRow, BgiSubTab, BgiBadge } from "../components.slint";
+import { ScrollView, ComboBox } from "std-widgets.slint";
+
+export component TasksPage inherits VerticalLayout {
+    in-out property <int> sub-tab: 0; // 0=战斗与秘境, 1=日常与一条龙, 2=生活与宏, 3=养成与面板, 4=执行结果
+
+    // Combat: AutoFight
+    in property <[string]> fight-strategy-names;
+    in-out property <int> fight-strategy-idx;
+    in-out property <string> fight-team-names;
+    in-out property <string> fight-timeout-secs;
+    in-out property <bool> fight-finish-detect;
+    in-out property <bool> fight-fast-check;
+    in-out property <bool> fight-kazuha-pickup;
+    in-out property <bool> fight-pick-drops;
+    in-out property <string> fight-guardian-slot;
+
+    // Combat: AutoDomain
+    in property <[string]> domain-names;
+    in-out property <int> domain-idx;
+    in-out property <string> domain-rounds;
+    in-out property <string> domain-party-name;
+    in-out property <bool> domain-prefer-condensed;
+    in-out property <bool> domain-use-transient;
+    in-out property <bool> domain-use-fragile;
+    in-out property <bool> domain-auto-salvage;
+
+    // Combat: AutoBoss & AutoStygian
+    in-out property <string> boss-country;
+    in-out property <string> boss-name;
+    in-out property <string> boss-rounds;
+    in-out property <bool> boss-return-statue;
+    in-out property <string> stygian-rounds;
+    in-out property <bool> stygian-prefer-condensed;
+
+    // Daily: OneDragon
+    in-out property <string> one-dragon-profile;
+    in-out property <bool> one-dragon-notify;
+    in property <[OneDragonStepRow]> one-dragon-steps;
+
+    // Daily: LeyLine & Redeem
+    in-out property <string> leyline-country;
+    in-out property <string> leyline-type;
+    in-out property <string> leyline-count;
+    in-out property <bool> leyline-prefer-condensed;
+    in-out property <string> redeem-codes-text;
+
+    // Life & Macro
+    in-out property <bool> fishing-dry-run;
+    in-out property <string> auto-cook-interval-ms;
+    in-out property <string> auto-cook-timeout-ms;
+    in-out property <bool> auto-cook-stop-on-recover;
+    in-out property <bool> music-use-capture;
+    in-out property <string> music-hold-min-ms;
+    in-out property <string> macro-enhance-delay-ms;
+    in-out property <string> macro-turn-dx;
+    in-out property <string> macro-salvage-max-star;
+
+    // Growth / Profile
+    in property <string> profile-captured-at;
+    in property <string> profile-summary;
+    in property <[string]> profile-details;
+
+    // Results
+    in property <string> last-report-summary;
+    in property <string> last-salvage-summary;
+
+    callback refresh-fight-strategies();
+    callback save-auto-fight();
+    callback start-auto-fight();
+    callback save-auto-domain();
+    callback start-auto-domain();
+    callback save-auto-boss();
+    callback start-auto-boss();
+    callback save-auto-stygian();
+    callback start-auto-stygian();
+
+    callback toggle-one-dragon-step(string, bool);
+    callback move-one-dragon-step(int, int);
+    callback save-one-dragon();
+    callback start-one-dragon();
+    callback save-leyline();
+    callback start-leyline();
+    callback start-one-key-expedition();
+    callback claim-current-rewards();
+    callback claim-visible-rewards();
+    callback start-serenitea-pot();
+    callback start-quick-buy();
+    callback start-quick-forge();
+    callback start-redeem-codes();
+
+    callback start-auto-cook();
+    callback save-auto-cook();
+    callback start-auto-wood(bool);
+    callback start-fishing();
+    callback start-continuous-fishing();
+    callback toggle-fishing-dry-run(bool);
+    callback start-mining();
+    callback open-current-chest();
+    callback start-auto-music();
+    callback save-macro-config();
+    callback run-enhance-artifact();
+    callback run-turn-around();
+    callback start-salvage-preview();
+    callback start-salvage-execute();
+
+    callback probe-character-profile();
+    callback probe-weapon-details();
+    callback probe-talent-details();
+    callback probe-character-attributes();
+
+    padding: 14px;
+    spacing: 10px;
+
+    HorizontalLayout {
+        spacing: 6px;
+        BgiSubTab { label: "战斗与秘境"; active: root.sub-tab == 0; clicked => { root.sub-tab = 0; } }
+        BgiSubTab { label: "日常与一条龙"; active: root.sub-tab == 1; clicked => { root.sub-tab = 1; } }
+        BgiSubTab { label: "生活与宏"; active: root.sub-tab == 2; clicked => { root.sub-tab = 2; } }
+        BgiSubTab { label: "养成与面板"; active: root.sub-tab == 3; clicked => { root.sub-tab = 3; } }
+        BgiSubTab { label: "执行结果"; active: root.sub-tab == 4; clicked => { root.sub-tab = 4; } }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    ScrollView {
+        vertical-stretch: 1;
+        VerticalLayout {
+            spacing: 12px;
+            padding-right: 6px;
+
+            if root.sub-tab == 0 : VerticalLayout {
+                spacing: 12px;
+
+                BgiCard {
+                    title: "自动战斗 (AutoFight)";
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "战斗策略"; width: 140px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: root.fight-strategy-names;
+                            current-index <=> root.fight-strategy-idx;
+                        }
+                        BgiButton { label: "刷新策略"; compact: true; clicked => { root.refresh-fight-strategies(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow { horizontal-stretch: 1; label: "强制队伍角色"; text <=> root.fight-team-names; placeholder: "留空则自动识别，逗号分隔"; }
+                        BgiInputRow { width: 220px; label: "超时 (秒)"; label-width: 80px; text <=> root.fight-timeout-secs; }
+                    }
+                    BgiInputRow { label: "盾奶位槽位 (0-4)"; text <=> root.fight-guardian-slot; }
+                    BgiToggleRow { title: "启用战斗结束检测"; checked <=> root.fight-finish-detect; }
+                    BgiToggleRow { title: "启用快速结束检测"; checked <=> root.fight-fast-check; }
+                    BgiToggleRow { title: "战后万叶/琴聚怪拾取"; checked <=> root.fight-kazuha-pickup; }
+                    BgiToggleRow { title: "战后扫描光柱拾取掉落物"; checked <=> root.fight-pick-drops; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        BgiButton { label: "保存配置"; compact: true; clicked => { root.save-auto-fight(); } }
+                        BgiButton { label: "启动自动战斗"; variant: "primary"; compact: true; clicked => { root.start-auto-fight(); } }
+                    }
+                }
+
+                BgiCard {
+                    title: "自动秘境 (AutoDomain)";
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "目标秘境"; width: 140px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: root.domain-names;
+                            current-index <=> root.domain-idx;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow { horizontal-stretch: 1; label: "刷取轮数 (0=耗尽)"; text <=> root.domain-rounds; }
+                        BgiInputRow { horizontal-stretch: 1; label: "进本切队名"; label-width: 90px; text <=> root.domain-party-name; placeholder: "留空不切队"; }
+                    }
+                    BgiToggleRow { title: "优先使用浓缩树脂"; checked <=> root.domain-prefer-condensed; }
+                    BgiToggleRow { title: "允许使用须臾树脂"; checked <=> root.domain-use-transient; }
+                    BgiToggleRow { title: "允许使用脆弱树脂"; checked <=> root.domain-use-fragile; }
+                    BgiToggleRow { title: "结束后自动分解圣遗物"; checked <=> root.domain-auto-salvage; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        BgiButton { label: "保存秘境配置"; compact: true; clicked => { root.save-auto-domain(); } }
+                        BgiButton { label: "启动自动秘境"; variant: "primary"; compact: true; clicked => { root.start-auto-domain(); } }
+                    }
+                }
+
+                BgiCard {
+                    title: "自动首领讨伐 & 幽境危战";
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow { horizontal-stretch: 1; label: "首领地区"; label-width: 80px; text <=> root.boss-country; }
+                        BgiInputRow { horizontal-stretch: 1; label: "首领名称"; label-width: 80px; text <=> root.boss-name; }
+                        BgiInputRow { width: 160px; label: "轮数"; label-width: 50px; text <=> root.boss-rounds; }
+                    }
+                    BgiToggleRow { title: "每轮后回七天神像回复"; checked <=> root.boss-return-statue; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        BgiButton { label: "保存首领配置"; compact: true; clicked => { root.save-auto-boss(); } }
+                        BgiButton { label: "启动首领讨伐"; variant: "primary"; compact: true; clicked => { root.start-auto-boss(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow { width: 200px; label: "幽境危战轮数"; label-width: 100px; text <=> root.stygian-rounds; }
+                        BgiToggleRow { horizontal-stretch: 1; title: "优先浓缩树脂"; checked <=> root.stygian-prefer-condensed; }
+                        BgiButton { label: "保存"; compact: true; clicked => { root.save-auto-stygian(); } }
+                        BgiButton { label: "启动幽境危战"; variant: "primary"; compact: true; clicked => { root.start-auto-stygian(); } }
+                    }
+                }
+            }
+
+            if root.sub-tab == 1 : VerticalLayout {
+                spacing: 12px;
+
+                BgiCard {
+                    title: "一条龙调度 (OneDragon)";
+                    BgiInputRow { label: "方案名称"; text <=> root.one-dragon-profile; }
+                    BgiToggleRow { title: "完成后发送外部通知"; checked <=> root.one-dragon-notify; }
+
+                    for step[idx] in root.one-dragon-steps : Rectangle {
+                        border-radius: Theme.radius-block;
+                        background: Theme.bg-card-alt;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        HorizontalLayout {
+                            padding: 8px;
+                            spacing: 8px;
+                            BgiButton {
+                                label: step.enabled ? "已启用" : "已禁用";
+                                variant: step.enabled ? "success" : "subtle";
+                                compact: true;
+                                clicked => { root.toggle-one-dragon-step(step.id, !step.enabled); }
+                            }
+                            Text { text: step.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
+                            BgiBadge { label: step.kind-label; }
+                            BgiButton { label: "上移"; compact: true; enabled: idx > 0; clicked => { root.move-one-dragon-step(idx, idx - 1); } }
+                            BgiButton { label: "下移"; compact: true; enabled: idx + 1 < root.one-dragon-steps.length; clicked => { root.move-one-dragon-step(idx, idx + 1); } }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        BgiButton { label: "保存一条龙配置"; compact: true; clicked => { root.save-one-dragon(); } }
+                        BgiButton { label: "启动一条龙"; variant: "primary"; compact: true; clicked => { root.start-one-dragon(); } }
+                    }
+                }
+
+                BgiCard {
+                    title: "自动地脉花 & 日常快捷入口";
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow { horizontal-stretch: 1; label: "地区"; label-width: 60px; text <=> root.leyline-country; }
+                        BgiInputRow { horizontal-stretch: 1; label: "类型"; label-width: 60px; text <=> root.leyline-type; }
+                        BgiInputRow { width: 150px; label: "次数"; label-width: 50px; text <=> root.leyline-count; }
+                    }
+                    BgiToggleRow { title: "地脉花优先浓缩树脂"; checked <=> root.leyline-prefer-condensed; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiButton { label: "保存地脉花"; compact: true; clicked => { root.save-leyline(); } }
+                        BgiButton { label: "启动地脉花"; variant: "primary"; compact: true; clicked => { root.start-leyline(); } }
+                        BgiButton { label: "一键探索派遣"; compact: true; clicked => { root.start-one-key-expedition(); } }
+                        BgiButton { label: "领取当前页奖励"; compact: true; clicked => { root.claim-current-rewards(); } }
+                        BgiButton { label: "领取可见奖励"; compact: true; clicked => { root.claim-visible-rewards(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiButton { label: "尘歌壶领宝钱"; compact: true; clicked => { root.start-serenitea-pot(); } }
+                        BgiButton { label: "快捷购买"; compact: true; clicked => { root.start-quick-buy(); } }
+                        BgiButton { label: "快捷锻造"; compact: true; clicked => { root.start-quick-forge(); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow { horizontal-stretch: 1; label: "批量兑换码"; text <=> root.redeem-codes-text; placeholder: "多个兑换码用逗号或空格分隔"; }
+                        BgiButton { label: "执行兑换"; variant: "primary"; compact: true; clicked => { root.start-redeem-codes(); } }
+                    }
+                }
+            }
+
+            if root.sub-tab == 2 : VerticalLayout {
+                spacing: 12px;
+
+                BgiCard {
+                    title: "生活技能：烹饪 / 伐木 / 钓鱼 / 采矿 / 音游";
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow { horizontal-stretch: 1; label: "烹饪检测间隔 (ms)"; text <=> root.auto-cook-interval-ms; }
+                        BgiInputRow { horizontal-stretch: 1; label: "烹饪超时 (ms)"; label-width: 110px; text <=> root.auto-cook-timeout-ms; }
+                    }
+                    BgiToggleRow { title: "恢复正常界面后自动停止烹饪"; checked <=> root.auto-cook-stop-on-recover; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiButton { label: "保存烹饪参数"; compact: true; clicked => { root.save-auto-cook(); } }
+                        BgiButton { label: "启动自动烹饪"; variant: "primary"; compact: true; clicked => { root.start-auto-cook(); } }
+                        BgiButton { label: "自动伐木 (验证收益)"; compact: true; clicked => { root.start-auto-wood(true); } }
+                        BgiButton { label: "自动开箱"; compact: true; clicked => { root.open-current-chest(); } }
+                        BgiButton { label: "自动采矿"; compact: true; clicked => { root.start-mining(); } }
+                    }
+                    BgiToggleRow {
+                        title: "钓鱼演练模式 (Dry Run，不实际操作)";
+                        checked <=> root.fishing-dry-run;
+                        toggled(v) => { root.toggle-fishing-dry-run(v); }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiButton { label: "单次自动钓鱼"; variant: "primary"; compact: true; clicked => { root.start-fishing(); } }
+                        BgiButton { label: "连续自动钓鱼"; compact: true; clicked => { root.start-continuous-fishing(); } }
+                        BgiButton { label: "启动自动音游"; compact: true; clicked => { root.start-auto-music(); } }
+                    }
+                }
+
+                BgiCard {
+                    title: "快捷宏与圣遗物分解";
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow { horizontal-stretch: 1; label: "强化延迟 (ms)"; label-width: 110px; text <=> root.macro-enhance-delay-ms; }
+                        BgiInputRow { horizontal-stretch: 1; label: "转身水平偏移"; label-width: 100px; text <=> root.macro-turn-dx; }
+                        BgiInputRow { width: 170px; label: "分解最高星级"; label-width: 96px; text <=> root.macro-salvage-max-star; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiButton { label: "保存宏配置"; compact: true; clicked => { root.save-macro-config(); } }
+                        BgiButton { label: "一键强化圣遗物"; compact: true; clicked => { root.run-enhance-artifact(); } }
+                        BgiButton { label: "快速转身宏"; compact: true; clicked => { root.run-turn-around(); } }
+                        BgiButton { label: "分解预览（安全）"; variant: "primary"; compact: true; clicked => { root.start-salvage-preview(); } }
+                        BgiButton { label: "执行圣遗物分解"; variant: "danger"; compact: true; clicked => { root.start-salvage-execute(); } }
+                    }
+                }
+            }
+
+            if root.sub-tab == 3 : BgiCard {
+                title: "角色养成与面板识别";
+                HorizontalLayout {
+                    spacing: 8px;
+                    BgiButton { label: "识别角色总览"; variant: "primary"; compact: true; clicked => { root.probe-character-profile(); } }
+                    BgiButton { label: "识别武器详情"; compact: true; clicked => { root.probe-weapon-details(); } }
+                    BgiButton { label: "识别天赋详情"; compact: true; clicked => { root.probe-talent-details(); } }
+                    BgiButton { label: "识别角色属性"; compact: true; clicked => { root.probe-character-attributes(); } }
+                }
+                if root.profile-captured-at != "" : Text {
+                    text: "采样时间：" + root.profile-captured-at + "  |  " + root.profile-summary;
+                    font-size: Theme.font-body;
+                    color: Theme.accent-sky;
+                }
+                for line in root.profile-details : Text {
+                    text: "• " + line;
+                    font-size: Theme.font-body;
+                    color: Theme.text-primary;
+                    wrap: word-wrap;
+                }
+                if root.profile-details.length == 0 : Text {
+                    text: "打开游戏内角色面板后点击上方按钮即可抓取 OCR 养成信息。";
+                    font-size: Theme.font-body;
+                    color: Theme.text-muted;
+                }
+            }
+
+            if root.sub-tab == 4 : VerticalLayout {
+                spacing: 12px;
+                BgiCard {
+                    title: "最近任务执行报告";
+                    Text {
+                        text: root.last-report-summary != "" ? root.last-report-summary : "尚无任务执行记录。";
+                        font-size: Theme.font-ui;
+                        color: Theme.text-primary;
+                        wrap: word-wrap;
+                    }
+                }
+                BgiCard {
+                    title: "圣遗物分解预览报告";
+                    Text {
+                        text: root.last-salvage-summary != "" ? root.last-salvage-summary : "尚无圣遗物分解预览记录。";
+                        font-size: Theme.font-ui;
+                        color: Theme.text-primary;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}

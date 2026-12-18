@@ -1,0 +1,162 @@
+import { Theme, JsScriptItem } from "../theme.slint";
+import { BgiButton, BgiCard, BgiSubTab, BgiBadge } from "../components.slint";
+import { ScrollView, LineEdit } from "std-widgets.slint";
+
+export component ScriptsPage inherits VerticalLayout {
+    in-out property <int> sub-tab: 0; // 0=JS脚本, 1=键鼠脚本
+    in property <[JsScriptItem]> js-scripts;
+    in property <[string]> key-mouse-scripts;
+    in property <string> active-script-name;
+    in property <bool> key-mouse-recording;
+    in-out property <string> recording-save-name;
+
+    callback refresh-js-scripts();
+    callback open-js-dir();
+    callback browse-import-js();
+    callback start-js-script(string);
+    callback stop-active-script();
+    callback open-js-settings(string);
+    callback add-js-to-group(string);
+    callback start-key-mouse-script(string);
+    callback start-key-mouse-recording();
+    callback stop-key-mouse-recording(string);
+
+    padding: 14px;
+    spacing: 10px;
+
+    HorizontalLayout {
+        spacing: 6px;
+        BgiSubTab { label: "JS 脚本 (" + root.js-scripts.length + ")"; active: root.sub-tab == 0; clicked => { root.sub-tab = 0; } }
+        BgiSubTab { label: "键鼠录制脚本 (" + root.key-mouse-scripts.length + ")"; active: root.sub-tab == 1; clicked => { root.sub-tab = 1; } }
+        Rectangle { horizontal-stretch: 1; }
+        if root.active-script-name != "" : HorizontalLayout {
+            spacing: 8px;
+            BgiBadge { label: "运行中: " + root.active-script-name; text-color: Theme.accent-green; bg-color: Theme.soft-green; }
+            BgiButton { label: "停止脚本"; variant: "danger"; compact: true; clicked => { root.stop-active-script(); } }
+        }
+    }
+
+    if root.sub-tab == 0 : VerticalLayout {
+        spacing: 10px;
+        vertical-stretch: 1;
+
+        HorizontalLayout {
+            spacing: 8px;
+            BgiButton { label: "刷新列表"; compact: true; clicked => { root.refresh-js-scripts(); } }
+            BgiButton { label: "导入 JS 目录"; variant: "primary"; compact: true; clicked => { root.browse-import-js(); } }
+            BgiButton { label: "打开 JsScript 目录"; compact: true; clicked => { root.open-js-dir(); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 6px;
+                padding-right: 6px;
+                for item in root.js-scripts : Rectangle {
+                    border-radius: Theme.radius-block;
+                    background: Theme.bg-card;
+                    border-width: 1px;
+                    border-color: item.running ? Theme.accent-green : Theme.border-subtle;
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 3px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text { text: item.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; }
+                                if item.version != "" : BgiBadge { label: "v" + item.version; text-color: Theme.text-secondary; bg-color: Theme.bg-card-alt; }
+                                BgiBadge { label: item.folder-name; text-color: Theme.text-muted; bg-color: Theme.bg-card-alt; }
+                            }
+                            if item.description != "" : Text {
+                                text: item.description;
+                                font-size: Theme.font-body;
+                                color: Theme.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: center;
+                            if item.has-settings : BgiButton { label: "参数"; compact: true; clicked => { root.open-js-settings(item.folder-name); } }
+                            BgiButton { label: "加入配置组"; compact: true; clicked => { root.add-js-to-group(item.folder-name); } }
+                            BgiButton {
+                                label: item.running ? "停止" : "运行";
+                                variant: item.running ? "danger" : "primary";
+                                compact: true;
+                                clicked => {
+                                    if item.running { root.stop-active-script(); } else { root.start-js-script(item.folder-name); }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.js-scripts.length == 0 : Text {
+                    text: "暂无 JS 脚本。可将脚本目录放入 User/JsScript 后点击刷新。";
+                    font-size: Theme.font-body;
+                    color: Theme.text-muted;
+                }
+            }
+        }
+    }
+
+    if root.sub-tab == 1 : VerticalLayout {
+        spacing: 10px;
+        vertical-stretch: 1;
+
+        BgiCard {
+            title: "键鼠操作录制";
+            HorizontalLayout {
+                spacing: 8px;
+                if !root.key-mouse-recording : BgiButton {
+                    label: "开始录制";
+                    variant: "primary";
+                    compact: true;
+                    clicked => { root.start-key-mouse-recording(); }
+                }
+                if root.key-mouse-recording : HorizontalLayout {
+                    spacing: 8px;
+                    horizontal-stretch: 1;
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        text <=> root.recording-save-name;
+                        placeholder-text: "输入保存脚本名（留空自动命名）";
+                    }
+                    BgiButton {
+                        label: "停止并保存";
+                        variant: "danger";
+                        compact: true;
+                        clicked => { root.stop-key-mouse-recording(root.recording-save-name); }
+                    }
+                }
+            }
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 6px;
+                padding-right: 6px;
+                for name in root.key-mouse-scripts : Rectangle {
+                    border-radius: Theme.radius-block;
+                    background: Theme.bg-card;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 10px;
+                        Text { text: name; font-size: Theme.font-ui; font-weight: 500; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
+                        BgiButton { label: "回放执行"; variant: "primary"; compact: true; clicked => { root.start-key-mouse-script(name); } }
+                    }
+                }
+                if root.key-mouse-scripts.length == 0 : Text {
+                    text: "暂无键鼠脚本。";
+                    font-size: Theme.font-body;
+                    color: Theme.text-muted;
+                }
+            }
+        }
+    }
+}

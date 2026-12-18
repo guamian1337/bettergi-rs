@@ -64,6 +64,20 @@ pub fn global_mask_board() -> std::sync::Arc<bgi_mask::MaskDrawingBoard> {
         .clone()
 }
 
+/// 清理战斗识别相关的全部遮罩组（`combat.layout` / `combat.team` / `combat.active`）。
+pub(crate) fn clear_combat_vision_masks() {
+    global_mask_board().clear_prefix(bgi_mask::MaskKind::Recognition, "combat.");
+}
+
+/// RAII 守卫：战斗入口退出（含提前返回或取消）时自动清理战斗识别遮罩。
+pub(crate) struct CombatMaskGuard;
+
+impl Drop for CombatMaskGuard {
+    fn drop(&mut self) {
+        clear_combat_vision_masks();
+    }
+}
+
 /// Long-lived visual context owned by one `CorePathingHost` instance.
 #[derive(Debug)]
 pub(crate) struct CombatVisionState {
@@ -591,7 +605,8 @@ fn recognize_team_once(
                     layout_shapes.push(mask_rect(arrow.rect, Some(MASK_GREEN)));
                 }
                 m.set(
-                    bgi_mask::MaskGroup::recognition("combat.layout"),
+                    bgi_mask::MaskGroup::recognition("combat.layout")
+                        .with_z_index(crate::overlay_features::Z_COMBAT),
                     layout_shapes,
                 );
 
@@ -609,7 +624,11 @@ fn recognize_team_once(
                         style: None,
                     })
                     .collect();
-                m.set(bgi_mask::MaskGroup::recognition("combat.team"), team_shapes);
+                m.set(
+                    bgi_mask::MaskGroup::recognition("combat.team")
+                        .with_z_index(crate::overlay_features::Z_COMBAT),
+                    team_shapes,
+                );
             }
         }
     }
@@ -726,7 +745,11 @@ pub(crate) fn active_avatar_index(host: &mut CorePathingHost) -> i32 {
         if let Some(arrow) = result.detection.arrow {
             shapes.push(mask_rect(arrow.rect, Some(MASK_GREEN)));
         }
-        m.set(bgi_mask::MaskGroup::recognition("combat.active"), shapes);
+        m.set(
+            bgi_mask::MaskGroup::recognition("combat.active")
+                .with_z_index(crate::overlay_features::Z_COMBAT),
+            shapes,
+        );
     }
     FightIo::log(
         host,

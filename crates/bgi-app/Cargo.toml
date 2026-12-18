@@ -13,14 +13,13 @@ bgi-capture = { path = "../bgi-capture" }
 bgi-control = { path = "../bgi-control" }
 bgi-cv = { path = "../bgi-cv", features = ["opencv411"] }
 bgi-infer = { path = "../bgi-infer", features = ["paddle-ocr", "combat"] }
-bgi-mask = { path = "../bgi-mask", features = ["egui"] }
+bgi-mask = { path = "../bgi-mask", features = ["software"] }
 bgi-input = { path = "../bgi-input" }
 bgi-pathing = { path = "../bgi-pathing" }
 bgi-script = { path = "../bgi-script" }
 bgi-task = { path = "../bgi-task" }
 bgi-ui = { path = "../bgi-ui" }
-egui.workspace = true
-egui-wgpu.workspace = true
+slint.workspace = true
 image.workspace = true
 json5.workspace = true
 mimalloc.workspace = true

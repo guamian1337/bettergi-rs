@@ -1,0 +1,268 @@
+import { Theme, LogItem } from "../theme.slint";
+import { BgiButton, BgiCard, BgiToggleRow, BgiInputRow, BgiStatBox, BgiBadge } from "../components.slint";
+import { ScrollView, ComboBox } from "std-widgets.slint";
+
+export component HomePage inherits ScrollView {
+    in property <bool> capturer-active;
+    in property <bool> triggers-active;
+    in property <bool> raw-input-active;
+    in property <string> status-summary;
+    in property <string> selected-window-label;
+    in property <string> active-task-label;
+    in property <string> capture-fps-text;
+    in property <int> path-count;
+    in property <int> group-count;
+    in property <int> js-script-count;
+
+    // Genshin start config
+    in-out property <bool> linked-start-enabled;
+    in-out property <bool> auto-enter-game-enabled;
+    in-out property <bool> auto-disable-hdr;
+    in-out property <string> genshin-install-path;
+    in-out property <string> genshin-start-args;
+
+    // Recent logs preview
+    in property <[LogItem]> recent-logs;
+
+    callback toggle-capturer();
+    callback emergency-stop();
+    callback capture-single-frame();
+    callback launch-genshin();
+    callback detect-genshin-path();
+    callback browse-genshin-path();
+    callback save-genshin-start-config();
+    callback start-one-dragon();
+    callback start-basic-pathing();
+    callback start-auto-domain();
+    callback start-auto-fight();
+    callback open-logs-tab();
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 12px;
+
+        // Top KPI row
+        HorizontalLayout {
+            spacing: 10px;
+            BgiStatBox {
+                horizontal-stretch: 1;
+                label: "当前状态";
+                value: root.status-summary;
+                value-color: root.capturer-active ? Theme.accent-green : Theme.text-secondary;
+            }
+            BgiStatBox {
+                horizontal-stretch: 1;
+                label: "目标窗口";
+                value: root.selected-window-label;
+            }
+            BgiStatBox {
+                horizontal-stretch: 1;
+                label: "当前任务";
+                value: root.active-task-label;
+                value-color: Theme.accent-sky;
+            }
+            BgiStatBox {
+                horizontal-stretch: 1;
+                label: "抓帧帧率";
+                value: root.capture-fps-text;
+            }
+        }
+
+        // Main control card
+        BgiCard {
+            title: "核心控制";
+            subtitle: "一键启动或停止截图器与实时触发器，或触发常用任务入口。";
+
+            HorizontalLayout {
+                spacing: 8px;
+                BgiButton {
+                    label: root.capturer-active ? "停止截图器与触发器" : "启动截图器与触发器";
+                    variant: root.capturer-active ? "danger" : "success";
+                    clicked => { root.toggle-capturer(); }
+                }
+                BgiButton {
+                    label: "全局急停";
+                    variant: "danger";
+                    clicked => { root.emergency-stop(); }
+                }
+                BgiButton {
+                    label: "单帧抓图";
+                    variant: "subtle";
+                    clicked => { root.capture-single-frame(); }
+                }
+                BgiButton {
+                    label: "启动原神";
+                    variant: "primary";
+                    clicked => { root.launch-genshin(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                BgiBadge {
+                    label: "路线 " + root.path-count;
+                    text-color: Theme.accent-sky;
+                    bg-color: Theme.soft-sky;
+                }
+                BgiBadge {
+                    label: "配置组 " + root.group-count;
+                    text-color: Theme.accent-purple;
+                    bg-color: Theme.soft-blue;
+                }
+                BgiBadge {
+                    label: "JS脚本 " + root.js-script-count;
+                    text-color: Theme.accent-green;
+                    bg-color: Theme.soft-green;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                BgiButton {
+                    label: "启动一条龙";
+                    variant: "primary";
+                    clicked => { root.start-one-dragon(); }
+                }
+                BgiButton {
+                    label: "启动基础寻路";
+                    variant: "subtle";
+                    clicked => { root.start-basic-pathing(); }
+                }
+                BgiButton {
+                    label: "启动自动秘境";
+                    variant: "subtle";
+                    clicked => { root.start-auto-domain(); }
+                }
+                BgiButton {
+                    label: "启动自动战斗";
+                    variant: "subtle";
+                    clicked => { root.start-auto-fight(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+
+        // Genshin Start Config card
+        BgiCard {
+            title: "原神联动启动与自动进入游戏";
+            subtitle: "启动截图器时若未检测到游戏窗口，可自动拉起原神并自动点击开门、适龄提示与空月祝福。";
+
+            BgiToggleRow {
+                title: "联动启动原神";
+                description: "未找到游戏窗口时自动按下方路径启动原神";
+                checked <=> root.linked-start-enabled;
+                toggled(_) => { root.save-genshin-start-config(); }
+            }
+            BgiToggleRow {
+                title: "自动进入游戏（自动开门）";
+                description: "自动识别登录开门界面、适龄提示和月卡领取，进入大世界后自动停止";
+                checked <=> root.auto-enter-game-enabled;
+                toggled(_) => { root.save-genshin-start-config(); }
+            }
+            BgiToggleRow {
+                title: "启动前自动关闭原神 HDR";
+                description: "写入注册表关闭 WINDOWS_HDR_ON，避免 WGC 抓帧过曝";
+                checked <=> root.auto-disable-hdr;
+                toggled(_) => { root.save-genshin-start-config(); }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                BgiInputRow {
+                    horizontal-stretch: 1;
+                    label: "原神程序路径";
+                    text <=> root.genshin-install-path;
+                    placeholder: "留空则自动探测 YuanShen.exe / GenshinImpact.exe";
+                    accepted(_) => { root.save-genshin-start-config(); }
+                }
+                BgiButton {
+                    label: "自动探测";
+                    compact: true;
+                    clicked => { root.detect-genshin-path(); }
+                }
+                BgiButton {
+                    label: "浏览...";
+                    compact: true;
+                    clicked => { root.browse-genshin-path(); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                BgiInputRow {
+                    horizontal-stretch: 1;
+                    label: "启动参数";
+                    text <=> root.genshin-start-args;
+                    placeholder: "如 -popupwindow -screen-width 1920 -screen-height 1080";
+                    accepted(_) => { root.save-genshin-start-config(); }
+                }
+                BgiButton {
+                    label: "保存配置";
+                    variant: "primary";
+                    compact: true;
+                    clicked => { root.save-genshin-start-config(); }
+                }
+            }
+        }
+
+        // Recent logs card
+        BgiCard {
+            title: "最近运行日志";
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "展示最近几条关键事件（点击右侧可查看完整日志）";
+                    font-size: Theme.font-body;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+                BgiButton {
+                    label: "打开完整日志";
+                    compact: true;
+                    clicked => { root.open-logs-tab(); }
+                }
+            }
+
+            Rectangle {
+                border-radius: Theme.radius-block;
+                background: Theme.bg-input;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                min-height: 120px;
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 3px;
+                    for item in root.recent-logs : HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: item.timestamp;
+                            font-size: Theme.font-caption;
+                            color: Theme.text-muted;
+                            width: 68px;
+                        }
+                        Text {
+                            text: item.level;
+                            font-size: Theme.font-caption;
+                            font-weight: 600;
+                            width: 30px;
+                            color: item.level-rank >= 3 ? Theme.accent-red :
+                                   item.level-rank == 2 ? Theme.accent-amber :
+                                   item.level-rank == 1 ? Theme.accent-sky : Theme.text-muted;
+                        }
+                        Text {
+                            text: "[" + item.target + "] " + item.message;
+                            font-size: Theme.font-body;
+                            color: Theme.text-primary;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    if root.recent-logs.length == 0 : Text {
+                        text: "暂无日志记录";
+                        font-size: Theme.font-body;
+                        color: Theme.text-muted;
+                    }
+                }
+            }
+        }
+    }
+}

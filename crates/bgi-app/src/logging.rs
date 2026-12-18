@@ -403,9 +403,7 @@ pub fn init_logging(publisher: LogPublisher) -> LoggingGuard {
     })));
 
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(
-            "info,wgpu=warn,wgpu_core=warn,wgpu_hal=warn,naga=warn,egui_wgpu=warn,egui_glow=warn",
-        )
+        EnvFilter::new("info,wgpu=warn,wgpu_core=warn,wgpu_hal=warn,naga=warn,i_slint_renderer_femtovg=warn")
     });
 
     let _ = tracing_subscriber::registry()

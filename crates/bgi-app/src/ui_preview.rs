@@ -8,19 +8,50 @@
 //! BGI_UI_SHOTS_DIR=D:/bgiprro/bettergi-rs/target/ui-shots \
 //!   cargo test -p bgi-app --bin bettergi render_all_pages_offscreen -- --ignored --nocapture
 //! ```
-//! 该测试不依赖窗口句柄，使用 `force_fallback_adapter`（WARP）软件光栅，可在无头环境跑。
+//! 该测试不依赖窗口句柄，使用 Slint `MinimalSoftwareWindow` 软件光栅，可在无头环境跑。
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 
 use bgi_control::{
     LogLevel, PathSummary, RepoCatalogSnapshot, RepoEntrySummary, ScriptGroupProjectSummary,
     ScriptGroupSummary, TaskOutcome, TaskReport, TaskState, UiSnapshot, WindowCandidate,
     create_control_bus,
 };
-use bgi_ui::{BgiAppUi, NavTab};
-use egui::Pos2;
-use egui_wgpu::wgpu;
-use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
+use bgi_ui::{AppWindow, BgiSlintController, NavTab, ThemeMode};
+use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+use slint::platform::{Platform, WindowAdapter, WindowEvent};
+use slint::{ComponentHandle, PhysicalSize, Rgb8Pixel};
+
+struct OffscreenPlatform {
+    window: Rc<MinimalSoftwareWindow>,
+}
+
+impl Platform for OffscreenPlatform {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+        Ok(self.window.clone())
+    }
+}
+
+thread_local! {
+    static OFFSCREEN_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+}
+
+fn ensure_offscreen_window() -> Result<Rc<MinimalSoftwareWindow>, String> {
+    OFFSCREEN_WINDOW.with(|slot| {
+        if let Some(win) = slot.borrow().as_ref() {
+            return Ok(win.clone());
+        }
+        let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(OffscreenPlatform {
+            window: win.clone(),
+        }))
+        .map_err(|e| format!("初始化 Slint 软件离屏平台失败: {e}"))?;
+        *slot.borrow_mut() = Some(win.clone());
+        Ok(win)
+    })
+}
 
 /// 页面路由：(文件名前缀, 页面, 子标签下标)
 fn routes() -> Vec<(&'static str, NavTab, usize)> {
@@ -337,13 +368,9 @@ impl Viewport {
     fn label(self) -> String {
         format!("{}x{}@{:.2}", self.w, self.h, self.ppp)
     }
-
-    fn points(self) -> egui::Vec2 {
-        egui::vec2(self.w as f32 / self.ppp, self.h as f32 / self.ppp)
-    }
 }
 
-/// 离屏渲染一帧 UI，返回 RGBA8 像素。
+/// 离屏渲染一帧 Slint UI，返回 RGBA8 像素。
 fn render_route(
     snap: &UiSnapshot,
     tab: NavTab,
@@ -352,52 +379,11 @@ fn render_route(
     vp: Viewport,
 ) -> Result<(Vec<u8>, u32, u32), String> {
     let (w, h, ppp) = (vp.w, vp.h, vp.ppp);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .map_err(|e| e.to_string())?;
+    let sw_win = ensure_offscreen_window()?;
+    sw_win.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: ppp });
+    sw_win.set_size(PhysicalSize::new(w, h));
 
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    let adapter = rt
-        .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            force_fallback_adapter: true,
-            compatible_surface: None,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no fallback adapter: {e}"))?;
-    let (device, queue) = rt
-        .block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-        .map_err(|e| format!("request_device: {e}"))?;
-
-    let tex_format = wgpu::TextureFormat::Rgba8Unorm;
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("ui_preview"),
-        size: wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: tex_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-    let egui_ctx = egui::Context::default();
-    BgiAppUi::configure_context(&egui_ctx);
-
-    let mut app_ui = BgiAppUi::new();
-    app_ui.set_preview_route(tab, sub);
-    app_ui.set_preview_theme(&egui_ctx, dark);
-
-    let mut renderer = Renderer::new(&device, tex_format, RendererOptions::default());
-
-    let (mut client, _dispatcher, core) = create_control_bus(snap.clone());
+    let (client, _dispatcher, core) = create_control_bus(snap.clone());
     for (level, target, msg) in [
         (LogLevel::Info, "Capture", "已绑定窗口 原神 (2560x1440)，WGC 会话建立"),
         (LogLevel::Info, "Trigger", "实时触发已启用：自动拾取 / 自动剧情 / 自动吃药"),
@@ -413,125 +399,23 @@ fn render_route(
         core.emit_log(level, target, msg);
     }
 
-    let screen_rect = egui::Rect::from_min_size(Pos2::ZERO, vp.points());
-    let screen = ScreenDescriptor {
-        size_in_pixels: [w, h],
-        pixels_per_point: ppp,
-    };
-    let mut viewports = egui::ViewportIdMap::default();
-    viewports.insert(
-        egui::ViewportId::ROOT,
-        egui::ViewportInfo {
-            native_pixels_per_point: Some(ppp),
-            focused: Some(true),
-            ..Default::default()
-        },
-    );
+    let app = AppWindow::new().map_err(|e| format!("AppWindow::new: {e}"))?;
+    let controller = BgiSlintController::attach(&app, client, Box::new(|| {}));
+    controller.set_tab(&app, tab, sub);
+    controller.set_theme(&app, if dark { ThemeMode::Dark } else { ThemeMode::Light });
+    controller.sync_from_core(&app, true);
+    app.show().map_err(|e| format!("app.show: {e}"))?;
 
-    // 三帧：第 1 帧建字形图集，第 2 帧让 Panel / ScrollArea 尺寸收敛，第 3 帧出图。
-    for frame_idx in 0..3 {
-        let raw = egui::RawInput {
-            screen_rect: Some(screen_rect),
-            viewport_id: egui::ViewportId::ROOT,
-            viewports: viewports.clone(),
-            time: Some(frame_idx as f64 / 60.0),
-            predicted_dt: 1.0 / 60.0,
-            ..Default::default()
-        };
-        let mut out = egui_ctx.run_ui(raw, |ui| {
-            let _ = app_ui.render(ui, &mut client);
-        });
-        for (id, deltas) in &out.textures_delta.set {
-            for delta in deltas {
-                renderer.update_texture(&device, &queue, *id, delta);
-            }
-        }
-        for id in &out.textures_delta.free {
-            renderer.free_texture(id);
-        }
-        // egui 的 TexturesDelta 在 Drop 时断言「必须被消费」，否则 panic
-        out.textures_delta.clear();
-        let clipped = egui_ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
-        if frame_idx < 2 {
-            continue;
-        }
-
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        let cmds = renderer.update_buffers(&device, &queue, &mut enc, &clipped, &screen);
-        {
-            let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ui_preview_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            let mut pass = pass.forget_lifetime();
-            renderer.render(&mut pass, &clipped, &screen);
-        }
-        queue.submit(cmds.into_iter().chain(std::iter::once(enc.finish())));
-    }
-
-    let padded = (w * 4).div_ceil(256) * 256;
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("ui_preview_readback"),
-        size: (padded * h) as u64,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
+    slint::platform::update_timers_and_animations();
+    let mut rgb_buf = vec![Rgb8Pixel::default(); (w * h) as usize];
+    sw_win.draw_if_needed(|renderer| {
+        renderer.render(&mut rgb_buf, w as usize);
     });
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buf,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded),
-                rows_per_image: Some(h),
-            },
-        },
-        wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-    );
-    queue.submit(std::iter::once(enc.finish()));
 
-    let slice = buf.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| format!("poll: {e}"))?;
-    rx.recv().map_err(|e| e.to_string())?
-        .map_err(|e| format!("map_async: {e}"))?;
-
-    let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
-    let mut rgba = vec![0u8; (w * h * 4) as usize];
-    for y in 0..h {
-        let src = (y * padded) as usize;
-        let dst = (y * w * 4) as usize;
-        rgba[dst..dst + (w * 4) as usize].copy_from_slice(&data[src..src + (w * 4) as usize]);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for px in rgb_buf {
+        rgba.extend_from_slice(&[px.r, px.g, px.b, 255]);
     }
-    drop(data);
-    buf.unmap();
     Ok((rgba, w, h))
 }
 

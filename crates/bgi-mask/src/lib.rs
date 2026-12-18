@@ -16,7 +16,7 @@
 //! 渲染时 `pixel_to_unit = 1 / (pixels_per_point * asset_scale)`，`pixels_per_point`（C# `PixelsPerDip`）单独给。
 //!
 //! **业务线程只写不等待 UI**（C#：线程安全，`Set` 拷贝一份，空=`Clear`，内容相同 no-op，
-//! `version+1`，UI 合并重绘）。渲染后端见 `egui` feature 的 `egui_wgpu` 模块。
+//! `version+1`，UI 合并重绘）。渲染后端见 `software` feature 的 `software` 模块。
 
 use std::sync::Arc;
 
@@ -161,19 +161,27 @@ pub enum MaskKind {
 pub struct MaskGroup {
     pub name: String,
     pub kind: MaskKind,
+    #[serde(default)]
+    pub z_index: i32,
 }
 impl MaskGroup {
     pub fn recognition(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             kind: MaskKind::Recognition,
+            z_index: 0,
         }
     }
     pub fn feature(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             kind: MaskKind::Feature,
+            z_index: 0,
         }
+    }
+    pub fn with_z_index(mut self, z_index: i32) -> Self {
+        self.z_index = z_index;
+        self
     }
 }
 impl From<&str> for MaskGroup {
@@ -411,6 +419,15 @@ impl MaskDrawingBoard {
             true
         })
     }
+    /// 按 `(kind, prefix)` 原子清理同前缀的遮罩组（如 `combat.`、`script.`、`JsMask_`）。
+    pub fn clear_prefix(&self, kind: MaskKind, prefix: &str) -> bool {
+        self.publish(|s| {
+            let before = s.entries.len();
+            s.entries
+                .retain(|e| !(e.group.kind == kind && e.group.name.starts_with(prefix)));
+            s.entries.len() != before
+        })
+    }
 }
 
 impl MaskSink for MaskDrawingBoard {
@@ -422,25 +439,38 @@ impl MaskSink for MaskDrawingBoard {
         // C# 拷贝一份，调用方之后再修改原列表也不会影响已存的内容
         let copy = shapes.clone();
         self.publish(|s| {
-            if let Some(existing) = s.entries.iter().find(|e| e.group.name == group.name) {
+            if let Some(existing) = s
+                .entries
+                .iter()
+                .find(|e| e.group.kind == group.kind && e.group.name == group.name)
+            {
                 if existing.group == group && existing.shapes == copy {
                     return false; // no-op：内容相同，C# SequenceEqual
                 }
             }
-            s.entries.retain(|e| e.group.name != group.name);
+            s.entries
+                .retain(|e| !(e.group.kind == group.kind && e.group.name == group.name));
             s.entries.push(MaskEntry {
                 group: group.clone(),
                 shapes: copy.clone(),
             });
-            s.entries.sort_by(|a, b| a.group.name.cmp(&b.group.name));
+            s.entries.sort_by(|a, b| {
+                (a.group.z_index, a.group.kind as u8, a.group.name.as_str()).cmp(&(
+                    b.group.z_index,
+                    b.group.kind as u8,
+                    b.group.name.as_str(),
+                ))
+            });
             true
         });
     }
     fn clear(&self, group: &MaskGroup) {
+        let kind = group.kind;
         let name = group.name.clone();
         self.publish(|s| {
             let before = s.entries.len();
-            s.entries.retain(|e| e.group.name != name);
+            s.entries
+                .retain(|e| !(e.group.kind == kind && e.group.name == name));
             s.entries.len() != before
         });
     }
@@ -490,10 +520,10 @@ pub trait MaskWindowHost {
     fn state(&self) -> MaskWindowState;
 }
 
-// ===================== egui + egui-wgpu 后端（方案 A）=====================
+// ===================== tiny-skia + ab_glyph 软件渲染后端 =====================
 
-#[cfg(feature = "egui")]
-pub mod egui_wgpu;
+#[cfg(feature = "software")]
+pub mod software;
 
 /// `MaskError`.
 #[derive(Debug, thiserror::Error)]
@@ -512,6 +542,8 @@ pub enum MaskError {
     Serde(#[from] serde_json::Error),
     #[error("image: {0}")]
     Image(String),
+    #[error("render: {0}")]
+    Render(String),
 }
 
 /// `OffscreenImage`. `image::RgbaImage` + PNG。
@@ -524,7 +556,7 @@ pub struct OffscreenImage {
 }
 impl OffscreenImage {
     /// `image::RgbaImage`.
-    #[cfg(feature = "egui")]
+    #[cfg(feature = "software")]
     pub fn to_rgba_image(&self) -> image::RgbaImage {
         image::RgbaImage::from_raw(self.width, self.height, self.rgba.clone()).unwrap_or_default()
     }

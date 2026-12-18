@@ -54,6 +54,12 @@ pub(super) async fn handle_script_finished(finished: ScriptFinished, ctx: &mut L
     snapshot.active_script_name = None;
     trigger_runtime.set_task_mode(false);
     let success = matches!(&finished.result, Ok(outcome) if outcome.completed && outcome.error.is_none());
+    crate::overlay_features::clear_script_recognition_masks();
+    if !success || group_runner.is_running() {
+        crate::overlay_features::js_mask_clear_all();
+    } else {
+        crate::overlay_features::js_mask_schedule_auto_clear(std::time::Duration::from_secs(5));
+    }
     match &finished.result {
         Ok(outcome) => {
             if let Some(error) = &outcome.error {

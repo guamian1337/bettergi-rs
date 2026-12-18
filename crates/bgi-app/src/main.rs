@@ -32,22 +32,29 @@ mod ui_host;
 #[cfg(test)]
 mod ui_preview;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
+
 use bgi_control::{CoreCommand, UiSnapshot, create_control_bus};
 use mimalloc::MiMalloc;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, TranslateMessage,
-    WM_QUIT,
+    DispatchMessageW, GetMessageW, KillTimer, MSG, PM_REMOVE, PeekMessageW, PostThreadMessageW,
+    SetTimer, TranslateMessage, WM_QUIT, WM_TIMER,
 };
 
 use crate::core::spawn_core_actor;
 use crate::tray::{TrayHost, WM_APP_CAPTURE_ONCE, WM_APP_EMERGENCY_STOP, WM_APP_OPEN_UI};
-use crate::ui_host::{UiHost, WM_APP_CLOSE_UI, WM_APP_QUIT_APP};
+use crate::ui_host::{UiHost, show_main_window_from_any_thread};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
+
+const OVERLAY_SYNC_TIMER_ID: usize = 9001;
 
 fn main() {
     unsafe {
@@ -62,7 +69,7 @@ fn main() {
         config: initial_config,
         ..UiSnapshot::default()
     };
-    let (mut client, dispatcher, core_endpoint) = create_control_bus(initial_snapshot.clone());
+    let (client, dispatcher, core_endpoint) = create_control_bus(initial_snapshot.clone());
     let _log_guard = logging::init_logging(core_endpoint.log_publisher());
     if initial_snapshot.config.telemetry_jsonl_enabled
         && let Some(store) = telemetry::global_store()
@@ -83,128 +90,149 @@ fn main() {
 
     let core_handle = spawn_core_actor(core_endpoint, initial_snapshot, persisted_config_path);
 
-    let tray = TrayHost::create().expect("创建系统托盘失败");
     let start_minimized = std::env::args().any(|a| a == "--minimized");
+    let hicon_raw = Arc::new(AtomicIsize::new(0));
+    let mut overlay_reader = client.overlay_reader();
+    let dispatcher_bg = dispatcher.clone();
+    let hicon_bg = hicon_raw.clone();
+    let (tid_tx, tid_rx) = std::sync::mpsc::channel::<u32>();
 
-    let mut ui_host: Option<UiHost> = if start_minimized {
-        None
-    } else {
-        match UiHost::open(&tray, &client) {
-            Ok(host) => Some(host),
-            Err(err) => {
-                tracing::error!("打开主窗口失败: {err}");
-                None
+    // 独立 Win32 线程承载系统托盘与透明遮罩，避免与 Slint winit 主事件循环冲突。
+    let tray_handle = std::thread::Builder::new()
+        .name("bgi-tray-overlay".to_string())
+        .spawn(move || {
+            let tid = unsafe { GetCurrentThreadId() };
+            let tray = match TrayHost::create() {
+                Ok(t) => t,
+                Err(err) => {
+                    tracing::error!("创建系统托盘失败: {err}");
+                    let _ = tid_tx.send(tid);
+                    return;
+                }
+            };
+            hicon_bg.store(tray.hicon.0 as isize, Ordering::Release);
+            let _ = tid_tx.send(tid);
+
+            unsafe {
+                let _ = SetTimer(Some(tray.hwnd), OVERLAY_SYNC_TIMER_ID, 250, None);
             }
-        }
-    };
 
-    // 方案 A 遮罩（独立透明窗口；`combat_vision` 写 `global_mask_board`；A1 失败自动降级 A2）。
-    let mut mask_overlay = match crate::mask_overlay::MaskOverlay::create_with_fallback(
-        crate::combat_vision::global_mask_board(),
-        None,
+            let mut mask_overlay = match crate::mask_overlay::MaskOverlay::create_with_fallback(
+                crate::combat_vision::global_mask_board(),
+                None,
+            ) {
+                Ok(overlay) => Some(overlay),
+                Err(err) => {
+                    tracing::warn!("创建遮罩窗口失败（继续无遮罩）: {err}");
+                    None
+                }
+            };
+
+            let mut msg = MSG::default();
+            let mut quit_loop = false;
+            while !quit_loop && unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                let mut batch_msg = msg;
+                loop {
+                    match batch_msg.message {
+                        WM_QUIT => {
+                            quit_loop = true;
+                            break;
+                        }
+                        WM_APP_OPEN_UI => {
+                            show_main_window_from_any_thread();
+                        }
+                        WM_APP_CAPTURE_ONCE => {
+                            let _ = dispatcher_bg.try_send(CoreCommand::CaptureSingleFrame);
+                        }
+                        WM_APP_EMERGENCY_STOP => {
+                            let _ = dispatcher_bg.try_send(CoreCommand::EmergencyStop);
+                        }
+                        crate::mask_overlay::WM_MASK_REPAINT | WM_TIMER => {
+                            if let Some(overlay) = mask_overlay.as_mut() {
+                                sync_mask_overlay(overlay, &mut overlay_reader);
+                                overlay.render_if_needed();
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    unsafe {
+                        let _ = TranslateMessage(&batch_msg);
+                        DispatchMessageW(&batch_msg);
+                    }
+
+                    if !unsafe { PeekMessageW(&mut batch_msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                        break;
+                    }
+                }
+
+                if quit_loop {
+                    break;
+                }
+
+                if let Some(overlay) = mask_overlay.as_mut() {
+                    sync_mask_overlay(overlay, &mut overlay_reader);
+                    overlay.render_if_needed();
+                }
+            }
+
+            unsafe {
+                let _ = KillTimer(Some(tray.hwnd), OVERLAY_SYNC_TIMER_ID);
+            }
+            if let Some(overlay) = mask_overlay.take() {
+                overlay.close();
+            }
+            drop(tray);
+            let _ = slint::quit_event_loop();
+        })
+        .expect("启动托盘与遮罩线程失败");
+
+    let tray_tid = tid_rx.recv().unwrap_or(0);
+
+    let ui_host = match UiHost::create(
+        client,
+        hicon_raw,
+        Box::new(|| {
+            let _ = slint::quit_event_loop();
+        }),
     ) {
-        Ok(overlay) => Some(overlay),
+        Ok(host) => Some(host),
         Err(err) => {
-            tracing::warn!("创建遮罩窗口失败（继续无遮罩）: {err}");
+            tracing::error!("初始化 Slint 主窗口失败: {err}");
             None
         }
     };
 
-    let mut msg = MSG::default();
-    let mut quit_loop = false;
-    while !quit_loop && unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-        let mut batch_msg = msg;
-        loop {
-            match batch_msg.message {
-                WM_QUIT => {
-                    quit_loop = true;
-                    break;
-                }
-                WM_APP_OPEN_UI => {
-                    if ui_host.is_none() {
-                        match UiHost::open(&tray, &client) {
-                            Ok(host) => ui_host = Some(host),
-                            Err(err) => tracing::error!("重建主窗口失败: {err}"),
-                        }
-                    }
-                }
-                WM_APP_CLOSE_UI => {
-                    if let Some(host) = ui_host.take() {
-                        host.teardown(&client);
-                    }
-                }
-                WM_APP_CAPTURE_ONCE => {
-                    let _ = dispatcher.try_send(CoreCommand::CaptureSingleFrame);
-                }
-                WM_APP_EMERGENCY_STOP => {
-                    let _ = dispatcher.try_send(CoreCommand::EmergencyStop);
-                }
-                WM_APP_QUIT_APP => unsafe {
-                    PostQuitMessage(0);
-                },
-                crate::mask_overlay::WM_MASK_REPAINT => {
-                    if let Some(overlay) = mask_overlay.as_mut() {
-                        sync_mask_overlay(overlay, &mut client);
-                        overlay.render_if_needed();
-                    }
-                }
-                _ => {}
-            }
-
-            unsafe {
-                let _ = TranslateMessage(&batch_msg);
-                DispatchMessageW(&batch_msg);
-            }
-
-            if !unsafe { PeekMessageW(&mut batch_msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-                break;
-            }
-        }
-
-        if quit_loop {
-            break;
-        }
-
-        if let Some(overlay) = mask_overlay.as_mut() {
-            sync_mask_overlay(overlay, &mut client);
-            overlay.render_if_needed();
-        }
-
-        if let Some(host) = ui_host.as_mut() {
-            if host.close_requested() {
-                if let Some(taken) = ui_host.take() {
-                    taken.teardown(&client);
-                }
-            } else {
-                host.render_if_needed(&mut client);
-                if host.close_requested()
-                    && let Some(taken) = ui_host.take()
-                {
-                    taken.teardown(&client);
-                }
-            }
-        }
+    if !start_minimized
+        && let Some(host) = ui_host.as_ref()
+    {
+        host.show();
     }
 
-    if let Some(host) = ui_host.take() {
-        host.teardown(&client);
-    }
-    if let Some(overlay) = mask_overlay.take() {
-        overlay.close();
+    if let Err(err) = slint::run_event_loop_until_quit() {
+        tracing::error!("Slint 事件循环异常退出: {err}");
     }
 
-    drop(tray);
+    drop(ui_host);
+
+    if tray_tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tray_tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+    let _ = tray_handle.join();
+
     let _ = dispatcher.try_send(CoreCommand::ShutdownCore);
     core_handle.join();
 }
 
 fn sync_mask_overlay(
     overlay: &mut crate::mask_overlay::MaskOverlay,
-    client: &mut bgi_control::ControlClient,
+    reader: &mut bgi_control::OverlayReader,
 ) {
     use bgi_mask::MaskSink as _;
 
-    let snap = client.snapshot();
+    let snap = reader.snapshot();
     let game_hwnd = snap.selected_window.as_ref().map(|w| w.hwnd);
     let is_capturing = game_hwnd.is_some()
         && (snap.capturer_active
@@ -213,9 +241,14 @@ fn sync_mask_overlay(
             || snap.script_group_progress.is_some());
     overlay.sync_with_game_window(game_hwnd, is_capturing);
 
-    let hud_group = bgi_mask::MaskGroup::feature("hud.overlay");
+    let hud_group = bgi_mask::MaskGroup::feature("hud.overlay")
+        .with_z_index(crate::overlay_features::Z_HUD_OVERLAY);
     if !is_capturing {
         overlay.board().clear(&hud_group);
+        crate::overlay_features::clear_map_mask();
+        crate::overlay_features::clear_script_recognition_masks();
+        crate::overlay_features::js_mask_clear_all();
+        crate::combat_vision::clear_combat_vision_masks();
         return;
     }
 
@@ -223,7 +256,7 @@ fn sync_mask_overlay(
     if w < 64 || h < 64 {
         return;
     }
-    let logs = client.recent_logs();
+    let logs = reader.recent_logs();
     let shapes = build_mask_hud_shapes(&snap, &logs, w, h);
     overlay.board().set(hud_group, shapes);
 }
@@ -582,8 +615,6 @@ mod mask_hud_tests {
     #[test]
     #[ignore = "renders offscreen HUD preview PNG"]
     fn render_redesigned_hud_preview_png() {
-        use egui_wgpu::wgpu;
-
         let out_path = std::env::var("BGI_MASK_HUD_SHOT").expect("BGI_MASK_HUD_SHOT must be set");
         let (w, h) = (800u32, 460u32);
         let (snap, logs) = sample_hud_snapshot_and_logs();
@@ -621,100 +652,27 @@ mod mask_hud_tests {
             target: bgi_mask::PxSize::new(w, h),
         };
 
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = rt
-            .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                compatible_surface: None,
-                ..Default::default()
-            }))
+        let renderer = bgi_mask::software::SoftwareMaskRenderer::new();
+        let pixmap = renderer
+            .render_to_pixmap(&mask_snap, bgi_mask::PxSize::new(w, h))
             .unwrap();
-        let (device, queue) = rt
-            .block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-            .unwrap();
-        let tex_format = wgpu::TextureFormat::Rgba8Unorm;
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("hud_preview"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: tex_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut renderer = bgi_mask::egui_wgpu::EguiWgpuMaskRenderer::new(&device, tex_format);
-        bgi_ui::BgiAppUi::configure_context(&renderer.ctx);
-        renderer.render_to_view(
-            &device,
-            &queue,
-            &mask_snap,
-            &view,
-            [w, h],
-            1.0,
-            wgpu::Color::TRANSPARENT,
-        );
-
-        let padded = (w * 4).div_ceil(256) * 256;
-        let buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hud_readback"),
-            size: (padded * h) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buf,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: Some(h),
-                },
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit(std::iter::once(enc.finish()));
-        let slice = buf.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        rx.recv().unwrap().unwrap();
-
-        let data = slice.get_mapped_range().unwrap();
+        let data = pixmap.data();
         let mut out_rgba = vec![0u8; (w * h * 4) as usize];
         // 合成到浅蓝绿游戏风棋盘格背景上，方便直接预览透明磨砂效果
         for y in 0..h {
             for x in 0..w {
                 let tile = ((x / 32) + (y / 32)) % 2 == 1;
-                let (br, bg, bb) = if tile { (198.0f32, 218.0, 232.0) } else { (222.0f32, 236.0, 245.0) };
-                let s = (y * padded + x * 4) as usize;
+                let (br, bg, bb) = if tile {
+                    (198.0f32, 218.0, 232.0)
+                } else {
+                    (222.0f32, 236.0, 245.0)
+                };
+                let s = ((y * w + x) * 4) as usize;
                 let sr = data[s] as f32;
                 let sg = data[s + 1] as f32;
                 let sb = data[s + 2] as f32;
                 let sa = data[s + 3] as f32 / 255.0;
-                let d = ((y * w + x) * 4) as usize;
+                let d = s;
                 // premultiplied over
                 out_rgba[d] = (sr + br * (1.0 - sa)).clamp(0.0, 255.0) as u8;
                 out_rgba[d + 1] = (sg + bg * (1.0 - sa)).clamp(0.0, 255.0) as u8;
@@ -722,8 +680,6 @@ mod mask_hud_tests {
                 out_rgba[d + 3] = 255;
             }
         }
-        drop(data);
-        buf.unmap();
         let img = image::RgbaImage::from_raw(w, h, out_rgba).unwrap();
         img.save(&out_path).unwrap();
     }

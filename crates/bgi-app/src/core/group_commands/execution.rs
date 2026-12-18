@@ -213,6 +213,8 @@ pub(super) async fn handle_execution(
             }
             snapshot.active_script_name = None;
             trigger_runtime.set_task_mode(false);
+            crate::overlay_features::clear_script_recognition_masks();
+            crate::overlay_features::js_mask_clear_all();
             core.emit_log(LogLevel::Info, "Script", "已请求停止当前脚本");
             Ok(())
         }
@@ -226,6 +228,9 @@ pub(super) async fn handle_execution(
                 snapshot.script_group_progress = None;
             }
             snapshot.active_script_name = None;
+            crate::overlay_features::clear_script_recognition_masks();
+            crate::overlay_features::js_mask_clear_all();
+            crate::combat_vision::clear_combat_vision_masks();
             for id in crate::html_mask_host::get_window_ids() {
                 crate::html_mask_host::close_window(&id);
             }
@@ -254,6 +259,9 @@ pub(super) async fn handle_execution(
             snapshot.active_script_name = None;
             group_runner.stop();
             trigger_runtime.set_task_mode(false);
+            crate::overlay_features::clear_script_recognition_masks();
+            crate::overlay_features::js_mask_clear_all();
+            crate::combat_vision::clear_combat_vision_masks();
             *group_task_id = None;
             snapshot.script_group_progress = None;
             // 若当前路径任务属于配置组，一并停止。

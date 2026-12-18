@@ -75,7 +75,7 @@ impl LogPublisher {
     }
 }
 
-/// Thread-safe UI repaint hook registered only while an `egui` window is open.
+/// Thread-safe UI repaint hook registered only while the UI window is open.
 #[derive(Clone, Default)]
 pub struct UiWakerSlot {
     inner: Arc<ArcSwap<Option<UiWakeCallback>>>,
@@ -146,6 +146,36 @@ impl ControlClient {
 
     pub fn waker_slot(&self) -> &UiWakerSlot {
         &self.waker_slot
+    }
+
+    /// Creates a lightweight read-only handle for the overlay/tray thread.
+    pub fn overlay_reader(&self) -> OverlayReader {
+        OverlayReader {
+            snapshot_rx: self.snapshot_rx.clone(),
+            log_history: self.log_history.clone(),
+        }
+    }
+}
+
+/// Read-only snapshot and log accessor usable from background Win32 overlay threads.
+#[derive(Clone)]
+pub struct OverlayReader {
+    snapshot_rx: watch::Receiver<Arc<UiSnapshot>>,
+    log_history: Arc<Mutex<VecDeque<LogEntry>>>,
+}
+
+impl OverlayReader {
+    pub fn snapshot(&mut self) -> Arc<UiSnapshot> {
+        self.snapshot_rx.borrow_and_update().clone()
+    }
+
+    pub fn recent_logs(&self) -> Vec<LogEntry> {
+        self.log_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 }
 
