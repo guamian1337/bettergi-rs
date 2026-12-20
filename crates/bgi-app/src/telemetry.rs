@@ -299,7 +299,12 @@ impl RollingTraceWriter {
             let _ = old.flush();
         }
         fs::create_dir_all(&self.dir)?;
-        let path = self.dir.join(format!("trace-{date}.jsonl"));
+        let path = if crate::config_store::has_custom_data_dir() {
+            self.dir.join(format!("trace-{date}.jsonl"))
+        } else {
+            self.dir
+                .join(format!("trace-{date}-p{}.jsonl", std::process::id()))
+        };
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         self.current_date = date.to_owned();
         self.writer = Some(BufWriter::new(file));

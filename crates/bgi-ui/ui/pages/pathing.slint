@@ -1,6 +1,6 @@
-import { Theme, PathItem } from "../theme.slint";
-import { BgiButton, BgiCard, BgiToggleRow, BgiInputRow, BgiBadge } from "../components.slint";
-import { ScrollView, LineEdit } from "std-widgets.slint";
+import { Theme, PathItem, ButtonVariant, IconName } from "../theme.slint";
+import { BgiButton, BgiCard, BgiToggleRow, BgiInputRow, BgiBadge, BgiEmptyState } from "../components.slint";
+import { ComboBox, LineEdit, ListView } from "std-widgets.slint";
 
 export component PathingPage inherits VerticalLayout {
     in-out property <string> pathing-dir;
@@ -9,7 +9,11 @@ export component PathingPage inherits VerticalLayout {
     in-out property <bool> pathing-wait-loading;
     in-out property <bool> pathing-auto-pick;
     in-out property <string> search-filter;
+    in property <[string]> folder-options: ["全部目录"];
+    in-out property <int> folder-idx: 0;
+    in property <string> count-text: "";
     in-out property <string> target-group-name;
+    in property <[string]> target-group-options: [];
     in property <string> active-path-file;
     in property <bool> pathing-running;
     in property <[PathItem]> paths;
@@ -23,6 +27,7 @@ export component PathingPage inherits VerticalLayout {
     callback filter-changed();
     callback select-path(string);
     callback add-path-to-group(string);
+    callback start-single-path(string);
     callback start-pathing();
     callback stop-pathing();
 
@@ -41,21 +46,23 @@ export component PathingPage inherits VerticalLayout {
                 accepted(_) => { root.save-pathing-dir(); }
             }
             BgiButton { label: "保存"; compact: true; clicked => { root.save-pathing-dir(); } }
-            BgiButton { label: "浏览"; compact: true; clicked => { root.browse-pathing-dir(); } }
+            BgiButton { label: "浏览"; compact: true; has-icon: true; icon-name: IconName.folder; clicked => { root.browse-pathing-dir(); } }
             BgiButton { label: "打开"; compact: true; clicked => { root.open-pathing-dir(); } }
             BgiButton { label: "导入路线"; compact: true; clicked => { root.browse-import-paths(); } }
-            BgiButton { label: "刷新"; compact: true; clicked => { root.refresh-paths(); } }
+            BgiButton { label: "刷新"; compact: true; has-icon: true; icon-name: IconName.refresh; clicked => { root.refresh-paths(); } }
         }
 
         HorizontalLayout {
             spacing: 8px;
-            BgiInputRow { width: 170px; label: "循环次数"; label-width: 68px; text <=> root.pathing-runs; accepted(_) => { root.save-pathing-options(); } }
-            BgiInputRow { width: 200px; label: "间隔 (ms)"; label-width: 72px; text <=> root.pathing-loop-delay-ms; accepted(_) => { root.save-pathing-options(); } }
+            BgiInputRow { width: 165px; label: "循环次数"; label-width: 68px; text <=> root.pathing-runs; accepted(_) => { root.save-pathing-options(); } }
+            BgiInputRow { width: 195px; label: "间隔 (ms)"; label-width: 72px; text <=> root.pathing-loop-delay-ms; accepted(_) => { root.save-pathing-options(); } }
             BgiButton { label: "应用参数"; compact: true; clicked => { root.save-pathing-options(); } }
             Rectangle { horizontal-stretch: 1; }
             BgiButton {
                 label: root.pathing-running ? "停止寻路" : "启动选中路线";
-                variant: root.pathing-running ? "danger" : "success";
+                variant: root.pathing-running ? ButtonVariant.danger : ButtonVariant.success;
+                has-icon: true;
+                icon-name: root.pathing-running ? IconName.stop : IconName.play;
                 compact: true;
                 clicked => {
                     if root.pathing-running { root.stop-pathing(); } else { root.start-pathing(); }
@@ -80,34 +87,68 @@ export component PathingPage inherits VerticalLayout {
         }
     }
 
+    // Filter + folder + target group toolbar
     HorizontalLayout {
         spacing: 8px;
+        ComboBox {
+            width: 170px;
+            model: root.folder-options;
+            current-index <=> root.folder-idx;
+            selected(_) => { root.filter-changed(); }
+        }
         LineEdit {
             horizontal-stretch: 1;
             text <=> root.search-filter;
             placeholder-text: "按路线名或目录筛选...";
             edited(_) => { root.filter-changed(); }
         }
+        if root.count-text != "" : BgiBadge {
+            label: root.count-text;
+            text-color: Theme.text-secondary;
+            bg-color: Theme.bg-card-alt;
+            y: (parent.height - self.height) / 2;
+        }
         Text {
-            text: "已选中: " + (root.active-path-file != "" ? root.active-path-file : "未选择");
+            text: "目标配置组";
             font-size: Theme.font-body;
-            color: Theme.accent-sky;
+            color: Theme.text-secondary;
             vertical-alignment: center;
-            overflow: elide;
+        }
+        if root.target-group-options.length > 0 : ComboBox {
+            width: 140px;
+            model: root.target-group-options;
+            current-value <=> root.target-group-name;
+        }
+        if root.target-group-options.length == 0 : LineEdit {
+            width: 130px;
+            text <=> root.target-group-name;
+            placeholder-text: "默认配置组";
         }
     }
 
-    ScrollView {
+    if root.active-path-file != "" : Text {
+        text: "已选中: " + root.active-path-file;
+        font-size: Theme.font-caption;
+        color: Theme.text-sky;
+        overflow: elide;
+    }
+
+    // Virtualized ListView (fixed 55px row height)
+    if root.paths.length > 0 : ListView {
         vertical-stretch: 1;
-        VerticalLayout {
-            spacing: 5px;
-            padding-right: 6px;
-            for item in root.paths : Rectangle {
+        for item in root.paths : Rectangle {
+            height: 55px;
+            background: transparent;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width - 6px;
+                height: 50px;
                 border-radius: Theme.radius-block;
                 background: item.active ? Theme.soft-blue : (touch.has-hover ? Theme.bg-hover : Theme.bg-card);
                 border-width: 1px;
                 border-color: item.active ? Theme.accent-blue : Theme.border-subtle;
-                height: 50px;
 
                 touch := TouchArea {
                     mouse-cursor: pointer;
@@ -121,26 +162,42 @@ export component PathingPage inherits VerticalLayout {
                     VerticalLayout {
                         horizontal-stretch: 1;
                         alignment: center;
+                        spacing: 2px;
                         HorizontalLayout {
                             spacing: 6px;
-                            Text { text: item.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; overflow: elide; }
-                            BgiBadge { label: item.supported-count + "/" + item.waypoint-count + " 点"; }
-                            if item.skipped-text != "" : BgiBadge { label: "跳过: " + item.skipped-text; text-color: Theme.accent-amber; bg-color: Theme.soft-amber; }
+                            Text { text: item.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; overflow: elide; vertical-alignment: center; }
+                            BgiBadge { label: item.supported-count + "/" + item.waypoint-count + " 点"; y: (parent.height - self.height) / 2; }
+                            if item.skipped-text != "" : BgiBadge { label: "跳过: " + item.skipped-text; text-color: Theme.text-amber; bg-color: Theme.soft-amber; y: (parent.height - self.height) / 2; }
                         }
                         Text { text: item.file-path; font-size: Theme.font-caption; color: Theme.text-muted; overflow: elide; }
                     }
                     BgiButton {
-                        label: "加入配置组";
+                        label: "启动";
+                        variant: ButtonVariant.success;
+                        has-icon: true;
+                        icon-name: IconName.play;
                         compact: true;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.start-single-path(item.file-path); }
+                    }
+                    BgiButton {
+                        label: "加入配置组";
+                        variant: ButtonVariant.subtle;
+                        compact: true;
+                        y: (parent.height - self.height) / 2;
                         clicked => { root.add-path-to-group(item.file-path); }
                     }
                 }
             }
-            if root.paths.length == 0 : Text {
-                text: "当前目录没有匹配的追踪路线。";
-                font-size: Theme.font-body;
-                color: Theme.text-muted;
-            }
         }
+    }
+
+    if root.paths.length == 0 : BgiEmptyState {
+        vertical-stretch: 1;
+        title: "没有匹配的追踪路线";
+        description: "请尝试调整目录筛选或搜索关键字，或先导入路线文件。";
+        icon-name: IconName.folder;
+        action-label: "刷新路线列表";
+        action-clicked => { root.refresh-paths(); }
     }
 }

@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
@@ -98,6 +98,7 @@ pub struct ControlClient {
     snapshot_rx: watch::Receiver<Arc<UiSnapshot>>,
     event_rx: mpsc::Receiver<CoreEvent>,
     preview_slot: SharedPreview,
+    preview_consumer_active: Arc<AtomicBool>,
     waker_slot: UiWakerSlot,
     log_history: Arc<Mutex<VecDeque<LogEntry>>>,
 }
@@ -144,6 +145,10 @@ impl ControlClient {
         self.preview_slot.load_full().as_ref().clone()
     }
 
+    pub fn set_preview_consumer_active(&self, active: bool) {
+        self.preview_consumer_active.store(active, Ordering::Release);
+    }
+
     pub fn waker_slot(&self) -> &UiWakerSlot {
         &self.waker_slot
     }
@@ -153,6 +158,7 @@ impl ControlClient {
         OverlayReader {
             snapshot_rx: self.snapshot_rx.clone(),
             log_history: self.log_history.clone(),
+            preview_consumer_active: self.preview_consumer_active.clone(),
         }
     }
 }
@@ -162,6 +168,7 @@ impl ControlClient {
 pub struct OverlayReader {
     snapshot_rx: watch::Receiver<Arc<UiSnapshot>>,
     log_history: Arc<Mutex<VecDeque<LogEntry>>>,
+    preview_consumer_active: Arc<AtomicBool>,
 }
 
 impl OverlayReader {
@@ -176,6 +183,10 @@ impl OverlayReader {
             .iter()
             .cloned()
             .collect()
+    }
+
+    pub fn set_preview_consumer_active(&self, active: bool) {
+        self.preview_consumer_active.store(active, Ordering::Release);
     }
 }
 
@@ -206,6 +217,7 @@ pub struct CoreEndpoint {
     snapshot_tx: watch::Sender<Arc<UiSnapshot>>,
     event_tx: mpsc::Sender<CoreEvent>,
     preview_slot: SharedPreview,
+    preview_consumer_active: Arc<AtomicBool>,
     waker_slot: UiWakerSlot,
     log_publisher: LogPublisher,
 }
@@ -224,6 +236,10 @@ impl CoreEndpoint {
     pub fn clear_preview(&self) {
         self.preview_slot.store(Arc::new(None));
         self.waker_slot.wake();
+    }
+
+    pub fn is_preview_consumer_active(&self) -> bool {
+        self.preview_consumer_active.load(Ordering::Acquire)
     }
 
     pub fn log_publisher(&self) -> LogPublisher {
@@ -248,6 +264,7 @@ pub fn create_control_bus(
     let (snapshot_tx, snapshot_rx) = watch::channel(Arc::new(initial_snapshot));
     let (event_tx, event_rx) = mpsc::channel(512);
     let preview_slot: SharedPreview = Arc::new(ArcSwap::from_pointee(None));
+    let preview_consumer_active = Arc::new(AtomicBool::new(true));
     let waker_slot = UiWakerSlot::default();
     let log_history = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_HISTORY)));
     let log_publisher = LogPublisher {
@@ -268,6 +285,7 @@ pub fn create_control_bus(
         snapshot_rx,
         event_rx,
         preview_slot: preview_slot.clone(),
+        preview_consumer_active: preview_consumer_active.clone(),
         waker_slot: waker_slot.clone(),
         log_history,
     };
@@ -276,6 +294,7 @@ pub fn create_control_bus(
         snapshot_tx,
         event_tx,
         preview_slot,
+        preview_consumer_active,
         waker_slot,
         log_publisher,
     };

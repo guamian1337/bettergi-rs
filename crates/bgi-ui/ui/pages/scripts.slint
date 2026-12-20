@@ -1,6 +1,6 @@
 import { Theme, JsScriptItem } from "../theme.slint";
-import { BgiButton, BgiCard, BgiSubTab, BgiBadge } from "../components.slint";
-import { ScrollView, LineEdit } from "std-widgets.slint";
+import { BgiButton, ButtonVariant, BgiCard, BgiSubTab, BgiBadge, BgiEmptyState } from "../components.slint";
+import { ScrollView, LineEdit, ComboBox } from "std-widgets.slint";
 
 export component ScriptsPage inherits VerticalLayout {
     in-out property <int> sub-tab: 0; // 0=JS脚本, 1=键鼠脚本
@@ -9,6 +9,9 @@ export component ScriptsPage inherits VerticalLayout {
     in property <string> active-script-name;
     in property <bool> key-mouse-recording;
     in-out property <string> recording-save-name;
+    in-out property <string> js-search-filter: "";
+    in property <[string]> group-names: [];
+    in-out property <string> target-group-name: "";
 
     callback refresh-js-scripts();
     callback open-js-dir();
@@ -17,6 +20,7 @@ export component ScriptsPage inherits VerticalLayout {
     callback stop-active-script();
     callback open-js-settings(string);
     callback add-js-to-group(string);
+    callback js-filter-changed();
     callback start-key-mouse-script(string);
     callback start-key-mouse-recording();
     callback stop-key-mouse-recording(string);
@@ -29,10 +33,15 @@ export component ScriptsPage inherits VerticalLayout {
         BgiSubTab { label: "JS 脚本 (" + root.js-scripts.length + ")"; active: root.sub-tab == 0; clicked => { root.sub-tab = 0; } }
         BgiSubTab { label: "键鼠录制脚本 (" + root.key-mouse-scripts.length + ")"; active: root.sub-tab == 1; clicked => { root.sub-tab = 1; } }
         Rectangle { horizontal-stretch: 1; }
+        if root.key-mouse-recording : BgiBadge {
+            label: "键鼠录制中...";
+            text-color: Theme.accent-red;
+            bg-color: Theme.soft-red;
+        }
         if root.active-script-name != "" : HorizontalLayout {
             spacing: 8px;
             BgiBadge { label: "运行中: " + root.active-script-name; text-color: Theme.accent-green; bg-color: Theme.soft-green; }
-            BgiButton { label: "停止脚本"; variant: "danger"; compact: true; clicked => { root.stop-active-script(); } }
+            BgiButton { label: "停止脚本"; variant: ButtonVariant.danger; compact: true; clicked => { root.stop-active-script(); } }
         }
     }
 
@@ -42,10 +51,22 @@ export component ScriptsPage inherits VerticalLayout {
 
         HorizontalLayout {
             spacing: 8px;
-            BgiButton { label: "刷新列表"; compact: true; clicked => { root.refresh-js-scripts(); } }
-            BgiButton { label: "导入 JS 目录"; variant: "primary"; compact: true; clicked => { root.browse-import-js(); } }
-            BgiButton { label: "打开 JsScript 目录"; compact: true; clicked => { root.open-js-dir(); } }
-            Rectangle { horizontal-stretch: 1; }
+            BgiButton { label: "刷新列表"; variant: ButtonVariant.subtle; compact: true; clicked => { root.refresh-js-scripts(); } }
+            BgiButton { label: "导入 JS 目录"; variant: ButtonVariant.primary; compact: true; clicked => { root.browse-import-js(); } }
+            BgiButton { label: "打开 JsScript 目录"; variant: ButtonVariant.subtle; compact: true; clicked => { root.open-js-dir(); } }
+            LineEdit {
+                horizontal-stretch: 1;
+                text <=> root.js-search-filter;
+                placeholder-text: "搜索 JS 脚本名称、目录或描述...";
+                edited(_) => { root.js-filter-changed(); }
+            }
+            Text { text: "目标配置组"; font-size: Theme.font-body; color: Theme.text-secondary; vertical-alignment: center; }
+            ComboBox {
+                width: 150px;
+                model: root.group-names;
+                current-value <=> root.target-group-name;
+                selected(v) => { root.target-group-name = v; }
+            }
         }
 
         ScrollView {
@@ -80,11 +101,11 @@ export component ScriptsPage inherits VerticalLayout {
                         HorizontalLayout {
                             spacing: 6px;
                             alignment: center;
-                            if item.has-settings : BgiButton { label: "参数"; compact: true; clicked => { root.open-js-settings(item.folder-name); } }
-                            BgiButton { label: "加入配置组"; compact: true; clicked => { root.add-js-to-group(item.folder-name); } }
+                            if item.has-settings : BgiButton { label: "参数"; variant: ButtonVariant.subtle; compact: true; clicked => { root.open-js-settings(item.folder-name); } }
+                            BgiButton { label: "加入配置组"; variant: ButtonVariant.subtle; compact: true; clicked => { root.add-js-to-group(item.folder-name); } }
                             BgiButton {
                                 label: item.running ? "停止" : "运行";
-                                variant: item.running ? "danger" : "primary";
+                                variant: item.running ? ButtonVariant.danger : ButtonVariant.primary;
                                 compact: true;
                                 clicked => {
                                     if item.running { root.stop-active-script(); } else { root.start-js-script(item.folder-name); }
@@ -93,10 +114,9 @@ export component ScriptsPage inherits VerticalLayout {
                         }
                     }
                 }
-                if root.js-scripts.length == 0 : Text {
-                    text: "暂无 JS 脚本。可将脚本目录放入 User/JsScript 后点击刷新。";
-                    font-size: Theme.font-body;
-                    color: Theme.text-muted;
+                if root.js-scripts.length == 0 : BgiEmptyState {
+                    title: "暂无匹配的 JS 脚本";
+                    description: "可将脚本目录放入 User/JsScript 后点击刷新，或清空搜索关键字。";
                 }
             }
         }
@@ -112,13 +132,18 @@ export component ScriptsPage inherits VerticalLayout {
                 spacing: 8px;
                 if !root.key-mouse-recording : BgiButton {
                     label: "开始录制";
-                    variant: "primary";
+                    variant: ButtonVariant.primary;
                     compact: true;
                     clicked => { root.start-key-mouse-recording(); }
                 }
                 if root.key-mouse-recording : HorizontalLayout {
                     spacing: 8px;
                     horizontal-stretch: 1;
+                    BgiBadge {
+                        label: "正在录制";
+                        text-color: Theme.accent-red;
+                        bg-color: Theme.soft-red;
+                    }
                     LineEdit {
                         horizontal-stretch: 1;
                         text <=> root.recording-save-name;
@@ -126,7 +151,7 @@ export component ScriptsPage inherits VerticalLayout {
                     }
                     BgiButton {
                         label: "停止并保存";
-                        variant: "danger";
+                        variant: ButtonVariant.danger;
                         compact: true;
                         clicked => { root.stop-key-mouse-recording(root.recording-save-name); }
                     }
@@ -148,13 +173,12 @@ export component ScriptsPage inherits VerticalLayout {
                         padding: 10px;
                         spacing: 10px;
                         Text { text: name; font-size: Theme.font-ui; font-weight: 500; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
-                        BgiButton { label: "回放执行"; variant: "primary"; compact: true; clicked => { root.start-key-mouse-script(name); } }
+                        BgiButton { label: "回放执行"; variant: ButtonVariant.primary; compact: true; clicked => { root.start-key-mouse-script(name); } }
                     }
                 }
-                if root.key-mouse-scripts.length == 0 : Text {
-                    text: "暂无键鼠脚本。";
-                    font-size: Theme.font-body;
-                    color: Theme.text-muted;
+                if root.key-mouse-scripts.length == 0 : BgiEmptyState {
+                    title: "暂无键鼠脚本";
+                    description: "点击上方「开始录制」创建首个键鼠回放脚本。";
                 }
             }
         }

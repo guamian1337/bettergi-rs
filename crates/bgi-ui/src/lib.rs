@@ -19,7 +19,9 @@ use tokio::sync::oneshot;
 const MAX_LOGS: usize = MAX_LOG_HISTORY;
 const MAX_EVENTS_PER_TICK: usize = 64;
 const MAX_RAW_KEY_HISTORY: usize = 32;
-const TOAST_TTL: Duration = Duration::from_secs(6);
+const TOAST_TTL_NORMAL: Duration = Duration::from_secs(6);
+const TOAST_TTL_ERROR: Duration = Duration::from_secs(15);
+const TOAST_ERROR_PROTECT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeMode {
@@ -69,6 +71,14 @@ pub enum UiShellAction {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) enum PendingConfirmAction {
+    DeleteGroup { name: String },
+    ResetRepo,
+    ArtifactSalvageExecute { max_star: u8 },
+    QuitApp,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum SettingsModalTarget {
     StandaloneJs {
         folder_name: String,
@@ -104,6 +114,13 @@ pub(crate) struct UiState {
     pub selected_group_name: String,
     pub window_hwnds: Vec<Option<isize>>,
     pub settings_modal: Option<SettingsEditModal>,
+    pub pending_confirm: Option<PendingConfirmAction>,
+    pub on_theme_changed: Rc<RefCell<Option<Box<dyn Fn(bool)>>>>,
+    pub last_paths_key: Option<(usize, u64, String, i32, String)>,
+    pub last_repo_key: Option<(usize, u64, i32, i32, String)>,
+    pub last_logs_key: Option<(u64, usize, i32, String)>,
+    pub last_js_key: Option<(usize, u64, String, String)>,
+    pub last_window_title: String,
 }
 
 impl UiState {
@@ -123,6 +140,13 @@ impl UiState {
             selected_group_name: String::new(),
             window_hwnds: vec![None],
             settings_modal: None,
+            pending_confirm: None,
+            on_theme_changed: Rc::new(RefCell::new(None)),
+            last_paths_key: None,
+            last_repo_key: None,
+            last_logs_key: None,
+            last_js_key: None,
+            last_window_title: String::new(),
         }
     }
 
@@ -137,7 +161,18 @@ impl UiState {
     }
 
     pub(crate) fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        if !is_error
+            && let Some((_, cur_is_err, ts)) = &self.status_toast
+            && *cur_is_err
+            && ts.elapsed() < TOAST_ERROR_PROTECT
+        {
+            return;
+        }
         self.status_toast = Some((msg.into(), is_error, Instant::now()));
+    }
+
+    pub(crate) fn dismiss_toast(&mut self) {
+        self.status_toast = None;
     }
 
     pub(crate) fn poll_replies(&mut self) {
@@ -152,10 +187,15 @@ impl UiState {
             }
         }
         self.pending_replies = remaining;
-        if let Some((_, _, ts)) = self.status_toast
-            && ts.elapsed() > TOAST_TTL
-        {
-            self.status_toast = None;
+        if let Some((_, is_err, ts)) = self.status_toast {
+            let ttl = if is_err {
+                TOAST_TTL_ERROR
+            } else {
+                TOAST_TTL_NORMAL
+            };
+            if ts.elapsed() > ttl {
+                self.status_toast = None;
+            }
         }
     }
 
@@ -227,6 +267,18 @@ impl BgiSlintController {
         controller
     }
 
+    /// 注册主题切换回调，供宿主（如 `ui_host.rs`）同步刷新 Windows DWM 标题栏深浅色。
+    /// Lightweight background polling when main window is hidden/minimized.
+    pub fn poll_background(&self) {
+        let mut st = self.state.borrow_mut();
+        st.poll_replies();
+        st.drain_events();
+    }
+
+    pub fn set_on_theme_changed(&self, cb: impl Fn(bool) + 'static) {
+        *self.state.borrow().on_theme_changed.borrow_mut() = Some(Box::new(cb));
+    }
+
     /// 从 `ControlClient` 拉取最新快照、事件与画面预览，同步到 Slint 窗口。
     /// 返回当前的 `pip_active` 状态供宿主同步窗口置顶/尺寸。
     pub fn sync_from_core(&self, window: &AppWindow, force: bool) -> bool {
@@ -237,18 +289,28 @@ impl BgiSlintController {
 
         if snap_changed {
             let snap = st.client.snapshot();
-            let first_hydrate = !st.snapshot_hydrated;
-            st.last_snapshot = snap.clone();
+            let prev = if st.snapshot_hydrated {
+                Some(std::mem::replace(&mut st.last_snapshot, snap.clone()))
+            } else {
+                st.last_snapshot = snap.clone();
+                None
+            };
             st.snapshot_hydrated = true;
-            state_sync::apply_snapshot(window, &mut st, &snap, first_hydrate);
+            state_sync::apply_snapshot(window, &mut st, &snap, prev.as_deref());
         }
 
         if events_changed || force {
-            state_sync::sync_logs_to_window(window, &st);
+            state_sync::sync_logs_to_window(window, &mut st, force);
             state_sync::sync_raw_keys_to_window(window, &st);
         }
 
-        if let Some(frame) = st.client.latest_preview()
+        let preview_visible = window.get_pip_active()
+            || (window.get_active_tab() == NavTab::Capture.index()
+                && window.get_capture_sub_tab() == 0);
+        st.client.set_preview_consumer_active(preview_visible);
+
+        if preview_visible
+            && let Some(frame) = st.client.latest_preview()
             && frame.seq != st.last_preview_seq
             && frame.width > 0
             && frame.height > 0
@@ -291,6 +353,9 @@ impl BgiSlintController {
         let dark = matches!(mode, ThemeMode::Dark);
         window.global::<Theme>().set_dark(dark);
         window.set_dark_theme(dark);
+        if let Some(cb) = self.state.borrow().on_theme_changed.borrow().as_ref() {
+            cb(dark);
+        }
     }
 
     pub fn import_dropped_files(&self, paths: Vec<String>) {

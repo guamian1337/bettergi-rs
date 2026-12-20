@@ -1,4 +1,4 @@
-﻿#[allow(unused_imports)]
+#[allow(unused_imports)]
 use crate::commands::*;
 use super::DispatchCtx;
 
@@ -307,6 +307,68 @@ pub(super) async fn try_handle(
             }
             Ok(())
         }
+        CoreCommand::ResetHotkey { action } => {
+            let Some(default_binding) = bgi_control::CoreConfig::default_hotkey_for(action) else {
+                return Err(format!("未找到热键默认绑定: {}", action.label()));
+            };
+            if let Some(slot) = snapshot
+                .config
+                .hotkeys
+                .iter_mut()
+                .find(|b| b.action == action)
+            {
+                *slot = default_binding.clone();
+            } else {
+                snapshot.config.hotkeys.push(default_binding.clone());
+            }
+            if let Some(hub) = raw_hub {
+                hub.set_bindings(snapshot.config.hotkeys.clone());
+            }
+            core.emit_log(
+                LogLevel::Info,
+                "Hotkey",
+                format!(
+                    "已恢复热键默认绑定: {} -> {}",
+                    action.label(),
+                    default_binding.display_combo()
+                ),
+            );
+            Ok(())
+        }
+        CoreCommand::ClearHotkey { action } => {
+            let cleared = bgi_control::HotkeyBinding {
+                action,
+                vk: 0,
+                modifiers: bgi_control::ModifierMask::default(),
+            };
+            if let Some(slot) = snapshot
+                .config
+                .hotkeys
+                .iter_mut()
+                .find(|b| b.action == action)
+            {
+                *slot = cleared;
+            } else {
+                snapshot.config.hotkeys.push(cleared);
+            }
+            if let Some(hub) = raw_hub {
+                hub.set_bindings(snapshot.config.hotkeys.clone());
+            }
+            core.emit_log(
+                LogLevel::Info,
+                "Hotkey",
+                format!("已清空热键绑定: {}", action.label()),
+            );
+            Ok(())
+        }
+        CoreCommand::ResetAllHotkeys => {
+            snapshot.config.hotkeys = bgi_control::CoreConfig::default_hotkeys();
+            if let Some(hub) = raw_hub {
+                hub.set_bindings(snapshot.config.hotkeys.clone());
+            }
+            core.emit_log(LogLevel::Info, "Hotkey", "已恢复全部热键默认绑定");
+            Ok(())
+        }
         CoreCommand::TestInputKey { vk } => {
             ensure_task_inactive(snapshot)?;
             tokio::task::spawn_blocking(move || bgi_input::key_tap(vk, 25))
@@ -523,6 +585,40 @@ pub(super) async fn try_handle(
             }
             Ok(())
         }
+        CoreCommand::SetDarkTheme { dark } => {
+            snapshot.config.dark_theme = dark;
+            core.emit_log(
+                LogLevel::Info,
+                "Theme",
+                if dark {
+                    "已切换为深色主题"
+                } else {
+                    "已切换为浅色主题"
+                },
+            );
+            Ok(())
+        }
+        CoreCommand::SetWindowGeometry {
+            x,
+            y,
+            width,
+            height,
+        } => {
+            snapshot.config.window_x = x;
+            snapshot.config.window_y = y;
+            snapshot.config.window_width = width;
+            snapshot.config.window_height = height;
+            Ok(())
+        }
+        CoreCommand::ExportDiagnosticBundle => {
+            let path = export_diagnostic_bundle(snapshot)?;
+            core.emit_log(
+                LogLevel::Info,
+                "Diagnostics",
+                format!("已导出脱敏诊断文件: {}", path.display()),
+            );
+            Ok(())
+        }
         CoreCommand::OpenLogDir => {
             let dir = crate::logging::open_log_dir()?;
             core.emit_log(
@@ -544,4 +640,95 @@ pub(super) async fn try_handle(
         other => return Ok(Some(other)),
     };
     res.map(|()| None)
+}
+
+fn redact_secret(value: &str) -> String {
+    if value.trim().is_empty() {
+        String::new()
+    } else {
+        "<REDACTED>".to_string()
+    }
+}
+
+fn export_diagnostic_bundle(snapshot: &UiSnapshot) -> Result<PathBuf, String> {
+    let dir = crate::logging::log_dir_path();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("创建诊断输出目录失败 ({}): {e}", dir.display()))?;
+    let (date, time) = crate::logging::local_date_and_time();
+    let stamp = format!(
+        "{}-{}",
+        date.replace('-', ""),
+        time.replace(':', "").replace('.', "_")
+    );
+    let path = dir.join(format!("diag-{stamp}.txt"));
+
+    let mut cfg = snapshot.config.clone();
+    let n = &mut cfg.notification;
+    n.webhook_endpoint = redact_secret(&n.webhook_endpoint);
+    n.webhook_send_to = redact_secret(&n.webhook_send_to);
+    n.discord_webhook_url = redact_secret(&n.discord_webhook_url);
+    n.telegram_bot_token = redact_secret(&n.telegram_bot_token);
+    n.telegram_chat_id = redact_secret(&n.telegram_chat_id);
+    n.feishu_webhook_url = redact_secret(&n.feishu_webhook_url);
+    n.workweixin_webhook_url = redact_secret(&n.workweixin_webhook_url);
+    n.dingding_webhook_url = redact_secret(&n.dingding_webhook_url);
+    n.dingding_secret = redact_secret(&n.dingding_secret);
+    n.serverchan_send_key = redact_secret(&n.serverchan_send_key);
+    n.bark_api_endpoint = redact_secret(&n.bark_api_endpoint);
+    n.bark_device_keys = redact_secret(&n.bark_device_keys);
+    n.telegram_api_base_url = redact_secret(&n.telegram_api_base_url);
+    n.onebot_endpoint = redact_secret(&n.onebot_endpoint);
+    n.onebot_user_id = redact_secret(&n.onebot_user_id);
+    n.onebot_group_id = redact_secret(&n.onebot_group_id);
+    n.onebot_token = redact_secret(&n.onebot_token);
+    n.gotify_url = redact_secret(&n.gotify_url);
+    n.gotify_app_token = redact_secret(&n.gotify_app_token);
+    n.meow_nickname = redact_secret(&n.meow_nickname);
+    n.xxtui_api_key = redact_secret(&n.xxtui_api_key);
+
+    let cfg_json =
+        serde_json::to_string_pretty(&cfg).unwrap_or_else(|e| format!("<serialize error: {e}>"));
+
+    let mut report = String::new();
+    report.push_str(&format!("BetterGI-RS Diagnostic Bundle\n"));
+    report.push_str(&format!("Timestamp: {date} {time}\n"));
+    report.push_str(&format!("Version: {}\n", env!("CARGO_PKG_VERSION")));
+    report.push_str(&format!("PID: {}\n", std::process::id()));
+    report.push_str(&format!(
+        "DataDir: {}\n",
+        crate::config_store::data_root().display()
+    ));
+    report.push_str(&format!("LogDir: {}\n", dir.display()));
+    report.push_str(&format!(
+        "SLINT_BACKEND: {}\n",
+        std::env::var("SLINT_BACKEND").unwrap_or_else(|_| "<unset>".to_string())
+    ));
+    report.push_str(&format!("TaskState: {:?}\n", snapshot.task_state));
+    report.push_str(&format!(
+        "CaptureMode: {:?} | CapturerActive: {} | PreviewEnabled: {}\n",
+        snapshot.config.capture_mode, snapshot.capturer_active, snapshot.preview_enabled
+    ));
+    if let Some(win) = snapshot.selected_window.as_ref() {
+        report.push_str(&format!(
+            "BoundWindow: hwnd={} process={} title={} size={}x{}\n",
+            win.hwnd, win.process_name, win.title, win.width, win.height
+        ));
+    } else {
+        report.push_str("BoundWindow: <none>\n");
+    }
+    report.push_str("\n--- Hotkeys ---\n");
+    for hk in &snapshot.config.hotkeys {
+        report.push_str(&format!(
+            "- {}: {}\n",
+            hk.action.label(),
+            hk.display_combo()
+        ));
+    }
+    report.push_str("\n--- Redacted CoreConfig ---\n");
+    report.push_str(&cfg_json);
+    report.push('\n');
+
+    std::fs::write(&path, report)
+        .map_err(|e| format!("写入诊断文件失败 ({}): {e}", path.display()))?;
+    Ok(path)
 }

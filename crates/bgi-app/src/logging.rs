@@ -25,7 +25,7 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 static FAILED_IMG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn log_dir_path() -> PathBuf {
-    crate::config_store::app_root().join("log")
+    crate::config_store::data_root().join("log")
 }
 
 pub fn local_date_and_time() -> (String, String) {
@@ -136,10 +136,24 @@ fn save_failed_image_in_dir(
             }
         })
         .collect();
-    let filename = format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}_{:03}-{safe_tag}-{seq}.png",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
-    );
+    let filename = if crate::config_store::has_custom_data_dir() {
+        format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}_{:03}-{safe_tag}-{seq}.png",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
+        )
+    } else {
+        format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}_{:03}-p{}-{safe_tag}-{seq}.png",
+            st.wYear,
+            st.wMonth,
+            st.wDay,
+            st.wHour,
+            st.wMinute,
+            st.wSecond,
+            st.wMilliseconds,
+            std::process::id()
+        )
+    };
     let path = dir.join(filename);
 
     let px_count = (width as usize) * (height as usize);
@@ -218,7 +232,12 @@ impl RollingFileLogger {
         }
 
         fs::create_dir_all(&self.log_dir)?;
-        let file_path = self.log_dir.join(format!("bettergi-{date}.log"));
+        let file_path = if crate::config_store::has_custom_data_dir() {
+            self.log_dir.join(format!("bettergi-{date}.log"))
+        } else {
+            self.log_dir
+                .join(format!("bettergi-{date}-p{}.log", std::process::id()))
+        };
         let file = OpenOptions::new()
             .create(true)
             .append(true)

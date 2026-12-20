@@ -1,6 +1,6 @@
-import { Theme, LogItem } from "../theme.slint";
-import { BgiButton, BgiCard, BgiToggleRow, BgiInputRow, BgiStatBox, BgiBadge } from "../components.slint";
-import { ScrollView, ComboBox } from "std-widgets.slint";
+import { Theme, LogItem, ButtonVariant, IconName } from "../theme.slint";
+import { BgiButton, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiStatBox, BgiBadge } from "../components.slint";
+import { ScrollView } from "std-widgets.slint";
 
 export component HomePage inherits ScrollView {
     in property <bool> capturer-active;
@@ -10,6 +10,7 @@ export component HomePage inherits ScrollView {
     in property <string> selected-window-label;
     in property <string> active-task-label;
     in property <string> capture-fps-text;
+    in property <string> emergency-stop-hotkey: "";
     in property <int> path-count;
     in property <int> group-count;
     in property <int> js-script-count;
@@ -41,30 +42,34 @@ export component HomePage inherits ScrollView {
         padding: 14px;
         spacing: 12px;
 
-        // Top KPI row
+        // Top KPI row with semantic accent strips
         HorizontalLayout {
             spacing: 10px;
             BgiStatBox {
                 horizontal-stretch: 1;
                 label: "当前状态";
                 value: root.status-summary;
-                value-color: root.capturer-active ? Theme.accent-green : Theme.text-secondary;
+                value-color: root.capturer-active ? Theme.text-green : Theme.text-secondary;
+                accent-color: root.capturer-active ? Theme.accent-green : Theme.border-strong;
             }
             BgiStatBox {
                 horizontal-stretch: 1;
                 label: "目标窗口";
                 value: root.selected-window-label;
+                accent-color: Theme.accent-blue;
             }
             BgiStatBox {
                 horizontal-stretch: 1;
                 label: "当前任务";
                 value: root.active-task-label;
-                value-color: Theme.accent-sky;
+                value-color: Theme.text-sky;
+                accent-color: Theme.accent-sky;
             }
             BgiStatBox {
                 horizontal-stretch: 1;
                 label: "抓帧帧率";
                 value: root.capture-fps-text;
+                accent-color: Theme.accent-purple;
             }
         }
 
@@ -77,39 +82,54 @@ export component HomePage inherits ScrollView {
                 spacing: 8px;
                 BgiButton {
                     label: root.capturer-active ? "停止截图器与触发器" : "启动截图器与触发器";
-                    variant: root.capturer-active ? "danger" : "success";
+                    variant: root.capturer-active ? ButtonVariant.danger : ButtonVariant.success;
+                    has-icon: true;
+                    icon-name: root.capturer-active ? IconName.stop : IconName.play;
                     clicked => { root.toggle-capturer(); }
                 }
                 BgiButton {
                     label: "全局急停";
-                    variant: "danger";
+                    variant: ButtonVariant.danger;
+                    has-icon: true;
+                    icon-name: IconName.alert;
                     clicked => { root.emergency-stop(); }
+                }
+                if root.emergency-stop-hotkey != "" : BgiBadge {
+                    label: root.emergency-stop-hotkey;
+                    text-color: Theme.text-red;
+                    bg-color: Theme.soft-red;
+                    y: (parent.height - self.height) / 2;
                 }
                 BgiButton {
                     label: "单帧抓图";
-                    variant: "subtle";
+                    variant: ButtonVariant.subtle;
                     clicked => { root.capture-single-frame(); }
                 }
                 BgiButton {
                     label: "启动原神";
-                    variant: "primary";
+                    variant: ButtonVariant.primary;
+                    has-icon: true;
+                    icon-name: IconName.zap;
                     clicked => { root.launch-genshin(); }
                 }
                 Rectangle { horizontal-stretch: 1; }
                 BgiBadge {
                     label: "路线 " + root.path-count;
-                    text-color: Theme.accent-sky;
+                    text-color: Theme.text-sky;
                     bg-color: Theme.soft-sky;
+                    y: (parent.height - self.height) / 2;
                 }
                 BgiBadge {
                     label: "配置组 " + root.group-count;
-                    text-color: Theme.accent-purple;
-                    bg-color: Theme.soft-blue;
+                    text-color: Theme.text-purple;
+                    bg-color: Theme.soft-purple;
+                    y: (parent.height - self.height) / 2;
                 }
                 BgiBadge {
                     label: "JS脚本 " + root.js-script-count;
-                    text-color: Theme.accent-green;
+                    text-color: Theme.text-green;
                     bg-color: Theme.soft-green;
+                    y: (parent.height - self.height) / 2;
                 }
             }
 
@@ -117,32 +137,33 @@ export component HomePage inherits ScrollView {
                 spacing: 8px;
                 BgiButton {
                     label: "启动一条龙";
-                    variant: "primary";
+                    variant: ButtonVariant.primary;
                     clicked => { root.start-one-dragon(); }
                 }
                 BgiButton {
                     label: "启动基础寻路";
-                    variant: "subtle";
+                    variant: ButtonVariant.subtle;
                     clicked => { root.start-basic-pathing(); }
                 }
                 BgiButton {
                     label: "启动自动秘境";
-                    variant: "subtle";
+                    variant: ButtonVariant.subtle;
                     clicked => { root.start-auto-domain(); }
                 }
                 BgiButton {
                     label: "启动自动战斗";
-                    variant: "subtle";
+                    variant: ButtonVariant.subtle;
                     clicked => { root.start-auto-fight(); }
                 }
                 Rectangle { horizontal-stretch: 1; }
             }
         }
 
-        // Genshin Start Config card
-        BgiCard {
+        // Low-frequency Genshin Start Config card (collapsed by default)
+        BgiCollapsibleCard {
             title: "原神联动启动与自动进入游戏";
             subtitle: "启动截图器时若未检测到游戏窗口，可自动拉起原神并自动点击开门、适龄提示与空月祝福。";
+            expanded: false;
 
             BgiToggleRow {
                 title: "联动启动原神";
@@ -195,7 +216,7 @@ export component HomePage inherits ScrollView {
                 }
                 BgiButton {
                     label: "保存配置";
-                    variant: "primary";
+                    variant: ButtonVariant.primary;
                     compact: true;
                     clicked => { root.save-genshin-start-config(); }
                 }
@@ -216,6 +237,7 @@ export component HomePage inherits ScrollView {
                 }
                 BgiButton {
                     label: "打开完整日志";
+                    variant: ButtonVariant.subtle;
                     compact: true;
                     clicked => { root.open-logs-tab(); }
                 }
@@ -243,15 +265,15 @@ export component HomePage inherits ScrollView {
                             text: item.level;
                             font-size: Theme.font-caption;
                             font-weight: 600;
-                            width: 30px;
-                            color: item.level-rank >= 3 ? Theme.accent-red :
-                                   item.level-rank == 2 ? Theme.accent-amber :
-                                   item.level-rank == 1 ? Theme.accent-sky : Theme.text-muted;
+                            width: 34px;
+                            color: item.level-rank >= 3 ? Theme.text-red :
+                                   item.level-rank == 2 ? Theme.text-amber :
+                                   item.level-rank == 1 ? Theme.text-sky : Theme.text-muted;
                         }
                         Text {
                             text: "[" + item.target + "] " + item.message;
                             font-size: Theme.font-body;
-                            color: Theme.text-primary;
+                            color: item.level-rank >= 3 ? Theme.text-red : Theme.text-primary;
                             overflow: elide;
                             horizontal-stretch: 1;
                         }

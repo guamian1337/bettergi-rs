@@ -1,6 +1,6 @@
 import { Theme, LogItem, HotkeyItem } from "../theme.slint";
-import { BgiButton, BgiCard, BgiToggleRow, BgiInputRow, BgiSubTab, BgiBadge } from "../components.slint";
-import { ScrollView, ComboBox, LineEdit } from "std-widgets.slint";
+import { BgiButton, ButtonVariant, BgiCard, BgiToggleRow, BgiInputRow, BgiSubTab, BgiBadge, BgiEmptyState } from "../components.slint";
+import { ScrollView, ListView, ComboBox, LineEdit } from "std-widgets.slint";
 
 export component CapturePage inherits VerticalLayout {
     in-out property <int> sub-tab: 0; // 0=实时预览, 1=CV调试
@@ -61,13 +61,13 @@ export component CapturePage inherits VerticalLayout {
                 }
                 BgiButton {
                     label: root.preview-enabled ? "关闭预览" : "开启预览";
-                    variant: root.preview-enabled ? "danger" : "primary";
+                    variant: root.preview-enabled ? ButtonVariant.danger : ButtonVariant.primary;
                     compact: true;
                     clicked => { root.set-preview-enabled(!root.preview-enabled); }
                 }
-                BgiButton { label: "单帧抓图"; compact: true; clicked => { root.capture-single-frame(); } }
+                BgiButton { label: "单帧抓图"; variant: ButtonVariant.subtle; compact: true; clicked => { root.capture-single-frame(); } }
                 BgiInputRow { width: 130px; label: "FPS"; label-width: 36px; text <=> root.preview-fps; accepted(_) => { root.set-preview-fps(); } }
-                BgiButton { label: "设FPS"; compact: true; clicked => { root.set-preview-fps(); } }
+                BgiButton { label: "设FPS"; variant: ButtonVariant.subtle; compact: true; clicked => { root.set-preview-fps(); } }
                 Rectangle { horizontal-stretch: 1; }
             }
             HorizontalLayout {
@@ -85,13 +85,13 @@ export component CapturePage inherits VerticalLayout {
                 }
                 BgiButton {
                     label: root.frame-recording ? "停止录制" : "录制帧";
-                    variant: root.frame-recording ? "danger" : "subtle";
+                    variant: root.frame-recording ? ButtonVariant.danger : ButtonVariant.subtle;
                     compact: true;
                     clicked => { root.toggle-frame-recording(); }
                 }
                 BgiButton {
                     label: root.frame-replaying ? "停止回放" : "回放帧";
-                    variant: root.frame-replaying ? "danger" : "subtle";
+                    variant: root.frame-replaying ? ButtonVariant.danger : ButtonVariant.subtle;
                     compact: true;
                     clicked => { root.toggle-frame-replaying(); }
                 }
@@ -131,12 +131,12 @@ export component CapturePage inherits VerticalLayout {
                 subtitle: "针对当前游戏画面即时执行小地图定位、大地图 SIFT、OCR 与业务识别测试。";
                 HorizontalLayout {
                     spacing: 8px;
-                    BgiButton { label: "小地图 CV"; variant: "primary"; compact: true; clicked => { root.probe-minimap(); } }
-                    BgiButton { label: "大地图 SIFT"; compact: true; clicked => { root.probe-bigmap(); } }
-                    BgiButton { label: "全屏 OCR"; compact: true; clicked => { root.probe-ocr(); } }
-                    BgiButton { label: "奖励结算卡片"; compact: true; clicked => { root.probe-reward-cards(); } }
-                    BgiButton { label: "探索派遣状态"; compact: true; clicked => { root.probe-expedition(); } }
-                    BgiButton { label: "采矿目标检测"; compact: true; clicked => { root.probe-mining(); } }
+                    BgiButton { label: "小地图 CV"; variant: ButtonVariant.primary; compact: true; clicked => { root.probe-minimap(); } }
+                    BgiButton { label: "大地图 SIFT"; variant: ButtonVariant.subtle; compact: true; clicked => { root.probe-bigmap(); } }
+                    BgiButton { label: "全屏 OCR"; variant: ButtonVariant.subtle; compact: true; clicked => { root.probe-ocr(); } }
+                    BgiButton { label: "奖励结算卡片"; variant: ButtonVariant.subtle; compact: true; clicked => { root.probe-reward-cards(); } }
+                    BgiButton { label: "探索派遣状态"; variant: ButtonVariant.subtle; compact: true; clicked => { root.probe-expedition(); } }
+                    BgiButton { label: "采矿目标检测"; variant: ButtonVariant.subtle; compact: true; clicked => { root.probe-mining(); } }
                 }
             }
 
@@ -172,11 +172,15 @@ export component InputPage inherits ScrollView {
     in property <bool> raw-input-active;
     in property <string> raw-input-error;
     in property <string> last-raw-key;
+    in property <bool> any-hotkey-capturing: false;
     in property <[HotkeyItem]> hotkeys;
     in property <[string]> raw-key-history;
 
     callback begin-hotkey-capture(string);
     callback cancel-hotkey-capture();
+    callback reset-hotkey(string);
+    callback clear-hotkey(string);
+    callback reset-all-hotkeys();
     callback test-input-key(int);
 
     VerticalLayout {
@@ -195,30 +199,62 @@ export component InputPage inherits ScrollView {
                 if root.last-raw-key != "" : BgiBadge { label: "最近按键: " + root.last-raw-key; }
                 if root.raw-input-error != "" : Text { text: root.raw-input-error; font-size: Theme.font-body; color: Theme.accent-red; vertical-alignment: center; }
                 Rectangle { horizontal-stretch: 1; }
-                BgiButton { label: "取消捕获"; compact: true; clicked => { root.cancel-hotkey-capture(); } }
+                BgiButton {
+                    label: "取消捕获";
+                    variant: ButtonVariant.subtle;
+                    compact: true;
+                    enabled: root.any-hotkey-capturing;
+                    clicked => { root.cancel-hotkey-capture(); }
+                }
+                BgiButton {
+                    label: "全部恢复默认";
+                    variant: ButtonVariant.subtle;
+                    compact: true;
+                    clicked => { root.reset-all-hotkeys(); }
+                }
             }
 
             for hk in root.hotkeys : Rectangle {
                 border-radius: Theme.radius-block;
                 background: Theme.bg-card-alt;
                 border-width: 1px;
-                border-color: hk.capturing ? Theme.accent-amber : Theme.border-subtle;
-                HorizontalLayout {
+                border-color: hk.capturing ? Theme.accent-amber : (hk.conflict-with != "" ? Theme.accent-red : Theme.border-subtle);
+                VerticalLayout {
                     padding: 10px;
-                    spacing: 10px;
-                    Text { text: hk.label; font-size: Theme.font-ui; font-weight: 500; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
-                    BgiBadge {
-                        label: hk.capturing ? "请按下新的组合键..." : hk.combo;
-                        text-color: hk.capturing ? Theme.accent-amber : Theme.accent-sky;
-                        bg-color: hk.capturing ? Theme.soft-amber : Theme.soft-sky;
-                    }
-                    BgiButton {
-                        label: hk.capturing ? "取消" : "修改热键";
-                        variant: hk.capturing ? "danger" : "subtle";
-                        compact: true;
-                        clicked => {
-                            if hk.capturing { root.cancel-hotkey-capture(); } else { root.begin-hotkey-capture(hk.action-id); }
+                    spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: hk.label; font-size: Theme.font-ui; font-weight: 500; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
+                        BgiBadge {
+                            label: hk.capturing ? "请按下新的组合键..." : hk.combo;
+                            text-color: hk.capturing ? Theme.accent-amber : (hk.conflict-with != "" ? Theme.accent-red : Theme.accent-sky);
+                            bg-color: hk.capturing ? Theme.soft-amber : (hk.conflict-with != "" ? Theme.soft-red : Theme.soft-sky);
                         }
+                        BgiButton {
+                            label: hk.capturing ? "取消" : "修改热键";
+                            variant: hk.capturing ? ButtonVariant.danger : ButtonVariant.subtle;
+                            compact: true;
+                            clicked => {
+                                if hk.capturing { root.cancel-hotkey-capture(); } else { root.begin-hotkey-capture(hk.action-id); }
+                            }
+                        }
+                        BgiButton {
+                            label: "重置";
+                            variant: ButtonVariant.ghost;
+                            compact: true;
+                            clicked => { root.reset-hotkey(hk.action-id); }
+                        }
+                        BgiButton {
+                            label: "清空";
+                            variant: ButtonVariant.ghost;
+                            compact: true;
+                            clicked => { root.clear-hotkey(hk.action-id); }
+                        }
+                    }
+                    if hk.conflict-with != "" : Text {
+                        text: "冲突提示：与「" + hk.conflict-with + "」绑定相同组合键";
+                        font-size: Theme.font-caption;
+                        color: Theme.accent-red;
                     }
                 }
             }
@@ -228,9 +264,9 @@ export component InputPage inherits ScrollView {
             title: "模拟输入测试与最近按键历史";
             HorizontalLayout {
                 spacing: 8px;
-                BgiButton { label: "发送 F 键"; compact: true; clicked => { root.test-input-key(70); } }
-                BgiButton { label: "发送 Space 键"; compact: true; clicked => { root.test-input-key(32); } }
-                BgiButton { label: "发送 Esc 键"; compact: true; clicked => { root.test-input-key(27); } }
+                BgiButton { label: "发送 F 键"; variant: ButtonVariant.subtle; compact: true; clicked => { root.test-input-key(70); } }
+                BgiButton { label: "发送 Space 键"; variant: ButtonVariant.subtle; compact: true; clicked => { root.test-input-key(32); } }
+                BgiButton { label: "发送 Esc 键"; variant: ButtonVariant.subtle; compact: true; clicked => { root.test-input-key(27); } }
                 Rectangle { horizontal-stretch: 1; }
             }
             for k in root.raw-key-history : Text {
@@ -246,10 +282,14 @@ export component LogsPage inherits VerticalLayout {
     in-out property <int> min-level-idx: 1; // 0=DBG, 1=INF, 2=WRN, 3=ERR
     in-out property <string> filter-text;
     in property <[LogItem]> logs;
+    in-out property <int> selected-log-seq: -1;
+    in-out property <string> selected-log-detail: "";
+    in-out property <bool> auto-scroll: true;
 
     callback filter-changed();
     callback clear-logs();
     callback open-log-dir();
+    callback export-diagnostic-bundle();
 
     padding: 14px;
     spacing: 10px;
@@ -268,8 +308,19 @@ export component LogsPage inherits VerticalLayout {
             placeholder-text: "按模块或日志内容过滤...";
             edited(_) => { root.filter-changed(); }
         }
-        BgiButton { label: "清空视图"; compact: true; clicked => { root.clear-logs(); } }
-        BgiButton { label: "打开日志目录"; compact: true; clicked => { root.open-log-dir(); } }
+        BgiButton {
+            label: root.auto-scroll ? "自动滚底: 开" : "自动滚底: 关";
+            variant: root.auto-scroll ? ButtonVariant.primary : ButtonVariant.subtle;
+            compact: true;
+            clicked => { root.auto-scroll = !root.auto-scroll; }
+        }
+        BgiButton { label: "清空视图"; variant: ButtonVariant.subtle; compact: true; clicked => {
+            root.selected-log-seq = -1;
+            root.selected-log-detail = "";
+            root.clear-logs();
+        } }
+        BgiButton { label: "打开日志目录"; variant: ButtonVariant.subtle; compact: true; clicked => { root.open-log-dir(); } }
+        BgiButton { label: "导出诊断包"; variant: ButtonVariant.primary; compact: true; clicked => { root.export-diagnostic-bundle(); } }
     }
 
     Rectangle {
@@ -278,21 +329,43 @@ export component LogsPage inherits VerticalLayout {
         background: Theme.bg-input;
         border-width: 1px;
         border-color: Theme.border-subtle;
+        clip: true;
 
-        ScrollView {
+        if root.logs.length > 0 : log-list := ListView {
             width: 100%;
             height: 100%;
-            VerticalLayout {
-                padding: 8px;
-                spacing: 3px;
-                for item in root.logs : HorizontalLayout {
+            changed viewport-height => {
+                if root.auto-scroll && self.viewport-height > self.visible-height {
+                    self.viewport-y = -(self.viewport-height - self.visible-height);
+                }
+            }
+            for item in root.logs : Rectangle {
+                height: 24px;
+                background: root.selected-log-seq == item.seq ? Theme.soft-blue : (row-touch.has-hover ? Theme.bg-hover : transparent);
+                row-touch := TouchArea {
+                    clicked => {
+                        root.selected-log-seq = item.seq;
+                        root.selected-log-detail = item.timestamp + " [" + item.level + "] [" + item.target + "] " + item.message;
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
                     spacing: 6px;
-                    Text { text: item.timestamp; font-size: Theme.font-caption; color: Theme.text-muted; width: 72px; }
+                    Text {
+                        text: item.timestamp;
+                        font-size: Theme.font-caption;
+                        color: Theme.text-muted;
+                        width: 72px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
                     Text {
                         text: item.level;
                         font-size: Theme.font-caption;
                         font-weight: 700;
-                        width: 30px;
+                        width: 34px;
+                        vertical-alignment: center;
                         color: item.level-rank >= 3 ? Theme.accent-red :
                                item.level-rank == 2 ? Theme.accent-amber :
                                item.level-rank == 1 ? Theme.accent-sky : Theme.text-muted;
@@ -301,14 +374,42 @@ export component LogsPage inherits VerticalLayout {
                         text: "[" + item.target + "] " + item.message;
                         font-size: Theme.font-body;
                         color: Theme.text-primary;
-                        wrap: word-wrap;
+                        overflow: elide;
+                        vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
                 }
-                if root.logs.length == 0 : Text {
-                    text: "没有符合条件的日志条目。";
-                    font-size: Theme.font-body;
-                    color: Theme.text-muted;
+            }
+        }
+
+        if root.logs.length == 0 : BgiEmptyState {
+            title: "没有符合条件的日志条目";
+            description: "尝试调整日志等级或清空过滤关键字。";
+        }
+    }
+
+    if root.selected-log-detail != "" : Rectangle {
+        border-radius: Theme.radius-block;
+        background: Theme.bg-card;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        HorizontalLayout {
+            padding: 10px;
+            spacing: 8px;
+            Text {
+                text: root.selected-log-detail;
+                font-size: Theme.font-body;
+                color: Theme.text-primary;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+            BgiButton {
+                label: "收起";
+                variant: ButtonVariant.ghost;
+                compact: true;
+                clicked => {
+                    root.selected-log-seq = -1;
+                    root.selected-log-detail = "";
                 }
             }
         }

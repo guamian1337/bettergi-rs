@@ -1,5 +1,7 @@
 import {
     Theme,
+    ButtonVariant,
+    IconName,
     LogItem,
     PathItem,
     ScriptGroupItem,
@@ -7,11 +9,12 @@ import {
     JsScriptItem,
     RepoItem,
     HotkeyItem,
+    CommandPaletteItem,
     LeaseItem,
     OneDragonStepRow,
     JsSettingField,
 } from "theme.slint";
-import { BgiButton, BgiBadge, BgiCard, BgiInputRow } from "components.slint";
+import { BgiButton, BgiBadge, BgiCard, BgiInputRow, BgiIcon, BgiProgressBar, BgiEmptyState, ConfirmDialog } from "components.slint";
 import { HomePage } from "pages/home.slint";
 import { TriggersPage } from "pages/triggers.slint";
 import { TasksPage } from "pages/tasks.slint";
@@ -21,10 +24,12 @@ import { ScriptsPage } from "pages/scripts.slint";
 import { PathingPage } from "pages/pathing.slint";
 import { CapturePage, InputPage, LogsPage } from "pages/capture_input_logs.slint";
 import { SettingsPage } from "pages/settings.slint";
-import { ComboBox, LineEdit, CheckBox, ScrollView } from "std-widgets.slint";
+import { ComboBox, LineEdit, CheckBox, ScrollView, ListView, Palette } from "std-widgets.slint";
 
 export {
     Theme,
+    ButtonVariant,
+    IconName,
     LogItem,
     PathItem,
     ScriptGroupItem,
@@ -32,6 +37,7 @@ export {
     JsScriptItem,
     RepoItem,
     HotkeyItem,
+    CommandPaletteItem,
     LeaseItem,
     OneDragonStepRow,
     JsSettingField,
@@ -97,13 +103,19 @@ component NavTabButton inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    title: "BetterGI-RS";
+    in property <string> window-title: "BetterGI-RS";
+    title: root.window-title;
     default-font-family: "MiSans";
     preferred-width: 1120px;
     preferred-height: 740px;
     min-width: 360px;
-    min-height: 240px;
+    min-height: root.pip-active ? 104px : 240px;
     background: Theme.bg-canvas;
+
+    init => {
+        Theme.dark = root.dark-theme;
+        Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light;
+    }
 
     // Navigation & shell state
     // 0=Home, 1=Triggers, 2=Tasks, 3=Repo, 4=ScriptGroup, 5=Scripts, 6=Pathing, 7=Capture, 8=Input, 9=Logs, 10=Settings
@@ -118,6 +130,10 @@ export component AppWindow inherits Window {
     in property <bool> capturer-active: false;
     in property <bool> triggers-active: false;
     in property <bool> task-busy: false;
+    in property <float> task-progress-ratio: -1.0;
+    in property <string> task-progress-detail: "";
+    in property <string> emergency-stop-hotkey: "";
+    in property <bool> any-hotkey-capturing: false;
     in property <bool> raw-input-active: false;
     in property <string> raw-input-error: "";
     in property <string> last-raw-key: "";
@@ -248,12 +264,16 @@ export component AppWindow inherits Window {
     in-out property <int> repo-channel-idx: 0;
     in-out property <string> repo-custom-url: "";
     in-out property <int> repo-category-filter: 0;
+    in property <[string]> repo-folder-options: ["全部目录"];
+    in-out property <int> repo-folder-idx: 0;
+    in property <string> repo-count-text: "";
     in-out property <string> repo-search-text: "";
     in-out property <bool> repo-delete-local-on-unsub: false;
     in property <[RepoItem]> repo-entries: [];
 
     // ScriptGroup
     in property <[ScriptGroupItem]> script-groups: [];
+    in property <[string]> group-names: [];
     in property <string> selected-group-name: "";
     in-out property <bool> selected-group-notify: false;
     in property <[GroupProjectItem]> selected-group-projects: [];
@@ -264,6 +284,7 @@ export component AppWindow inherits Window {
 
     // Scripts
     in property <[JsScriptItem]> js-scripts: [];
+    in-out property <string> js-search-filter: "";
     in property <[string]> key-mouse-scripts: [];
     in property <string> active-script-name: "";
     in property <bool> key-mouse-recording: false;
@@ -276,10 +297,19 @@ export component AppWindow inherits Window {
     in-out property <bool> pathing-wait-loading: false;
     in-out property <bool> pathing-auto-pick: true;
     in-out property <string> path-search-filter: "";
+    in property <[string]> path-folder-options: ["全部目录"];
+    in-out property <int> path-folder-idx: 0;
+    in property <string> path-count-text: "";
     in-out property <string> path-target-group: "";
     in property <string> active-path-file: "";
     in property <bool> pathing-running: false;
     in property <[PathItem]> path-items: [];
+
+    // Pass-through properties for Subagent C pages
+    in property <string> mask-overlay-status: "";
+    in property <string> map-markers-json-error: "";
+    in property <string> salvage-validation-error: "";
+    in property <bool> salvage-can-execute: false;
 
     // Capture / CV / Input / Logs
     in property <image> preview-image;
@@ -342,6 +372,22 @@ export component AppWindow inherits Window {
     in-out property <string> settings-modal-run-num: "1";
     in property <[JsSettingField]> settings-modal-fields: [];
 
+    // ConfirmDialog
+    in property <bool> confirm-dialog-open: false;
+    in property <string> confirm-dialog-title: "";
+    in property <string> confirm-dialog-message: "";
+    in property <string> confirm-dialog-confirm-label: "确认";
+    in property <bool> confirm-dialog-danger: true;
+    callback confirm-dialog-accept();
+    callback confirm-dialog-cancel();
+
+    // CommandPalette (Ctrl+K)
+    in-out property <bool> command-palette-open: false;
+    in-out property <string> command-palette-query: "";
+    in property <[CommandPaletteItem]> command-palette-items: [];
+    callback command-palette-filter-changed(string);
+    callback command-palette-execute(string);
+
     // Callbacks (Top bar & Shell)
     callback refresh-windows();
     callback select-window(int);
@@ -350,6 +396,8 @@ export component AppWindow inherits Window {
     callback toggle-pip();
     callback quit-app();
     callback toggle-theme(bool);
+    callback dismiss-toast();
+    callback open-error-logs();
 
     // Callbacks (Home)
     callback capture-single-frame();
@@ -423,6 +471,7 @@ export component AppWindow inherits Window {
     callback open-repos-dir();
     callback reset-repo();
     callback repo-filter-changed();
+    callback repo-delete-local-toggled(bool);
     callback subscribe-entry(string);
     callback unsubscribe-entry(string);
 
@@ -443,6 +492,7 @@ export component AppWindow inherits Window {
 
     // Callbacks (Scripts)
     callback refresh-js-scripts();
+    callback js-filter-changed();
     callback open-js-dir();
     callback browse-import-js();
     callback start-js-script(string);
@@ -463,6 +513,7 @@ export component AppWindow inherits Window {
     callback path-filter-changed();
     callback select-path(string);
     callback add-path-to-group(string);
+    callback start-single-path(string);
     callback start-pathing();
     callback stop-pathing();
 
@@ -481,6 +532,9 @@ export component AppWindow inherits Window {
     callback probe-mining();
     callback begin-hotkey-capture(string);
     callback cancel-hotkey-capture();
+    callback reset-hotkey(string);
+    callback clear-hotkey(string);
+    callback reset-all-hotkeys();
     callback test-input-key(int);
     callback log-filter-changed();
     callback clear-logs();
@@ -490,6 +544,7 @@ export component AppWindow inherits Window {
     callback save-general-settings();
     callback toggle-telemetry(bool);
     callback open-traces-dir();
+    callback export-diagnostic-bundle();
     callback save-task-limits();
     callback save-notification-config();
     callback test-notification(string);
@@ -500,149 +555,265 @@ export component AppWindow inherits Window {
     callback update-modal-field-opt(int, int);
     callback save-settings-modal();
 
-    // PiP compact mode
-    if root.pip-active : VerticalLayout {
-        padding: 10px;
-        spacing: 8px;
+    // Top-level FocusScope intercepts Ctrl+K globally (guarded when capturing hotkeys)
+    FocusScope {
+        width: 100%;
+        height: 100%;
 
-        HorizontalLayout {
+        capture-key-pressed(event) => {
+            if !root.any-hotkey-capturing && event.modifiers.control && (event.text == "k" || event.text == "K") {
+                root.command-palette-open = !root.command-palette-open;
+                if root.command-palette-open {
+                    root.command-palette-filter-changed(root.command-palette-query);
+                }
+                return accept;
+            }
+            if event.text == Key.Escape {
+                if root.command-palette-open {
+                    root.command-palette-open = false;
+                    return accept;
+                }
+                if root.confirm-dialog-open {
+                    root.confirm-dialog-cancel();
+                    return accept;
+                }
+            }
+            return reject;
+        }
+
+        // PiP compact mode
+        if root.pip-active : VerticalLayout {
+            padding: 10px;
             spacing: 6px;
-            alignment: space-between;
+
             HorizontalLayout {
                 spacing: 6px;
-                Rectangle {
-                    width: 8px; height: 8px; border-radius: 4px;
-                    background: root.status-dot-color;
-                    y: (parent.height - self.height) / 2;
-                }
-                Text { text: root.status-summary; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; }
-            }
-            HorizontalLayout {
-                spacing: 4px;
-                BgiButton { label: "急停"; variant: "danger"; compact: true; clicked => { root.emergency-stop(); } }
-                BgiButton { label: "还原"; variant: "primary"; compact: true; clicked => { root.toggle-pip(); } }
-            }
-        }
-
-        Rectangle {
-            vertical-stretch: 1;
-            border-radius: Theme.radius-block;
-            background: Theme.bg-input;
-            border-width: 1px;
-            border-color: Theme.border-subtle;
-            clip: true;
-            if root.has-preview : Image {
-                width: 100%; height: 100%;
-                source: root.preview-image;
-                image-fit: contain;
-            }
-            if !root.has-preview : Text {
-                text: root.active-task-label;
-                font-size: Theme.font-body;
-                color: Theme.text-secondary;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-    }
-
-    // Normal full UI
-    if !root.pip-active : VerticalLayout {
-        spacing: 0px;
-
-        // Top Bar
-        Rectangle {
-            height: 46px;
-            background: Theme.bg-topbar;
-            HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                spacing: 8px;
                 alignment: space-between;
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    // Geometric vector emblem
-                    Rectangle {
-                        width: 24px; height: 24px; border-radius: 6px;
-                        background: Theme.accent-blue;
-                        y: (parent.height - self.height) / 2;
-                        Text {
-                            text: "B";
-                            font-size: 14px; font-weight: 700; color: #ffffff;
-                            horizontal-alignment: center; vertical-alignment: center;
-                        }
-                    }
-                    Text { text: "BetterGI"; font-size: Theme.font-display; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
-                    BgiBadge { label: "RS"; text-color: Theme.accent-sky; bg-color: Theme.soft-sky; y: (parent.height - self.height) / 2; }
-
-                    // Status pill
-                    Rectangle {
-                        height: 24px; border-radius: 12px;
-                        background: Theme.bg-card-alt;
-                        border-width: 1px; border-color: Theme.border-subtle;
-                        y: (parent.height - self.height) / 2;
-                        HorizontalLayout {
-                            padding-left: 8px; padding-right: 10px; spacing: 6px;
-                            Rectangle {
-                                width: 7px; height: 7px; border-radius: 4px;
-                                background: root.status-dot-color;
-                                y: (parent.height - self.height) / 2;
-                            }
-                            Text { text: root.status-summary; font-size: Theme.font-body; color: Theme.text-primary; vertical-alignment: center; }
-                        }
-                    }
-
-                    // Window picker
-                    ComboBox {
-                        width: 190px;
-                        height: 28px;
-                        y: (parent.height - self.height) / 2;
-                        model: root.window-options;
-                        current-index <=> root.selected-window-idx;
-                        selected(_) => { root.select-window(root.selected-window-idx); }
-                    }
-                    BgiButton {
-                        label: "刷新窗口";
-                        compact: true;
-                        y: (parent.height - self.height) / 2;
-                        clicked => { root.refresh-windows(); }
-                    }
-                }
-
                 HorizontalLayout {
                     spacing: 6px;
-                    BgiButton {
-                        label: root.task-busy ? "停止任务" : (root.capturer-active ? "停止" : "启动");
-                        variant: (root.task-busy || root.capturer-active) ? "danger" : "success";
-                        compact: true;
+                    horizontal-stretch: 1;
+                    Rectangle {
+                        width: 8px; height: 8px; border-radius: 4px;
+                        background: root.status-dot-color;
                         y: (parent.height - self.height) / 2;
-                        clicked => {
-                            if root.task-busy {
-                                root.emergency-stop();
-                            } else {
-                                root.toggle-capturer();
-                            }
-                        }
                     }
-                    BgiButton {
-                        label: "画中画";
-                        compact: true;
+                    Text {
+                        text: root.status-summary;
+                        font-size: Theme.font-ui;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.emergency-stop-hotkey != "" : BgiBadge {
+                        label: root.emergency-stop-hotkey;
+                        text-color: Theme.text-red;
+                        bg-color: Theme.soft-red;
                         y: (parent.height - self.height) / 2;
-                        clicked => { root.toggle-pip(); }
                     }
-                    BgiButton {
-                        label: "退出";
-                        compact: true;
-                        y: (parent.height - self.height) / 2;
-                        clicked => { root.quit-app(); }
-                    }
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    BgiButton { label: "急停"; variant: ButtonVariant.danger; compact: true; clicked => { root.emergency-stop(); } }
+                    BgiButton { label: "还原"; variant: ButtonVariant.primary; compact: true; clicked => { root.toggle-pip(); } }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    text: root.selected-window-label;
+                    font-size: Theme.font-caption;
+                    color: Theme.text-secondary;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                if root.task-busy : Text {
+                    text: root.active-task-label;
+                    font-size: Theme.font-caption;
+                    color: Theme.text-sky;
+                    overflow: elide;
+                }
+            }
+
+            if root.task-busy : BgiProgressBar {
+                ratio: root.task-progress-ratio;
+                bar-height: 4px;
+                bar-color: Theme.accent-sky;
+            }
+
+            if root.has-preview : Rectangle {
+                vertical-stretch: 1;
+                border-radius: Theme.radius-block;
+                background: Theme.bg-input;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                clip: true;
+                Image {
+                    width: 100%; height: 100%;
+                    source: root.preview-image;
+                    image-fit: contain;
                 }
             }
         }
 
-        // Top bar divider
-        Rectangle { height: 1px; background: Theme.border-subtle; }
+        // Normal full UI
+        if !root.pip-active : VerticalLayout {
+            spacing: 0px;
+
+            // Top Bar
+            Rectangle {
+                height: 46px;
+                background: Theme.bg-topbar;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        // App logo
+                        Image {
+                            width: 26px;
+                            height: 26px;
+                            source: @image-url("../../../assets/logo.png");
+                            image-fit: contain;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Text { text: "BetterGI"; font-size: Theme.font-display; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
+                        BgiBadge { label: "RS"; text-color: Theme.text-sky; bg-color: Theme.soft-sky; y: (parent.height - self.height) / 2; }
+
+                        // Status pill
+                        Rectangle {
+                            height: 24px; border-radius: 12px;
+                            background: Theme.bg-card-alt;
+                            border-width: 1px; border-color: Theme.border-subtle;
+                            y: (parent.height - self.height) / 2;
+                            HorizontalLayout {
+                                padding-left: 8px; padding-right: 10px; spacing: 6px;
+                                Rectangle {
+                                    width: 7px; height: 7px; border-radius: 4px;
+                                    background: root.status-dot-color;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                Text { text: root.status-summary; font-size: Theme.font-body; color: Theme.text-primary; vertical-alignment: center; }
+                            }
+                        }
+
+                        // Window picker
+                        ComboBox {
+                            width: 190px;
+                            height: 28px;
+                            y: (parent.height - self.height) / 2;
+                            model: root.window-options;
+                            current-index <=> root.selected-window-idx;
+                            selected(_) => { root.select-window(root.selected-window-idx); }
+                        }
+                        BgiButton {
+                            label: "刷新窗口";
+                            variant: ButtonVariant.subtle;
+                            has-icon: true;
+                            icon-name: IconName.refresh;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.refresh-windows(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        BgiButton {
+                            label: "搜索 / Ctrl+K";
+                            variant: ButtonVariant.ghost;
+                            has-icon: true;
+                            icon-name: IconName.search;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.command-palette-open = true; root.command-palette-filter-changed(root.command-palette-query); }
+                        }
+                        BgiButton {
+                            label: root.task-busy ? "停止任务" : (root.capturer-active ? "停止" : "启动");
+                            variant: (root.task-busy || root.capturer-active) ? ButtonVariant.danger : ButtonVariant.success;
+                            has-icon: true;
+                            icon-name: (root.task-busy || root.capturer-active) ? IconName.stop : IconName.play;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => {
+                                if root.task-busy {
+                                    root.emergency-stop();
+                                } else {
+                                    root.toggle-capturer();
+                                }
+                            }
+                        }
+                        BgiButton {
+                            label: "画中画";
+                            variant: ButtonVariant.subtle;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.toggle-pip(); }
+                        }
+                        BgiButton {
+                            label: "退出";
+                            variant: ButtonVariant.subtle;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.quit-app(); }
+                        }
+                    }
+                }
+            }
+
+            // Global active-task progress bar (28px, shown only when task-busy)
+            if root.task-busy : Rectangle {
+                height: 28px;
+                background: Theme.soft-sky;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 10px;
+                    BgiIcon {
+                        name: IconName.zap;
+                        size: 13px;
+                        tint: Theme.text-sky;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    Text {
+                        text: root.task-progress-detail != "" ? root.task-progress-detail : root.active-task-label;
+                        font-size: Theme.font-body;
+                        font-weight: 600;
+                        color: Theme.text-sky;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    BgiProgressBar {
+                        horizontal-stretch: 1;
+                        ratio: root.task-progress-ratio;
+                        bar-height: 5px;
+                        bar-color: Theme.accent-sky;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    if root.emergency-stop-hotkey != "" : BgiBadge {
+                        label: "急停 " + root.emergency-stop-hotkey;
+                        text-color: Theme.text-red;
+                        bg-color: Theme.soft-red;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    BgiButton {
+                        label: "急停";
+                        variant: ButtonVariant.danger;
+                        compact: true;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.emergency-stop(); }
+                    }
+                }
+            }
+
+            // Top bar divider
+            Rectangle { height: 1px; background: Theme.border-subtle; }
 
         // Navigation bar
         Rectangle {
@@ -685,6 +856,7 @@ export component AppWindow inherits Window {
                 selected-window-label: root.selected-window-label;
                 active-task-label: root.active-task-label;
                 capture-fps-text: root.capture-fps-text;
+                emergency-stop-hotkey: root.emergency-stop-hotkey;
                 path-count: root.path-count;
                 group-count: root.group-count;
                 js-script-count: root.js-script-count;
@@ -748,6 +920,8 @@ export component AppWindow inherits Window {
                 html-mask-click-through <=> root.html-mask-click-through;
                 html-mask-template <=> root.html-mask-template;
                 trigger-leases: root.trigger-leases;
+                mask-overlay-status: root.mask-overlay-status;
+                map-markers-json-error: root.map-markers-json-error;
                 toggle-auto-pick(v) => { root.toggle-auto-pick(v); }
                 save-auto-pick-options => { root.save-auto-pick-options(); }
                 toggle-auto-skip(v) => { root.toggle-auto-skip(v); }
@@ -765,6 +939,9 @@ export component AppWindow inherits Window {
             if root.active-tab == 2 : TasksPage {
                 width: 100%; height: 100%;
                 sub-tab <=> root.tasks-sub-tab;
+                task-busy: root.task-busy;
+                salvage-validation-error: root.salvage-validation-error;
+                salvage-can-execute: root.salvage-can-execute;
                 fight-strategy-names: root.fight-strategy-names;
                 fight-strategy-idx <=> root.fight-strategy-idx;
                 fight-team-names <=> root.fight-team-names;
@@ -864,6 +1041,9 @@ export component AppWindow inherits Window {
                 channel-idx <=> root.repo-channel-idx;
                 custom-repo-url <=> root.repo-custom-url;
                 category-filter <=> root.repo-category-filter;
+                folder-options: root.repo-folder-options;
+                folder-idx <=> root.repo-folder-idx;
+                count-text: root.repo-count-text;
                 search-text <=> root.repo-search-text;
                 delete-local-on-unsub <=> root.repo-delete-local-on-unsub;
                 entries: root.repo-entries;
@@ -875,6 +1055,7 @@ export component AppWindow inherits Window {
                 open-repos-dir => { root.open-repos-dir(); }
                 reset-repo => { root.reset-repo(); }
                 filter-changed => { root.repo-filter-changed(); }
+                delete-local-toggled(v) => { root.repo-delete-local-toggled(v); }
                 subscribe-entry(p) => { root.subscribe-entry(p); }
                 unsubscribe-entry(p) => { root.unsubscribe-entry(p); }
             }
@@ -908,6 +1089,9 @@ export component AppWindow inherits Window {
                 width: 100%; height: 100%;
                 sub-tab <=> root.scripts-sub-tab;
                 js-scripts: root.js-scripts;
+                js-search-filter <=> root.js-search-filter;
+                group-names: root.group-names;
+                target-group-name <=> root.path-target-group;
                 key-mouse-scripts: root.key-mouse-scripts;
                 active-script-name: root.active-script-name;
                 key-mouse-recording: root.key-mouse-recording;
@@ -919,6 +1103,7 @@ export component AppWindow inherits Window {
                 stop-active-script => { root.stop-active-script(); }
                 open-js-settings(f) => { root.open-js-settings(f); }
                 add-js-to-group(f) => { root.add-js-to-group(f); }
+                js-filter-changed => { root.js-filter-changed(); }
                 start-key-mouse-script(n) => { root.start-key-mouse-script(n); }
                 start-key-mouse-recording => { root.start-key-mouse-recording(); }
                 stop-key-mouse-recording(n) => { root.stop-key-mouse-recording(n); }
@@ -932,6 +1117,9 @@ export component AppWindow inherits Window {
                 pathing-wait-loading <=> root.pathing-wait-loading;
                 pathing-auto-pick <=> root.pathing-auto-pick;
                 search-filter <=> root.path-search-filter;
+                folder-options: root.path-folder-options;
+                folder-idx <=> root.path-folder-idx;
+                count-text: root.path-count-text;
                 target-group-name <=> root.path-target-group;
                 active-path-file: root.active-path-file;
                 pathing-running: root.pathing-running;
@@ -945,6 +1133,7 @@ export component AppWindow inherits Window {
                 filter-changed => { root.path-filter-changed(); }
                 select-path(p) => { root.select-path(p); }
                 add-path-to-group(p) => { root.add-path-to-group(p); }
+                start-single-path(p) => { root.start-single-path(p); }
                 start-pathing => { root.start-pathing(); }
                 stop-pathing => { root.stop-pathing(); }
             }
@@ -986,8 +1175,12 @@ export component AppWindow inherits Window {
                 last-raw-key: root.last-raw-key;
                 hotkeys: root.hotkeys;
                 raw-key-history: root.raw-key-history;
+                any-hotkey-capturing: root.any-hotkey-capturing;
                 begin-hotkey-capture(a) => { root.begin-hotkey-capture(a); }
                 cancel-hotkey-capture => { root.cancel-hotkey-capture(); }
+                reset-hotkey(a) => { root.reset-hotkey(a); }
+                clear-hotkey(a) => { root.clear-hotkey(a); }
+                reset-all-hotkeys => { root.reset-all-hotkeys(); }
                 test-input-key(vk) => { root.test-input-key(vk); }
             }
 
@@ -999,6 +1192,7 @@ export component AppWindow inherits Window {
                 filter-changed => { root.log-filter-changed(); }
                 clear-logs => { root.clear-logs(); }
                 open-log-dir => { root.open-log-dir(); }
+                export-diagnostic-bundle => { root.export-diagnostic-bundle(); }
             }
 
             if root.active-tab == 10 : SettingsPage {
@@ -1035,7 +1229,11 @@ export component AppWindow inherits Window {
                 notify-telegram-enabled <=> root.notify-telegram-enabled;
                 notify-telegram-token <=> root.notify-telegram-token;
                 notify-telegram-chat-id <=> root.notify-telegram-chat-id;
-                toggle-theme(v) => { Theme.dark = v; root.toggle-theme(v); }
+                toggle-theme(v) => {
+                    Theme.dark = v;
+                    Palette.color-scheme = v ? ColorScheme.dark : ColorScheme.light;
+                    root.toggle-theme(v);
+                }
                 save-general-settings => { root.save-general-settings(); }
                 toggle-telemetry(v) => { root.toggle-telemetry(v); }
                 open-traces-dir => { root.open-traces-dir(); }
@@ -1044,122 +1242,296 @@ export component AppWindow inherits Window {
                 test-notification(ch) => { root.test-notification(ch); }
             }
         }
+        }
 
-        // Bottom Toast Bar
+        // Z-Order 2: Floating bottom-right Toast
         if root.toast-text != "" : Rectangle {
-            height: 30px;
-            background: root.toast-is-error ? Theme.soft-red : Theme.soft-sky;
+            width: Math.min(parent.width - 32px, 480px);
+            x: parent.width - self.width - 16px;
+            y: parent.height - self.height - 16px;
+            border-radius: Theme.radius-block;
+            background: Theme.bg-card;
             border-width: 1px;
             border-color: root.toast-is-error ? Theme.accent-red : Theme.accent-sky;
+            drop-shadow-blur: 10px;
+            drop-shadow-offset-y: 3px;
+            drop-shadow-color: rgba(0, 0, 0, 0.25);
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 4px;
+                height: parent.height;
+                border-radius: 2px;
+                background: root.toast-is-error ? Theme.accent-red : Theme.accent-sky;
+            }
+
             HorizontalLayout {
-                padding-left: 14px; padding-right: 14px;
+                padding-left: 14px;
+                padding-right: 8px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 8px;
+                alignment: start;
+
+                BgiIcon {
+                    name: root.toast-is-error ? IconName.alert : IconName.check;
+                    size: 14px;
+                    tint: root.toast-is-error ? Theme.text-red : Theme.text-sky;
+                    y: (parent.height - self.height) / 2;
+                }
                 Text {
+                    horizontal-stretch: 1;
                     text: root.toast-text;
                     font-size: Theme.font-body;
                     font-weight: 500;
-                    color: root.toast-is-error ? Theme.accent-red : Theme.accent-sky;
+                    color: root.toast-is-error ? Theme.text-red : Theme.text-primary;
                     vertical-alignment: center;
+                    wrap: word-wrap;
                 }
-            }
-        }
-    }
-
-    // Modal 1: Repo Subscription URI Import
-    if root.repo-uri-modal-open : Rectangle {
-        width: 100%; height: 100%;
-        background: rgba(0, 0, 0, 0.55);
-        TouchArea {}
-        BgiCard {
-            width: 480px;
-            height: 170px;
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            title: "导入订阅链接 (bettergi://)";
-            LineEdit {
-                text <=> root.repo-uri-draft;
-                placeholder-text: "粘贴 bettergi://script?import=... 链接";
-            }
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: end;
-                BgiButton { label: "取消"; compact: true; clicked => { root.repo-uri-modal-open = false; } }
-                BgiButton {
-                    label: "确认导入";
-                    variant: "primary";
+                if root.toast-is-error : BgiButton {
+                    label: "查看日志";
+                    variant: ButtonVariant.danger;
                     compact: true;
+                    y: (parent.height - self.height) / 2;
                     clicked => {
-                        root.import-repo-uri(root.repo-uri-draft);
-                        root.repo-uri-modal-open = false;
+                        root.open-error-logs();
+                        root.dismiss-toast();
                     }
                 }
+                BgiButton {
+                    variant: ButtonVariant.ghost;
+                    compact: true;
+                    has-icon: true;
+                    icon-name: IconName.close;
+                    icon-size: 12px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.dismiss-toast(); }
+                }
             }
         }
-    }
 
-    // Modal 2: JS Settings / Group Project Editor
-    if root.settings-modal-open : Rectangle {
-        width: 100%; height: 100%;
-        background: rgba(0, 0, 0, 0.55);
-        TouchArea {}
-        BgiCard {
-            width: 540px;
-            height: 420px;
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            title: root.settings-modal-title;
-
-            if root.settings-modal-show-run-num : BgiInputRow {
-                label: "循环运行次数";
-                text <=> root.settings-modal-run-num;
-            }
-
-            ScrollView {
-                vertical-stretch: 1;
-                VerticalLayout {
+        // Z-Order 3: Modal 1: Repo Subscription URI Import
+        if root.repo-uri-modal-open : Rectangle {
+            width: 100%; height: 100%;
+            background: rgba(0, 0, 0, 0.55);
+            TouchArea {}
+            BgiCard {
+                width: 480px;
+                height: 170px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                title: "导入订阅链接 (bettergi://)";
+                LineEdit {
+                    text <=> root.repo-uri-draft;
+                    placeholder-text: "粘贴 bettergi://script?import=... 链接";
+                }
+                HorizontalLayout {
                     spacing: 8px;
-                    for field[idx] in root.settings-modal-fields : HorizontalLayout {
-                        spacing: 8px;
-                        Text {
-                            text: field.label;
-                            width: 160px;
-                            font-size: Theme.font-ui;
-                            color: Theme.text-secondary;
-                            vertical-alignment: center;
-                            wrap: word-wrap;
-                        }
-                        if field.control-type == "checkbox" : CheckBox {
-                            checked: field.bool-val;
-                            toggled => { root.update-modal-field-bool(idx, self.checked); }
-                        }
-                        if field.control-type == "select" : ComboBox {
-                            horizontal-stretch: 1;
-                            model: field.options;
-                            current-index: field.selected-option;
-                            selected(_) => { root.update-modal-field-opt(idx, self.current-index); }
-                        }
-                        if field.control-type != "checkbox" && field.control-type != "select" : LineEdit {
-                            horizontal-stretch: 1;
-                            text: field.str-val;
-                            edited(v) => { root.update-modal-field-str(idx, v); }
+                    alignment: end;
+                    BgiButton { label: "取消"; variant: ButtonVariant.subtle; compact: true; clicked => { root.repo-uri-modal-open = false; } }
+                    BgiButton {
+                        label: "确认导入";
+                        variant: ButtonVariant.primary;
+                        compact: true;
+                        clicked => {
+                            root.import-repo-uri(root.repo-uri-draft);
+                            root.repo-uri-modal-open = false;
                         }
                     }
                 }
             }
+        }
 
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: end;
-                BgiButton { label: "取消"; compact: true; clicked => { root.settings-modal-open = false; } }
-                BgiButton {
-                    label: "保存参数";
-                    variant: "primary";
-                    compact: true;
-                    clicked => {
-                        root.save-settings-modal();
-                        root.settings-modal-open = false;
+        // Z-Order 4: Modal 2: JS Settings / Group Project Editor
+        if root.settings-modal-open : Rectangle {
+            width: 100%; height: 100%;
+            background: rgba(0, 0, 0, 0.55);
+            TouchArea {}
+            BgiCard {
+                width: 540px;
+                height: 420px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                title: root.settings-modal-title;
+
+                if root.settings-modal-show-run-num : BgiInputRow {
+                    label: "循环运行次数";
+                    text <=> root.settings-modal-run-num;
+                }
+
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 8px;
+                        for field[idx] in root.settings-modal-fields : HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: field.label;
+                                width: 160px;
+                                font-size: Theme.font-ui;
+                                color: Theme.text-secondary;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                            }
+                            if field.control-type == "checkbox" : CheckBox {
+                                checked: field.bool-val;
+                                toggled => { root.update-modal-field-bool(idx, self.checked); }
+                            }
+                            if field.control-type == "select" : ComboBox {
+                                horizontal-stretch: 1;
+                                model: field.options;
+                                current-index: field.selected-option;
+                                selected(_) => { root.update-modal-field-opt(idx, self.current-index); }
+                            }
+                            if field.control-type != "checkbox" && field.control-type != "select" : LineEdit {
+                                horizontal-stretch: 1;
+                                text: field.str-val;
+                                edited(v) => { root.update-modal-field-str(idx, v); }
+                            }
+                        }
                     }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    BgiButton { label: "取消"; variant: ButtonVariant.subtle; compact: true; clicked => { root.settings-modal-open = false; } }
+                    BgiButton {
+                        label: "保存参数";
+                        variant: ButtonVariant.primary;
+                        compact: true;
+                        clicked => {
+                            root.save-settings-modal();
+                            root.settings-modal-open = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Z-Order 5: ConfirmDialog
+        ConfirmDialog {
+            open: root.confirm-dialog-open;
+            title: root.confirm-dialog-title;
+            message: root.confirm-dialog-message;
+            confirm-label: root.confirm-dialog-confirm-label;
+            danger: root.confirm-dialog-danger;
+            accept => { root.confirm-dialog-accept(); }
+            cancel => { root.confirm-dialog-cancel(); }
+        }
+
+        // Z-Order 6: Command Palette (Ctrl+K)
+        if root.command-palette-open : Rectangle {
+            width: 100%;
+            height: 100%;
+            background: rgba(0, 0, 0, 0.50);
+
+            TouchArea {
+                clicked => { root.command-palette-open = false; }
+            }
+
+            BgiCard {
+                width: Math.min(parent.width - 48px, 560px);
+                height: Math.min(parent.height - 96px, 420px);
+                x: (parent.width - self.width) / 2;
+                y: Math.max(40px, (parent.height - self.height) / 3);
+
+                TouchArea {}
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    BgiIcon {
+                        name: IconName.search;
+                        size: 16px;
+                        tint: Theme.text-muted;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        text <=> root.command-palette-query;
+                        placeholder-text: "输入页面、任务或操作名称... (Esc 关闭)";
+                        font-size: Theme.font-ui;
+                        edited(t) => { root.command-palette-filter-changed(t); }
+                        accepted(_) => {
+                            if root.command-palette-items.length > 0 {
+                                root.command-palette-execute(root.command-palette-items[0].id);
+                                root.command-palette-open = false;
+                            }
+                        }
+                    }
+                    BgiButton {
+                        variant: ButtonVariant.ghost;
+                        compact: true;
+                        has-icon: true;
+                        icon-name: IconName.close;
+                        clicked => { root.command-palette-open = false; }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                if root.command-palette-items.length > 0 : ListView {
+                    vertical-stretch: 1;
+                    for cmd in root.command-palette-items : Rectangle {
+                        height: 48px;
+                        background: transparent;
+
+                        Rectangle {
+                            width: parent.width - 4px;
+                            height: 44px;
+                            border-radius: Theme.radius-block;
+                            background: cmd-touch.has-hover ? Theme.bg-hover : transparent;
+
+                            cmd-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.command-palette-execute(cmd.id);
+                                    root.command-palette-open = false;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 1px;
+                                    Text {
+                                        text: cmd.title;
+                                        font-size: Theme.font-ui;
+                                        font-weight: 600;
+                                        color: Theme.text-primary;
+                                        overflow: elide;
+                                    }
+                                    if cmd.subtitle != "" : Text {
+                                        text: cmd.subtitle;
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-secondary;
+                                        overflow: elide;
+                                    }
+                                }
+                                if cmd.category != "" : BgiBadge {
+                                    label: cmd.category;
+                                    text-color: Theme.text-secondary;
+                                    bg-color: Theme.bg-card-alt;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.command-palette-items.length == 0 : BgiEmptyState {
+                    vertical-stretch: 1;
+                    title: "无匹配命令";
+                    description: "尝试输入页面名称、任务关键字或操作。";
+                    icon-name: IconName.search;
                 }
             }
         }
     }
 }
+

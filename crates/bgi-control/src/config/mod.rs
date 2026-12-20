@@ -150,6 +150,16 @@ pub struct CoreConfig {
     pub html_mask: HtmlMaskConfig,
     #[serde(default)]
     pub pip_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dark_theme: bool,
+    #[serde(default)]
+    pub window_x: Option<i32>,
+    #[serde(default)]
+    pub window_y: Option<i32>,
+    #[serde(default)]
+    pub window_width: Option<u32>,
+    #[serde(default)]
+    pub window_height: Option<u32>,
     #[serde(default)]
     pub notification: NotificationConfig,
     #[serde(default)]
@@ -285,35 +295,52 @@ impl Default for CoreConfig {
             map_mask: MapMaskConfig::default(),
             html_mask: HtmlMaskConfig::default(),
             pip_enabled: false,
+            dark_theme: true,
+            window_x: None,
+            window_y: None,
+            window_width: None,
+            window_height: None,
             notification: NotificationConfig::default(),
             script_repo: ScriptRepoConfig::default(),
             genshin_start: GenshinStartConfig::default(),
-            hotkeys: vec![
-                HotkeyBinding {
-                    action: HotkeyAction::StartStopPathing,
-                    vk: 0x77, // F8
-                    modifiers: ModifierMask::default(),
-                },
-                HotkeyBinding {
-                    action: HotkeyAction::EmergencyStop,
-                    vk: 0x78, // F9
-                    modifiers: ModifierMask::default(),
-                },
-                HotkeyBinding {
-                    action: HotkeyAction::TogglePreview,
-                    vk: 0x79, // F10
-                    modifiers: ModifierMask::default(),
-                },
-                HotkeyBinding {
-                    action: HotkeyAction::TestPing,
-                    vk: 0x50, // Ctrl+Shift+P
-                    modifiers: ModifierMask {
-                        ctrl: true,
-                        shift: true,
-                        ..Default::default()
-                    },
-                },
-            ],
+            hotkeys: Self::default_hotkeys(),
         }
+    }
+}
+
+impl CoreConfig {
+    pub fn default_hotkeys() -> Vec<HotkeyBinding> {
+        vec![
+            HotkeyBinding {
+                action: HotkeyAction::StartStopPathing,
+                vk: 0x77, // F8
+                modifiers: ModifierMask::default(),
+            },
+            HotkeyBinding {
+                action: HotkeyAction::EmergencyStop,
+                vk: 0x78, // F9
+                modifiers: ModifierMask::default(),
+            },
+            HotkeyBinding {
+                action: HotkeyAction::TogglePreview,
+                vk: 0x79, // F10
+                modifiers: ModifierMask::default(),
+            },
+            HotkeyBinding {
+                action: HotkeyAction::TestPing,
+                vk: 0x50, // Ctrl+Shift+P
+                modifiers: ModifierMask {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                },
+            },
+        ]
+    }
+
+    pub fn default_hotkey_for(action: HotkeyAction) -> Option<HotkeyBinding> {
+        Self::default_hotkeys()
+            .into_iter()
+            .find(|b| b.action == action)
     }
 }

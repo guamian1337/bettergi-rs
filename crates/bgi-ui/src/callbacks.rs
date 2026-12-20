@@ -10,16 +10,21 @@ use bgi_control::{
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::state_sync::{
-    parse_hotkey_action, sync_logs_to_window, sync_paths_to_window, sync_repo_entries_to_window,
-    sync_script_groups_to_window,
+    parse_hotkey_action, sync_js_scripts_to_window, sync_logs_to_window, sync_paths_to_window,
+    sync_repo_entries_to_window, sync_script_groups_to_window,
 };
-use crate::{AppWindow, JsSettingField, SettingsEditModal, SettingsModalTarget, UiState};
+use crate::{
+    AppWindow, CommandPaletteItem, JsSettingField, NavTab, PendingConfirmAction, SettingsEditModal,
+    SettingsModalTarget, Theme, UiState,
+};
 
 pub(crate) fn wire_callbacks(
     window: &AppWindow,
     state: Rc<RefCell<UiState>>,
     on_quit: Box<dyn Fn()>,
 ) {
+    let on_quit: Rc<dyn Fn()> = Rc::from(on_quit);
+
     // --- Top bar & shell ---
     {
         let st = state.clone();
@@ -62,10 +67,138 @@ pub(crate) fn wire_callbacks(
             st.send_cmd("切换画中画", CoreCommand::SetPictureInPictureEnabled(next));
         });
     }
-    window.on_quit_app(move || {
-        on_quit();
-    });
-    window.on_toggle_theme(|_dark| {});
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        let on_quit_cb = on_quit.clone();
+        window.on_quit_app(move || {
+            let busy = {
+                let snap = &st.borrow().last_snapshot;
+                snap.task_state.is_task_active()
+                    || snap.script_group_progress.is_some()
+                    || snap.active_script_name.is_some()
+            };
+            if busy {
+                if let Some(w) = w_weak.upgrade() {
+                    let mut st = st.borrow_mut();
+                    open_confirm_dialog(
+                        &w,
+                        &mut st,
+                        PendingConfirmAction::QuitApp,
+                        "确认退出应用",
+                        "当前有任务正在运行中，退出将会中断任务。确定仍要退出吗？",
+                        "强制退出",
+                        true,
+                    );
+                }
+            } else {
+                on_quit_cb();
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.on_toggle_theme(move |dark| {
+            let mut st = st.borrow_mut();
+            if let Some(w) = w_weak.upgrade() {
+                w.global::<Theme>().set_dark(dark);
+                w.set_dark_theme(dark);
+            }
+            st.send_cmd("切换深浅主题", CoreCommand::SetDarkTheme { dark });
+            if let Some(hook) = st.on_theme_changed.borrow().as_ref() {
+                hook(dark);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.on_dismiss_toast(move || {
+            st.borrow_mut().dismiss_toast();
+            if let Some(w) = w_weak.upgrade() {
+                w.set_toast_text(SharedString::new());
+                w.set_toast_is_error(false);
+            }
+        });
+    }
+    {
+        let w_weak = window.as_weak();
+        window.on_open_error_logs(move || {
+            if let Some(w) = w_weak.upgrade() {
+                w.set_active_tab(NavTab::Logs.index());
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        let on_quit_cb = on_quit.clone();
+        window.on_confirm_dialog_accept(move || {
+            let action = {
+                let mut st = st.borrow_mut();
+                st.pending_confirm.take()
+            };
+            if let Some(w) = w_weak.upgrade() {
+                w.set_confirm_dialog_open(false);
+            }
+            let Some(action) = action else {
+                return;
+            };
+            match action {
+                PendingConfirmAction::DeleteGroup { name } => {
+                    st.borrow_mut().send_cmd(
+                        "删除配置组",
+                        CoreCommand::DeleteScriptGroup { name },
+                    );
+                }
+                PendingConfirmAction::ResetRepo => {
+                    st.borrow_mut()
+                        .send_cmd("重置脚本仓库", CoreCommand::ResetScriptRepo);
+                }
+                PendingConfirmAction::ArtifactSalvageExecute { max_star } => {
+                    st.borrow_mut().send_cmd(
+                        "执行圣遗物分解",
+                        CoreCommand::StartArtifactSalvageExecute { max_star },
+                    );
+                }
+                PendingConfirmAction::QuitApp => {
+                    on_quit_cb();
+                }
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.on_confirm_dialog_cancel(move || {
+            st.borrow_mut().pending_confirm = None;
+            if let Some(w) = w_weak.upgrade() {
+                w.set_confirm_dialog_open(false);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.on_command_palette_filter_changed(move |query| {
+            if let Some(w) = w_weak.upgrade() {
+                let st = st.borrow();
+                let items = build_command_palette_items(&st, &query);
+                w.set_command_palette_items(ModelRc::from(Rc::new(VecModel::from(items))));
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.on_command_palette_execute(move |id| {
+            if let Some(w) = w_weak.upgrade() {
+                w.set_command_palette_open(false);
+                execute_command_palette(&w, &mut st.borrow_mut(), &id);
+            }
+        });
+    }
 
     // --- Home / Genshin start ---
     {
@@ -255,11 +388,22 @@ pub(crate) fn wire_callbacks(
         let w_weak = window.as_weak();
         window.on_save_map_mask_config(move || {
             if let Some(w) = w_weak.upgrade() {
+                let raw_json = w.get_map_mask_custom_json().to_string();
+                let trimmed = raw_json.trim();
+                if !trimmed.is_empty()
+                    && let Err(err) = serde_json::from_str::<serde_json::Value>(trimmed)
+                {
+                    let msg = format!("自定义点位 JSON 格式无效: {err}");
+                    w.set_map_markers_json_error(SharedString::from(msg.as_str()));
+                    st.borrow_mut().set_toast(msg, true);
+                    return;
+                }
+                w.set_map_markers_json_error(SharedString::new());
                 let cfg = MapMaskConfig {
                     enabled: w.get_map_mask_enabled(),
                     show_waypoints: w.get_map_mask_waypoints(),
                     show_domains: w.get_map_mask_domains(),
-                    custom_markers_json: w.get_map_mask_custom_json().to_string(),
+                    custom_markers_json: raw_json,
                 };
                 st.borrow_mut()
                     .send_cmd("保存地图遮罩配置", CoreCommand::SetMapMaskConfig(cfg));
@@ -618,10 +762,24 @@ pub(crate) fn wire_callbacks(
         let w_weak = window.as_weak();
         window.on_save_macro_config(move || {
             if let Some(w) = w_weak.upgrade() {
+                let raw_star = w.get_macro_salvage_max_star().to_string();
+                let max_star = match parse_salvage_max_star(&raw_star) {
+                    Ok(v) => {
+                        w.set_salvage_validation_error(SharedString::new());
+                        w.set_salvage_can_execute(true);
+                        v
+                    }
+                    Err(msg) => {
+                        w.set_salvage_validation_error(SharedString::from(msg));
+                        w.set_salvage_can_execute(false);
+                        st.borrow_mut().set_toast(msg, true);
+                        return;
+                    }
+                };
                 let cfg = MacroConfig {
                     enhance_wait_delay_ms: parse_u64(&w.get_macro_enhance_delay_ms(), 100),
                     turn_around_mouse_dx: parse_i32(&w.get_macro_turn_dx(), 200),
-                    salvage_max_star: parse_u8(&w.get_macro_salvage_max_star(), 4),
+                    salvage_max_star: max_star,
                 };
                 st.borrow_mut()
                     .send_cmd("保存宏配置", CoreCommand::SetMacroConfig(cfg));
@@ -653,13 +811,32 @@ pub(crate) fn wire_callbacks(
         let st = state.clone();
         let w_weak = window.as_weak();
         window.on_start_salvage_execute(move || {
-            let max_star = w_weak
-                .upgrade()
-                .map(|w| parse_u8(&w.get_macro_salvage_max_star(), 4))
-                .unwrap_or(4);
-            st.borrow_mut().send_cmd(
-                "执行圣遗物分解",
-                CoreCommand::StartArtifactSalvageExecute { max_star },
+            let Some(w) = w_weak.upgrade() else {
+                return;
+            };
+            let raw_star = w.get_macro_salvage_max_star().to_string();
+            let max_star = match parse_salvage_max_star(&raw_star) {
+                Ok(v) => {
+                    w.set_salvage_validation_error(SharedString::new());
+                    w.set_salvage_can_execute(true);
+                    v
+                }
+                Err(msg) => {
+                    w.set_salvage_validation_error(SharedString::from(msg));
+                    w.set_salvage_can_execute(false);
+                    st.borrow_mut().set_toast(msg, true);
+                    return;
+                }
+            };
+            let mut st = st.borrow_mut();
+            open_confirm_dialog(
+                &w,
+                &mut st,
+                PendingConfirmAction::ArtifactSalvageExecute { max_star },
+                "确认执行圣遗物分解",
+                &format!("即将执行圣遗物自动分解，最大星级为 {max_star}★（不可撤销）。确定继续吗？"),
+                "确认分解",
+                true,
             );
         });
     }
@@ -753,9 +930,20 @@ pub(crate) fn wire_callbacks(
     }
     {
         let st = state.clone();
+        let w_weak = window.as_weak();
         window.on_reset_repo(move || {
-            st.borrow_mut()
-                .send_cmd("重置脚本仓库", CoreCommand::ResetScriptRepo);
+            if let Some(w) = w_weak.upgrade() {
+                let mut st = st.borrow_mut();
+                open_confirm_dialog(
+                    &w,
+                    &mut st,
+                    PendingConfirmAction::ResetRepo,
+                    "确认重置脚本仓库",
+                    "将重置本地脚本仓库索引与缓存。确定要继续吗？",
+                    "确认重置",
+                    true,
+                );
+            }
         });
     }
     {
@@ -763,8 +951,17 @@ pub(crate) fn wire_callbacks(
         let w_weak = window.as_weak();
         window.on_repo_filter_changed(move || {
             if let Some(w) = w_weak.upgrade() {
-                let st = st.borrow();
-                sync_repo_entries_to_window(&w, &st.last_snapshot);
+                let mut st = st.borrow_mut();
+                let snap = st.last_snapshot.clone();
+                sync_repo_entries_to_window(&w, &mut st, &snap, true);
+            }
+        });
+    }
+    {
+        let w_weak = window.as_weak();
+        window.on_repo_delete_local_toggled(move |delete_local| {
+            if let Some(w) = w_weak.upgrade() {
+                w.set_repo_delete_local_on_unsub(delete_local);
             }
         });
     }
@@ -869,13 +1066,23 @@ pub(crate) fn wire_callbacks(
     }
     {
         let st = state.clone();
+        let w_weak = window.as_weak();
         window.on_delete_group(move |name| {
-            st.borrow_mut().send_cmd(
-                "删除配置组",
-                CoreCommand::DeleteScriptGroup {
-                    name: name.to_string(),
-                },
-            );
+            let group_name = name.to_string();
+            if let Some(w) = w_weak.upgrade() {
+                let mut st = st.borrow_mut();
+                open_confirm_dialog(
+                    &w,
+                    &mut st,
+                    PendingConfirmAction::DeleteGroup {
+                        name: group_name.clone(),
+                    },
+                    "确认删除配置组",
+                    &format!("即将删除配置组「{group_name}」，此操作不可撤销。确定继续吗？"),
+                    "确认删除",
+                    true,
+                );
+            }
         });
     }
     {
@@ -1141,8 +1348,9 @@ pub(crate) fn wire_callbacks(
         let w_weak = window.as_weak();
         window.on_path_filter_changed(move || {
             if let Some(w) = w_weak.upgrade() {
-                let st = st.borrow();
-                sync_paths_to_window(&w, &st.last_snapshot);
+                let mut st = st.borrow_mut();
+                let snap = st.last_snapshot.clone();
+                sync_paths_to_window(&w, &mut st, &snap, true);
             }
         });
     }
@@ -1197,6 +1405,30 @@ pub(crate) fn wire_callbacks(
         window.on_stop_pathing(move || {
             st.borrow_mut()
                 .send_cmd("停止寻路", CoreCommand::StopPathing);
+        });
+    }
+    {
+        let st = state.clone();
+        window.on_start_single_path(move |file_path| {
+            let mut st = st.borrow_mut();
+            st.send_cmd(
+                "选择追踪路线",
+                CoreCommand::SelectPath {
+                    file_path: file_path.to_string(),
+                },
+            );
+            st.send_cmd("启动单条路线", CoreCommand::StartBasicPathing);
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.on_js_filter_changed(move || {
+            if let Some(w) = w_weak.upgrade() {
+                let mut st = st.borrow_mut();
+                let snap = st.last_snapshot.clone();
+                sync_js_scripts_to_window(&w, &mut st, &snap, true);
+            }
         });
     }
 
@@ -1328,6 +1560,31 @@ pub(crate) fn wire_callbacks(
     }
     {
         let st = state.clone();
+        window.on_reset_hotkey(move |action_id| {
+            if let Some(action) = parse_hotkey_action(&action_id) {
+                st.borrow_mut()
+                    .send_cmd("重置热键", CoreCommand::ResetHotkey { action });
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        window.on_clear_hotkey(move |action_id| {
+            if let Some(action) = parse_hotkey_action(&action_id) {
+                st.borrow_mut()
+                    .send_cmd("清空热键", CoreCommand::ClearHotkey { action });
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        window.on_reset_all_hotkeys(move || {
+            st.borrow_mut()
+                .send_cmd("全部恢复默认热键", CoreCommand::ResetAllHotkeys);
+        });
+    }
+    {
+        let st = state.clone();
         window.on_test_input_key(move |vk| {
             st.borrow_mut()
                 .send_cmd("测试按键输入", CoreCommand::TestInputKey { vk: vk as u16 });
@@ -1338,7 +1595,7 @@ pub(crate) fn wire_callbacks(
         let w_weak = window.as_weak();
         window.on_log_filter_changed(move || {
             if let Some(w) = w_weak.upgrade() {
-                sync_logs_to_window(&w, &st.borrow());
+                sync_logs_to_window(&w, &mut st.borrow_mut(), true);
             }
         });
     }
@@ -1349,7 +1606,7 @@ pub(crate) fn wire_callbacks(
             let mut st = st.borrow_mut();
             st.logs.clear();
             if let Some(w) = w_weak.upgrade() {
-                sync_logs_to_window(&w, &st);
+                sync_logs_to_window(&w, &mut st, true);
             }
         });
     }
@@ -1358,6 +1615,13 @@ pub(crate) fn wire_callbacks(
         window.on_open_log_dir(move || {
             st.borrow_mut()
                 .send_cmd("打开日志目录", CoreCommand::OpenLogDir);
+        });
+    }
+    {
+        let st = state.clone();
+        window.on_export_diagnostic_bundle(move || {
+            st.borrow_mut()
+                .send_cmd("导出诊断包", CoreCommand::ExportDiagnosticBundle);
         });
     }
 
@@ -1766,3 +2030,133 @@ fn parse_usize(s: &str, default: usize) -> usize {
 fn parse_f32(s: &str, default: f32) -> f32 {
     s.trim().parse().unwrap_or(default)
 }
+
+fn parse_salvage_max_star(s: &str) -> Result<u8, &'static str> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err("请输入 1 到 4 之间的整数星级");
+    }
+    match trimmed.parse::<u8>() {
+        Ok(v) if (1..=4).contains(&v) => Ok(v),
+        _ => Err("分解最大星级必须是 1 到 4 之间的整数（禁止 5 星）"),
+    }
+}
+
+fn open_confirm_dialog(
+    w: &AppWindow,
+    st: &mut UiState,
+    action: PendingConfirmAction,
+    title: &str,
+    message: &str,
+    confirm_label: &str,
+    danger: bool,
+) {
+    st.pending_confirm = Some(action);
+    w.set_confirm_dialog_title(SharedString::from(title));
+    w.set_confirm_dialog_message(SharedString::from(message));
+    w.set_confirm_dialog_confirm_label(SharedString::from(confirm_label));
+    w.set_confirm_dialog_danger(danger);
+    w.set_confirm_dialog_open(true);
+}
+
+fn build_command_palette_items(st: &UiState, query: &str) -> Vec<CommandPaletteItem> {
+    let q = query.trim().to_lowercase();
+    let mut entries: Vec<(&str, String, String, &str)> = vec![
+        ("nav:home", "前往：主页".into(), "窗口绑定与原神启动".into(), "导航"),
+        ("nav:triggers", "前往：触发器".into(), "自动拾取/剧情/技能 CD/遮罩".into(), "导航"),
+        ("nav:tasks", "前往：独立任务".into(), "战斗/秘境/首领/音游/宏".into(), "导航"),
+        ("nav:repo", "前往：脚本仓库".into(), "索引更新与脚本订阅".into(), "导航"),
+        ("nav:script_group", "前往：配置组".into(), "批量调度与任务编排".into(), "导航"),
+        ("nav:scripts", "前往：脚本列表".into(), "JS 脚本与键鼠宏".into(), "导航"),
+        ("nav:pathing", "前往：追踪路线".into(), "路线筛选与单条/基础寻路".into(), "导航"),
+        ("nav:capture", "前往：抓图与 CV".into(), "抓图模式/实时预览/CV 探测".into(), "导航"),
+        ("nav:input", "前往：热键与输入".into(), "全局热键与按键测试".into(), "导航"),
+        ("nav:logs", "前往：运行日志".into(), "日志筛选与诊断包导出".into(), "导航"),
+        ("nav:settings", "前往：设置".into(), "通用设置/任务限制/通知".into(), "导航"),
+        ("act:emergency_stop", "全局急停".into(), "立即停止当前运行的任务".into(), "操作"),
+        ("act:refresh_windows", "刷新目标窗口".into(), "重新枚举可用窗口".into(), "操作"),
+        ("act:export_diag", "导出诊断包".into(), "打包日志与配置用于排查".into(), "操作"),
+        ("act:toggle_theme", "切换深浅主题".into(), "在深色与浅色主题间切换".into(), "操作"),
+    ];
+
+    for g in &st.last_snapshot.script_groups {
+        entries.push((
+            "group_start",
+            format!("启动配置组：{}", g.name),
+            format!("共 {} 个项目", g.projects.len()),
+            "配置组",
+        ));
+    }
+
+    entries
+        .into_iter()
+        .filter(|(_, title, subtitle, category)| {
+            if q.is_empty() {
+                return true;
+            }
+            title.to_lowercase().contains(&q)
+                || subtitle.to_lowercase().contains(&q)
+                || category.to_lowercase().contains(&q)
+        })
+        .take(30)
+        .map(|(id, title, subtitle, category)| {
+            let item_id = if id == "group_start" {
+                let name = title.strip_prefix("启动配置组：").unwrap_or(&title);
+                format!("group:{name}")
+            } else {
+                id.to_string()
+            };
+            CommandPaletteItem {
+                id: SharedString::from(item_id),
+                title: SharedString::from(title),
+                subtitle: SharedString::from(subtitle),
+                category: SharedString::from(category),
+            }
+        })
+        .collect()
+}
+
+fn execute_command_palette(w: &AppWindow, st: &mut UiState, id: &str) {
+    if let Some(tab) = id.strip_prefix("nav:") {
+        let nav = match tab {
+            "home" => NavTab::Home,
+            "triggers" => NavTab::Triggers,
+            "tasks" => NavTab::Tasks,
+            "repo" => NavTab::Repo,
+            "script_group" => NavTab::ScriptGroup,
+            "scripts" => NavTab::Scripts,
+            "pathing" => NavTab::Pathing,
+            "capture" => NavTab::Capture,
+            "input" => NavTab::Input,
+            "logs" => NavTab::Logs,
+            "settings" => NavTab::Settings,
+            _ => return,
+        };
+        w.set_active_tab(nav.index());
+    } else if let Some(group_name) = id.strip_prefix("group:") {
+        st.send_cmd(
+            "启动配置组",
+            CoreCommand::StartScriptGroup {
+                name: group_name.to_string(),
+                from_index: None,
+            },
+        );
+    } else {
+        match id {
+            "act:emergency_stop" => st.send_cmd("全局急停", CoreCommand::EmergencyStop),
+            "act:refresh_windows" => st.send_cmd("刷新窗口列表", CoreCommand::RefreshWindows),
+            "act:export_diag" => st.send_cmd("导出诊断包", CoreCommand::ExportDiagnosticBundle),
+            "act:toggle_theme" => {
+                let dark = !w.global::<Theme>().get_dark();
+                w.global::<Theme>().set_dark(dark);
+                w.set_dark_theme(dark);
+                st.send_cmd("切换深浅主题", CoreCommand::SetDarkTheme { dark });
+                if let Some(hook) = st.on_theme_changed.borrow().as_ref() {
+                    hook(dark);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+

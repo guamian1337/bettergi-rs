@@ -43,8 +43,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, KillTimer, MSG, PM_REMOVE, PeekMessageW, PostThreadMessageW,
-    SetTimer, TranslateMessage, WM_QUIT, WM_TIMER,
+    DispatchMessageW, GetMessageW, GetSystemMetrics, KillTimer, MSG, PM_REMOVE, PeekMessageW,
+    PostThreadMessageW, SM_REMOTESESSION, SetTimer, TranslateMessage, WM_QUIT, WM_TIMER,
 };
 
 use crate::core::spawn_core_actor;
@@ -56,11 +56,62 @@ static GLOBAL: MiMalloc = MiMalloc;
 
 const OVERLAY_SYNC_TIMER_ID: usize = 9001;
 
+struct CliArgs {
+    start_minimized: bool,
+    software_ui: bool,
+    profile: Option<String>,
+    data_dir: Option<String>,
+}
+
+fn parse_cli_args() -> CliArgs {
+    let mut out = CliArgs {
+        start_minimized: false,
+        software_ui: false,
+        profile: None,
+        data_dir: None,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--minimized" {
+            out.start_minimized = true;
+        } else if arg == "--software-ui" {
+            out.software_ui = true;
+        } else if arg == "--profile" {
+            out.profile = args.next();
+        } else if let Some(val) = arg.strip_prefix("--profile=") {
+            out.profile = Some(val.to_string());
+        } else if arg == "--data-dir" {
+            out.data_dir = args.next();
+        } else if let Some(val) = arg.strip_prefix("--data-dir=") {
+            out.data_dir = Some(val.to_string());
+        }
+    }
+    out
+}
+
+fn configure_slint_backend(force_software: bool) -> bool {
+    if std::env::var_os("SLINT_BACKEND").is_some() {
+        return false;
+    }
+    let is_remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
+    if force_software || is_remote {
+        // Safe: invoked on the main thread before spawning any worker threads or Slint.
+        unsafe {
+            std::env::set_var("SLINT_BACKEND", "winit-software");
+        }
+        return true;
+    }
+    false
+}
+
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    let cli = parse_cli_args();
+    let forced_software = configure_slint_backend(cli.software_ui);
+    config_store::init_data_dir(cli.profile.as_deref(), cli.data_dir.as_deref());
     config_store::ensure_app_directories_and_migrate();
     let persisted_config_path = config_store::config_path();
     let (initial_config, config_load_error) =
@@ -71,6 +122,9 @@ fn main() {
     };
     let (client, dispatcher, core_endpoint) = create_control_bus(initial_snapshot.clone());
     let _log_guard = logging::init_logging(core_endpoint.log_publisher());
+    if forced_software {
+        tracing::info!("检测到 --software-ui 或 RDP 远程会话，已自动启用 SLINT_BACKEND=winit-software");
+    }
     if initial_snapshot.config.telemetry_jsonl_enabled
         && let Some(store) = telemetry::global_store()
     {
@@ -84,16 +138,20 @@ fn main() {
         );
     }
     tracing::info!(
-        "BetterGI 启动，日志目录: {}",
+        "BetterGI 启动 (PID={}, 数据目录: {}, 日志目录: {})",
+        std::process::id(),
+        config_store::data_root().display(),
         logging::log_dir_path().display()
     );
 
     let core_handle = spawn_core_actor(core_endpoint, initial_snapshot, persisted_config_path);
 
-    let start_minimized = std::env::args().any(|a| a == "--minimized");
+    let start_minimized = cli.start_minimized;
     let hicon_raw = Arc::new(AtomicIsize::new(0));
     let mut overlay_reader = client.overlay_reader();
+    let tray_reader = client.overlay_reader();
     let dispatcher_bg = dispatcher.clone();
+    let dispatcher_tray = dispatcher.clone();
     let hicon_bg = hicon_raw.clone();
     let (tid_tx, tid_rx) = std::sync::mpsc::channel::<u32>();
 
@@ -102,7 +160,7 @@ fn main() {
         .name("bgi-tray-overlay".to_string())
         .spawn(move || {
             let tid = unsafe { GetCurrentThreadId() };
-            let tray = match TrayHost::create() {
+            let tray = match TrayHost::create(tray_reader, dispatcher_tray) {
                 Ok(t) => t,
                 Err(err) => {
                     tracing::error!("创建系统托盘失败: {err}");
@@ -152,6 +210,9 @@ fn main() {
                                 sync_mask_overlay(overlay, &mut overlay_reader);
                                 overlay.render_if_needed();
                             }
+                            if batch_msg.message == WM_TIMER {
+                                tray.update_tooltip();
+                            }
                         }
                         _ => {}
                     }
@@ -191,6 +252,7 @@ fn main() {
 
     let ui_host = match UiHost::create(
         client,
+        dispatcher.clone(),
         hicon_raw,
         Box::new(|| {
             let _ = slint::quit_event_loop();
@@ -261,7 +323,7 @@ fn sync_mask_overlay(
     overlay.board().set(hud_group, shapes);
 }
 
-fn format_task_status_suffix(task_state: &bgi_control::TaskState) -> Option<String> {
+pub(crate) fn format_task_status_suffix(task_state: &bgi_control::TaskState) -> Option<String> {
     use bgi_control::TaskState;
     match task_state {
         TaskState::Pathing {

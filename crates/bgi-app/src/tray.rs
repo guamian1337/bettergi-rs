@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::num::NonZeroIsize;
 
+use bgi_control::{CommandDispatcher, CoreCommand, OverlayReader};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
@@ -7,14 +9,16 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, GetCursorPos, HICON, ICON_BIG, ICON_SMALL, ICONINFO,
-    IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    TrackPopupMenu, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
+    IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_COMMAND, WM_DESTROY,
+    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -25,19 +29,58 @@ pub const WM_APP_OPEN_UI: u32 = WM_APP + 11;
 pub const WM_APP_CAPTURE_ONCE: u32 = WM_APP + 12;
 pub const WM_APP_EMERGENCY_STOP: u32 = WM_APP + 13;
 
+const CMD_STATUS: usize = 1000;
 const CMD_OPEN_UI: usize = 1001;
 const CMD_CAPTURE_ONCE: usize = 1002;
 const CMD_EMERGENCY_STOP: usize = 1003;
 const CMD_QUIT: usize = 1004;
+const CMD_TOGGLE_AUTO_PICK: usize = 1005;
+const CMD_TOGGLE_AUTO_SKIP: usize = 1006;
+
+struct TrayContext {
+    reader: OverlayReader,
+    dispatcher: CommandDispatcher,
+}
+
+thread_local! {
+    static TRAY_CONTEXT: RefCell<Option<TrayContext>> = const { RefCell::new(None) };
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn write_nid_tip(nid: &mut NOTIFYICONDATAW, text: &str) {
+    nid.szTip.fill(0);
+    let max_units = nid.szTip.len().saturating_sub(1);
+    let encoded: Vec<u16> = text.encode_utf16().take(max_units).collect();
+    nid.szTip[..encoded.len()].copy_from_slice(&encoded);
+}
+
+fn format_status_label(snap: &bgi_control::UiSnapshot) -> String {
+    if let Some(s) = crate::format_task_status_suffix(&snap.task_state) {
+        s
+    } else if snap.capturer_active {
+        "截图器运行中".to_string()
+    } else if snap.preview_enabled {
+        "抓图预览中".to_string()
+    } else {
+        "待命中".to_string()
+    }
+}
 
 pub struct TrayHost {
     pub hwnd: HWND,
     pub hicon: HICON,
     owns_icon: bool,
+    last_tooltip: RefCell<String>,
 }
 
 impl TrayHost {
-    pub fn create() -> windows::core::Result<Self> {
+    pub fn create(
+        overlay_reader: OverlayReader,
+        dispatcher: CommandDispatcher,
+    ) -> windows::core::Result<Self> {
         let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }?.into();
         let class_name: PCWSTR = w!("BetterGI_RS_TrayHost");
 
@@ -75,6 +118,13 @@ impl TrayHost {
             )
         }?;
 
+        TRAY_CONTEXT.with(|slot| {
+            *slot.borrow_mut() = Some(TrayContext {
+                reader: overlay_reader,
+                dispatcher,
+            });
+        });
+
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -85,12 +135,8 @@ impl TrayHost {
             ..Default::default()
         };
 
-        let tip: Vec<u16> = "BetterGI-RS (双击打开主界面)"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let copy_len = tip.len().min(nid.szTip.len());
-        nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+        let initial_tip = format!("BetterGI-RS [PID:{}] 待命中", std::process::id());
+        write_nid_tip(&mut nid, &initial_tip);
 
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
@@ -100,7 +146,50 @@ impl TrayHost {
             hwnd,
             hicon,
             owns_icon,
+            last_tooltip: RefCell::new(initial_tip),
         })
+    }
+
+    pub fn update_tooltip(&self) {
+        let next_tip = TRAY_CONTEXT.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let Some(ctx) = guard.as_mut() else {
+                return None;
+            };
+            let snap = ctx.reader.snapshot();
+            let status = format_status_label(&snap);
+            let win_tag = snap
+                .selected_window
+                .as_ref()
+                .map(|w| w.process_name.as_str())
+                .unwrap_or("未绑定");
+            Some(format!(
+                "BetterGI-RS [PID:{}] {} | {}",
+                std::process::id(),
+                status,
+                win_tag
+            ))
+        });
+
+        let Some(tip) = next_tip else {
+            return;
+        };
+        if *self.last_tooltip.borrow() == tip {
+            return;
+        }
+        *self.last_tooltip.borrow_mut() = tip.clone();
+
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            uFlags: NIF_TIP,
+            ..Default::default()
+        };
+        write_nid_tip(&mut nid, &tip);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
     }
 
     pub fn apply_window_icons(&self, target_hwnd: HWND) {
@@ -125,6 +214,9 @@ impl TrayHost {
 
 impl Drop for TrayHost {
     fn drop(&mut self) {
+        TRAY_CONTEXT.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
         let nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
@@ -173,9 +265,34 @@ unsafe extern "system" fn tray_wnd_proc(
                 CMD_EMERGENCY_STOP => unsafe {
                     let _ = PostMessageW(Some(hwnd), WM_APP_EMERGENCY_STOP, WPARAM(0), LPARAM(0));
                 },
-                CMD_QUIT => unsafe {
-                    PostQuitMessage(0);
-                },
+                CMD_TOGGLE_AUTO_PICK => {
+                    TRAY_CONTEXT.with(|slot| {
+                        if let Some(ctx) = slot.borrow_mut().as_mut() {
+                            let cur = ctx.reader.snapshot().config.pathing_auto_pick;
+                            let _ = ctx.dispatcher.try_send(CoreCommand::SetPathingAutoPick(!cur));
+                        }
+                    });
+                }
+                CMD_TOGGLE_AUTO_SKIP => {
+                    TRAY_CONTEXT.with(|slot| {
+                        if let Some(ctx) = slot.borrow_mut().as_mut() {
+                            let cur = ctx.reader.snapshot().config.auto_skip;
+                            let _ = ctx.dispatcher.try_send(CoreCommand::SetAutoSkipEnabled(!cur));
+                        }
+                    });
+                }
+                CMD_QUIT => {
+                    TRAY_CONTEXT.with(|slot| {
+                        if let Some(ctx) = slot.borrow().as_ref()
+                            && let Err(err) = ctx.dispatcher.try_send(CoreCommand::EmergencyStop)
+                        {
+                            tracing::warn!("托盘退出前发送急停命令失败: {err}");
+                        }
+                    });
+                    unsafe {
+                        PostQuitMessage(0);
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -189,8 +306,34 @@ fn show_context_menu(hwnd: HWND) {
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
+    let (status_text, auto_pick, auto_skip) = TRAY_CONTEXT.with(|slot| {
+        if let Some(ctx) = slot.borrow_mut().as_mut() {
+            let snap = ctx.reader.snapshot();
+            (
+                format!("状态: {} [PID:{}]", format_status_label(&snap), std::process::id()),
+                snap.config.pathing_auto_pick,
+                snap.config.auto_skip,
+            )
+        } else {
+            (format!("状态: 未知 [PID:{}]", std::process::id()), false, false)
+        }
+    });
+    let status_wide = to_wide_null(&status_text);
+    let pick_flags = MF_STRING | if auto_pick { MF_CHECKED } else { MF_UNCHECKED };
+    let skip_flags = MF_STRING | if auto_skip { MF_CHECKED } else { MF_UNCHECKED };
+
     unsafe {
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | MF_GRAYED,
+            CMD_STATUS,
+            PCWSTR(status_wide.as_ptr()),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_UI, w!("打开主界面"));
+        let _ = AppendMenuW(menu, pick_flags, CMD_TOGGLE_AUTO_PICK, w!("自动拾取"));
+        let _ = AppendMenuW(menu, skip_flags, CMD_TOGGLE_AUTO_SKIP, w!("自动剧情"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, CMD_CAPTURE_ONCE, w!("单帧抓图测试"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_EMERGENCY_STOP, w!("急停 (释放按键)"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);

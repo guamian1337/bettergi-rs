@@ -1,5 +1,5 @@
-import { Theme, ScriptGroupItem, GroupProjectItem } from "../theme.slint";
-import { BgiButton, BgiCard, BgiToggleRow, BgiBadge } from "../components.slint";
+import { Theme, ScriptGroupItem, GroupProjectItem, ButtonVariant, IconName } from "../theme.slint";
+import { BgiButton, BgiCard, BgiToggleRow, BgiBadge, BgiEmptyState } from "../components.slint";
 import { ScrollView, LineEdit } from "std-widgets.slint";
 
 export component ScriptGroupPage inherits HorizontalLayout {
@@ -11,6 +11,10 @@ export component ScriptGroupPage inherits HorizontalLayout {
     in property <bool> group-running;
     in-out property <string> new-group-name;
     in-out property <string> rename-group-draft;
+
+    private property <bool> narrow-mode: root.width < 1050px;
+    private property <bool> sidebar-collapsed: false;
+    private property <bool> effective-collapsed: root.narrow-mode && root.sidebar-collapsed;
 
     callback refresh-groups();
     callback select-group(string);
@@ -29,12 +33,39 @@ export component ScriptGroupPage inherits HorizontalLayout {
     padding: 14px;
     spacing: 12px;
 
-    // Left: groups list
+    // Left: groups list (auto-narrows on < 1050px, collapsible)
     BgiCard {
-        width: 280px;
-        title: "配置组列表";
+        width: root.effective-collapsed ? 52px : (root.narrow-mode ? 210px : 280px);
 
         HorizontalLayout {
+            spacing: 4px;
+            alignment: root.effective-collapsed ? center : space-between;
+            if !root.effective-collapsed : Text {
+                text: "配置组列表";
+                font-size: Theme.font-title;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            if root.narrow-mode : BgiButton {
+                variant: ButtonVariant.ghost;
+                compact: true;
+                has-icon: true;
+                icon-name: root.effective-collapsed ? IconName.chevron-right : IconName.chevron-down;
+                clicked => { root.sidebar-collapsed = !root.sidebar-collapsed; }
+            }
+            if !root.effective-collapsed : BgiButton {
+                variant: ButtonVariant.ghost;
+                compact: true;
+                has-icon: true;
+                icon-name: IconName.refresh;
+                clicked => { root.refresh-groups(); }
+            }
+        }
+
+        if !root.effective-collapsed : HorizontalLayout {
             spacing: 6px;
             LineEdit {
                 horizontal-stretch: 1;
@@ -44,18 +75,13 @@ export component ScriptGroupPage inherits HorizontalLayout {
             }
             BgiButton {
                 label: "新建";
-                variant: "primary";
+                variant: ButtonVariant.primary;
                 compact: true;
                 clicked => { root.create-group(root.new-group-name); }
             }
-            BgiButton {
-                label: "刷新";
-                compact: true;
-                clicked => { root.refresh-groups(); }
-            }
         }
 
-        ScrollView {
+        if !root.effective-collapsed : ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
                 spacing: 4px;
@@ -107,9 +133,16 @@ export component ScriptGroupPage inherits HorizontalLayout {
             HorizontalLayout {
                 padding: 8px;
                 spacing: 8px;
-                Text { text: root.progress-text; font-size: Theme.font-ui; font-weight: 600; color: Theme.accent-sky; horizontal-stretch: 1; vertical-alignment: center; }
-                BgiButton { label: "停止并保留断点"; variant: "danger"; compact: true; clicked => { root.stop-group(); } }
+                Text { text: root.progress-text; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-sky; horizontal-stretch: 1; vertical-alignment: center; }
+                BgiButton { label: "停止并保留断点"; variant: ButtonVariant.danger; has-icon: true; icon-name: IconName.stop; compact: true; clicked => { root.stop-group(); } }
             }
+        }
+
+        if root.selected-group-name == "" : BgiEmptyState {
+            vertical-stretch: 1;
+            title: "未选中配置组";
+            description: "请在左侧选择或新建一个配置组来编排执行顺序。";
+            icon-name: IconName.folder;
         }
 
         if root.selected-group-name != "" : VerticalLayout {
@@ -120,7 +153,9 @@ export component ScriptGroupPage inherits HorizontalLayout {
                 spacing: 6px;
                 BgiButton {
                     label: root.group-running ? "停止运行" : "从头运行";
-                    variant: root.group-running ? "danger" : "success";
+                    variant: root.group-running ? ButtonVariant.danger : ButtonVariant.success;
+                    has-icon: true;
+                    icon-name: root.group-running ? IconName.stop : IconName.play;
                     compact: true;
                     clicked => {
                         if root.group-running {
@@ -131,13 +166,13 @@ export component ScriptGroupPage inherits HorizontalLayout {
                     }
                 }
                 LineEdit {
-                    width: 180px;
+                    width: root.narrow-mode ? 130px : 180px;
                     text <=> root.rename-group-draft;
-                    placeholder-text: "输入新名称用于重命名/复制";
+                    placeholder-text: "新名称 (重命名/复制)";
                 }
                 BgiButton { label: "重命名"; compact: true; clicked => { root.rename-group(root.selected-group-name, root.rename-group-draft); } }
                 BgiButton { label: "复制"; compact: true; clicked => { root.duplicate-group(root.selected-group-name, root.rename-group-draft); } }
-                BgiButton { label: "删除组"; variant: "danger"; compact: true; clicked => { root.delete-group(root.selected-group-name); } }
+                BgiButton { variant: ButtonVariant.danger; compact: true; has-icon: true; icon-name: IconName.trash; clicked => { root.delete-group(root.selected-group-name); } }
                 Rectangle { horizontal-stretch: 1; }
             }
 
@@ -159,11 +194,12 @@ export component ScriptGroupPage inherits HorizontalLayout {
                         border-color: Theme.border-subtle;
                         HorizontalLayout {
                             padding: 8px;
-                            spacing: 8px;
+                            spacing: 6px;
                             BgiButton {
                                 label: proj.enabled ? "启用" : "禁用";
-                                variant: proj.enabled ? "success" : "subtle";
+                                variant: proj.enabled ? ButtonVariant.success : ButtonVariant.subtle;
                                 compact: true;
+                                y: (parent.height - self.height) / 2;
                                 clicked => { root.toggle-project(root.selected-group-name, proj.index, !proj.enabled); }
                             }
                             VerticalLayout {
@@ -171,9 +207,9 @@ export component ScriptGroupPage inherits HorizontalLayout {
                                 alignment: center;
                                 HorizontalLayout {
                                     spacing: 6px;
-                                    Text { text: (idx + 1) + ". " + proj.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; overflow: elide; }
-                                    BgiBadge { label: proj.project-type; }
-                                    BgiBadge { label: "x" + proj.run-num; text-color: Theme.text-secondary; bg-color: Theme.bg-card; }
+                                    Text { text: (idx + 1) + ". " + proj.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; overflow: elide; vertical-alignment: center; }
+                                    BgiBadge { label: proj.project-type; y: (parent.height - self.height) / 2; }
+                                    BgiBadge { label: "x" + proj.run-num; text-color: Theme.text-secondary; bg-color: Theme.bg-card; y: (parent.height - self.height) / 2; }
                                 }
                                 if proj.folder-name != "" : Text {
                                     text: proj.folder-name;
@@ -182,17 +218,54 @@ export component ScriptGroupPage inherits HorizontalLayout {
                                     overflow: elide;
                                 }
                             }
-                            BgiButton { label: "从此运行"; compact: true; clicked => { root.start-group(root.selected-group-name, proj.index); } }
-                            BgiButton { label: "上移"; compact: true; enabled: idx > 0; clicked => { root.move-project(root.selected-group-name, proj.index, proj.index - 1); } }
-                            BgiButton { label: "下移"; compact: true; enabled: idx + 1 < root.selected-projects.length; clicked => { root.move-project(root.selected-group-name, proj.index, proj.index + 1); } }
-                            BgiButton { label: "配置"; compact: true; clicked => { root.edit-project(root.selected-group-name, proj.index); } }
-                            BgiButton { label: "移除"; variant: "danger"; compact: true; clicked => { root.remove-project(root.selected-group-name, proj.index); } }
+                            BgiButton {
+                                variant: ButtonVariant.ghost;
+                                compact: true;
+                                has-icon: true;
+                                icon-name: IconName.play;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.start-group(root.selected-group-name, proj.index); }
+                            }
+                            BgiButton {
+                                variant: ButtonVariant.ghost;
+                                compact: true;
+                                enabled: idx > 0;
+                                has-icon: true;
+                                icon-name: IconName.arrow-up;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.move-project(root.selected-group-name, proj.index, proj.index - 1); }
+                            }
+                            BgiButton {
+                                variant: ButtonVariant.ghost;
+                                compact: true;
+                                enabled: idx + 1 < root.selected-projects.length;
+                                has-icon: true;
+                                icon-name: IconName.arrow-down;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.move-project(root.selected-group-name, proj.index, proj.index + 1); }
+                            }
+                            BgiButton {
+                                variant: ButtonVariant.ghost;
+                                compact: true;
+                                has-icon: true;
+                                icon-name: IconName.settings;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.edit-project(root.selected-group-name, proj.index); }
+                            }
+                            BgiButton {
+                                variant: ButtonVariant.ghost;
+                                compact: true;
+                                has-icon: true;
+                                icon-name: IconName.trash;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.remove-project(root.selected-group-name, proj.index); }
+                            }
                         }
                     }
-                    if root.selected-projects.length == 0 : Text {
-                        text: "该配置组暂无项目。可在「地图追踪」或「脚本管理」页面中添加项目到配置组。";
-                        font-size: Theme.font-body;
-                        color: Theme.text-muted;
+                    if root.selected-projects.length == 0 : BgiEmptyState {
+                        title: "该配置组暂无项目";
+                        description: "可在「地图追踪」或「脚本管理」页面中添加项目到配置组。";
+                        icon-name: IconName.folder;
                     }
                 }
             }

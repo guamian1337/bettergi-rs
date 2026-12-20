@@ -1,54 +1,112 @@
-import { Theme } from "theme.slint";
-import { LineEdit, CheckBox } from "std-widgets.slint";
+import { Theme, ButtonVariant, IconName } from "theme.slint";
+export { ButtonVariant }
+import { LineEdit, TextEdit } from "std-widgets.slint";
+
+export component BgiIcon inherits Rectangle {
+    in property <IconName> name;
+    in property <length> size: 14px;
+    in property <color> tint: Theme.text-primary;
+
+    width: root.size;
+    height: root.size;
+    background: transparent;
+
+    Image {
+        width: 100%;
+        height: 100%;
+        image-fit: contain;
+        colorize: root.tint;
+        source:
+            root.name == IconName.play          ? @image-url("icons/play.svg") :
+            root.name == IconName.stop          ? @image-url("icons/stop.svg") :
+            root.name == IconName.refresh       ? @image-url("icons/refresh.svg") :
+            root.name == IconName.chevron-down  ? @image-url("icons/chevron-down.svg") :
+            root.name == IconName.chevron-right ? @image-url("icons/chevron-right.svg") :
+            root.name == IconName.arrow-up      ? @image-url("icons/arrow-up.svg") :
+            root.name == IconName.arrow-down    ? @image-url("icons/arrow-down.svg") :
+            root.name == IconName.trash         ? @image-url("icons/trash.svg") :
+            root.name == IconName.settings      ? @image-url("icons/settings.svg") :
+            root.name == IconName.folder        ? @image-url("icons/folder.svg") :
+            root.name == IconName.search        ? @image-url("icons/search.svg") :
+            root.name == IconName.close         ? @image-url("icons/close.svg") :
+            root.name == IconName.zap           ? @image-url("icons/zap.svg") :
+            root.name == IconName.check         ? @image-url("icons/check.svg") :
+                                                  @image-url("icons/alert.svg");
+    }
+}
 
 export component BgiButton inherits Rectangle {
-    in property <string> label;
-    in property <string> variant: "subtle"; // primary, success, danger, subtle
+    in property <string> label: "";
+    in property <ButtonVariant> variant: ButtonVariant.subtle;
     in property <bool> enabled: true;
     in property <bool> compact: false;
+    in property <bool> focusable: false;
+    in property <bool> loading: false;
+    in property <bool> has-icon: false;
+    in property <IconName> icon-name: IconName.play;
+    in property <length> icon-size: 13px;
     callback clicked();
 
-    height: compact ? 26px : 30px;
-    min-width: compact ? 54px : 68px;
+    private property <bool> interactive: root.enabled && !root.loading;
+    private property <bool> is-neutral: root.variant == ButtonVariant.subtle || root.variant == ButtonVariant.ghost;
+    private property <color> fg-color: !root.enabled ? Theme.text-muted :
+                                       (root.is-neutral ? Theme.text-primary : #ffffff);
+
+    height: root.compact ? 26px : 30px;
+    min-width: root.label == "" ? (root.compact ? 26px : 30px) : (root.compact ? 50px : 68px);
     border-radius: Theme.radius-block;
-    border-width: variant == "subtle" ? 1px : 0px;
-    border-color: touch.has-hover ? Theme.accent-sky : Theme.border-strong;
-    background: !enabled ? Theme.bg-card-alt :
-                variant == "primary" ? (touch.has-hover ? Theme.accent-blue-hover : Theme.accent-blue) :
-                variant == "success" ? (touch.has-hover ? Theme.accent-green-hover : Theme.accent-green-btn) :
-                variant == "danger"  ? (touch.has-hover ? Theme.accent-red-hover : Theme.accent-red) :
+    border-width: root.variant == ButtonVariant.subtle ? 1px : 0px;
+    border-color: touch.has-hover && root.interactive ? Theme.accent-sky : Theme.border-strong;
+    background: !root.enabled ? (root.variant == ButtonVariant.ghost ? transparent : Theme.bg-card-alt) :
+                root.variant == ButtonVariant.primary ? (touch.has-hover ? Theme.accent-blue-hover : Theme.accent-blue) :
+                root.variant == ButtonVariant.success ? (touch.has-hover ? Theme.accent-green-hover : Theme.accent-green-btn) :
+                root.variant == ButtonVariant.danger  ? (touch.has-hover ? Theme.accent-red-hover : Theme.accent-red) :
+                root.variant == ButtonVariant.ghost   ? (touch.has-hover ? Theme.bg-hover : transparent) :
                 (touch.has-hover ? Theme.bg-subtle-btn-hover : Theme.bg-subtle-btn);
+    opacity: root.loading ? 0.72 : 1.0;
+
+    animate background { duration: Theme.anim-fast; }
+    animate border-color { duration: Theme.anim-fast; }
 
     HorizontalLayout {
-        padding-left: compact ? 8px : 12px;
-        padding-right: compact ? 8px : 12px;
+        padding-left: root.label == "" ? (root.compact ? 5px : 7px) : (root.compact ? 8px : 12px);
+        padding-right: root.label == "" ? (root.compact ? 5px : 7px) : (root.compact ? 8px : 12px);
+        spacing: root.has-icon && root.label != "" ? 5px : 0px;
         alignment: center;
-        Text {
-            text: root.label;
-            font-size: compact ? Theme.font-body : Theme.font-ui;
-            font-weight: variant == "subtle" ? 500 : 600;
-            color: !root.enabled ? Theme.text-muted :
-                   (variant == "subtle" ? Theme.text-primary : #ffffff);
+
+        if root.has-icon : BgiIcon {
+            name: root.icon-name;
+            size: root.icon-size;
+            tint: root.fg-color;
+            y: (parent.height - self.height) / 2;
+        }
+
+        if root.label != "" : Text {
+            text: root.loading ? (root.label + "...") : root.label;
+            font-size: root.compact ? Theme.font-body : Theme.font-ui;
+            font-weight: root.is-neutral ? 500 : 600;
+            color: root.fg-color;
             vertical-alignment: center;
             horizontal-alignment: center;
         }
     }
 
+    // Never call focus() in clicked to avoid stealing focus from LineEdit/TextEdit.
     touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
+        enabled: root.interactive;
+        mouse-cursor: root.interactive ? pointer : default;
         clicked => { root.clicked(); }
     }
 }
 
 export component BgiBadge inherits Rectangle {
     in property <string> label;
-    in property <color> text-color: Theme.accent-sky;
+    in property <color> text-color: Theme.text-sky;
     in property <color> bg-color: Theme.soft-sky;
 
     height: 20px;
     border-radius: 10px;
-    background: bg-color;
+    background: root.bg-color;
 
     HorizontalLayout {
         padding-left: 7px;
@@ -72,7 +130,7 @@ export component BgiCard inherits Rectangle {
     border-radius: Theme.radius-card;
     border-width: 1px;
     border-color: Theme.border-subtle;
-    background: alt ? Theme.bg-card-alt : Theme.bg-card;
+    background: root.alt ? Theme.bg-card-alt : Theme.bg-card;
 
     VerticalLayout {
         padding: 12px;
@@ -98,18 +156,97 @@ export component BgiCard inherits Rectangle {
     }
 }
 
+export component BgiCollapsibleCard inherits Rectangle {
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in-out property <bool> expanded: false;
+    in property <bool> alt: false;
+
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    background: root.alt ? Theme.bg-card-alt : Theme.bg-card;
+    clip: true;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: root.expanded ? 10px : 0px;
+
+        Rectangle {
+            border-radius: Theme.radius-block;
+            background: header-touch.has-hover ? Theme.bg-hover : transparent;
+            min-height: 28px;
+
+            header-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.expanded = !root.expanded; }
+            }
+
+            HorizontalLayout {
+                padding-left: 2px;
+                padding-right: 4px;
+                padding-top: 2px;
+                padding-bottom: 2px;
+                spacing: 8px;
+                alignment: start;
+
+                BgiIcon {
+                    name: root.expanded ? IconName.chevron-down : IconName.chevron-right;
+                    size: 14px;
+                    tint: Theme.text-secondary;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    alignment: center;
+                    Text {
+                        text: root.title;
+                        font-size: Theme.font-title;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+                    if root.subtitle != "" : Text {
+                        text: root.subtitle;
+                        font-size: Theme.font-body;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            clip: true;
+            height: root.expanded ? content.preferred-height : 0px;
+            animate height { duration: 120ms; easing: ease-out; }
+
+            content := VerticalLayout {
+                visible: root.expanded;
+                width: 100%;
+                spacing: 8px;
+                @children
+            }
+        }
+    }
+}
+
 export component BgiToggleRow inherits Rectangle {
     in property <string> title;
     in property <string> description: "";
     in-out property <bool> checked;
+    in property <bool> enabled: true;
     callback toggled(bool);
 
-    min-height: description == "" ? 32px : 44px;
+    min-height: root.description == "" ? 32px : 44px;
     border-radius: Theme.radius-block;
-    background: touch.has-hover ? Theme.bg-hover : transparent;
+    background: touch.has-hover && root.enabled ? Theme.bg-hover : transparent;
+    opacity: root.enabled ? 1.0 : 0.6;
 
     touch := TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         clicked => {
             root.checked = !root.checked;
             root.toggled(root.checked);
@@ -132,12 +269,12 @@ export component BgiToggleRow inherits Rectangle {
                 text: root.title;
                 font-size: Theme.font-ui;
                 font-weight: 500;
-                color: Theme.text-primary;
+                color: root.enabled ? Theme.text-primary : Theme.text-muted;
             }
             if root.description != "" : Text {
                 text: root.description;
                 font-size: Theme.font-caption;
-                color: Theme.text-secondary;
+                color: root.enabled ? Theme.text-secondary : Theme.text-muted;
                 wrap: word-wrap;
             }
         }
@@ -150,6 +287,8 @@ export component BgiToggleRow inherits Rectangle {
             background: root.checked ? Theme.accent-blue : Theme.border-strong;
             y: (parent.height - self.height) / 2;
 
+            animate background { duration: Theme.anim-fast; }
+
             Rectangle {
                 width: 14px;
                 height: 14px;
@@ -157,7 +296,7 @@ export component BgiToggleRow inherits Rectangle {
                 background: #ffffff;
                 x: root.checked ? 21px : 3px;
                 y: 3px;
-                animate x { duration: 120ms; }
+                animate x { duration: Theme.anim-fast; }
             }
         }
     }
@@ -192,6 +331,231 @@ export component BgiInputRow inherits HorizontalLayout {
     }
 }
 
+export component BgiTextAreaRow inherits VerticalLayout {
+    in property <string> label;
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <length> area-height: 88px;
+    in property <string> error-text: "";
+    callback edited(string);
+
+    spacing: 4px;
+
+    if root.label != "" : Text {
+        text: root.label;
+        font-size: Theme.font-ui;
+        font-weight: 500;
+        color: Theme.text-secondary;
+    }
+
+    Rectangle {
+        height: root.area-height;
+        border-radius: Theme.radius-block;
+        border-width: 1px;
+        border-color: root.error-text != "" ? Theme.accent-red : Theme.border-strong;
+        background: Theme.bg-input;
+        clip: true;
+
+        TextEdit {
+            width: 100%;
+            height: 100%;
+            text <=> root.text;
+            font-size: Theme.font-body;
+            edited(val) => { root.edited(val); }
+        }
+
+        if root.text == "" && root.placeholder != "" : Text {
+            x: 10px;
+            y: 8px;
+            width: parent.width - 20px;
+            text: root.placeholder;
+            font-size: Theme.font-body;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+    }
+
+    if root.error-text != "" : Text {
+        text: root.error-text;
+        font-size: Theme.font-caption;
+        color: Theme.text-red;
+        wrap: word-wrap;
+    }
+}
+
+export component BgiProgressBar inherits Rectangle {
+    in property <float> ratio: -1.0;
+    in property <color> bar-color: Theme.accent-blue;
+    in property <length> bar-height: 6px;
+
+    pure function clamp01(v: float) -> float {
+        return Math.max(0.0, Math.min(1.0, v));
+    }
+
+    height: root.bar-height;
+    border-radius: root.bar-height / 2;
+    background: Theme.border-subtle;
+    clip: true;
+
+    Rectangle {
+        height: 100%;
+        border-radius: root.bar-height / 2;
+        background: root.bar-color;
+        x: root.ratio < 0.0 ? 0px : 0px;
+        width: root.ratio < 0.0 ? parent.width * 0.35 : parent.width * root.clamp01(root.ratio);
+        animate width { duration: Theme.anim-base; }
+    }
+}
+
+export component BgiEmptyState inherits Rectangle {
+    in property <string> title: "暂无数据";
+    in property <string> description: "";
+    in property <IconName> icon-name: IconName.folder;
+    in property <string> action-label: "";
+    callback action-clicked();
+
+    min-height: 120px;
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    background: Theme.bg-card-alt;
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 8px;
+        alignment: center;
+
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 40px;
+                height: 40px;
+                border-radius: 20px;
+                background: Theme.bg-card;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                BgiIcon {
+                    name: root.icon-name;
+                    size: 18px;
+                    tint: Theme.text-muted;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+        }
+
+        Text {
+            text: root.title;
+            font-size: Theme.font-ui;
+            font-weight: 600;
+            color: Theme.text-primary;
+            horizontal-alignment: center;
+        }
+
+        if root.description != "" : Text {
+            text: root.description;
+            font-size: Theme.font-body;
+            color: Theme.text-secondary;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+
+        if root.action-label != "" : HorizontalLayout {
+            alignment: center;
+            BgiButton {
+                label: root.action-label;
+                variant: ButtonVariant.primary;
+                compact: true;
+                clicked => { root.action-clicked(); }
+            }
+        }
+    }
+}
+
+export component ConfirmDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> title: "";
+    in property <string> message: "";
+    in property <string> confirm-label: "确认";
+    in property <string> cancel-label: "取消";
+    in property <bool> danger: true;
+    callback accept();
+    callback cancel();
+
+    visible: root.open;
+    width: 100%;
+    height: 100%;
+    background: rgba(0, 0, 0, 0.55);
+
+    if root.open : TouchArea {
+        clicked => { root.cancel(); }
+    }
+
+    if root.open : BgiCard {
+        width: 420px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+
+        // Absorb clicks inside the dialog card
+        TouchArea {}
+
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: start;
+
+            Rectangle {
+                width: 32px;
+                height: 32px;
+                border-radius: 16px;
+                background: root.danger ? Theme.soft-red : Theme.soft-amber;
+                y: 2px;
+                BgiIcon {
+                    name: IconName.alert;
+                    size: 16px;
+                    tint: root.danger ? Theme.text-red : Theme.text-amber;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 4px;
+                Text {
+                    text: root.title;
+                    font-size: Theme.font-title;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.message;
+                    font-size: Theme.font-body;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            BgiButton {
+                label: root.cancel-label;
+                variant: ButtonVariant.subtle;
+                compact: true;
+                clicked => { root.cancel(); }
+            }
+            BgiButton {
+                label: root.confirm-label;
+                variant: root.danger ? ButtonVariant.danger : ButtonVariant.primary;
+                compact: true;
+                clicked => { root.accept(); }
+            }
+        }
+    }
+}
+
 export component BgiSubTab inherits Rectangle {
     in property <string> label;
     in property <bool> active;
@@ -199,9 +563,11 @@ export component BgiSubTab inherits Rectangle {
 
     height: 28px;
     border-radius: Theme.radius-block;
-    background: active ? Theme.accent-blue : (touch.has-hover ? Theme.bg-hover : Theme.bg-card-alt);
-    border-width: active ? 0px : 1px;
+    background: root.active ? Theme.accent-blue : (touch.has-hover ? Theme.bg-hover : Theme.bg-card-alt);
+    border-width: root.active ? 0px : 1px;
     border-color: Theme.border-subtle;
+
+    animate background { duration: Theme.anim-fast; }
 
     HorizontalLayout {
         padding-left: 12px;
@@ -210,8 +576,8 @@ export component BgiSubTab inherits Rectangle {
         Text {
             text: root.label;
             font-size: Theme.font-ui;
-            font-weight: active ? 600 : 500;
-            color: active ? #ffffff : Theme.text-primary;
+            font-weight: root.active ? 600 : 500;
+            color: root.active ? #ffffff : Theme.text-primary;
             vertical-alignment: center;
         }
     }
@@ -226,14 +592,27 @@ export component BgiStatBox inherits Rectangle {
     in property <string> label;
     in property <string> value;
     in property <color> value-color: Theme.text-primary;
+    in property <color> accent-color: transparent;
 
     border-radius: Theme.radius-block;
     background: Theme.bg-card-alt;
     border-width: 1px;
     border-color: Theme.border-subtle;
+    clip: true;
+
+    if root.accent-color != transparent : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 3px;
+        height: parent.height;
+        background: root.accent-color;
+    }
 
     VerticalLayout {
-        padding: 10px;
+        padding-left: root.accent-color != transparent ? 13px : 10px;
+        padding-right: 10px;
+        padding-top: 10px;
+        padding-bottom: 10px;
         spacing: 3px;
         Text {
             text: root.label;

@@ -1,5 +1,5 @@
 import { Theme, LeaseItem } from "../theme.slint";
-import { BgiButton, BgiCard, BgiToggleRow, BgiInputRow, BgiSubTab, BgiBadge } from "../components.slint";
+import { BgiButton, ButtonVariant, BgiCard, BgiToggleRow, BgiInputRow, BgiTextAreaRow, BgiSubTab, BgiBadge, BgiEmptyState } from "../components.slint";
 import { ScrollView, ComboBox } from "std-widgets.slint";
 
 export component TriggersPage inherits VerticalLayout {
@@ -36,6 +36,9 @@ export component TriggersPage inherits VerticalLayout {
     // AutoFishing Trigger
     in-out property <bool> auto-fishing-trigger-enabled;
 
+    // Overlay status
+    in property <string> mask-overlay-status: "";
+
     // Overlay: SkillCD
     in-out property <bool> skill-cd-enabled;
     in-out property <bool> skill-cd-trigger-on-use;
@@ -51,6 +54,7 @@ export component TriggersPage inherits VerticalLayout {
     in-out property <bool> map-mask-waypoints;
     in-out property <bool> map-mask-domains;
     in-out property <string> map-mask-custom-json;
+    in property <string> map-markers-json-error: "";
 
     // Overlay: HtmlMask
     in-out property <bool> html-mask-enabled;
@@ -127,15 +131,15 @@ export component TriggersPage inherits VerticalLayout {
                         placeholder: "F";
                         accepted(_) => { root.save-auto-pick-options(); }
                     }
-                    BgiInputRow {
+                    BgiTextAreaRow {
                         label: "自定义词条";
                         text <=> root.auto-pick-custom-words;
                         placeholder: "英文逗号或换行分隔";
-                        accepted(_) => { root.save-auto-pick-options(); }
+                        min-height: 76px;
                     }
                     HorizontalLayout {
                         alignment: end;
-                        BgiButton { label: "应用拾取选项"; variant: "primary"; compact: true; clicked => { root.save-auto-pick-options(); } }
+                        BgiButton { label: "应用拾取选项"; variant: ButtonVariant.primary; compact: true; clicked => { root.save-auto-pick-options(); } }
                     }
                 }
 
@@ -176,15 +180,15 @@ export component TriggersPage inherits VerticalLayout {
                         text <=> root.auto-skip-option-delay-ms;
                         accepted(_) => { root.save-auto-skip-options(); }
                     }
-                    BgiInputRow {
+                    BgiTextAreaRow {
                         label: "自定义优先选项";
                         text <=> root.auto-skip-custom-options;
-                        placeholder: "逗号分隔的关键字";
-                        accepted(_) => { root.save-auto-skip-options(); }
+                        placeholder: "逗号或换行分隔的关键字";
+                        min-height: 72px;
                     }
                     HorizontalLayout {
                         alignment: end;
-                        BgiButton { label: "应用剧情选项"; variant: "primary"; compact: true; clicked => { root.save-auto-skip-options(); } }
+                        BgiButton { label: "应用剧情选项"; variant: ButtonVariant.primary; compact: true; clicked => { root.save-auto-skip-options(); } }
                     }
                 }
 
@@ -199,7 +203,7 @@ export component TriggersPage inherits VerticalLayout {
                         spacing: 8px;
                         BgiInputRow { horizontal-stretch: 1; label: "回血冷却 (ms)"; text <=> root.auto-eat-recover-ms; }
                         BgiInputRow { horizontal-stretch: 1; label: "复活冷却 (ms)"; text <=> root.auto-eat-revive-ms; }
-                        BgiButton { label: "保存"; compact: true; clicked => { root.save-auto-eat-options(); } }
+                        BgiButton { label: "保存"; variant: ButtonVariant.subtle; compact: true; clicked => { root.save-auto-eat-options(); } }
                     }
 
                     BgiToggleRow {
@@ -216,7 +220,7 @@ export component TriggersPage inherits VerticalLayout {
                         spacing: 8px;
                         BgiInputRow { horizontal-stretch: 1; label: "列表点击延迟 (ms)"; text <=> root.quick-tp-list-delay-ms; }
                         BgiInputRow { horizontal-stretch: 1; label: "面板等待延迟 (ms)"; text <=> root.quick-tp-panel-delay-ms; }
-                        BgiButton { label: "保存"; compact: true; clicked => { root.save-quick-tp-options(); } }
+                        BgiButton { label: "保存"; variant: ButtonVariant.subtle; compact: true; clicked => { root.save-quick-tp-options(); } }
                     }
 
                     BgiToggleRow {
@@ -230,6 +234,33 @@ export component TriggersPage inherits VerticalLayout {
 
             if root.sub-tab == 1 : VerticalLayout {
                 spacing: 12px;
+
+                if root.mask-overlay-status != "" : Rectangle {
+                    border-radius: Theme.radius-block;
+                    background: Theme.soft-sky;
+                    border-width: 1px;
+                    border-color: Theme.accent-sky;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        spacing: 8px;
+                        BgiBadge {
+                            label: "遮罩状态";
+                            text-color: Theme.accent-sky;
+                            bg-color: Theme.bg-card;
+                        }
+                        Text {
+                            text: root.mask-overlay-status;
+                            font-size: Theme.font-body;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
 
                 BgiCard {
                     title: "后台角色技能 CD 悬浮提示";
@@ -262,7 +293,7 @@ export component TriggersPage inherits VerticalLayout {
                     }
                     HorizontalLayout {
                         alignment: end;
-                        BgiButton { label: "保存技能 CD 配置"; variant: "primary"; compact: true; clicked => { root.save-skill-cd-config(); } }
+                        BgiButton { label: "保存技能 CD 配置"; variant: ButtonVariant.primary; compact: true; clicked => { root.save-skill-cd-config(); } }
                     }
                 }
 
@@ -283,14 +314,21 @@ export component TriggersPage inherits VerticalLayout {
                         checked <=> root.map-mask-domains;
                         toggled(_) => { root.save-map-mask-config(); }
                     }
-                    BgiInputRow {
+                    BgiTextAreaRow {
                         label: "自定义点位 JSON";
                         text <=> root.map-mask-custom-json;
-                        placeholder: "可选 JSON 数组";
+                        placeholder: "可选 JSON 数组，如 [{\"name\":\"点位\",\"x\":0,\"y\":0}]";
+                        min-height: 96px;
+                    }
+                    if root.map-markers-json-error != "" : Text {
+                        text: "JSON 校验失败：" + root.map-markers-json-error;
+                        font-size: Theme.font-caption;
+                        color: Theme.accent-red;
+                        wrap: word-wrap;
                     }
                     HorizontalLayout {
                         alignment: end;
-                        BgiButton { label: "保存地图遮罩配置"; variant: "primary"; compact: true; clicked => { root.save-map-mask-config(); } }
+                        BgiButton { label: "保存地图遮罩配置"; variant: ButtonVariant.primary; compact: true; clicked => { root.save-map-mask-config(); } }
                     }
                 }
 
@@ -306,13 +344,15 @@ export component TriggersPage inherits VerticalLayout {
                         checked <=> root.html-mask-click-through;
                         toggled(_) => { root.save-html-mask-config(); }
                     }
-                    BgiInputRow {
+                    BgiTextAreaRow {
                         label: "HTML 模板内容";
                         text <=> root.html-mask-template;
+                        placeholder: "输入自定义 HTML / 文本 HUD 模板";
+                        min-height: 110px;
                     }
                     HorizontalLayout {
                         alignment: end;
-                        BgiButton { label: "保存 HTML 遮罩配置"; variant: "primary"; compact: true; clicked => { root.save-html-mask-config(); } }
+                        BgiButton { label: "保存 HTML 遮罩配置"; variant: ButtonVariant.primary; compact: true; clicked => { root.save-html-mask-config(); } }
                     }
                 }
             }
@@ -335,10 +375,9 @@ export component TriggersPage inherits VerticalLayout {
                     }
                 }
 
-                if root.trigger-leases.length == 0 : Text {
-                    text: "当前没有活跃的动态触发器租约。";
-                    font-size: Theme.font-body;
-                    color: Theme.text-muted;
+                if root.trigger-leases.length == 0 : BgiEmptyState {
+                    title: "当前没有活跃的动态触发器租约";
+                    description: "运行寻路、JS 脚本或战斗任务时会自动显示动态租约。";
                 }
             }
         }

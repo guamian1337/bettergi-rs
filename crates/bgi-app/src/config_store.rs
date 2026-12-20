@@ -1,9 +1,68 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bgi_control::CoreConfig;
+
+static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static CUSTOM_DATA_DIR: OnceLock<bool> = OnceLock::new();
+static ACTIVE_PROFILE: OnceLock<Option<String>> = OnceLock::new();
+
+pub fn sanitize_profile_name(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "default".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Initializes per-instance data root for `User/` and `log/`.
+/// Precedence: `--data-dir` > `BGI_DATA_DIR` > `--profile <name>` > `app_root()`.
+pub fn init_data_dir(profile: Option<&str>, data_dir: Option<&str>) {
+    let env_dir = std::env::var("BGI_DATA_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let (root, is_custom, prof_label) = if let Some(dir) = data_dir.filter(|s| !s.trim().is_empty())
+    {
+        (PathBuf::from(dir.trim()), true, profile.map(sanitize_profile_name))
+    } else if let Some(dir) = env_dir {
+        (PathBuf::from(dir.trim()), true, profile.map(sanitize_profile_name))
+    } else if let Some(name) = profile.filter(|s| !s.trim().is_empty()) {
+        let safe = sanitize_profile_name(name);
+        (app_root().join("profiles").join(&safe), true, Some(safe))
+    } else {
+        (app_root(), false, None)
+    };
+    let _ = DATA_ROOT.set(root);
+    let _ = CUSTOM_DATA_DIR.set(is_custom);
+    let _ = ACTIVE_PROFILE.set(prof_label);
+}
+
+pub fn data_root() -> PathBuf {
+    DATA_ROOT.get().cloned().unwrap_or_else(app_root)
+}
+
+pub fn has_custom_data_dir() -> bool {
+    CUSTOM_DATA_DIR.get().copied().unwrap_or(false)
+}
+
+#[allow(dead_code)]
+pub fn active_profile_label() -> Option<String> {
+    ACTIVE_PROFILE.get().cloned().flatten()
+}
 
 pub fn app_root() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
@@ -22,7 +81,7 @@ pub fn app_root() -> PathBuf {
 }
 
 pub fn user_dir() -> PathBuf {
-    app_root().join("User")
+    data_root().join("User")
 }
 
 pub fn repos_dir() -> PathBuf {
@@ -54,8 +113,8 @@ fn copy_dir_if_missing(src: &Path, dst: &Path) {
 
 pub fn ensure_app_directories_and_migrate() {
     let root = app_root();
-    let udir = root.join("User");
-    let rdir = root.join("Repos");
+    let udir = user_dir();
+    let rdir = repos_dir();
     for sub in [
         "AutoPathing",
         "JsScript",
@@ -70,7 +129,8 @@ pub fn ensure_app_directories_and_migrate() {
     let _ = fs::create_dir_all(&rdir);
 
     // 首次从旧的 <exe_dir>/User（如 target/debug/User）无损迁移用户配置组与脚本
-    if let Ok(exe) = std::env::current_exe()
+    if !has_custom_data_dir()
+        && let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
         && exe_dir != root
     {

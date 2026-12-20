@@ -1,4 +1,4 @@
-﻿#[allow(unused_imports)]
+#[allow(unused_imports)]
 use crate::core::*;
 use super::LoopCtx;
 
@@ -207,6 +207,7 @@ pub(super) fn handle_capture_tick(
             if !frame.reused
                 && snapshot.preview_enabled
                 && !snapshot.config.capture_only_no_render
+                && core.is_preview_consumer_active()
             {
                 if last_preview_sent.elapsed()
                     >= preview_period.saturating_sub(Duration::from_millis(2))

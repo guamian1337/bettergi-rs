@@ -318,6 +318,23 @@ pub enum CoreCommand {
     DetectGenshinInstallPath,
     BrowseGenshinInstallPath,
     LaunchGenshinGame,
+    SetDarkTheme {
+        dark: bool,
+    },
+    SetWindowGeometry {
+        x: Option<i32>,
+        y: Option<i32>,
+        width: Option<u32>,
+        height: Option<u32>,
+    },
+    ResetHotkey {
+        action: HotkeyAction,
+    },
+    ClearHotkey {
+        action: HotkeyAction,
+    },
+    ResetAllHotkeys,
+    ExportDiagnosticBundle,
     OpenLogDir,
     EmergencyStop,
     ShutdownCore,
