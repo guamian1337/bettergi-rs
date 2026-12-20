@@ -14,6 +14,7 @@ use std::pin::Pin;
 use serde_json::{Value, json};
 
 use crate::error::HostError;
+use crate::native_op::{NativeAsyncOp, NativeSyncOp};
 
 pub type HostValue = Value;
 
@@ -66,6 +67,26 @@ pub trait HostKernel: Send + Sync + 'static {
     /// 可选：宿主声明的模块化 API 元数据清单，QuickJS 启动时据此自动绑定方法。
     fn api_manifest(&self) -> Vec<crate::module::ModuleManifest> {
         Vec::new()
+    }
+}
+
+/// Native JS v2 强类型宿主接口。
+///
+/// 由 `bgi-app`（如 `CoreHostKernel`）实现，配合 [`NativeSyncOp`] / [`NativeAsyncOp`]
+/// 穷尽分发，不与 v1 字符串分发的 [`HostKernel`] 耦合。
+pub trait NativeHostKernel: Send + Sync + 'static {
+    /// 同步操作：立即返回。
+    fn sync_op(&self, op: NativeSyncOp) -> Result<HostValue, HostError>;
+
+    /// 异步操作：引擎在 await 点挂起，future 完成后继续。
+    fn async_op(&self, op: NativeAsyncOp) -> HostFuture;
+
+    /// 释放脚本持有的宿主资源句柄。
+    fn drop_handle(&self, handle: HostHandle);
+
+    /// 取消标志。
+    fn is_cancelled(&self) -> bool {
+        false
     }
 }
 
@@ -127,6 +148,15 @@ impl HandleScope {
 
     /// 回收全部未释放句柄，返回回收数量。
     pub fn drain(&mut self, kernel: &dyn HostKernel) -> usize {
+        let count = self.live.len();
+        for handle in self.live.drain() {
+            kernel.drop_handle(handle);
+        }
+        count
+    }
+
+    /// 为 Native JS v2 回收全部未释放句柄，返回回收数量。
+    pub fn drain_native(&mut self, kernel: &dyn NativeHostKernel) -> usize {
         let count = self.live.len();
         for handle in self.live.drain() {
             kernel.drop_handle(handle);

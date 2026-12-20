@@ -8,6 +8,7 @@
 
 mod bridge;
 mod module_loader;
+mod native_v2;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +31,17 @@ const SHIM: &str = include_str!("../../assets/compat-shim.js");
 /// QuickJS 引擎实例。每次 `run` 建立独立的 runtime / context。
 #[derive(Debug, Default)]
 pub struct QuickJsEngine;
+
+impl QuickJsEngine {
+    /// 执行 Native JS v2 脚本（不装载 `compat-shim.js`，只暴露 `"bgi"` ESM 模块）。
+    pub async fn run_v2(
+        &self,
+        run: &ScriptRun,
+        kernel: Arc<dyn crate::kernel::NativeHostKernel>,
+    ) -> Result<ScriptOutcome, ScriptError> {
+        native_v2::run_quickjs_v2(run, kernel).await
+    }
+}
 
 impl Engine for QuickJsEngine {
     fn name(&self) -> &'static str {

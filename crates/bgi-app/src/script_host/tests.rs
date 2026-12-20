@@ -134,3 +134,118 @@ async fn async_file_read_write_round_trip() {
     assert_eq!(text, Value::String("hello".into()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn native_v2_fs_round_trip_and_posix_list_dir() {
+    use bgi_script::kernel::NativeHostKernel;
+    use bgi_script::native_op::{
+        FsListDirArgs, FsPathArgs, FsRemoveArgs, FsWriteJsonArgs, NativeSyncOp,
+    };
+
+    let dir = std::env::temp_dir().join(format!("bgi-script-v2-fs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (k, _) = kernel(&dir);
+
+    k.sync_op(NativeSyncOp::FsMkdir(FsPathArgs {
+        path: "sub/nested".into(),
+    }))
+    .unwrap();
+    k.sync_op(NativeSyncOp::FsWriteJson(FsWriteJsonArgs {
+        path: "sub/config.json".into(),
+        data: json!({ "enabled": true, "count": 3 }),
+    }))
+    .unwrap();
+
+    let exists = k
+        .sync_op(NativeSyncOp::FsExists(FsPathArgs {
+            path: "sub/config.json".into(),
+        }))
+        .unwrap();
+    assert_eq!(exists, Value::Bool(true));
+
+    let data = k
+        .sync_op(NativeSyncOp::FsReadJson(FsPathArgs {
+            path: "sub/config.json".into(),
+        }))
+        .unwrap();
+    assert_eq!(data, json!({ "enabled": true, "count": 3 }));
+
+    let entries = k
+        .sync_op(NativeSyncOp::FsListDir(FsListDirArgs {
+            path: "sub".into(),
+            recursive: Some(false),
+        }))
+        .unwrap();
+    let arr = entries.as_array().unwrap();
+    assert!(
+        arr.iter()
+            .any(|e| e["path"] == "sub/config.json" && e["isFile"] == true),
+        "{entries:?}"
+    );
+    assert!(
+        arr.iter()
+            .any(|e| e["path"] == "sub/nested" && e["isDir"] == true),
+        "{entries:?}"
+    );
+
+    assert!(
+        k.sync_op(NativeSyncOp::FsReadText(FsPathArgs {
+            path: "../../escape.txt".into(),
+        }))
+        .is_err()
+    );
+
+    let removed = k
+        .sync_op(NativeSyncOp::FsRemove(FsRemoveArgs {
+            path: "sub/config.json".into(),
+            recursive: Some(false),
+        }))
+        .unwrap();
+    assert_eq!(removed, Value::Bool(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_v2_server_time_and_signal_check() {
+    use bgi_script::kernel::NativeHostKernel;
+    use bgi_script::native_op::NativeSyncOp;
+
+    let (k, cancel) = kernel(&std::env::temp_dir());
+    let iso = k.sync_op(NativeSyncOp::GameGetServerTime).unwrap();
+    let s = iso.as_str().unwrap();
+    assert!(s.contains('T') && s.len() >= 25, "unexpected ISO 8601: {s}");
+
+    let sig0 = k.sync_op(NativeSyncOp::SignalCheck).unwrap();
+    assert_eq!(sig0["aborted"], Value::Bool(false));
+    cancel.store(true, Ordering::Release);
+    let sig1 = k.sync_op(NativeSyncOp::SignalCheck).unwrap();
+    assert_eq!(sig1["aborted"], Value::Bool(true));
+    assert_eq!(sig1["reason"], Value::String("Cancelled".into()));
+
+    // ClearTriggers must remain callable after cancel.
+    assert!(k.sync_op(NativeSyncOp::TasksClearTriggers).is_ok());
+}
+
+#[tokio::test]
+async fn native_v2_sleep_cancel_and_unknown_trigger() {
+    use bgi_script::kernel::NativeHostKernel;
+    use bgi_script::native_op::{NativeAsyncOp, NativeSyncOp, SetTriggerArgs, SleepArgs};
+
+    let (k, cancel) = kernel(&std::env::temp_dir());
+    let trig_err = k
+        .sync_op(NativeSyncOp::TasksSetTrigger(SetTriggerArgs {
+            name: "nonExistentTrigger".into(),
+            enabled: true,
+        }))
+        .unwrap_err();
+    assert!(matches!(trig_err, HostError::InvalidArgs(_, _)), "{trig_err:?}");
+
+    cancel.store(true, Ordering::Release);
+    let sleep_err = k
+        .async_op(NativeAsyncOp::Sleep(SleepArgs { ms: 5000 }))
+        .await
+        .unwrap_err();
+    assert!(matches!(sleep_err, HostError::Cancelled), "{sleep_err:?}");
+}

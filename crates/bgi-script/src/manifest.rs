@@ -19,11 +19,20 @@ pub struct ManifestAuthor {
     pub links: String,
 }
 
+/// 当前脚本引擎支持的 `manifest.api_version` 列表。
+pub const SUPPORTED_API_VERSIONS: &[u32] = &[1, 2];
+
+fn default_api_version() -> u32 {
+    1
+}
+
 /// 脚本项目元数据，对应 C# `Core/Script/Project/Manifest.cs`。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
 pub struct Manifest {
     pub manifest_version: u32,
+    #[serde(default = "default_api_version")]
+    pub api_version: u32,
     pub name: String,
     pub version: String,
     pub description: String,
@@ -44,6 +53,7 @@ impl Default for Manifest {
     fn default() -> Self {
         Self {
             manifest_version: 1,
+            api_version: default_api_version(),
             name: String::new(),
             version: String::new(),
             description: String::new(),
@@ -69,6 +79,12 @@ impl Manifest {
     }
 
     pub fn validate(&self) -> Result<(), ManifestError> {
+        if !SUPPORTED_API_VERSIONS.contains(&self.api_version) {
+            return Err(ManifestError::Invalid(format!(
+                "不支持的 api_version: {}（仅支持 {:?}）",
+                self.api_version, SUPPORTED_API_VERSIONS
+            )));
+        }
         if self.main.trim().is_empty() {
             return Err(ManifestError::Invalid("main 不能为空".into()));
         }
@@ -279,6 +295,22 @@ mod tests {
         assert!(Manifest::parse(&bad.to_string()).is_err());
         let ok = serde_json::json!({ "name": "x", "main": "main.js", "bgi_version": "0.55.1" });
         assert!(Manifest::parse(&ok.to_string()).is_ok());
+    }
+
+    #[test]
+    fn validates_api_version() {
+        let default_m = Manifest::parse(r#"{"name":"x","main":"main.js"}"#).unwrap();
+        assert_eq!(default_m.api_version, 1);
+        let v2 = Manifest::parse(r#"{"name":"x","main":"main.js","api_version":2}"#).unwrap();
+        assert_eq!(v2.api_version, 2);
+        for bad_ver in [0, 3, 99] {
+            let json = serde_json::json!({ "name": "x", "main": "main.js", "api_version": bad_ver });
+            let err = Manifest::parse(&json.to_string()).unwrap_err();
+            assert!(
+                matches!(err, ManifestError::Invalid(_)),
+                "api_version={bad_ver} 应返回 ManifestError::Invalid，实际: {err:?}"
+            );
+        }
     }
 
     #[test]

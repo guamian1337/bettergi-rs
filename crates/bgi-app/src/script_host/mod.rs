@@ -36,6 +36,7 @@ use crate::script_macro::{ActionSink, MouseButton, play_key_mouse};
 mod async_dispatch;
 mod genshin_ops;
 mod helpers;
+mod native_v2;
 mod sync_dispatch;
 mod vision;
 #[cfg(test)]
@@ -290,6 +291,7 @@ pub struct CoreHostKernel {
     cts_tokens: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
     router: bgi_script::ModuleRouter,
     timers: Mutex<Vec<TriggerLease>>,
+    native_triggers: Mutex<HashMap<String, TriggerLease>>,
     log_calls: AtomicU64,
     notification_cfg: Mutex<NotificationConfig>,
     allow_js_notification: bool,
@@ -341,6 +343,7 @@ impl CoreHostKernel {
             cts_tokens,
             router,
             timers: Mutex::new(Vec::new()),
+            native_triggers: Mutex::new(HashMap::new()),
             log_calls: AtomicU64::new(0),
             notification_cfg: Mutex::new(NotificationConfig::default()),
             allow_js_notification,
