@@ -1,9 +1,146 @@
 import { Theme, LeaseItem } from "../theme.slint";
-import { BgiButton, ButtonVariant, BgiCard, BgiToggleRow, BgiInputRow, BgiTextAreaRow, BgiSubTab, BgiBadge, BgiEmptyState } from "../components.slint";
+import { BgiButton, ButtonVariant, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiTextAreaRow, BgiSubTab, BgiBadge, BgiEmptyState } from "../components.slint";
 import { ScrollView, ComboBox } from "std-widgets.slint";
+
+component AutoPickCard inherits BgiCard {
+    in-out property <bool> auto-pick-enabled;
+    in-out property <int> auto-pick-mode-idx;
+    in-out property <bool> auto-pick-fuzzy;
+    in-out property <bool> auto-pick-rec-only;
+    in-out property <string> auto-pick-key;
+    in-out property <string> auto-pick-custom-words;
+    callback toggle-auto-pick(bool);
+    callback save-auto-pick-options();
+
+    title: "自动拾取";
+    BgiToggleRow {
+        title: "启用自动拾取";
+        description: "识别屏幕右侧交互提示并自动按键拾取";
+        checked <=> root.auto-pick-enabled;
+        toggled(v) => { root.toggle-auto-pick(v); }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Text { text: "过滤模式"; width: 64px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+        ComboBox {
+            width: 136px;
+            height: 30px;
+            model: ["白名单模式", "黑名单模式"];
+            current-index <=> root.auto-pick-mode-idx;
+            selected(_) => { root.save-auto-pick-options(); }
+        }
+        BgiInputRow {
+            width: 136px;
+            label: "拾取按键";
+            label-width: 64px;
+            input-width: 64px;
+            text <=> root.auto-pick-key;
+            placeholder: "F";
+            edited(_) => { root.save-auto-pick-options(); }
+            accepted(_) => { root.save-auto-pick-options(); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    Text {
+        text: root.auto-pick-mode-idx == 0 ? "提示：白名单自定义词条留空时，默认拾取全部常见物品。" : "提示：黑名单中的词条会被跳过不拾取。";
+        font-size: Theme.font-caption;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+    BgiToggleRow {
+        title: "仅识别带文字的拾取项";
+        checked <=> root.auto-pick-rec-only;
+        toggled(_) => { root.save-auto-pick-options(); }
+    }
+    BgiToggleRow {
+        title: "启用模糊匹配";
+        checked <=> root.auto-pick-fuzzy;
+        toggled(_) => { root.save-auto-pick-options(); }
+    }
+    BgiTextAreaRow {
+        label: "自定义词条";
+        text <=> root.auto-pick-custom-words;
+        placeholder: "英文逗号或换行分隔";
+        area-height: 60px;
+        edited(_) => { root.save-auto-pick-options(); }
+    }
+}
+
+component AutoSkipCard inherits BgiCard {
+    in-out property <bool> auto-skip-enabled;
+    in-out property <bool> auto-skip-quick-advance;
+    in-out property <string> auto-skip-interval-ms;
+    in-out property <int> auto-skip-option-mode-idx;
+    in-out property <string> auto-skip-option-delay-ms;
+    in-out property <bool> auto-skip-submit-goods;
+    in-out property <string> auto-skip-custom-options;
+    callback toggle-auto-skip(bool);
+    callback save-auto-skip-options();
+
+    title: "自动剧情";
+    BgiToggleRow {
+        title: "启用自动剧情跳过";
+        checked <=> root.auto-skip-enabled;
+        toggled(v) => { root.toggle-auto-skip(v); }
+    }
+    BgiToggleRow {
+        title: "快速推进对话";
+        checked <=> root.auto-skip-quick-advance;
+        toggled(_) => { root.save-auto-skip-options(); }
+    }
+    BgiToggleRow {
+        title: "自动提交物品";
+        description: "对话弹出提交任务物品界面时自动确认提交（担心误交可关闭）";
+        checked <=> root.auto-skip-submit-goods;
+        toggled(_) => { root.save-auto-skip-options(); }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Text { text: "选项策略"; width: 64px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+        ComboBox {
+            width: 150px;
+            height: 30px;
+            model: ["不自动选择", "优先第一项", "优先最后一项"];
+            current-index <=> root.auto-skip-option-mode-idx;
+            selected(_) => { root.save-auto-skip-options(); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    HorizontalLayout {
+        spacing: 10px;
+        BgiInputRow {
+            horizontal-stretch: 1;
+            label: "点击间隔 (ms)";
+            label-width: 96px;
+            text <=> root.auto-skip-interval-ms;
+            placeholder: "200";
+            edited(_) => { root.save-auto-skip-options(); }
+            accepted(_) => { root.save-auto-skip-options(); }
+        }
+        BgiInputRow {
+            horizontal-stretch: 1;
+            label: "选项延迟 (ms)";
+            label-width: 96px;
+            text <=> root.auto-skip-option-delay-ms;
+            placeholder: "300";
+            edited(_) => { root.save-auto-skip-options(); }
+            accepted(_) => { root.save-auto-skip-options(); }
+        }
+    }
+    BgiTextAreaRow {
+        label: "自定义优先选项";
+        text <=> root.auto-skip-custom-options;
+        placeholder: "逗号或换行分隔的关键字";
+        area-height: 60px;
+        edited(_) => { root.save-auto-skip-options(); }
+    }
+}
 
 export component TriggersPage inherits VerticalLayout {
     in-out property <int> sub-tab: 0; // 0=基础触发, 1=遮罩与悬浮, 2=触发器租约
+    in property <bool> capturer-active: false;
+    in property <bool> capturer-starting: false;
+    callback start-capturer();
 
     // AutoPick
     in-out property <bool> auto-pick-enabled;
@@ -82,132 +219,126 @@ export component TriggersPage inherits VerticalLayout {
 
     HorizontalLayout {
         spacing: 6px;
-        BgiSubTab { label: "基础触发"; active: root.sub-tab == 0; clicked => { root.sub-tab = 0; } }
-        BgiSubTab { label: "遮罩与悬浮"; active: root.sub-tab == 1; clicked => { root.sub-tab = 1; } }
-        BgiSubTab { label: "触发器租约 (" + root.trigger-leases.length + ")"; active: root.sub-tab == 2; clicked => { root.sub-tab = 2; } }
+        BgiSubTab { label: "拾取与剧情"; active: root.sub-tab == 0; clicked => { root.sub-tab = 0; } }
+        BgiSubTab { label: "游戏内悬浮提示"; active: root.sub-tab == 1; clicked => { root.sub-tab = 1; } }
+        BgiSubTab { label: "高级：动态占用 (" + root.trigger-leases.length + ")"; active: root.sub-tab == 2; clicked => { root.sub-tab = 2; } }
         Rectangle { horizontal-stretch: 1; }
     }
 
     ScrollView {
         vertical-stretch: 1;
         VerticalLayout {
-            spacing: 12px;
+            spacing: 10px;
             padding-right: 6px;
+            alignment: start;
 
             if root.sub-tab == 0 : VerticalLayout {
-                spacing: 12px;
+                spacing: 10px;
 
-                BgiCard {
-                    title: "自动拾取 (AutoPick)";
-                    BgiToggleRow {
-                        title: "启用自动拾取";
-                        description: "识别屏幕右侧交互提示并自动按键拾取";
-                        checked <=> root.auto-pick-enabled;
-                        toggled(v) => { root.toggle-auto-pick(v); }
-                    }
+                if !root.capturer-active : Rectangle {
+                    border-radius: Theme.radius-block;
+                    background: Theme.soft-amber;
+                    border-width: 1px;
+                    border-color: Theme.accent-amber;
                     HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 10px;
+                        padding-top: 7px;
+                        padding-bottom: 7px;
                         spacing: 10px;
-                        Text { text: "过滤模式"; width: 140px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
-                        ComboBox {
-                            model: ["白名单模式", "黑名单模式"];
-                            current-index <=> root.auto-pick-mode-idx;
-                            selected(_) => { root.save-auto-pick-options(); }
+                        BgiBadge {
+                            label: "未启动监听";
+                            text-color: Theme.text-amber;
+                            bg-color: Theme.bg-card;
+                            y: (parent.height - self.height) / 2;
                         }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                    BgiToggleRow {
-                        title: "仅识别文字项 (RecOnly)";
-                        checked <=> root.auto-pick-rec-only;
-                        toggled(_) => { root.save-auto-pick-options(); }
-                    }
-                    BgiToggleRow {
-                        title: "启用模糊匹配";
-                        checked <=> root.auto-pick-fuzzy;
-                        toggled(_) => { root.save-auto-pick-options(); }
-                    }
-                    BgiInputRow {
-                        label: "拾取按键";
-                        text <=> root.auto-pick-key;
-                        placeholder: "F";
-                        accepted(_) => { root.save-auto-pick-options(); }
-                    }
-                    BgiTextAreaRow {
-                        label: "自定义词条";
-                        text <=> root.auto-pick-custom-words;
-                        placeholder: "英文逗号或换行分隔";
-                        min-height: 76px;
-                    }
-                    HorizontalLayout {
-                        alignment: end;
-                        BgiButton { label: "应用拾取选项"; variant: ButtonVariant.primary; compact: true; clicked => { root.save-auto-pick-options(); } }
+                        Text {
+                            text: "请先开启监听，下方自动拾取、自动剧情等开关才会生效（若原神未启动且开启了联动启动，会自动拉起游戏）。";
+                            font-size: Theme.font-body;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                        BgiButton {
+                            label: root.capturer-starting ? "正在启动" : "立即开始监听";
+                            variant: ButtonVariant.success;
+                            loading: root.capturer-starting;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.start-capturer(); }
+                        }
                     }
                 }
 
-                BgiCard {
-                    title: "自动剧情 (AutoSkip)";
-                    BgiToggleRow {
-                        title: "启用自动剧情跳过";
-                        checked <=> root.auto-skip-enabled;
-                        toggled(v) => { root.toggle-auto-skip(v); }
+                if root.width >= 960px : HorizontalLayout {
+                    spacing: 10px;
+                    AutoPickCard {
+                        horizontal-stretch: 1;
+                        auto-pick-enabled <=> root.auto-pick-enabled;
+                        auto-pick-mode-idx <=> root.auto-pick-mode-idx;
+                        auto-pick-fuzzy <=> root.auto-pick-fuzzy;
+                        auto-pick-rec-only <=> root.auto-pick-rec-only;
+                        auto-pick-key <=> root.auto-pick-key;
+                        auto-pick-custom-words <=> root.auto-pick-custom-words;
+                        toggle-auto-pick(v) => { root.toggle-auto-pick(v); }
+                        save-auto-pick-options => { root.save-auto-pick-options(); }
                     }
-                    BgiToggleRow {
-                        title: "快速推进对话";
-                        checked <=> root.auto-skip-quick-advance;
-                        toggled(_) => { root.save-auto-skip-options(); }
+                    AutoSkipCard {
+                        horizontal-stretch: 1;
+                        auto-skip-enabled <=> root.auto-skip-enabled;
+                        auto-skip-quick-advance <=> root.auto-skip-quick-advance;
+                        auto-skip-interval-ms <=> root.auto-skip-interval-ms;
+                        auto-skip-option-mode-idx <=> root.auto-skip-option-mode-idx;
+                        auto-skip-option-delay-ms <=> root.auto-skip-option-delay-ms;
+                        auto-skip-submit-goods <=> root.auto-skip-submit-goods;
+                        auto-skip-custom-options <=> root.auto-skip-custom-options;
+                        toggle-auto-skip(v) => { root.toggle-auto-skip(v); }
+                        save-auto-skip-options => { root.save-auto-skip-options(); }
                     }
-                    BgiToggleRow {
-                        title: "自动提交物品";
-                        checked <=> root.auto-skip-submit-goods;
-                        toggled(_) => { root.save-auto-skip-options(); }
+                }
+
+                if root.width < 960px : VerticalLayout {
+                    spacing: 10px;
+                    AutoPickCard {
+                        auto-pick-enabled <=> root.auto-pick-enabled;
+                        auto-pick-mode-idx <=> root.auto-pick-mode-idx;
+                        auto-pick-fuzzy <=> root.auto-pick-fuzzy;
+                        auto-pick-rec-only <=> root.auto-pick-rec-only;
+                        auto-pick-key <=> root.auto-pick-key;
+                        auto-pick-custom-words <=> root.auto-pick-custom-words;
+                        toggle-auto-pick(v) => { root.toggle-auto-pick(v); }
+                        save-auto-pick-options => { root.save-auto-pick-options(); }
                     }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { text: "选项策略"; width: 140px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
-                        ComboBox {
-                            model: ["不自动选择", "优先第一项", "优先最后一项"];
-                            current-index <=> root.auto-skip-option-mode-idx;
-                            selected(_) => { root.save-auto-skip-options(); }
-                        }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                    BgiInputRow {
-                        label: "点击间隔 (ms)";
-                        text <=> root.auto-skip-interval-ms;
-                        accepted(_) => { root.save-auto-skip-options(); }
-                    }
-                    BgiInputRow {
-                        label: "选项延迟 (ms)";
-                        text <=> root.auto-skip-option-delay-ms;
-                        accepted(_) => { root.save-auto-skip-options(); }
-                    }
-                    BgiTextAreaRow {
-                        label: "自定义优先选项";
-                        text <=> root.auto-skip-custom-options;
-                        placeholder: "逗号或换行分隔的关键字";
-                        min-height: 72px;
-                    }
-                    HorizontalLayout {
-                        alignment: end;
-                        BgiButton { label: "应用剧情选项"; variant: ButtonVariant.primary; compact: true; clicked => { root.save-auto-skip-options(); } }
+                    AutoSkipCard {
+                        auto-skip-enabled <=> root.auto-skip-enabled;
+                        auto-skip-quick-advance <=> root.auto-skip-quick-advance;
+                        auto-skip-interval-ms <=> root.auto-skip-interval-ms;
+                        auto-skip-option-mode-idx <=> root.auto-skip-option-mode-idx;
+                        auto-skip-option-delay-ms <=> root.auto-skip-option-delay-ms;
+                        auto-skip-submit-goods <=> root.auto-skip-submit-goods;
+                        auto-skip-custom-options <=> root.auto-skip-custom-options;
+                        toggle-auto-skip(v) => { root.toggle-auto-skip(v); }
+                        save-auto-skip-options => { root.save-auto-skip-options(); }
                     }
                 }
 
                 BgiCard {
                     title: "自动吃药 / 快速传送 / 自动钓鱼触发";
                     BgiToggleRow {
-                        title: "启用自动吃药 (AutoEat)";
+                        title: "启用自动吃药";
                         checked <=> root.auto-eat-enabled;
                         toggled(v) => { root.toggle-auto-eat(v); }
                     }
                     HorizontalLayout {
-                        spacing: 8px;
-                        BgiInputRow { horizontal-stretch: 1; label: "回血冷却 (ms)"; text <=> root.auto-eat-recover-ms; }
-                        BgiInputRow { horizontal-stretch: 1; label: "复活冷却 (ms)"; text <=> root.auto-eat-revive-ms; }
-                        BgiButton { label: "保存"; variant: ButtonVariant.subtle; compact: true; clicked => { root.save-auto-eat-options(); } }
+                        spacing: 20px;
+                        BgiInputRow { width: 224px; label: "回血冷却 (毫秒)"; label-width: 118px; input-width: 98px; text <=> root.auto-eat-recover-ms; edited(_) => { root.save-auto-eat-options(); } }
+                        BgiInputRow { width: 224px; label: "复活冷却 (毫秒)"; label-width: 118px; input-width: 98px; text <=> root.auto-eat-revive-ms; edited(_) => { root.save-auto-eat-options(); } }
+                        Rectangle { horizontal-stretch: 1; }
                     }
 
                     BgiToggleRow {
-                        title: "启用快速传送 (QuickTeleport)";
+                        title: "启用快速传送";
                         checked <=> root.quick-tp-enabled;
                         toggled(v) => { root.toggle-quick-tp(v); }
                     }
@@ -217,10 +348,10 @@ export component TriggersPage inherits VerticalLayout {
                         toggled(_) => { root.save-quick-tp-options(); }
                     }
                     HorizontalLayout {
-                        spacing: 8px;
-                        BgiInputRow { horizontal-stretch: 1; label: "列表点击延迟 (ms)"; text <=> root.quick-tp-list-delay-ms; }
-                        BgiInputRow { horizontal-stretch: 1; label: "面板等待延迟 (ms)"; text <=> root.quick-tp-panel-delay-ms; }
-                        BgiButton { label: "保存"; variant: ButtonVariant.subtle; compact: true; clicked => { root.save-quick-tp-options(); } }
+                        spacing: 20px;
+                        BgiInputRow { width: 242px; label: "列表点击延迟 (毫秒)"; label-width: 136px; input-width: 98px; text <=> root.quick-tp-list-delay-ms; edited(_) => { root.save-quick-tp-options(); } }
+                        BgiInputRow { width: 242px; label: "面板等待延迟 (毫秒)"; label-width: 136px; input-width: 98px; text <=> root.quick-tp-panel-delay-ms; edited(_) => { root.save-quick-tp-options(); } }
+                        Rectangle { horizontal-stretch: 1; }
                     }
 
                     BgiToggleRow {
@@ -233,7 +364,8 @@ export component TriggersPage inherits VerticalLayout {
             }
 
             if root.sub-tab == 1 : VerticalLayout {
-                spacing: 12px;
+                max-width: 780px;
+                spacing: 10px;
 
                 if root.mask-overlay-status != "" : Rectangle {
                     border-radius: Theme.radius-block;
@@ -248,7 +380,7 @@ export component TriggersPage inherits VerticalLayout {
                         spacing: 8px;
                         BgiBadge {
                             label: "遮罩状态";
-                            text-color: Theme.accent-sky;
+                            text-color: Theme.text-sky;
                             bg-color: Theme.bg-card;
                         }
                         Text {
@@ -264,6 +396,7 @@ export component TriggersPage inherits VerticalLayout {
 
                 BgiCard {
                     title: "后台角色技能 CD 悬浮提示";
+                    subtitle: "坐标基于 1920×1080 基准分辨率；自定义规则单位为秒（英文逗号与冒号分隔）。";
                     BgiToggleRow {
                         title: "启用技能 CD 悬浮提示";
                         checked <=> root.skill-cd-enabled;
@@ -280,25 +413,43 @@ export component TriggersPage inherits VerticalLayout {
                         toggled(_) => { root.save-skill-cd-config(); }
                     }
                     HorizontalLayout {
-                        spacing: 8px;
-                        BgiInputRow { horizontal-stretch: 1; label: "X 坐标"; label-width: 70px; text <=> root.skill-cd-px; }
-                        BgiInputRow { horizontal-stretch: 1; label: "Y 坐标"; label-width: 70px; text <=> root.skill-cd-py; }
-                        BgiInputRow { horizontal-stretch: 1; label: "间距"; label-width: 56px; text <=> root.skill-cd-gap; }
-                        BgiInputRow { horizontal-stretch: 1; label: "缩放"; label-width: 56px; text <=> root.skill-cd-scale; }
-                    }
-                    BgiInputRow {
-                        label: "自定义 CD 规则";
-                        text <=> root.skill-cd-rules;
-                        placeholder: "如 钟离:12,纳西妲:5";
+                        spacing: 16px;
+                        BgiInputRow { width: 190px; label: "X 坐标"; label-width: 72px; input-width: 110px; text <=> root.skill-cd-px; edited(_) => { root.save-skill-cd-config(); } }
+                        BgiInputRow { width: 190px; label: "Y 坐标"; label-width: 72px; input-width: 110px; text <=> root.skill-cd-py; edited(_) => { root.save-skill-cd-config(); } }
+                        Rectangle { horizontal-stretch: 1; }
                     }
                     HorizontalLayout {
-                        alignment: end;
-                        BgiButton { label: "保存技能 CD 配置"; variant: ButtonVariant.primary; compact: true; clicked => { root.save-skill-cd-config(); } }
+                        spacing: 16px;
+                        BgiInputRow { width: 190px; label: "间距"; label-width: 72px; input-width: 110px; text <=> root.skill-cd-gap; edited(_) => { root.save-skill-cd-config(); } }
+                        BgiInputRow { width: 190px; label: "缩放"; label-width: 72px; input-width: 110px; text <=> root.skill-cd-scale; edited(_) => { root.save-skill-cd-config(); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow {
+                            horizontal-stretch: 1;
+                            label: "自定义 CD 规则";
+                            text <=> root.skill-cd-rules;
+                            placeholder: "如 钟离:12,纳西妲:5";
+                            edited(_) => { root.save-skill-cd-config(); }
+                        }
+                        BgiButton {
+                            label: "恢复默认位置";
+                            variant: ButtonVariant.subtle;
+                            compact: true;
+                            clicked => {
+                                root.skill-cd-px = "1520";
+                                root.skill-cd-py = "245";
+                                root.skill-cd-gap = "91.2";
+                                root.skill-cd-scale = "1.0";
+                                root.save-skill-cd-config();
+                            }
+                        }
                     }
                 }
 
                 BgiCard {
-                    title: "地图点位遮罩 (MapMask)";
+                    title: "地图点位遮罩";
                     BgiToggleRow {
                         title: "启用地图点位遮罩";
                         checked <=> root.map-mask-enabled;
@@ -306,34 +457,41 @@ export component TriggersPage inherits VerticalLayout {
                     }
                     BgiToggleRow {
                         title: "显示传送锚点";
+                        enabled: root.map-mask-enabled;
                         checked <=> root.map-mask-waypoints;
                         toggled(_) => { root.save-map-mask-config(); }
                     }
                     BgiToggleRow {
                         title: "显示秘境点位";
+                        enabled: root.map-mask-enabled;
                         checked <=> root.map-mask-domains;
                         toggled(_) => { root.save-map-mask-config(); }
                     }
+                }
+
+                BgiCollapsibleCard {
+                    title: "高级：自定义点位 JSON（开发者）";
+                    subtitle: "普通玩家无需填写，仅用于自定义额外大地图标记点。";
+                    expanded: false;
                     BgiTextAreaRow {
                         label: "自定义点位 JSON";
                         text <=> root.map-mask-custom-json;
                         placeholder: "可选 JSON 数组，如 [{\"name\":\"点位\",\"x\":0,\"y\":0}]";
-                        min-height: 96px;
+                        area-height: 96px;
+                        edited(_) => { root.save-map-mask-config(); }
                     }
                     if root.map-markers-json-error != "" : Text {
-                        text: "JSON 校验失败：" + root.map-markers-json-error;
+                        text: "JSON 格式尚未完整：" + root.map-markers-json-error;
                         font-size: Theme.font-caption;
-                        color: Theme.accent-red;
+                        color: Theme.text-red;
                         wrap: word-wrap;
-                    }
-                    HorizontalLayout {
-                        alignment: end;
-                        BgiButton { label: "保存地图遮罩配置"; variant: ButtonVariant.primary; compact: true; clicked => { root.save-map-mask-config(); } }
                     }
                 }
 
-                BgiCard {
-                    title: "自定义 HTML / 文本 HUD 遮罩";
+                BgiCollapsibleCard {
+                    title: "高级：自定义 HTML / 文本 HUD 遮罩（开发者）";
+                    subtitle: "用于自定义悬浮文字模板，普通玩家保持关闭即可。";
+                    expanded: false;
                     BgiToggleRow {
                         title: "启用自定义 HTML 遮罩";
                         checked <=> root.html-mask-enabled;
@@ -348,18 +506,16 @@ export component TriggersPage inherits VerticalLayout {
                         label: "HTML 模板内容";
                         text <=> root.html-mask-template;
                         placeholder: "输入自定义 HTML / 文本 HUD 模板";
-                        min-height: 110px;
-                    }
-                    HorizontalLayout {
-                        alignment: end;
-                        BgiButton { label: "保存 HTML 遮罩配置"; variant: ButtonVariant.primary; compact: true; clicked => { root.save-html-mask-config(); } }
+                        area-height: 110px;
+                        edited(_) => { root.save-html-mask-config(); }
                     }
                 }
             }
 
             if root.sub-tab == 2 : BgiCard {
-                title: "当前活跃的触发器租约 (Trigger Leases)";
-                subtitle: "由寻路、JS 脚本或战斗任务动态申请的触发器覆盖租约。";
+                max-width: 780px;
+                title: "当前活跃的动态占用";
+                subtitle: "由寻路、自动化脚本或战斗任务运行期间临时接管的触发器覆盖项。";
 
                 for lease in root.trigger-leases : Rectangle {
                     border-radius: Theme.radius-block;
@@ -377,7 +533,7 @@ export component TriggersPage inherits VerticalLayout {
 
                 if root.trigger-leases.length == 0 : BgiEmptyState {
                     title: "当前没有活跃的动态触发器租约";
-                    description: "运行寻路、JS 脚本或战斗任务时会自动显示动态租约。";
+                    description: "运行寻路、自动化脚本或战斗任务时会自动显示动态租约。";
                 }
             }
         }

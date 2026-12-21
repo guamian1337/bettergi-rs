@@ -4,7 +4,7 @@ mod callbacks;
 mod state_sync;
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,9 +19,9 @@ use tokio::sync::oneshot;
 const MAX_LOGS: usize = MAX_LOG_HISTORY;
 const MAX_EVENTS_PER_TICK: usize = 64;
 const MAX_RAW_KEY_HISTORY: usize = 32;
-const TOAST_TTL_NORMAL: Duration = Duration::from_secs(6);
-const TOAST_TTL_ERROR: Duration = Duration::from_secs(15);
-const TOAST_ERROR_PROTECT: Duration = Duration::from_secs(5);
+const TOAST_TTL_NORMAL: Duration = Duration::from_secs(3);
+const TOAST_TTL_ERROR: Duration = Duration::from_secs(7);
+const TOAST_ERROR_PROTECT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeMode {
@@ -73,7 +73,10 @@ pub enum UiShellAction {
 #[derive(Debug, Clone)]
 pub(crate) enum PendingConfirmAction {
     DeleteGroup { name: String },
+    RemoveGroupProject { group: String, index: i32 },
     ResetRepo,
+    UnsubscribeDeleteLocal { rel_path: String },
+    ResetAllHotkeys,
     ArtifactSalvageExecute { max_star: u8 },
     QuitApp,
 }
@@ -108,8 +111,10 @@ pub(crate) struct UiState {
     pub logs_hydrated: bool,
     pub last_log_seq: u64,
     pub raw_keys: VecDeque<String>,
-    pub pending_replies: Vec<(String, oneshot::Receiver<Result<(), String>>)>,
+    pub pending_replies: Vec<(String, bool, Vec<String>, oneshot::Receiver<Result<(), String>>)>,
     pub status_toast: Option<(String, bool, Instant)>,
+    pub capturer_starting: bool,
+    pub auto_saved_until: Option<Instant>,
     pub last_preview_seq: u64,
     pub selected_group_name: String,
     pub window_hwnds: Vec<Option<isize>>,
@@ -117,7 +122,16 @@ pub(crate) struct UiState {
     pub pending_confirm: Option<PendingConfirmAction>,
     pub on_theme_changed: Rc<RefCell<Option<Box<dyn Fn(bool)>>>>,
     pub last_paths_key: Option<(usize, u64, String, i32, String)>,
-    pub last_repo_key: Option<(usize, u64, i32, i32, String)>,
+    pub last_repo_key: Option<(u64, u64, i32, i32, i32, String)>,
+    pub repo_data_version: u64,
+    pub repo_catalog_meta: Option<(usize, String, usize, usize, bool)>,
+    pub repo_search_index: Vec<String>,
+    pub last_repo_folders_key: Option<(u64, i32, i32)>,
+    pub repo_groups_cache: Vec<String>,
+    pub repo_folders_cache: Vec<String>,
+    pub repo_filter_due_at: Option<Instant>,
+    pub pending_repo_paths: HashSet<String>,
+    pub repo_pending_version: u64,
     pub last_logs_key: Option<(u64, usize, i32, String)>,
     pub last_js_key: Option<(usize, u64, String, String)>,
     pub last_window_title: String,
@@ -136,6 +150,8 @@ impl UiState {
             raw_keys: VecDeque::with_capacity(MAX_RAW_KEY_HISTORY),
             pending_replies: Vec::new(),
             status_toast: None,
+            capturer_starting: false,
+            auto_saved_until: None,
             last_preview_seq: 0,
             selected_group_name: String::new(),
             window_hwnds: vec![None],
@@ -144,6 +160,15 @@ impl UiState {
             on_theme_changed: Rc::new(RefCell::new(None)),
             last_paths_key: None,
             last_repo_key: None,
+            repo_data_version: 0,
+            repo_catalog_meta: None,
+            repo_search_index: Vec::new(),
+            last_repo_folders_key: None,
+            repo_groups_cache: Vec::new(),
+            repo_folders_cache: Vec::new(),
+            repo_filter_due_at: None,
+            pending_repo_paths: HashSet::new(),
+            repo_pending_version: 0,
             last_logs_key: None,
             last_js_key: None,
             last_window_title: String::new(),
@@ -151,10 +176,41 @@ impl UiState {
     }
 
     pub(crate) fn send_cmd(&mut self, label: impl Into<String>, cmd: CoreCommand) {
+        self.send_cmd_inner(label, cmd, false);
+    }
+
+    pub(crate) fn send_cmd_silent(&mut self, label: impl Into<String>, cmd: CoreCommand) {
+        self.send_cmd_inner(label, cmd, true);
+    }
+
+    fn clear_pending_repo_paths(&mut self, paths: &[String]) {
+        let mut removed = false;
+        for path in paths {
+            if self.pending_repo_paths.remove(path) {
+                removed = true;
+            }
+        }
+        if removed {
+            self.repo_pending_version = self.repo_pending_version.wrapping_add(1);
+        }
+    }
+
+    fn send_cmd_inner(&mut self, label: impl Into<String>, cmd: CoreCommand, silent_on_ok: bool) {
         let label = label.into();
+        let repo_paths = match &cmd {
+            CoreCommand::SubscribeRepoPaths { paths, .. }
+            | CoreCommand::UnsubscribeRepoPaths { paths, .. } => paths.clone(),
+            _ => Vec::new(),
+        };
         match self.client.send_cmd(cmd) {
-            Ok(rx) => self.pending_replies.push((label, rx)),
+            Ok(rx) => self.pending_replies.push((label, silent_on_ok, repo_paths, rx)),
             Err(err) => {
+                if label == "开始监听" || label == "停止监听" {
+                    self.capturer_starting = false;
+                }
+                if !repo_paths.is_empty() {
+                    self.clear_pending_repo_paths(&repo_paths);
+                }
                 self.set_toast(format!("{label} 失败: {err}"), true);
             }
         }
@@ -178,12 +234,42 @@ impl UiState {
     pub(crate) fn poll_replies(&mut self) {
         let pending = std::mem::take(&mut self.pending_replies);
         let mut remaining = Vec::with_capacity(pending.len());
-        for (label, mut rx) in pending {
+        for (label, silent_on_ok, repo_paths, mut rx) in pending {
+            let is_capturer_cmd = label == "开始监听" || label == "停止监听";
             match rx.try_recv() {
-                Ok(Ok(())) => self.set_toast(format!("{label} 已完成"), false),
-                Ok(Err(err)) => self.set_toast(format!("{label}: {err}"), true),
-                Err(oneshot::error::TryRecvError::Empty) => remaining.push((label, rx)),
-                Err(oneshot::error::TryRecvError::Closed) => {}
+                Ok(Ok(())) => {
+                    if is_capturer_cmd {
+                        self.capturer_starting = false;
+                    }
+                    if !repo_paths.is_empty() {
+                        self.clear_pending_repo_paths(&repo_paths);
+                    }
+                    if silent_on_ok {
+                        self.auto_saved_until = Some(Instant::now() + Duration::from_secs(2));
+                    } else {
+                        self.set_toast(format!("{label} 已完成"), false);
+                    }
+                }
+                Ok(Err(err)) => {
+                    if is_capturer_cmd {
+                        self.capturer_starting = false;
+                    }
+                    if !repo_paths.is_empty() {
+                        self.clear_pending_repo_paths(&repo_paths);
+                    }
+                    self.set_toast(format!("{label} 失败: {err}"), true);
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    remaining.push((label, silent_on_ok, repo_paths, rx));
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    if is_capturer_cmd {
+                        self.capturer_starting = false;
+                    }
+                    if !repo_paths.is_empty() {
+                        self.clear_pending_repo_paths(&repo_paths);
+                    }
+                }
             }
         }
         self.pending_replies = remaining;
@@ -304,6 +390,19 @@ impl BgiSlintController {
             state_sync::sync_raw_keys_to_window(window, &st);
         }
 
+        let repo_debounce_due = st
+            .repo_filter_due_at
+            .is_some_and(|due| Instant::now() >= due);
+        let repo_pending_changed = st
+            .last_repo_key
+            .as_ref()
+            .is_some_and(|k| k.1 != st.repo_pending_version);
+        if repo_debounce_due || repo_pending_changed {
+            st.repo_filter_due_at = None;
+            let snap = st.last_snapshot.clone();
+            state_sync::sync_repo_entries_to_window(window, &mut st, &snap, false);
+        }
+
         let preview_visible = window.get_pip_active()
             || (window.get_active_tab() == NavTab::Capture.index()
                 && window.get_capture_sub_tab() == 0);
@@ -324,6 +423,22 @@ impl BgiSlintController {
             );
             window.set_preview_image(slint::Image::from_rgba8(buf));
             window.set_has_preview(true);
+        }
+
+        if st.last_snapshot.capturer_active {
+            st.capturer_starting = false;
+        }
+        if window.get_capturer_starting() != st.capturer_starting {
+            window.set_capturer_starting(st.capturer_starting);
+        }
+        let auto_saved_visible = st
+            .auto_saved_until
+            .is_some_and(|until| Instant::now() < until);
+        if !auto_saved_visible {
+            st.auto_saved_until = None;
+        }
+        if window.get_auto_saved_visible() != auto_saved_visible {
+            window.set_auto_saved_visible(auto_saved_visible);
         }
 
         if let Some((msg, is_err, _)) = &st.status_toast {

@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Once;
+use std::cell::Cell;
 
 use bgi_control::{
     PathSummary, ScriptGroupProjectSummary, ScriptGroupSummary, TaskOutcome, TaskReport, TaskState,
@@ -32,9 +32,14 @@ impl Platform for SoftwareTestPlatform {
 }
 
 fn ensure_software_platform() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        let _ = slint::platform::set_platform(Box::new(SoftwareTestPlatform));
+    thread_local! {
+        static INIT: Cell<bool> = const { Cell::new(false) };
+    }
+    INIT.with(|init| {
+        if !init.get() {
+            let _ = slint::platform::set_platform(Box::new(SoftwareTestPlatform));
+            init.set(true);
+        }
     });
 }
 
@@ -143,4 +148,55 @@ fn settings_general_dark_and_light_render() {
     let (light_luma, light_colors) = render_stats(NavTab::Settings, 0, false);
     assert!(light_luma > dark_luma, "浅色主题应比深色主题更亮: light={light_luma}, dark={dark_luma}");
     assert!(light_colors > 16, "浅色设置页颜色过少: colors={light_colors}");
+}
+
+#[test]
+fn toast_renders_compactly_and_clears() {
+    ensure_software_platform();
+    let (client, _dispatcher, _core) = create_control_bus(sample_snapshot());
+
+    let app = AppWindow::new().expect("create Slint AppWindow");
+    let sw_win = LAST_WINDOW
+        .with(|slot| slot.borrow().clone())
+        .expect("MinimalSoftwareWindow created");
+    let (w, h) = (1120u32, 740u32);
+    sw_win.set_size(PhysicalSize::new(w, h));
+
+    let controller = BgiSlintController::attach(&app, client, Box::new(|| {}));
+    controller.set_tab(&app, NavTab::Settings, 0);
+    controller.set_theme(&app, ThemeMode::Dark);
+    controller.sync_from_core(&app, true);
+    app.show().expect("show AppWindow");
+
+    let render_frame = |buf: &mut [Rgb8Pixel]| {
+        slint::platform::update_timers_and_animations();
+        sw_win.draw_if_needed(|renderer| {
+            renderer.render(buf, w as usize);
+        });
+    };
+
+    let mut base = vec![Rgb8Pixel::default(); (w * h) as usize];
+    render_frame(&mut base);
+
+    app.set_toast_text("测试紧凑通知".into());
+    app.set_toast_is_error(false);
+    let mut with_toast = vec![Rgb8Pixel::default(); (w * h) as usize];
+    render_frame(&mut with_toast);
+
+    let changed_pixels = base
+        .iter()
+        .zip(with_toast.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    let total_pixels = (w * h) as usize;
+    assert!(changed_pixels > 200, "Toast 未渲染到帧缓冲: changed={changed_pixels}");
+    assert!(
+        changed_pixels * 100 < total_pixels * 12,
+        "Toast 占用面积过大（疑似高度未约束）: changed={changed_pixels}/{total_pixels}"
+    );
+
+    app.set_toast_text("".into());
+    let mut cleared = vec![Rgb8Pixel::default(); (w * h) as usize];
+    render_frame(&mut cleared);
+    assert_eq!(base, cleared, "Toast 清除后画面应恢复原样");
 }

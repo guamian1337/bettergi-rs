@@ -1,5 +1,5 @@
-import { Theme, LogItem, HotkeyItem } from "../theme.slint";
-import { BgiButton, ButtonVariant, BgiCard, BgiToggleRow, BgiInputRow, BgiSubTab, BgiBadge, BgiEmptyState } from "../components.slint";
+import { Theme, LogItem, HotkeyItem , IconName } from "../theme.slint";
+import { BgiButton, ButtonVariant, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiSubTab, BgiBadge, BgiEmptyState } from "../components.slint";
 import { ScrollView, ListView, ComboBox, LineEdit } from "std-widgets.slint";
 
 export component CapturePage inherits VerticalLayout {
@@ -40,7 +40,7 @@ export component CapturePage inherits VerticalLayout {
     HorizontalLayout {
         spacing: 6px;
         BgiSubTab { label: "实时抓图与预览"; active: root.sub-tab == 0; clicked => { root.sub-tab = 0; } }
-        BgiSubTab { label: "CV 视觉调试"; active: root.sub-tab == 1; clicked => { root.sub-tab = 1; } }
+        BgiSubTab { label: "画面识别调试 (CV)"; active: root.sub-tab == 1; clicked => { root.sub-tab = 1; } }
         Rectangle { horizontal-stretch: 1; }
         Text { text: root.capture-stats-text; font-size: Theme.font-body; color: Theme.text-secondary; vertical-alignment: center; }
     }
@@ -55,7 +55,8 @@ export component CapturePage inherits VerticalLayout {
                 Text { text: "抓图模式"; width: 68px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
                 ComboBox {
                     width: 190px;
-                    model: ["BitBlt", "WGC (自研双缓冲)", "DwmSharedSurface (无WGC)"];
+                    height: 30px;
+                    model: ["兼容模式（传统截屏）", "推荐模式（Windows 抓屏）", "备用模式（桌面合成）"];
                     current-index <=> root.capture-mode-idx;
                     selected(_) => { root.set-capture-mode(root.capture-mode-idx); }
                 }
@@ -66,34 +67,39 @@ export component CapturePage inherits VerticalLayout {
                     clicked => { root.set-preview-enabled(!root.preview-enabled); }
                 }
                 BgiButton { label: "单帧抓图"; variant: ButtonVariant.subtle; compact: true; clicked => { root.capture-single-frame(); } }
-                BgiInputRow { width: 130px; label: "FPS"; label-width: 36px; text <=> root.preview-fps; accepted(_) => { root.set-preview-fps(); } }
-                BgiButton { label: "设FPS"; variant: ButtonVariant.subtle; compact: true; clicked => { root.set-preview-fps(); } }
+                BgiInputRow { label: "FPS"; label-width: 36px; input-width: 72px; text <=> root.preview-fps; edited(_) => { root.set-preview-fps(); } accepted(_) => { root.set-preview-fps(); } }
                 Rectangle { horizontal-stretch: 1; }
             }
-            HorizontalLayout {
-                spacing: 8px;
-                BgiToggleRow {
-                    width: 240px;
-                    title: "无渲染压测抓帧";
-                    checked <=> root.capture-no-render;
-                    toggled(v) => { root.set-capture-no-render(v); }
-                }
-                LineEdit {
-                    horizontal-stretch: 1;
-                    text <=> root.record-dir-draft;
-                    placeholder-text: "帧录制/回放目录路径...";
-                }
-                BgiButton {
-                    label: root.frame-recording ? "停止录制" : "录制帧";
-                    variant: root.frame-recording ? ButtonVariant.danger : ButtonVariant.subtle;
-                    compact: true;
-                    clicked => { root.toggle-frame-recording(); }
-                }
-                BgiButton {
-                    label: root.frame-replaying ? "停止回放" : "回放帧";
-                    variant: root.frame-replaying ? ButtonVariant.danger : ButtonVariant.subtle;
-                    compact: true;
-                    clicked => { root.toggle-frame-replaying(); }
+            BgiCollapsibleCard {
+                title: "高级调试：帧录制与压测";
+                subtitle: "仅用于开发者排查抓图问题，普通玩家无需修改。";
+                expanded: false;
+                HorizontalLayout {
+                    spacing: 8px;
+                    BgiToggleRow {
+                        width: 220px;
+                        title: "无渲染压测抓帧";
+                        checked <=> root.capture-no-render;
+                        toggled(v) => { root.set-capture-no-render(v); }
+                    }
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        height: 30px;
+                        text <=> root.record-dir-draft;
+                        placeholder-text: "帧录制/回放目录路径...";
+                    }
+                    BgiButton {
+                        label: root.frame-recording ? "停止录制" : "录制帧";
+                        variant: root.frame-recording ? ButtonVariant.danger : ButtonVariant.subtle;
+                        compact: true;
+                        clicked => { root.toggle-frame-recording(); }
+                    }
+                    BgiButton {
+                        label: root.frame-replaying ? "停止回放" : "回放帧";
+                        variant: root.frame-replaying ? ButtonVariant.danger : ButtonVariant.subtle;
+                        compact: true;
+                        clicked => { root.toggle-frame-replaying(); }
+                    }
                 }
             }
         }
@@ -113,7 +119,7 @@ export component CapturePage inherits VerticalLayout {
                 image-fit: contain;
             }
             if !root.has-preview : Text {
-                text: "暂无画面预览。请先选择目标窗口并点击「开启预览」或「单帧抓图」。";
+                text: "暂无画面预览。点击上方「开启预览」或「单帧抓图」即可查看当前画面。";
                 font-size: Theme.font-ui;
                 color: Theme.text-muted;
                 horizontal-alignment: center;
@@ -127,7 +133,7 @@ export component CapturePage inherits VerticalLayout {
         VerticalLayout {
             spacing: 12px;
             BgiCard {
-                title: "CV 算子单步探测";
+                title: "画面识别单步测试";
                 subtitle: "针对当前游戏画面即时执行小地图定位、大地图 SIFT、OCR 与业务识别测试。";
                 HorizontalLayout {
                     spacing: 8px;
@@ -158,7 +164,7 @@ export component CapturePage inherits VerticalLayout {
                         Text {
                             text: root.cv-ocr-text;
                             font-size: Theme.font-body;
-                            color: Theme.accent-sky;
+                            color: Theme.text-sky;
                             wrap: word-wrap;
                         }
                     }
@@ -186,24 +192,31 @@ export component InputPage inherits ScrollView {
     VerticalLayout {
         padding: 14px;
         spacing: 12px;
+        alignment: start;
 
         BgiCard {
-            title: "全局热键与 RawInput 状态";
+            title: "全局快捷键设置";
             HorizontalLayout {
                 spacing: 8px;
                 BgiBadge {
-                    label: root.raw-input-active ? "RawInput 监听活跃" : "RawInput 未启动";
-                    text-color: root.raw-input-active ? Theme.accent-green : Theme.accent-red;
+                    label: root.raw-input-active ? "键盘监听正常" : "键盘监听未启动";
+                    text-color: root.raw-input-active ? Theme.text-green : Theme.text-red;
                     bg-color: root.raw-input-active ? Theme.soft-green : Theme.soft-red;
+                    y: (parent.height - self.height) / 2;
+                }
+                if !root.raw-input-active : Text {
+                    text: "点击顶栏「开始监听」后，全局热键与急停键才会生效";
+                    font-size: Theme.font-body;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
                 }
                 if root.last-raw-key != "" : BgiBadge { label: "最近按键: " + root.last-raw-key; }
-                if root.raw-input-error != "" : Text { text: root.raw-input-error; font-size: Theme.font-body; color: Theme.accent-red; vertical-alignment: center; }
+                if root.raw-input-error != "" : Text { text: root.raw-input-error; font-size: Theme.font-body; color: Theme.text-red; vertical-alignment: center; }
                 Rectangle { horizontal-stretch: 1; }
-                BgiButton {
+                if root.any-hotkey-capturing : BgiButton {
                     label: "取消捕获";
                     variant: ButtonVariant.subtle;
                     compact: true;
-                    enabled: root.any-hotkey-capturing;
                     clicked => { root.cancel-hotkey-capture(); }
                 }
                 BgiButton {
@@ -223,12 +236,13 @@ export component InputPage inherits ScrollView {
                     padding: 10px;
                     spacing: 4px;
                     HorizontalLayout {
-                        spacing: 8px;
+                        spacing: 10px;
                         Text { text: hk.label; font-size: Theme.font-ui; font-weight: 500; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
                         BgiBadge {
                             label: hk.capturing ? "请按下新的组合键..." : hk.combo;
-                            text-color: hk.capturing ? Theme.accent-amber : (hk.conflict-with != "" ? Theme.accent-red : Theme.accent-sky);
+                            text-color: hk.capturing ? Theme.text-amber : (hk.conflict-with != "" ? Theme.text-red : Theme.text-sky);
                             bg-color: hk.capturing ? Theme.soft-amber : (hk.conflict-with != "" ? Theme.soft-red : Theme.soft-sky);
+                            y: (parent.height - self.height) / 2;
                         }
                         BgiButton {
                             label: hk.capturing ? "取消" : "修改热键";
@@ -254,14 +268,16 @@ export component InputPage inherits ScrollView {
                     if hk.conflict-with != "" : Text {
                         text: "冲突提示：与「" + hk.conflict-with + "」绑定相同组合键";
                         font-size: Theme.font-caption;
-                        color: Theme.accent-red;
+                        color: Theme.text-red;
                     }
                 }
             }
         }
 
-        BgiCard {
-            title: "模拟输入测试与最近按键历史";
+        BgiCollapsibleCard {
+            title: "高级调试：模拟按键测试与按键记录";
+            subtitle: "排查快捷键冲突或模拟按键失效时展开使用。";
+            expanded: false;
             HorizontalLayout {
                 spacing: 8px;
                 BgiButton { label: "发送 F 键"; variant: ButtonVariant.subtle; compact: true; clicked => { root.test-input-key(70); } }
@@ -297,8 +313,9 @@ export component LogsPage inherits VerticalLayout {
     HorizontalLayout {
         spacing: 8px;
         ComboBox {
-            width: 110px;
-            model: ["Debug+", "Info+", "Warn+", "Error"];
+            width: 130px;
+            height: 30px;
+            model: ["全部 (Debug)", "常规 (Info)", "警告 (Warn)", "仅错误 (Error)"];
             current-index <=> root.min-level-idx;
             selected(_) => { root.filter-changed(); }
         }
@@ -314,7 +331,7 @@ export component LogsPage inherits VerticalLayout {
             compact: true;
             clicked => { root.auto-scroll = !root.auto-scroll; }
         }
-        BgiButton { label: "清空视图"; variant: ButtonVariant.subtle; compact: true; clicked => {
+        BgiButton { label: "清空显示"; variant: ButtonVariant.subtle; compact: true; clicked => {
             root.selected-log-seq = -1;
             root.selected-log-detail = "";
             root.clear-logs();
@@ -335,8 +352,8 @@ export component LogsPage inherits VerticalLayout {
             width: 100%;
             height: 100%;
             changed viewport-height => {
-                if root.auto-scroll && self.viewport-height > self.visible-height {
-                    self.viewport-y = -(self.viewport-height - self.visible-height);
+                if root.auto-scroll && self.content-height > self.visible-height {
+                    self.content-y = -(self.content-height - self.visible-height);
                 }
             }
             for item in root.logs : Rectangle {
@@ -366,9 +383,9 @@ export component LogsPage inherits VerticalLayout {
                         font-weight: 700;
                         width: 34px;
                         vertical-alignment: center;
-                        color: item.level-rank >= 3 ? Theme.accent-red :
-                               item.level-rank == 2 ? Theme.accent-amber :
-                               item.level-rank == 1 ? Theme.accent-sky : Theme.text-muted;
+                        color: item.level-rank >= 3 ? Theme.text-red :
+                               item.level-rank == 2 ? Theme.text-amber :
+                               item.level-rank == 1 ? Theme.text-sky : Theme.text-muted;
                     }
                     Text {
                         text: "[" + item.target + "] " + item.message;
@@ -385,6 +402,15 @@ export component LogsPage inherits VerticalLayout {
         if root.logs.length == 0 : BgiEmptyState {
             title: "没有符合条件的日志条目";
             description: "尝试调整日志等级或清空过滤关键字。";
+            icon-name: IconName.search;
+            action-label: "重置筛选";
+            action-clicked => {
+                root.min-level-idx = 1;
+                root.filter-text = "";
+                root.selected-log-seq = -1;
+                root.selected-log-detail = "";
+                root.filter-changed();
+            }
         }
     }
 

@@ -4,6 +4,8 @@ import { ScrollView } from "std-widgets.slint";
 
 export component HomePage inherits ScrollView {
     in property <bool> capturer-active;
+    in property <bool> capturer-starting: false;
+    in property <bool> task-busy: false;
     in property <bool> triggers-active;
     in property <bool> raw-input-active;
     in property <string> status-summary;
@@ -27,7 +29,6 @@ export component HomePage inherits ScrollView {
 
     callback toggle-capturer();
     callback emergency-stop();
-    callback capture-single-frame();
     callback launch-genshin();
     callback detect-genshin-path();
     callback browse-genshin-path();
@@ -37,99 +38,169 @@ export component HomePage inherits ScrollView {
     callback start-auto-domain();
     callback start-auto-fight();
     callback open-logs-tab();
+    callback open-pathing-tab();
+    callback open-groups-tab();
+    callback open-scripts-tab();
+    callback open-repo-tab();
+    callback open-hotkeys-tab();
 
     VerticalLayout {
         padding: 14px;
         spacing: 12px;
+        alignment: start;
 
-        // Top KPI row with semantic accent strips
-        HorizontalLayout {
+        // Top KPI row (4-col wide, 2x2 narrow)
+        if root.width >= 920px : HorizontalLayout {
             spacing: 10px;
             BgiStatBox {
                 horizontal-stretch: 1;
                 label: "当前状态";
-                value: root.status-summary;
+                value: root.task-busy ? "运行中" : (root.capturer-active ? "监听中" : root.status-summary);
                 value-color: root.capturer-active ? Theme.text-green : Theme.text-secondary;
-                accent-color: root.capturer-active ? Theme.accent-green : Theme.border-strong;
+                accent-color: root.capturer-active ? Theme.accent-green : transparent;
             }
             BgiStatBox {
                 horizontal-stretch: 1;
                 label: "目标窗口";
                 value: root.selected-window-label;
-                accent-color: Theme.accent-blue;
+                accent-color: transparent;
             }
             BgiStatBox {
                 horizontal-stretch: 1;
                 label: "当前任务";
                 value: root.active-task-label;
-                value-color: Theme.text-sky;
-                accent-color: Theme.accent-sky;
+                value-color: root.task-busy ? Theme.text-sky : Theme.text-secondary;
+                accent-color: root.task-busy ? Theme.accent-sky : transparent;
             }
             BgiStatBox {
                 horizontal-stretch: 1;
                 label: "抓帧帧率";
                 value: root.capture-fps-text;
-                accent-color: Theme.accent-purple;
+                accent-color: transparent;
+            }
+        }
+        if root.width < 920px : VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                BgiStatBox {
+                    horizontal-stretch: 1;
+                    label: "当前状态";
+                    value: root.task-busy ? "运行中" : (root.capturer-active ? "监听中" : root.status-summary);
+                    value-color: root.capturer-active ? Theme.text-green : Theme.text-secondary;
+                    accent-color: root.capturer-active ? Theme.accent-green : transparent;
+                }
+                BgiStatBox {
+                    horizontal-stretch: 1;
+                    label: "目标窗口";
+                    value: root.selected-window-label;
+                    accent-color: transparent;
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                BgiStatBox {
+                    horizontal-stretch: 1;
+                    label: "当前任务";
+                    value: root.active-task-label;
+                    value-color: root.task-busy ? Theme.text-sky : Theme.text-secondary;
+                    accent-color: root.task-busy ? Theme.accent-sky : transparent;
+                }
+                BgiStatBox {
+                    horizontal-stretch: 1;
+                    label: "抓帧帧率";
+                    value: root.capture-fps-text;
+                    accent-color: transparent;
+                }
+            }
+        }
+
+        // First-time 3-step onboarding card (auto-hides once user starts or downloads resources)
+        if root.path-count == 0 && root.group-count == 0 && !root.capturer-active : BgiCard {
+            title: "新手 3 步上手";
+            subtitle: "按顺序点下面 3 个按钮即可开始使用，所有设置修改后都会自动静默保存。";
+            HorizontalLayout {
+                spacing: 8px;
+                BgiButton {
+                    label: "① 启动原神";
+                    variant: ButtonVariant.primary;
+                    compact: true;
+                    clicked => { root.launch-genshin(); }
+                }
+                BgiButton {
+                    label: root.capturer-starting ? "② 正在启动监听" : "② 开始监听（开启自动拾取/剧情）";
+                    variant: ButtonVariant.subtle;
+                    loading: root.capturer-starting;
+                    compact: true;
+                    clicked => { root.toggle-capturer(); }
+                }
+                BgiButton {
+                    label: "③ 去资源仓库下载路线与策略";
+                    variant: ButtonVariant.subtle;
+                    compact: true;
+                    clicked => { root.open-repo-tab(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
             }
         }
 
         // Main control card
         BgiCard {
             title: "核心控制";
-            subtitle: "一键启动或停止截图器与实时触发器，或触发常用任务入口。";
+            subtitle: "先开启监听（自动拾取/过剧情即刻生效），或一键启动常用刷本与日常任务。";
 
             HorizontalLayout {
                 spacing: 8px;
-                BgiButton {
-                    label: root.capturer-active ? "停止截图器与触发器" : "启动截图器与触发器";
-                    variant: root.capturer-active ? ButtonVariant.danger : ButtonVariant.success;
+                if !root.capturer-active : BgiButton {
+                    label: root.capturer-starting ? "正在启动" : "开始监听";
+                    variant: ButtonVariant.success;
+                    loading: root.capturer-starting;
                     has-icon: true;
-                    icon-name: root.capturer-active ? IconName.stop : IconName.play;
+                    icon-name: IconName.play;
                     clicked => { root.toggle-capturer(); }
                 }
-                BgiButton {
-                    label: "全局急停";
-                    variant: ButtonVariant.danger;
+                if !root.task-busy : BgiButton {
+                    label: root.emergency-stop-hotkey != "" ? ("全局急停 (" + root.emergency-stop-hotkey + ")") : "全局急停";
+                    variant: ButtonVariant.subtle;
                     has-icon: true;
                     icon-name: IconName.alert;
                     clicked => { root.emergency-stop(); }
                 }
-                if root.emergency-stop-hotkey != "" : BgiBadge {
-                    label: root.emergency-stop-hotkey;
-                    text-color: Theme.text-red;
-                    bg-color: Theme.soft-red;
+                if root.emergency-stop-hotkey == "" : BgiButton {
+                    label: "未设急停键";
+                    variant: ButtonVariant.ghost;
+                    compact: true;
                     y: (parent.height - self.height) / 2;
+                    clicked => { root.open-hotkeys-tab(); }
                 }
-                BgiButton {
-                    label: "单帧抓图";
-                    variant: ButtonVariant.subtle;
-                    clicked => { root.capture-single-frame(); }
-                }
-                BgiButton {
+                if !root.capturer-active : BgiButton {
                     label: "启动原神";
-                    variant: ButtonVariant.primary;
+                    variant: ButtonVariant.subtle;
                     has-icon: true;
                     icon-name: IconName.zap;
                     clicked => { root.launch-genshin(); }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                BgiBadge {
+                BgiButton {
                     label: "路线 " + root.path-count;
-                    text-color: Theme.text-sky;
-                    bg-color: Theme.soft-sky;
+                    variant: ButtonVariant.subtle;
+                    compact: true;
                     y: (parent.height - self.height) / 2;
+                    clicked => { root.open-pathing-tab(); }
                 }
-                BgiBadge {
-                    label: "配置组 " + root.group-count;
-                    text-color: Theme.text-purple;
-                    bg-color: Theme.soft-purple;
+                BgiButton {
+                    label: "合集 " + root.group-count;
+                    variant: ButtonVariant.subtle;
+                    compact: true;
                     y: (parent.height - self.height) / 2;
+                    clicked => { root.open-groups-tab(); }
                 }
-                BgiBadge {
-                    label: "JS脚本 " + root.js-script-count;
-                    text-color: Theme.text-green;
-                    bg-color: Theme.soft-green;
+                BgiButton {
+                    label: "脚本 " + root.js-script-count;
+                    variant: ButtonVariant.subtle;
+                    compact: true;
                     y: (parent.height - self.height) / 2;
+                    clicked => { root.open-scripts-tab(); }
                 }
             }
 
@@ -138,21 +209,25 @@ export component HomePage inherits ScrollView {
                 BgiButton {
                     label: "启动一条龙";
                     variant: ButtonVariant.primary;
+                    enabled: !root.task-busy;
                     clicked => { root.start-one-dragon(); }
                 }
                 BgiButton {
-                    label: "启动基础寻路";
+                    label: "启动采集寻路";
                     variant: ButtonVariant.subtle;
+                    enabled: !root.task-busy;
                     clicked => { root.start-basic-pathing(); }
                 }
                 BgiButton {
                     label: "启动自动秘境";
                     variant: ButtonVariant.subtle;
+                    enabled: !root.task-busy;
                     clicked => { root.start-auto-domain(); }
                 }
                 BgiButton {
                     label: "启动自动战斗";
                     variant: ButtonVariant.subtle;
+                    enabled: !root.task-busy;
                     clicked => { root.start-auto-fight(); }
                 }
                 Rectangle { horizontal-stretch: 1; }
@@ -162,7 +237,7 @@ export component HomePage inherits ScrollView {
         // Low-frequency Genshin Start Config card (collapsed by default)
         BgiCollapsibleCard {
             title: "原神联动启动与自动进入游戏";
-            subtitle: "启动截图器时若未检测到游戏窗口，可自动拉起原神并自动点击开门、适龄提示与空月祝福。";
+            subtitle: (root.linked-start-enabled ? "已开启联动启动" : "未开启联动启动") + " · 开始监听时若未检测到游戏窗口，可自动拉起原神并自动点击开门、适龄提示与空月祝福。";
             expanded: false;
 
             BgiToggleRow {
@@ -191,6 +266,7 @@ export component HomePage inherits ScrollView {
                     label: "原神程序路径";
                     text <=> root.genshin-install-path;
                     placeholder: "留空则自动探测 YuanShen.exe / GenshinImpact.exe";
+                    edited(_) => { root.save-genshin-start-config(); }
                     accepted(_) => { root.save-genshin-start-config(); }
                 }
                 BgiButton {
@@ -205,21 +281,12 @@ export component HomePage inherits ScrollView {
                 }
             }
 
-            HorizontalLayout {
-                spacing: 8px;
-                BgiInputRow {
-                    horizontal-stretch: 1;
-                    label: "启动参数";
-                    text <=> root.genshin-start-args;
-                    placeholder: "如 -popupwindow -screen-width 1920 -screen-height 1080";
-                    accepted(_) => { root.save-genshin-start-config(); }
-                }
-                BgiButton {
-                    label: "保存配置";
-                    variant: ButtonVariant.primary;
-                    compact: true;
-                    clicked => { root.save-genshin-start-config(); }
-                }
+            BgiInputRow {
+                label: "启动参数";
+                text <=> root.genshin-start-args;
+                placeholder: "如 -popupwindow -screen-width 1920 -screen-height 1080";
+                edited(_) => { root.save-genshin-start-config(); }
+                accepted(_) => { root.save-genshin-start-config(); }
             }
         }
 
@@ -248,7 +315,7 @@ export component HomePage inherits ScrollView {
                 background: Theme.bg-input;
                 border-width: 1px;
                 border-color: Theme.border-subtle;
-                min-height: 120px;
+                min-height: root.recent-logs.length == 0 ? 56px : 120px;
 
                 VerticalLayout {
                     padding: 8px;
@@ -282,6 +349,8 @@ export component HomePage inherits ScrollView {
                         text: "暂无日志记录";
                         font-size: Theme.font-body;
                         color: Theme.text-muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
                     }
                 }
             }

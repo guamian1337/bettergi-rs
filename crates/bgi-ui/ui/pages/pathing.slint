@@ -1,5 +1,5 @@
 import { Theme, PathItem, ButtonVariant, IconName } from "../theme.slint";
-import { BgiButton, BgiCard, BgiToggleRow, BgiInputRow, BgiBadge, BgiEmptyState } from "../components.slint";
+import { BgiButton, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiBadge, BgiEmptyState } from "../components.slint";
 import { ComboBox, LineEdit, ListView } from "std-widgets.slint";
 
 export component PathingPage inherits VerticalLayout {
@@ -30,60 +30,73 @@ export component PathingPage inherits VerticalLayout {
     callback start-single-path(string);
     callback start-pathing();
     callback stop-pathing();
+    callback open-repo-tab();
 
     padding: 14px;
     spacing: 10px;
 
-    BgiCard {
-        title: "地图追踪 (AutoPathing)";
+    BgiCollapsibleCard {
+        title: "路线目录与寻路选项";
+        subtitle: "循环 " + root.pathing-runs + " 次 · 间隔 " + root.pathing-loop-delay-ms + "ms"
+                  + (root.pathing-auto-pick ? " · 寻路自动拾取" : "")
+                  + (root.pathing-wait-loading ? " · 传送等加载" : "")
+                  + (root.pathing-dir != "" ? (" · " + root.pathing-dir) : "");
+        expanded: false;
+
         HorizontalLayout {
             spacing: 6px;
             BgiInputRow {
                 horizontal-stretch: 1;
                 label: "路线目录";
                 label-width: 72px;
+                placeholder: "留空使用默认路线目录";
                 text <=> root.pathing-dir;
+                edited(_) => { root.save-pathing-dir(); }
                 accepted(_) => { root.save-pathing-dir(); }
             }
-            BgiButton { label: "保存"; compact: true; clicked => { root.save-pathing-dir(); } }
-            BgiButton { label: "浏览"; compact: true; has-icon: true; icon-name: IconName.folder; clicked => { root.browse-pathing-dir(); } }
+            BgiButton { label: "更改目录"; compact: true; has-icon: true; icon-name: IconName.folder; clicked => { root.browse-pathing-dir(); } }
             BgiButton { label: "打开"; compact: true; clicked => { root.open-pathing-dir(); } }
             BgiButton { label: "导入路线"; compact: true; clicked => { root.browse-import-paths(); } }
             BgiButton { label: "刷新"; compact: true; has-icon: true; icon-name: IconName.refresh; clicked => { root.refresh-paths(); } }
         }
 
         HorizontalLayout {
-            spacing: 8px;
-            BgiInputRow { width: 165px; label: "循环次数"; label-width: 68px; text <=> root.pathing-runs; accepted(_) => { root.save-pathing-options(); } }
-            BgiInputRow { width: 195px; label: "间隔 (ms)"; label-width: 72px; text <=> root.pathing-loop-delay-ms; accepted(_) => { root.save-pathing-options(); } }
-            BgiButton { label: "应用参数"; compact: true; clicked => { root.save-pathing-options(); } }
-            Rectangle { horizontal-stretch: 1; }
-            BgiButton {
-                label: root.pathing-running ? "停止寻路" : "启动选中路线";
-                variant: root.pathing-running ? ButtonVariant.danger : ButtonVariant.success;
-                has-icon: true;
-                icon-name: root.pathing-running ? IconName.stop : IconName.play;
-                compact: true;
-                clicked => {
-                    if root.pathing-running { root.stop-pathing(); } else { root.start-pathing(); }
-                }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 12px;
+            spacing: 16px;
+            BgiInputRow { width: 148px; label: "循环次数"; label-width: 68px; input-width: 72px; text <=> root.pathing-runs; edited(_) => { root.save-pathing-options(); } accepted(_) => { root.save-pathing-options(); } }
+            BgiInputRow { width: 186px; label: "间隔 (毫秒)"; label-width: 82px; input-width: 96px; text <=> root.pathing-loop-delay-ms; edited(_) => { root.save-pathing-options(); } accepted(_) => { root.save-pathing-options(); } }
             BgiToggleRow {
-                horizontal-stretch: 1;
+                width: 196px;
                 title: "传送后等待加载画面";
                 checked <=> root.pathing-wait-loading;
                 toggled(_) => { root.save-pathing-options(); }
             }
             BgiToggleRow {
-                horizontal-stretch: 1;
+                width: 196px;
                 title: "寻路时启用自动拾取";
                 checked <=> root.pathing-auto-pick;
                 toggled(_) => { root.save-pathing-options(); }
             }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+
+    if root.pathing-running : HorizontalLayout {
+        spacing: 8px;
+        BgiButton {
+            label: "停止寻路";
+            variant: ButtonVariant.danger;
+            has-icon: true;
+            icon-name: IconName.stop;
+            compact: true;
+            clicked => { root.stop-pathing(); }
+        }
+        if root.active-path-file != "" : Text {
+            text: "运行中: " + root.active-path-file;
+            font-size: Theme.font-body;
+            color: Theme.text-green;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
         }
     }
 
@@ -92,12 +105,14 @@ export component PathingPage inherits VerticalLayout {
         spacing: 8px;
         ComboBox {
             width: 170px;
+            height: 30px;
             model: root.folder-options;
             current-index <=> root.folder-idx;
             selected(_) => { root.filter-changed(); }
         }
         LineEdit {
             horizontal-stretch: 1;
+            height: 30px;
             text <=> root.search-filter;
             placeholder-text: "按路线名或目录筛选...";
             edited(_) => { root.filter-changed(); }
@@ -109,28 +124,44 @@ export component PathingPage inherits VerticalLayout {
             y: (parent.height - self.height) / 2;
         }
         Text {
-            text: "目标配置组";
+            text: "目标合集";
             font-size: Theme.font-body;
             color: Theme.text-secondary;
             vertical-alignment: center;
         }
         if root.target-group-options.length > 0 : ComboBox {
-            width: 140px;
+            width: 230px;
+            height: 30px;
             model: root.target-group-options;
             current-value <=> root.target-group-name;
+            selected(_) => { root.filter-changed(); }
         }
         if root.target-group-options.length == 0 : LineEdit {
-            width: 130px;
+            width: 200px;
+            height: 30px;
             text <=> root.target-group-name;
-            placeholder-text: "默认配置组";
+            placeholder-text: "默认合集";
         }
     }
 
-    if root.active-path-file != "" : Text {
-        text: "已选中: " + root.active-path-file;
-        font-size: Theme.font-caption;
-        color: Theme.text-sky;
-        overflow: elide;
+
+
+    if root.paths.length > 0 : HorizontalLayout {
+        padding-left: 4px;
+        padding-right: 12px;
+        Text {
+            text: "共 " + root.paths.length + " 条路线";
+            font-size: Theme.font-caption;
+            color: Theme.text-muted;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+        Text {
+            text: "▷ 立即运行";
+            font-size: Theme.font-caption;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+        }
     }
 
     // Virtualized ListView (fixed 55px row height)
@@ -141,23 +172,33 @@ export component PathingPage inherits VerticalLayout {
             background: transparent;
 
             Rectangle {
+                property <bool> row-active: touch.has-hover || add-btn.hovered || run-btn.hovered;
+
                 x: 0px;
                 y: 0px;
                 width: parent.width - 6px;
                 height: 50px;
                 border-radius: Theme.radius-block;
-                background: item.active ? Theme.soft-blue : (touch.has-hover ? Theme.bg-hover : Theme.bg-card);
+                background: (root.pathing-running && item.active) ? Theme.soft-green : (row-active ? Theme.bg-hover : Theme.bg-card);
                 border-width: 1px;
-                border-color: item.active ? Theme.accent-blue : Theme.border-subtle;
+                border-color: (root.pathing-running && item.active) ? Theme.accent-green : Theme.border-subtle;
+                animate background { duration: Theme.anim-fast; }
+                clip: true;
 
-                touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.select-path(item.file-path); }
+                if root.pathing-running && item.active : Rectangle {
+                    x: 4px;
+                    y: 8px;
+                    width: 3px;
+                    height: parent.height - 16px;
+                    border-radius: 1.5px;
+                    background: Theme.accent-green;
                 }
 
+                touch := TouchArea {}
+
                 HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
+                    padding-left: (root.pathing-running && item.active) ? 14px : 12px;
+                    padding-right: 12px;
                     spacing: 8px;
                     VerticalLayout {
                         horizontal-stretch: 1;
@@ -165,27 +206,37 @@ export component PathingPage inherits VerticalLayout {
                         spacing: 2px;
                         HorizontalLayout {
                             spacing: 6px;
-                            Text { text: item.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; overflow: elide; vertical-alignment: center; }
-                            BgiBadge { label: item.supported-count + "/" + item.waypoint-count + " 点"; y: (parent.height - self.height) / 2; }
+                            Text { text: item.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; overflow: elide; horizontal-stretch: 0; vertical-alignment: center; }
+                            if root.pathing-running && item.active : BgiBadge { label: "运行中"; text-color: Theme.text-green; bg-color: Theme.soft-green; y: (parent.height - self.height) / 2; }
                             if item.skipped-text != "" : BgiBadge { label: "跳过: " + item.skipped-text; text-color: Theme.text-amber; bg-color: Theme.soft-amber; y: (parent.height - self.height) / 2; }
+                            Rectangle { horizontal-stretch: 1; }
                         }
-                        Text { text: item.file-path; font-size: Theme.font-caption; color: Theme.text-muted; overflow: elide; }
+                        if item.folder != "" : Text { text: item.folder; font-size: Theme.font-caption; color: Theme.text-muted; overflow: elide; }
                     }
-                    BgiButton {
-                        label: "启动";
-                        variant: ButtonVariant.success;
-                        has-icon: true;
-                        icon-name: IconName.play;
-                        compact: true;
-                        y: (parent.height - self.height) / 2;
-                        clicked => { root.start-single-path(item.file-path); }
-                    }
-                    BgiButton {
-                        label: "加入配置组";
-                        variant: ButtonVariant.subtle;
-                        compact: true;
-                        y: (parent.height - self.height) / 2;
-                        clicked => { root.add-path-to-group(item.file-path); }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        alignment: center;
+                        add-btn := BgiButton {
+                            label: item.in-target-group ? "已在合集" : "加入合集";
+                            variant: item.in-target-group ? ButtonVariant.ghost : ButtonVariant.subtle;
+                            has-icon: item.in-target-group;
+                            icon-name: IconName.check;
+                            compact: true;
+                            opacity: (row-active || item.in-target-group) ? 1.0 : 0.72;
+                            animate opacity { duration: Theme.anim-fast; }
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.add-path-to-group(item.file-path); }
+                        }
+                        run-btn := BgiButton {
+                            variant: row-active ? ButtonVariant.soft-blue : ButtonVariant.ghost;
+                            has-icon: true;
+                            icon-name: IconName.play;
+                            compact: true;
+                            opacity: row-active ? 1.0 : 0.72;
+                            animate opacity { duration: Theme.anim-fast; }
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.start-single-path(item.file-path); }
+                        }
                     }
                 }
             }
@@ -194,10 +245,10 @@ export component PathingPage inherits VerticalLayout {
 
     if root.paths.length == 0 : BgiEmptyState {
         vertical-stretch: 1;
-        title: "没有匹配的追踪路线";
-        description: "请尝试调整目录筛选或搜索关键字，或先导入路线文件。";
+        title: "还没有采集路线";
+        description: "去「资源仓库」一键下载社区路线，或点击上方「导入路线」添加本地文件。";
         icon-name: IconName.folder;
-        action-label: "刷新路线列表";
-        action-clicked => { root.refresh-paths(); }
+        action-label: "去资源仓库下载";
+        action-clicked => { root.open-repo-tab(); }
     }
 }

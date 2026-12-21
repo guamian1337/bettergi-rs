@@ -51,13 +51,12 @@ component NavTabButton inherits Rectangle {
     in property <color> dot-color: Theme.accent-green;
     callback clicked();
 
-    height: 30px;
-    border-radius: Theme.radius-block;
-    background: active ? Theme.accent-blue : (touch.has-hover ? Theme.bg-hover : transparent);
+    height: 36px;
+    background: touch.has-hover && !root.active ? Theme.bg-hover : transparent;
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
+        padding-left: 11px;
+        padding-right: 11px;
         spacing: 5px;
         alignment: center;
 
@@ -65,7 +64,7 @@ component NavTabButton inherits Rectangle {
             width: 6px;
             height: 6px;
             border-radius: 3px;
-            background: root.active ? #ffffff : root.dot-color;
+            background: root.dot-color;
             y: (parent.height - self.height) / 2;
         }
 
@@ -73,14 +72,14 @@ component NavTabButton inherits Rectangle {
             text: root.label;
             font-size: Theme.font-ui;
             font-weight: root.active ? 600 : 500;
-            color: root.active ? #ffffff : Theme.text-primary;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
             vertical-alignment: center;
         }
 
         if root.badge != "" : Rectangle {
             height: 16px;
             border-radius: 8px;
-            background: root.active ? rgba(255, 255, 255, 0.22) : Theme.bg-card-alt;
+            background: root.active ? Theme.soft-blue : Theme.bg-card-alt;
             y: (parent.height - self.height) / 2;
             HorizontalLayout {
                 padding-left: 5px;
@@ -89,11 +88,20 @@ component NavTabButton inherits Rectangle {
                     text: root.badge;
                     font-size: 10px;
                     font-weight: 600;
-                    color: root.active ? #ffffff : Theme.text-secondary;
+                    color: root.active ? Theme.text-sky : Theme.text-secondary;
                     vertical-alignment: center;
                 }
             }
         }
+    }
+
+    if root.active : Rectangle {
+        x: 8px;
+        y: parent.height - 2px;
+        width: parent.width - 16px;
+        height: 2px;
+        border-radius: 1px;
+        background: Theme.accent-blue;
     }
 
     touch := TouchArea {
@@ -112,7 +120,14 @@ export component AppWindow inherits Window {
     min-height: root.pip-active ? 104px : 240px;
     background: Theme.bg-canvas;
 
+    private property <bool> compact-topbar: root.width < 980px;
+
     init => {
+        Theme.dark = root.dark-theme;
+        Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    changed dark-theme => {
         Theme.dark = root.dark-theme;
         Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light;
     }
@@ -128,6 +143,8 @@ export component AppWindow inherits Window {
 
     in property <bool> pip-active: false;
     in property <bool> capturer-active: false;
+    in property <bool> capturer-starting: false;
+    in property <bool> auto-saved-visible: false;
     in property <bool> triggers-active: false;
     in property <bool> task-busy: false;
     in property <float> task-progress-ratio: -1.0;
@@ -238,7 +255,7 @@ export component AppWindow inherits Window {
     in-out property <string> leyline-count: "4";
     in-out property <bool> leyline-prefer-condensed: true;
     in-out property <string> redeem-codes-text: "";
-    in-out property <bool> fishing-dry-run: true;
+    in-out property <bool> fishing-dry-run: false;
     in-out property <string> auto-cook-interval-ms: "10";
     in-out property <string> auto-cook-timeout-ms: "120000";
     in-out property <bool> auto-cook-stop-on-recover: true;
@@ -264,6 +281,8 @@ export component AppWindow inherits Window {
     in-out property <int> repo-channel-idx: 0;
     in-out property <string> repo-custom-url: "";
     in-out property <int> repo-category-filter: 0;
+    in property <[string]> repo-group-options: ["全部大类"];
+    in-out property <int> repo-group-idx: 0;
     in property <[string]> repo-folder-options: ["全部目录"];
     in-out property <int> repo-folder-idx: 0;
     in property <string> repo-count-text: "";
@@ -384,6 +403,7 @@ export component AppWindow inherits Window {
     // CommandPalette (Ctrl+K)
     in-out property <bool> command-palette-open: false;
     in-out property <string> command-palette-query: "";
+    private property <int> command-palette-selected: 0;
     in property <[CommandPaletteItem]> command-palette-items: [];
     callback command-palette-filter-changed(string);
     callback command-palette-execute(string);
@@ -451,6 +471,7 @@ export component AppWindow inherits Window {
     callback toggle-fishing-dry-run(bool);
     callback start-mining();
     callback open-current-chest();
+    callback save-auto-music();
     callback start-auto-music();
     callback save-macro-config();
     callback run-enhance-artifact();
@@ -554,6 +575,7 @@ export component AppWindow inherits Window {
     callback update-modal-field-bool(int, bool);
     callback update-modal-field-opt(int, int);
     callback save-settings-modal();
+    callback cancel-settings-modal();
 
     // Top-level FocusScope intercepts Ctrl+K globally (guarded when capturing hotkeys)
     FocusScope {
@@ -564,9 +586,25 @@ export component AppWindow inherits Window {
             if !root.any-hotkey-capturing && event.modifiers.control && (event.text == "k" || event.text == "K") {
                 root.command-palette-open = !root.command-palette-open;
                 if root.command-palette-open {
+                    root.command-palette-selected = 0;
                     root.command-palette-filter-changed(root.command-palette-query);
                 }
                 return accept;
+            }
+            if root.command-palette-open && root.command-palette-items.length > 0 {
+                if event.text == Key.DownArrow {
+                    root.command-palette-selected = Math.mod(root.command-palette-selected + 1, root.command-palette-items.length);
+                    return accept;
+                }
+                if event.text == Key.UpArrow {
+                    root.command-palette-selected = Math.mod(root.command-palette-selected - 1 + root.command-palette-items.length, root.command-palette-items.length);
+                    return accept;
+                }
+                if event.text == Key.Return {
+                    root.command-palette-execute(root.command-palette-items[Math.min(root.command-palette-selected, root.command-palette-items.length - 1)].id);
+                    root.command-palette-open = false;
+                    return accept;
+                }
             }
             if event.text == Key.Escape {
                 if root.command-palette-open {
@@ -575,6 +613,15 @@ export component AppWindow inherits Window {
                 }
                 if root.confirm-dialog-open {
                     root.confirm-dialog-cancel();
+                    return accept;
+                }
+                if root.settings-modal-open {
+                    root.settings-modal-open = false;
+                    root.cancel-settings-modal();
+                    return accept;
+                }
+                if root.repo-uri-modal-open {
+                    root.repo-uri-modal-open = false;
                     return accept;
                 }
             }
@@ -655,6 +702,22 @@ export component AppWindow inherits Window {
                     image-fit: contain;
                 }
             }
+            if !root.has-preview : HorizontalLayout {
+                spacing: 6px;
+                alignment: space-between;
+                Text {
+                    text: "未开启画面预览";
+                    font-size: Theme.font-caption;
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                }
+                BgiButton {
+                    label: "开启预览";
+                    variant: ButtonVariant.subtle;
+                    compact: true;
+                    clicked => { root.set-preview-enabled(true); }
+                }
+            }
         }
 
         // Normal full UI
@@ -663,7 +726,7 @@ export component AppWindow inherits Window {
 
             // Top Bar
             Rectangle {
-                height: 46px;
+                height: 44px;
                 background: Theme.bg-topbar;
                 HorizontalLayout {
                     padding-left: 14px;
@@ -681,12 +744,13 @@ export component AppWindow inherits Window {
                             image-fit: contain;
                             y: (parent.height - self.height) / 2;
                         }
-                        Text { text: "BetterGI"; font-size: Theme.font-display; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
-                        BgiBadge { label: "RS"; text-color: Theme.text-sky; bg-color: Theme.soft-sky; y: (parent.height - self.height) / 2; }
+                        if !root.compact-topbar : Text { text: "BetterGI"; font-size: Theme.font-display; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
+                        if !root.compact-topbar : BgiBadge { label: "RS"; text-color: Theme.text-sky; bg-color: Theme.soft-sky; y: (parent.height - self.height) / 2; }
 
                         // Status pill
                         Rectangle {
                             height: 24px; border-radius: 12px;
+                            max-width: root.compact-topbar ? 110px : 180px;
                             background: Theme.bg-card-alt;
                             border-width: 1px; border-color: Theme.border-subtle;
                             y: (parent.height - self.height) / 2;
@@ -697,13 +761,26 @@ export component AppWindow inherits Window {
                                     background: root.status-dot-color;
                                     y: (parent.height - self.height) / 2;
                                 }
-                                Text { text: root.status-summary; font-size: Theme.font-body; color: Theme.text-primary; vertical-alignment: center; }
+                                Text {
+                                    text: root.task-busy ? "任务运行中" : root.status-summary;
+                                    font-size: Theme.font-body;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
                             }
+                        }
+
+                        if root.auto-saved-visible : BgiBadge {
+                            label: "✓ 已自动保存";
+                            text-color: Theme.text-green;
+                            bg-color: Theme.soft-green;
+                            y: (parent.height - self.height) / 2;
                         }
 
                         // Window picker
                         ComboBox {
-                            width: 190px;
+                            width: root.compact-topbar ? 132px : 190px;
                             height: 28px;
                             y: (parent.height - self.height) / 2;
                             model: root.window-options;
@@ -711,7 +788,7 @@ export component AppWindow inherits Window {
                             selected(_) => { root.select-window(root.selected-window-idx); }
                         }
                         BgiButton {
-                            label: "刷新窗口";
+                            label: root.compact-topbar ? "" : "刷新窗口";
                             variant: ButtonVariant.subtle;
                             has-icon: true;
                             icon-name: IconName.refresh;
@@ -723,32 +800,68 @@ export component AppWindow inherits Window {
 
                     HorizontalLayout {
                         spacing: 6px;
-                        BgiButton {
-                            label: "搜索 / Ctrl+K";
-                            variant: ButtonVariant.ghost;
-                            has-icon: true;
-                            icon-name: IconName.search;
-                            compact: true;
+                        Rectangle {
+                            height: 28px;
+                            border-radius: Theme.radius-block;
+                            background: search-touch.has-hover ? Theme.bg-hover : Theme.bg-input;
+                            border-width: 1px;
+                            border-color: search-touch.has-hover ? Theme.border-strong : Theme.border-subtle;
                             y: (parent.height - self.height) / 2;
-                            clicked => { root.command-palette-open = true; root.command-palette-filter-changed(root.command-palette-query); }
-                        }
-                        BgiButton {
-                            label: root.task-busy ? "停止任务" : (root.capturer-active ? "停止" : "启动");
-                            variant: (root.task-busy || root.capturer-active) ? ButtonVariant.danger : ButtonVariant.success;
-                            has-icon: true;
-                            icon-name: (root.task-busy || root.capturer-active) ? IconName.stop : IconName.play;
-                            compact: true;
-                            y: (parent.height - self.height) / 2;
-                            clicked => {
-                                if root.task-busy {
-                                    root.emergency-stop();
-                                } else {
-                                    root.toggle-capturer();
+
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 9px;
+                                spacing: 6px;
+                                alignment: center;
+                                BgiIcon {
+                                    name: IconName.search;
+                                    size: 13px;
+                                    tint: Theme.text-muted;
+                                    y: (parent.height - self.height) / 2;
                                 }
+                                if !root.compact-topbar : Text {
+                                    text: "搜索";
+                                    font-size: Theme.font-body;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    height: 18px;
+                                    border-radius: 4px;
+                                    background: Theme.bg-card-alt;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    y: (parent.height - self.height) / 2;
+                                    HorizontalLayout {
+                                        padding-left: 5px;
+                                        padding-right: 5px;
+                                        Text {
+                                            text: "Ctrl+K";
+                                            font-size: 10px;
+                                            color: Theme.text-secondary;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+
+                            search-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.command-palette-selected = 0; root.command-palette-open = true; root.command-palette-filter-changed(root.command-palette-query); }
                             }
                         }
                         BgiButton {
-                            label: "画中画";
+                            label: root.capturer-active ? "停止监听" : (root.capturer-starting ? "正在启动" : "开始监听");
+                            variant: root.capturer-active ? ButtonVariant.subtle : ButtonVariant.success;
+                            loading: !root.capturer-active && root.capturer-starting;
+                            has-icon: true;
+                            icon-name: root.capturer-active ? IconName.stop : IconName.play;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.toggle-capturer(); }
+                        }
+                        BgiButton {
+                            label: "悬浮小窗";
                             variant: ButtonVariant.subtle;
                             compact: true;
                             y: (parent.height - self.height) / 2;
@@ -765,9 +878,9 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // Global active-task progress bar (28px, shown only when task-busy)
+            // Global active-task progress bar (26px, shown only when task-busy)
             if root.task-busy : Rectangle {
-                height: 28px;
+                height: 26px;
                 background: Theme.soft-sky;
                 border-width: 1px;
                 border-color: Theme.border-subtle;
@@ -802,6 +915,13 @@ export component AppWindow inherits Window {
                         bg-color: Theme.soft-red;
                         y: (parent.height - self.height) / 2;
                     }
+                    if root.emergency-stop-hotkey == "" : BgiButton {
+                        label: "未设急停键";
+                        variant: ButtonVariant.ghost;
+                        compact: true;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.active-tab = 8; }
+                    }
                     BgiButton {
                         label: "急停";
                         variant: ButtonVariant.danger;
@@ -815,27 +935,89 @@ export component AppWindow inherits Window {
             // Top bar divider
             Rectangle { height: 1px; background: Theme.border-subtle; }
 
-        // Navigation bar
+        // Navigation bar (horizontally scrollable on narrow windows, Linear underline tabs)
         Rectangle {
-            height: 40px;
+            height: 36px;
             background: Theme.bg-sidebar;
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 4px;
-                alignment: start;
+            clip: true;
 
-                NavTabButton { label: "启动主页"; active: root.active-tab == 0; has-dot: root.capturer-active; dot-color: Theme.accent-green; y: 5px; clicked => { root.active-tab = 0; } }
-                NavTabButton { label: "实时触发"; badge: root.trigger-badge; active: root.active-tab == 1; y: 5px; clicked => { root.active-tab = 1; } }
-                NavTabButton { label: "独立任务"; active: root.active-tab == 2; has-dot: root.task-busy; dot-color: Theme.accent-amber; y: 5px; clicked => { root.active-tab = 2; } }
-                NavTabButton { label: "脚本仓库"; badge: root.repo-badge; active: root.active-tab == 3; has-dot: root.repo-has-dot; dot-color: Theme.accent-amber; y: 5px; clicked => { root.active-tab = 3; } }
-                NavTabButton { label: "配置组"; badge: root.group-badge; active: root.active-tab == 4; has-dot: root.script-group-running; dot-color: Theme.accent-sky; y: 5px; clicked => { root.active-tab = 4; } }
-                NavTabButton { label: "脚本管理"; active: root.active-tab == 5; has-dot: root.active-script-name != ""; dot-color: Theme.accent-green; y: 5px; clicked => { root.active-tab = 5; } }
-                NavTabButton { label: "地图追踪"; badge: root.path-badge; active: root.active-tab == 6; y: 5px; clicked => { root.active-tab = 6; } }
-                NavTabButton { label: "抓图/CV"; active: root.active-tab == 7; y: 5px; clicked => { root.active-tab = 7; } }
-                NavTabButton { label: "热键输入"; active: root.active-tab == 8; y: 5px; clicked => { root.active-tab = 8; } }
-                NavTabButton { label: "运行日志"; active: root.active-tab == 9; y: 5px; clicked => { root.active-tab = 9; } }
-                NavTabButton { label: "系统设置"; active: root.active-tab == 10; y: 5px; clicked => { root.active-tab = 10; } }
+            HorizontalLayout {
+                width: 100%;
+                height: 100%;
+                spacing: 0px;
+
+                if nav-row.preferred-width > root.width && nav-flick.content-x < 0px : Rectangle {
+                    width: 26px;
+                    height: 36px;
+                    background: Theme.bg-sidebar;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    Text {
+                        text: "‹";
+                        font-size: 16px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { nav-flick.content-x = Math.min(0px, nav-flick.content-x + 180px); }
+                    }
+                }
+
+                nav-flick := Flickable {
+                    horizontal-stretch: 1;
+                    height: 36px;
+                    content-width: Math.max(self.width, nav-row.preferred-width);
+                    content-height: 36px;
+
+                    nav-row := HorizontalLayout {
+                        width: parent.content-width;
+                        height: 36px;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 2px;
+                        alignment: start;
+
+                    NavTabButton { label: "主页"; active: root.active-tab == 0; has-dot: root.capturer-active; dot-color: Theme.accent-green; clicked => { root.active-tab = 0; } }
+                    NavTabButton { label: "自动拾取"; badge: root.trigger-badge; active: root.active-tab == 1; clicked => { root.active-tab = 1; } }
+                    NavTabButton { label: "刷本日常"; active: root.active-tab == 2; has-dot: root.task-busy; dot-color: Theme.accent-amber; clicked => { root.active-tab = 2; } }
+                    NavTabButton { label: "资源仓库"; badge: root.repo-badge; active: root.active-tab == 3; has-dot: root.repo-has-dot; dot-color: Theme.accent-amber; clicked => { root.active-tab = 3; } }
+                    NavTabButton { label: "任务合集"; badge: root.group-badge; active: root.active-tab == 4; has-dot: root.script-group-running; dot-color: Theme.accent-sky; clicked => { root.active-tab = 4; } }
+                    NavTabButton { label: "脚本管理"; active: root.active-tab == 5; has-dot: root.active-script-name != ""; dot-color: Theme.accent-green; clicked => { root.active-tab = 5; } }
+                    NavTabButton { label: "采集路线"; badge: root.path-badge; active: root.active-tab == 6; clicked => { root.active-tab = 6; } }
+                    NavTabButton { label: "画面调试"; active: root.active-tab == 7; clicked => { root.active-tab = 7; } }
+                    NavTabButton { label: "快捷键"; active: root.active-tab == 8; clicked => { root.active-tab = 8; } }
+                    NavTabButton { label: "运行日志"; active: root.active-tab == 9; clicked => { root.active-tab = 9; } }
+                        NavTabButton { label: "设置"; active: root.active-tab == 10; clicked => { root.active-tab = 10; } }
+                    }
+                }
+
+                if nav-row.preferred-width > root.width && nav-flick.content-x > (root.width - (nav-flick.content-x < 0px ? 52px : 26px)) - nav-row.preferred-width + 2px : Rectangle {
+                    width: 18px;
+                    height: 36px;
+                    background: @linear-gradient(90deg, transparent 0%, Theme.bg-sidebar 100%);
+                }
+                if nav-row.preferred-width > root.width && nav-flick.content-x > (root.width - (nav-flick.content-x < 0px ? 52px : 26px)) - nav-row.preferred-width + 2px : Rectangle {
+                    width: 26px;
+                    height: 36px;
+                    background: Theme.bg-sidebar;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    Text {
+                        text: "›";
+                        font-size: 16px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { nav-flick.content-x = Math.max(nav-flick.width - nav-row.preferred-width, nav-flick.content-x - 180px); }
+                    }
+                }
             }
         }
 
@@ -850,6 +1032,8 @@ export component AppWindow inherits Window {
             if root.active-tab == 0 : HomePage {
                 width: 100%; height: 100%;
                 capturer-active: root.capturer-active;
+                capturer-starting: root.capturer-starting;
+                task-busy: root.task-busy;
                 triggers-active: root.triggers-active;
                 raw-input-active: root.raw-input-active;
                 status-summary: root.status-summary;
@@ -868,7 +1052,6 @@ export component AppWindow inherits Window {
                 recent-logs: root.recent-logs;
                 toggle-capturer => { root.toggle-capturer(); }
                 emergency-stop => { root.emergency-stop(); }
-                capture-single-frame => { root.capture-single-frame(); }
                 launch-genshin => { root.launch-genshin(); }
                 detect-genshin-path => { root.detect-genshin-path(); }
                 browse-genshin-path => { root.browse-genshin-path(); }
@@ -878,11 +1061,19 @@ export component AppWindow inherits Window {
                 start-auto-domain => { root.start-auto-domain(); }
                 start-auto-fight => { root.start-auto-fight(); }
                 open-logs-tab => { root.active-tab = 9; }
+                open-pathing-tab => { root.active-tab = 6; }
+                open-groups-tab => { root.active-tab = 4; }
+                open-scripts-tab => { root.active-tab = 5; }
+                open-repo-tab => { root.active-tab = 3; }
+                open-hotkeys-tab => { root.active-tab = 8; }
             }
 
             if root.active-tab == 1 : TriggersPage {
                 width: 100%; height: 100%;
                 sub-tab <=> root.triggers-sub-tab;
+                capturer-active: root.capturer-active;
+                capturer-starting: root.capturer-starting;
+                start-capturer => { root.toggle-capturer(); }
                 auto-pick-enabled <=> root.auto-pick-enabled;
                 auto-pick-mode-idx <=> root.auto-pick-mode-idx;
                 auto-pick-fuzzy <=> root.auto-pick-fuzzy;
@@ -1017,6 +1208,7 @@ export component AppWindow inherits Window {
                 toggle-fishing-dry-run(v) => { root.toggle-fishing-dry-run(v); }
                 start-mining => { root.start-mining(); }
                 open-current-chest => { root.open-current-chest(); }
+                save-auto-music => { root.save-auto-music(); }
                 start-auto-music => { root.start-auto-music(); }
                 save-macro-config => { root.save-macro-config(); }
                 run-enhance-artifact => { root.run-enhance-artifact(); }
@@ -1027,6 +1219,7 @@ export component AppWindow inherits Window {
                 probe-weapon-details => { root.probe-weapon-details(); }
                 probe-talent-details => { root.probe-talent-details(); }
                 probe-character-attributes => { root.probe-character-attributes(); }
+                open-repo-tab => { root.active-tab = 3; }
             }
 
             if root.active-tab == 3 : RepoPage {
@@ -1041,6 +1234,8 @@ export component AppWindow inherits Window {
                 channel-idx <=> root.repo-channel-idx;
                 custom-repo-url <=> root.repo-custom-url;
                 category-filter <=> root.repo-category-filter;
+                group-options: root.repo-group-options;
+                group-idx <=> root.repo-group-idx;
                 folder-options: root.repo-folder-options;
                 folder-idx <=> root.repo-folder-idx;
                 count-text: root.repo-count-text;
@@ -1082,7 +1277,10 @@ export component AppWindow inherits Window {
                 toggle-project(g, i, e) => { root.toggle-project(g, i, e); }
                 move-project(g, i, t) => { root.move-project(g, i, t); }
                 edit-project(g, i) => { root.edit-project(g, i); }
+                task-busy: root.task-busy;
                 remove-project(g, i) => { root.remove-project(g, i); }
+                open-pathing-tab => { root.path-target-group = root.selected-group-name; root.active-tab = 6; }
+                open-scripts-tab => { root.path-target-group = root.selected-group-name; root.active-tab = 5; }
             }
 
             if root.active-tab == 5 : ScriptsPage {
@@ -1111,6 +1309,7 @@ export component AppWindow inherits Window {
 
             if root.active-tab == 6 : PathingPage {
                 width: 100%; height: 100%;
+                target-group-options: root.group-names;
                 pathing-dir <=> root.pathing-dir;
                 pathing-runs <=> root.pathing-runs;
                 pathing-loop-delay-ms <=> root.pathing-loop-delay-ms;
@@ -1136,6 +1335,7 @@ export component AppWindow inherits Window {
                 start-single-path(p) => { root.start-single-path(p); }
                 start-pathing => { root.start-pathing(); }
                 stop-pathing => { root.stop-pathing(); }
+                open-repo-tab => { root.active-tab = 3; }
             }
 
             if root.active-tab == 7 : CapturePage {
@@ -1230,6 +1430,7 @@ export component AppWindow inherits Window {
                 notify-telegram-token <=> root.notify-telegram-token;
                 notify-telegram-chat-id <=> root.notify-telegram-chat-id;
                 toggle-theme(v) => {
+                    root.dark-theme = v;
                     Theme.dark = v;
                     Palette.color-scheme = v ? ColorScheme.dark : ColorScheme.light;
                     root.toggle-theme(v);
@@ -1240,73 +1441,83 @@ export component AppWindow inherits Window {
                 save-task-limits => { root.save-task-limits(); }
                 save-notification-config => { root.save-notification-config(); }
                 test-notification(ch) => { root.test-notification(ch); }
+                open-hotkeys-tab => { root.active-tab = 8; }
             }
         }
         }
 
-        // Z-Order 2: Floating bottom-right Toast
+        // Z-Order 2: Floating bottom-right Toast (compact pill, never full-height)
         if root.toast-text != "" : Rectangle {
             width: Math.min(parent.width - 32px, 480px);
+            height: Math.max(38px, toast-row.preferred-height);
             x: parent.width - self.width - 16px;
             y: parent.height - self.height - 16px;
             border-radius: Theme.radius-block;
             background: Theme.bg-card;
-            border-width: 1px;
-            border-color: root.toast-is-error ? Theme.accent-red : Theme.accent-sky;
             drop-shadow-blur: 10px;
             drop-shadow-offset-y: 3px;
             drop-shadow-color: rgba(0, 0, 0, 0.25);
 
             Rectangle {
-                x: 0px;
-                y: 0px;
-                width: 4px;
-                height: parent.height;
-                border-radius: 2px;
-                background: root.toast-is-error ? Theme.accent-red : Theme.accent-sky;
-            }
+                width: 100%;
+                height: 100%;
+                border-radius: Theme.radius-block;
+                border-width: 1px;
+                border-color: root.toast-is-error ? Theme.accent-red : Theme.accent-sky;
+                background: Theme.bg-card;
+                clip: true;
 
-            HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 8px;
-                padding-top: 8px;
-                padding-bottom: 8px;
-                spacing: 8px;
-                alignment: start;
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: 4px;
+                    height: parent.height;
+                    background: root.toast-is-error ? Theme.accent-red : Theme.accent-sky;
+                }
 
-                BgiIcon {
-                    name: root.toast-is-error ? IconName.alert : IconName.check;
-                    size: 14px;
-                    tint: root.toast-is-error ? Theme.text-red : Theme.text-sky;
-                    y: (parent.height - self.height) / 2;
-                }
-                Text {
-                    horizontal-stretch: 1;
-                    text: root.toast-text;
-                    font-size: Theme.font-body;
-                    font-weight: 500;
-                    color: root.toast-is-error ? Theme.text-red : Theme.text-primary;
-                    vertical-alignment: center;
-                    wrap: word-wrap;
-                }
-                if root.toast-is-error : BgiButton {
-                    label: "查看日志";
-                    variant: ButtonVariant.danger;
-                    compact: true;
-                    y: (parent.height - self.height) / 2;
-                    clicked => {
-                        root.open-error-logs();
-                        root.dismiss-toast();
+                toast-row := HorizontalLayout {
+                    width: parent.width;
+                    padding-left: 14px;
+                    padding-right: 8px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: 8px;
+                    alignment: start;
+
+                    BgiIcon {
+                        name: root.toast-is-error ? IconName.alert : IconName.check;
+                        size: 14px;
+                        tint: root.toast-is-error ? Theme.text-red : Theme.text-sky;
+                        y: (parent.height - self.height) / 2;
                     }
-                }
-                BgiButton {
-                    variant: ButtonVariant.ghost;
-                    compact: true;
-                    has-icon: true;
-                    icon-name: IconName.close;
-                    icon-size: 12px;
-                    y: (parent.height - self.height) / 2;
-                    clicked => { root.dismiss-toast(); }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.toast-text;
+                        font-size: Theme.font-body;
+                        font-weight: 500;
+                        color: root.toast-is-error ? Theme.text-red : Theme.text-primary;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    if root.toast-is-error : BgiButton {
+                        label: "查看日志";
+                        variant: ButtonVariant.subtle;
+                        compact: true;
+                        y: (parent.height - self.height) / 2;
+                        clicked => {
+                            root.open-error-logs();
+                            root.dismiss-toast();
+                        }
+                    }
+                    BgiButton {
+                        variant: ButtonVariant.ghost;
+                        compact: true;
+                        has-icon: true;
+                        icon-name: IconName.close;
+                        icon-size: 14px;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.dismiss-toast(); }
+                    }
                 }
             }
         }
@@ -1315,28 +1526,41 @@ export component AppWindow inherits Window {
         if root.repo-uri-modal-open : Rectangle {
             width: 100%; height: 100%;
             background: rgba(0, 0, 0, 0.55);
-            TouchArea {}
-            BgiCard {
-                width: 480px;
-                height: 170px;
+            TouchArea { clicked => { root.repo-uri-modal-open = false; } }
+            Rectangle {
+                width: Math.min(parent.width - 48px, 480px);
+                height: repo-uri-card.preferred-height;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                title: "导入订阅链接 (bettergi://)";
-                LineEdit {
-                    text <=> root.repo-uri-draft;
-                    placeholder-text: "粘贴 bettergi://script?import=... 链接";
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: end;
-                    BgiButton { label: "取消"; variant: ButtonVariant.subtle; compact: true; clicked => { root.repo-uri-modal-open = false; } }
-                    BgiButton {
-                        label: "确认导入";
-                        variant: ButtonVariant.primary;
-                        compact: true;
-                        clicked => {
-                            root.import-repo-uri(root.repo-uri-draft);
-                            root.repo-uri-modal-open = false;
+                border-radius: Theme.radius-card;
+                background: Theme.bg-card;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: rgba(0, 0, 0, 0.45);
+
+                TouchArea {}
+
+                repo-uri-card := BgiCard {
+                    width: 100%;
+                    title: "导入分享链接 (bettergi://)";
+                    LineEdit {
+                        height: 30px;
+                        text <=> root.repo-uri-draft;
+                        placeholder-text: "粘贴 bettergi://script?import=... 链接";
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        BgiButton { label: "取消"; variant: ButtonVariant.subtle; compact: true; clicked => { root.repo-uri-modal-open = false; } }
+                        BgiButton {
+                            label: "确认导入";
+                            variant: ButtonVariant.primary;
+                            compact: true;
+                            clicked => {
+                                root.import-repo-uri(root.repo-uri-draft);
+                                root.repo-uri-draft = "";
+                                root.repo-uri-modal-open = false;
+                            }
                         }
                     }
                 }
@@ -1347,63 +1571,77 @@ export component AppWindow inherits Window {
         if root.settings-modal-open : Rectangle {
             width: 100%; height: 100%;
             background: rgba(0, 0, 0, 0.55);
-            TouchArea {}
-            BgiCard {
-                width: 540px;
-                height: 420px;
+            TouchArea { clicked => { root.settings-modal-open = false; root.cancel-settings-modal(); } }
+            Rectangle {
+                width: Math.min(parent.width - 48px, root.settings-modal-fields.length == 0 ? 400px : 540px);
+                height: root.settings-modal-fields.length == 0 ? 172px : Math.min(parent.height - 96px, 412px);
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                title: root.settings-modal-title;
+                border-radius: Theme.radius-card;
+                background: Theme.bg-card;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: rgba(0, 0, 0, 0.45);
 
-                if root.settings-modal-show-run-num : BgiInputRow {
-                    label: "循环运行次数";
-                    text <=> root.settings-modal-run-num;
-                }
+                TouchArea {}
 
-                ScrollView {
-                    vertical-stretch: 1;
-                    VerticalLayout {
-                        spacing: 8px;
-                        for field[idx] in root.settings-modal-fields : HorizontalLayout {
+                BgiCard {
+                    width: 100%;
+                    height: 100%;
+                    title: root.settings-modal-title;
+
+                    if root.settings-modal-show-run-num : BgiInputRow {
+                        label: "循环运行次数";
+                        text <=> root.settings-modal-run-num;
+                    }
+
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
                             spacing: 8px;
-                            Text {
-                                text: field.label;
-                                width: 160px;
-                                font-size: Theme.font-ui;
-                                color: Theme.text-secondary;
-                                vertical-alignment: center;
-                                wrap: word-wrap;
-                            }
-                            if field.control-type == "checkbox" : CheckBox {
-                                checked: field.bool-val;
-                                toggled => { root.update-modal-field-bool(idx, self.checked); }
-                            }
-                            if field.control-type == "select" : ComboBox {
-                                horizontal-stretch: 1;
-                                model: field.options;
-                                current-index: field.selected-option;
-                                selected(_) => { root.update-modal-field-opt(idx, self.current-index); }
-                            }
-                            if field.control-type != "checkbox" && field.control-type != "select" : LineEdit {
-                                horizontal-stretch: 1;
-                                text: field.str-val;
-                                edited(v) => { root.update-modal-field-str(idx, v); }
+                            for field[idx] in root.settings-modal-fields : HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: field.label;
+                                    width: 160px;
+                                    font-size: Theme.font-ui;
+                                    color: Theme.text-secondary;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                if field.control-type == "checkbox" : CheckBox {
+                                    checked: field.bool-val;
+                                    toggled => { root.update-modal-field-bool(idx, self.checked); }
+                                }
+                                if field.control-type == "select" && field.options.length > 0 : ComboBox {
+                                    horizontal-stretch: 1;
+                                    height: 30px;
+                                    model: field.options;
+                                    current-index: field.selected-option;
+                                    selected(_) => { root.update-modal-field-opt(idx, self.current-index); }
+                                }
+                                if field.control-type != "checkbox" && field.control-type != "select" : LineEdit {
+                                    horizontal-stretch: 1;
+                                    height: 30px;
+                                    text: field.str-val;
+                                    edited(v) => { root.update-modal-field-str(idx, v); }
+                                }
                             }
                         }
                     }
-                }
 
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: end;
-                    BgiButton { label: "取消"; variant: ButtonVariant.subtle; compact: true; clicked => { root.settings-modal-open = false; } }
-                    BgiButton {
-                        label: "保存参数";
-                        variant: ButtonVariant.primary;
-                        compact: true;
-                        clicked => {
-                            root.save-settings-modal();
-                            root.settings-modal-open = false;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        BgiButton { label: "取消"; variant: ButtonVariant.subtle; compact: true; clicked => { root.settings-modal-open = false; root.cancel-settings-modal(); } }
+                        BgiButton {
+                            label: "保存参数";
+                            variant: ButtonVariant.primary;
+                            compact: true;
+                            clicked => {
+                                root.save-settings-modal();
+                                root.settings-modal-open = false;
+                            }
                         }
                     }
                 }
@@ -1425,19 +1663,28 @@ export component AppWindow inherits Window {
         if root.command-palette-open : Rectangle {
             width: 100%;
             height: 100%;
-            background: rgba(0, 0, 0, 0.50);
+            background: rgba(0, 0, 0, 0.65);
 
             TouchArea {
                 clicked => { root.command-palette-open = false; }
             }
 
-            BgiCard {
+            Rectangle {
                 width: Math.min(parent.width - 48px, 560px);
-                height: Math.min(parent.height - 96px, 420px);
+                height: Math.min(parent.height - 96px, 372px);
                 x: (parent.width - self.width) / 2;
                 y: Math.max(40px, (parent.height - self.height) / 3);
+                border-radius: Theme.radius-card;
+                background: Theme.bg-card;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: rgba(0, 0, 0, 0.45);
 
                 TouchArea {}
+
+                BgiCard {
+                    width: 100%;
+                    height: 100%;
 
                 HorizontalLayout {
                     spacing: 8px;
@@ -1449,13 +1696,18 @@ export component AppWindow inherits Window {
                     }
                     LineEdit {
                         horizontal-stretch: 1;
+                        height: 30px;
                         text <=> root.command-palette-query;
-                        placeholder-text: "输入页面、任务或操作名称... (Esc 关闭)";
+                        placeholder-text: "输入页面、任务或操作名称...";
                         font-size: Theme.font-ui;
-                        edited(t) => { root.command-palette-filter-changed(t); }
+                        init => { self.focus(); }
+                        edited(t) => {
+                            root.command-palette-selected = 0;
+                            root.command-palette-filter-changed(t);
+                        }
                         accepted(_) => {
                             if root.command-palette-items.length > 0 {
-                                root.command-palette-execute(root.command-palette-items[0].id);
+                                root.command-palette-execute(root.command-palette-items[Math.min(root.command-palette-selected, root.command-palette-items.length - 1)].id);
                                 root.command-palette-open = false;
                             }
                         }
@@ -1471,9 +1723,17 @@ export component AppWindow inherits Window {
 
                 Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                if root.command-palette-items.length > 0 : ListView {
+                if root.command-palette-items.length > 0 : cmd-list := ListView {
                     vertical-stretch: 1;
-                    for cmd in root.command-palette-items : Rectangle {
+                    property <int> tracked-selected: root.command-palette-selected;
+                    changed tracked-selected => {
+                        if self.tracked-selected * 48px < -self.content-y {
+                            self.content-y = -(self.tracked-selected * 48px);
+                        } else if (self.tracked-selected + 1) * 48px > -self.content-y + self.visible-height {
+                            self.content-y = -((self.tracked-selected + 1) * 48px - self.visible-height);
+                        }
+                    }
+                    for cmd[idx] in root.command-palette-items : Rectangle {
                         height: 48px;
                         background: transparent;
 
@@ -1481,7 +1741,7 @@ export component AppWindow inherits Window {
                             width: parent.width - 4px;
                             height: 44px;
                             border-radius: Theme.radius-block;
-                            background: cmd-touch.has-hover ? Theme.bg-hover : transparent;
+                            background: cmd-touch.has-hover ? Theme.bg-hover : (idx == root.command-palette-selected ? Theme.soft-blue : transparent);
 
                             cmd-touch := TouchArea {
                                 mouse-cursor: pointer;
@@ -1529,6 +1789,19 @@ export component AppWindow inherits Window {
                     title: "无匹配命令";
                     description: "尝试输入页面名称、任务关键字或操作。";
                     icon-name: IconName.search;
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: end;
+                    Text {
+                        text: "↑↓ 选择  ·  Enter 执行  ·  Esc 关闭";
+                        font-size: Theme.font-caption;
+                        color: Theme.text-muted;
+                    }
+                }
                 }
             }
         }

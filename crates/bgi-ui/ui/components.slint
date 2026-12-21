@@ -45,25 +45,30 @@ export component BgiButton inherits Rectangle {
     in property <bool> has-icon: false;
     in property <IconName> icon-name: IconName.play;
     in property <length> icon-size: 13px;
+    out property <bool> hovered: touch.has-hover;
     callback clicked();
 
     private property <bool> interactive: root.enabled && !root.loading;
     private property <bool> is-neutral: root.variant == ButtonVariant.subtle || root.variant == ButtonVariant.ghost;
-    private property <color> fg-color: !root.enabled ? Theme.text-muted :
+    private property <color> fg-color: !root.enabled ? Theme.text-secondary :
+                                       root.variant == ButtonVariant.soft-blue ? Theme.text-sky :
                                        (root.is-neutral ? Theme.text-primary : #ffffff);
 
-    height: root.compact ? 26px : 30px;
-    min-width: root.label == "" ? (root.compact ? 26px : 30px) : (root.compact ? 50px : 68px);
+    height: root.compact ? 28px : 32px;
+    min-width: root.label == "" ? (root.compact ? 28px : 32px) : (root.compact ? 50px : 68px);
     border-radius: Theme.radius-block;
-    border-width: root.variant == ButtonVariant.subtle ? 1px : 0px;
-    border-color: touch.has-hover && root.interactive ? Theme.accent-sky : Theme.border-strong;
-    background: !root.enabled ? (root.variant == ButtonVariant.ghost ? transparent : Theme.bg-card-alt) :
-                root.variant == ButtonVariant.primary ? (touch.has-hover ? Theme.accent-blue-hover : Theme.accent-blue) :
-                root.variant == ButtonVariant.success ? (touch.has-hover ? Theme.accent-green-hover : Theme.accent-green-btn) :
-                root.variant == ButtonVariant.danger  ? (touch.has-hover ? Theme.accent-red-hover : Theme.accent-red) :
-                root.variant == ButtonVariant.ghost   ? (touch.has-hover ? Theme.bg-hover : transparent) :
+    border-width: (root.variant == ButtonVariant.subtle || root.variant == ButtonVariant.soft-blue || (!root.enabled && root.variant != ButtonVariant.ghost)) ? 1px : 0px;
+    border-color: !root.enabled ? Theme.border-strong :
+                  root.variant == ButtonVariant.soft-blue ? (touch.has-hover && root.interactive ? Theme.accent-sky : rgba(59, 130, 246, 0.45)) :
+                  (touch.has-hover && root.interactive ? Theme.accent-sky : Theme.border-strong);
+    background: !root.enabled ? (root.variant == ButtonVariant.ghost ? transparent : Theme.bg-subtle-btn) :
+                root.variant == ButtonVariant.primary   ? (touch.has-hover ? Theme.accent-blue-hover : Theme.accent-blue) :
+                root.variant == ButtonVariant.soft-blue ? (touch.has-hover ? rgba(37, 99, 235, 0.28) : Theme.soft-blue) :
+                root.variant == ButtonVariant.success   ? (touch.has-hover ? Theme.accent-green-hover : Theme.accent-green-btn) :
+                root.variant == ButtonVariant.danger    ? (touch.has-hover ? Theme.accent-red-hover : Theme.accent-red) :
+                root.variant == ButtonVariant.ghost     ? (touch.has-hover ? Theme.bg-hover : transparent) :
                 (touch.has-hover ? Theme.bg-subtle-btn-hover : Theme.bg-subtle-btn);
-    opacity: root.loading ? 0.72 : 1.0;
+    opacity: !root.enabled ? 0.65 : (root.loading ? 0.72 : 1.0);
 
     animate background { duration: Theme.anim-fast; }
     animate border-color { duration: Theme.anim-fast; }
@@ -103,9 +108,13 @@ export component BgiBadge inherits Rectangle {
     in property <string> label;
     in property <color> text-color: Theme.text-sky;
     in property <color> bg-color: Theme.soft-sky;
+    in property <bool> bordered: false;
 
+    horizontal-stretch: 0;
     height: 20px;
     border-radius: 10px;
+    border-width: root.bordered ? 1px : 0px;
+    border-color: Theme.border-subtle;
     background: root.bg-color;
 
     HorizontalLayout {
@@ -118,6 +127,7 @@ export component BgiBadge inherits Rectangle {
             font-weight: 600;
             color: root.text-color;
             vertical-alignment: center;
+            overflow: elide;
         }
     }
 }
@@ -131,6 +141,9 @@ export component BgiCard inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border-subtle;
     background: root.alt ? Theme.bg-card-alt : Theme.bg-card;
+    drop-shadow-blur: Theme.dark ? 0px : 8px;
+    drop-shadow-offset-y: Theme.dark ? 0px : 2px;
+    drop-shadow-color: Theme.card-shadow;
 
     VerticalLayout {
         padding: 12px;
@@ -147,7 +160,7 @@ export component BgiCard inherits Rectangle {
             if root.subtitle != "" : Text {
                 text: root.subtitle;
                 font-size: Theme.font-body;
-                color: Theme.text-secondary;
+                color: Theme.text-muted;
                 wrap: word-wrap;
             }
         }
@@ -166,29 +179,31 @@ export component BgiCollapsibleCard inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border-subtle;
     background: root.alt ? Theme.bg-card-alt : Theme.bg-card;
-    clip: true;
+    drop-shadow-blur: Theme.dark ? 0px : 8px;
+    drop-shadow-offset-y: Theme.dark ? 0px : 2px;
+    drop-shadow-color: Theme.card-shadow;
 
     VerticalLayout {
         padding: 12px;
         spacing: root.expanded ? 10px : 0px;
+        alignment: start;
 
         Rectangle {
             border-radius: Theme.radius-block;
             background: header-touch.has-hover ? Theme.bg-hover : transparent;
-            min-height: 28px;
+            height: Math.max(28px, header-layout.preferred-height);
 
             header-touch := TouchArea {
                 mouse-cursor: pointer;
                 clicked => { root.expanded = !root.expanded; }
             }
 
-            HorizontalLayout {
+            header-layout := HorizontalLayout {
                 padding-left: 2px;
                 padding-right: 4px;
-                padding-top: 2px;
-                padding-bottom: 2px;
+                padding-top: 4px;
+                padding-bottom: 6px;
                 spacing: 8px;
-                alignment: start;
 
                 BgiIcon {
                     name: root.expanded ? IconName.chevron-down : IconName.chevron-right;
@@ -239,9 +254,10 @@ export component BgiToggleRow inherits Rectangle {
     in property <bool> enabled: true;
     callback toggled(bool);
 
-    min-height: root.description == "" ? 32px : 44px;
+    min-height: root.description == "" ? 30px : 44px;
     border-radius: Theme.radius-block;
     background: touch.has-hover && root.enabled ? Theme.bg-hover : transparent;
+    border-width: 0px;
     opacity: root.enabled ? 1.0 : 0.6;
 
     touch := TouchArea {
@@ -254,11 +270,11 @@ export component BgiToggleRow inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 8px;
-        padding-right: 8px;
+        padding-left: 0px;
+        padding-right: 0px;
         padding-top: 4px;
         padding-bottom: 4px;
-        spacing: 10px;
+        spacing: 12px;
         alignment: space-between;
 
         VerticalLayout {
@@ -281,10 +297,10 @@ export component BgiToggleRow inherits Rectangle {
 
         // Custom switch pill
         Rectangle {
-            width: 38px;
+            width: 36px;
             height: 20px;
             border-radius: 10px;
-            background: root.checked ? Theme.accent-blue : Theme.border-strong;
+            background: !root.enabled ? Theme.border-strong : (root.checked ? Theme.accent-blue : Theme.border-strong);
             y: (parent.height - self.height) / 2;
 
             animate background { duration: Theme.anim-fast; }
@@ -294,7 +310,11 @@ export component BgiToggleRow inherits Rectangle {
                 height: 14px;
                 border-radius: 7px;
                 background: #ffffff;
-                x: root.checked ? 21px : 3px;
+                border-width: Theme.dark ? 0px : 1px;
+                border-color: rgba(15, 23, 42, 0.12);
+                drop-shadow-blur: 3px;
+                drop-shadow-color: rgba(15, 23, 42, 0.18);
+                x: root.checked ? 19px : 3px;
                 y: 3px;
                 animate x { duration: Theme.anim-fast; }
             }
@@ -307,11 +327,14 @@ export component BgiInputRow inherits HorizontalLayout {
     in-out property <string> text;
     in property <string> placeholder: "";
     in property <length> label-width: 140px;
+    in property <length> input-width: 0px;
+    in property <bool> enabled: true;
     callback edited(string);
     callback accepted(string);
 
     spacing: 8px;
     alignment: stretch;
+    opacity: root.enabled ? 1.0 : 0.55;
 
     Text {
         text: root.label;
@@ -319,10 +342,15 @@ export component BgiInputRow inherits HorizontalLayout {
         font-size: Theme.font-ui;
         color: Theme.text-secondary;
         vertical-alignment: center;
+        overflow: elide;
     }
 
     LineEdit {
-        horizontal-stretch: 1;
+        horizontal-stretch: root.input-width > 0px ? 0 : 1;
+        min-width: root.input-width > 0px ? root.input-width : 60px;
+        max-width: root.input-width > 0px ? root.input-width : 10000px;
+        height: 30px;
+        enabled: root.enabled;
         text <=> root.text;
         placeholder-text: root.placeholder;
         font-size: Theme.font-ui;
@@ -416,9 +444,8 @@ export component BgiEmptyState inherits Rectangle {
 
     min-height: 120px;
     border-radius: Theme.radius-card;
-    border-width: 1px;
-    border-color: Theme.border-subtle;
-    background: Theme.bg-card-alt;
+    border-width: 0px;
+    background: transparent;
 
     VerticalLayout {
         padding: 20px;
@@ -491,13 +518,22 @@ export component ConfirmDialog inherits Rectangle {
         clicked => { root.cancel(); }
     }
 
-    if root.open : BgiCard {
-        width: 420px;
+    if root.open : Rectangle {
+        width: Math.min(parent.width - 48px, 420px);
+        height: confirm-card.preferred-height;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-card;
+        background: Theme.bg-card;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: rgba(0, 0, 0, 0.45);
 
         // Absorb clicks inside the dialog card
         TouchArea {}
+
+        confirm-card := BgiCard {
+            width: 100%;
 
         HorizontalLayout {
             spacing: 10px;
@@ -553,6 +589,7 @@ export component ConfirmDialog inherits Rectangle {
                 clicked => { root.accept(); }
             }
         }
+        }
     }
 }
 
@@ -601,10 +638,11 @@ export component BgiStatBox inherits Rectangle {
     clip: true;
 
     if root.accent-color != transparent : Rectangle {
-        x: 0px;
-        y: 0px;
+        x: 4px;
+        y: 8px;
         width: 3px;
-        height: parent.height;
+        height: max(8px, parent.height - 16px);
+        border-radius: 1.5px;
         background: root.accent-color;
     }
 

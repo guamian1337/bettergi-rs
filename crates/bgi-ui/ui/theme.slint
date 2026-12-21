@@ -2,6 +2,7 @@ import "../../../assets/MiSans-Regular.ttf";
 
 export enum ButtonVariant {
     primary,
+    soft-blue,
     success,
     danger,
     subtle,
@@ -31,21 +32,22 @@ export global Theme {
 
     // 4-layer surface hierarchy (dark & light grayscale separation)
     // Layer 0: app canvas
-    out property <color> bg-canvas: dark ? #10141d : #f1f5f9;
+    out property <color> bg-canvas: dark ? #0c1017 : #e8eef5;
     // Layer 1: chrome / navigation bars
     out property <color> bg-sidebar: dark ? #151a25 : #f8fafc;
     out property <color> bg-topbar: dark ? #151a25 : #f8fafc;
     // Layer 2: elevated cards
-    out property <color> bg-card: dark ? #191f2c : #ffffff;
+    out property <color> bg-card: dark ? #161c29 : #ffffff;
     // Layer 3: nested panels / subtle wells / inputs
-    out property <color> bg-card-alt: dark ? #1f2737 : #f4f6f9;
-    out property <color> bg-input: dark ? #111620 : #ffffff;
-    out property <color> bg-hover: dark ? #273146 : #e9eff6;
-    out property <color> bg-subtle-btn: dark ? #263044 : #edf1f6;
-    out property <color> bg-subtle-btn-hover: dark ? #33415c : #dfe6ef;
+    out property <color> bg-card-alt: dark ? #1f2737 : #f1f5f9;
+    out property <color> bg-input: dark ? #111620 : #f8fafc;
+    out property <color> bg-hover: dark ? #273146 : #e2e8f0;
+    out property <color> bg-subtle-btn: dark ? #263044 : #eef2f7;
+    out property <color> bg-subtle-btn-hover: dark ? #33415c : #dde5ef;
 
-    out property <color> border-subtle: dark ? #293245 : #dde3ec;
-    out property <color> border-strong: dark ? #3a4762 : #c2ccd9;
+    out property <color> border-subtle: dark ? rgba(255, 255, 255, 0.08) : #cbd5e1;
+    out property <color> border-strong: dark ? #3a4762 : #94a3b8;
+    out property <color> card-shadow: dark ? transparent : rgba(15, 23, 42, 0.06);
 
     // WCAG AA contrast text tokens
     out property <color> text-primary: dark ? #f1f5f9 : #0f172a;
@@ -86,10 +88,10 @@ export global Theme {
     out property <length> font-caption: 11px;
     out property <length> font-body: 12px;
     out property <length> font-ui: 13px;
-    out property <length> font-title: 15px;
-    out property <length> font-display: 18px;
+    out property <length> font-title: 16px;
+    out property <length> font-display: 19px;
 
-    out property <length> radius-card: 8px;
+    out property <length> radius-card: 10px;
     out property <length> radius-block: 6px;
 
     out property <duration> anim-fast: 120ms;
@@ -114,6 +116,7 @@ export struct PathItem {
     skipped-text: string,
     selected: bool,
     active: bool,
+    in-target-group: bool,
 }
 
 export struct ScriptGroupItem {
@@ -141,6 +144,7 @@ export struct JsScriptItem {
     description: string,
     has-settings: bool,
     running: bool,
+    in-target-group: bool,
 }
 
 export struct RepoItem {
@@ -154,6 +158,7 @@ export struct RepoItem {
     last-updated: string,
     has-update: bool,
     subscribed: bool,
+    pending: bool,
 }
 
 export struct HotkeyItem {
