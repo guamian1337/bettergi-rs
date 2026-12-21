@@ -7,6 +7,7 @@ export component SettingsPage inherits VerticalLayout {
 
     // General
     in-out property <bool> dark-theme: true;
+    in-out property <int> ui-render-mode-idx; // 0=auto, 1=gpu, 2=cpu
     in-out property <string> preferred-process;
     in-out property <string> assets-dir;
     in-out property <bool> restore-focus-on-lost;
@@ -89,6 +90,19 @@ export component SettingsPage inherits VerticalLayout {
                         description: "切换 BetterGI-RS 的深色/浅色界面主题";
                         checked <=> root.dark-theme;
                         toggled(v) => { root.toggle-theme(v); }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "界面渲染模式"; width: 140px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+                        ComboBox {
+                            width: 340px;
+                            height: 30px;
+                            model: ["自动（本地 GPU / 远程 CPU）", "GPU 加速（Skia）", "CPU 软件渲染（Skia Software）"];
+                            current-index <=> root.ui-render-mode-idx;
+                            selected(_) => { root.save-general-settings(); }
+                        }
+                        Text { text: "重启生效"; font-size: Theme.font-caption; color: Theme.text-muted; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; }
                     }
                     HorizontalLayout {
                         spacing: 8px;

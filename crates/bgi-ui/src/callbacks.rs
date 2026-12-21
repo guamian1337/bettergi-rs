@@ -1843,6 +1843,18 @@ pub(crate) fn wire_callbacks(
                 if gray_mode != cur_cfg.map_gray_mode {
                     st.send_cmd_silent("设置灰度缓存模式", CoreCommand::SetMapGrayMode(gray_mode.to_string()));
                 }
+                let render_mode = match w.get_ui_render_mode_idx() {
+                    1 => "gpu",
+                    2 => "cpu",
+                    _ => "auto",
+                };
+                let cur_render_mode = cur_cfg.ui_render_mode.trim().to_ascii_lowercase();
+                if render_mode != cur_render_mode {
+                    st.send_cmd_silent(
+                        "设置界面渲染模式",
+                        CoreCommand::SetUiRenderMode(render_mode.to_string()),
+                    );
+                }
                 let e_cls = w.get_enable_e_skill_classify();
                 if e_cls != cur_cfg.enable_e_skill_classify {
                     st.send_cmd_silent("设置 E 技能分类", CoreCommand::SetEnableESkillClassify(e_cls));

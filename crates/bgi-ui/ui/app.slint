@@ -162,7 +162,7 @@ component NavSidebarItem inherits Rectangle {
 export component AppWindow inherits Window {
     in property <string> window-title: "BetterGI-RS";
     title: root.window-title;
-    default-font-family: "MiSans";
+    default-font-family: "Microsoft YaHei UI";
     preferred-width: 1280px;
     preferred-height: 820px;
     min-width: 360px;
@@ -417,6 +417,7 @@ export component AppWindow inherits Window {
     in-out property <string> assets-dir: "";
     in-out property <bool> restore-focus-on-lost: false;
     in-out property <int> map-gray-mode-idx: 0;
+    in-out property <int> ui-render-mode-idx: 0;
     in-out property <bool> enable-e-skill-classify: false;
     in-out property <bool> telemetry-jsonl-enabled: false;
     in property <string> runtime-metrics-summary: "";
@@ -1481,6 +1482,7 @@ export component AppWindow inherits Window {
                 assets-dir <=> root.assets-dir;
                 restore-focus-on-lost <=> root.restore-focus-on-lost;
                 map-gray-mode-idx <=> root.map-gray-mode-idx;
+                ui-render-mode-idx <=> root.ui-render-mode-idx;
                 enable-e-skill-classify <=> root.enable-e-skill-classify;
                 telemetry-jsonl-enabled <=> root.telemetry-jsonl-enabled;
                 runtime-metrics-summary: root.runtime-metrics-summary;

@@ -802,6 +802,13 @@ fn hydrate_config_drafts(w: &AppWindow, cfg: &CoreConfig, prev: Option<&CoreConf
     sync_field!(|p: &CoreConfig| p.map_gray_mode != cfg.map_gray_mode, {
         w.set_map_gray_mode_idx(if cfg.map_gray_mode == "resident" { 1 } else { 0 });
     });
+    sync_field!(|p: &CoreConfig| p.ui_render_mode != cfg.ui_render_mode, {
+        w.set_ui_render_mode_idx(match cfg.ui_render_mode.trim().to_ascii_lowercase().as_str() {
+            "gpu" => 1,
+            "cpu" => 2,
+            _ => 0,
+        });
+    });
     sync_field!(
         |p: &CoreConfig| p.enable_e_skill_classify != cfg.enable_e_skill_classify,
         {

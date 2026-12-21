@@ -118,6 +118,11 @@ pub struct CoreConfig {
     /// "resident"=全量常驻（原版行为）。可用环境变量 BGI_MAP_GRAY_MODE 临时覆盖。
     #[serde(default = "default_map_gray_mode")]
     pub map_gray_mode: String,
+    /// 界面渲染模式："auto"=本地 GPU (`winit-skia`) / RDP 远程会话 CPU (`winit-skia-software`)（默认），
+    /// "gpu"=强制 GPU (`winit-skia`)，"cpu"=强制 CPU 软件渲染 (`winit-skia-software`)。
+    /// 环境变量 `SLINT_BACKEND` 优先级高于此配置，修改后需重启生效。
+    #[serde(default = "default_ui_render_mode")]
+    pub ui_render_mode: String,
     #[serde(default)]
     pub enable_e_skill_classify: bool,
     #[serde(default)]
@@ -238,6 +243,10 @@ fn default_map_gray_mode() -> String {
     "lazy".to_string()
 }
 
+fn default_ui_render_mode() -> String {
+    "auto".to_string()
+}
+
 impl Default for CoreConfig {
     fn default() -> Self {
         Self {
@@ -279,6 +288,7 @@ impl Default for CoreConfig {
             auto_cook_stop_on_recover: true,
             auto_cook_timeout_ms: default_auto_cook_timeout(),
             map_gray_mode: "lazy".to_string(),
+            ui_render_mode: "auto".to_string(),
             enable_e_skill_classify: false,
             task_limits: TaskLimitsConfig::default(),
             fishing_dry_run: true,

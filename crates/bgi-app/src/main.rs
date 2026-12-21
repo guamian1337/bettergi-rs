@@ -89,19 +89,45 @@ fn parse_cli_args() -> CliArgs {
     out
 }
 
-fn configure_slint_backend(force_software: bool) -> bool {
-    if std::env::var_os("SLINT_BACKEND").is_some() {
-        return false;
+enum SlintBackendDecision {
+    EnvOverride(String),
+    Configured {
+        backend: &'static str,
+        reason: &'static str,
+    },
+}
+
+fn configure_slint_backend(force_software: bool, configured_mode: &str) -> SlintBackendDecision {
+    if let Some(existing) = std::env::var_os("SLINT_BACKEND") {
+        return SlintBackendDecision::EnvOverride(existing.to_string_lossy().into_owned());
     }
     let is_remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
-    if force_software || is_remote {
-        // Safe: invoked on the main thread before spawning any worker threads or Slint.
-        unsafe {
-            std::env::set_var("SLINT_BACKEND", "winit-software");
+    let (backend, reason) = if force_software {
+        ("winit-skia-software", "--software-ui 参数")
+    } else {
+        match configured_mode.trim().to_ascii_lowercase().as_str() {
+            "cpu" => ("winit-skia-software", "配置 ui_render_mode=cpu"),
+            "gpu" => ("winit-skia", "配置 ui_render_mode=gpu"),
+            "auto" if is_remote => (
+                "winit-skia-software",
+                "配置 ui_render_mode=auto 且检测到 RDP 远程会话",
+            ),
+            "auto" => ("winit-skia", "配置 ui_render_mode=auto 且为本地会话"),
+            _ if is_remote => (
+                "winit-skia-software",
+                "ui_render_mode 值无效，回退自动策略（RDP 远程会话 -> CPU）",
+            ),
+            _ => (
+                "winit-skia",
+                "ui_render_mode 值无效，回退自动策略（本地会话 -> GPU）",
+            ),
         }
-        return true;
+    };
+    // Safe: invoked on the main thread before spawning any worker threads or Slint.
+    unsafe {
+        std::env::set_var("SLINT_BACKEND", backend);
     }
-    false
+    SlintBackendDecision::Configured { backend, reason }
 }
 
 fn main() {
@@ -110,20 +136,26 @@ fn main() {
     }
 
     let cli = parse_cli_args();
-    let forced_software = configure_slint_backend(cli.software_ui);
     config_store::init_data_dir(cli.profile.as_deref(), cli.data_dir.as_deref());
     config_store::ensure_app_directories_and_migrate();
     let persisted_config_path = config_store::config_path();
     let (initial_config, config_load_error) =
         config_store::load_initial_config(&persisted_config_path);
+    let backend_decision =
+        configure_slint_backend(cli.software_ui, &initial_config.ui_render_mode);
     let initial_snapshot = UiSnapshot {
         config: initial_config,
         ..UiSnapshot::default()
     };
     let (client, dispatcher, core_endpoint) = create_control_bus(initial_snapshot.clone());
     let _log_guard = logging::init_logging(core_endpoint.log_publisher());
-    if forced_software {
-        tracing::info!("检测到 --software-ui 或 RDP 远程会话，已自动启用 SLINT_BACKEND=winit-software");
+    match &backend_decision {
+        SlintBackendDecision::EnvOverride(val) => {
+            tracing::info!("检测到环境变量 SLINT_BACKEND={val}，已优先使用（忽略 ui_render_mode 配置）");
+        }
+        SlintBackendDecision::Configured { backend, reason } => {
+            tracing::info!("已选择 Slint 后端 SLINT_BACKEND={backend}（原因：{reason}）");
+        }
     }
     if initial_snapshot.config.telemetry_jsonl_enabled
         && let Some(store) = telemetry::global_store()

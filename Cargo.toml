@@ -37,7 +37,7 @@ wry = "0.58.2"
 slint = { version = "1.19.1", default-features = false, features = [
     "std",
     "backend-winit",
-    "renderer-femtovg",
+    "renderer-skia",
     "renderer-software",
     "compat-1-2",
     "raw-window-handle-06",
@@ -48,6 +48,7 @@ ab_glyph = "0.2.33"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray"] }
 opencv = { version = "0.102.0", default-features = false, features = [
     "calib3d",
+    "clang-runtime",
     "features2d",
     "imgcodecs",
     "imgproc",

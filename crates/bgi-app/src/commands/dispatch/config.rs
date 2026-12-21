@@ -258,6 +258,29 @@ pub(super) async fn try_handle(
             );
             Ok(())
         }
+        CoreCommand::SetUiRenderMode(mode) => {
+            let normalized = mode.trim().to_ascii_lowercase();
+            if !matches!(normalized.as_str(), "auto" | "gpu" | "cpu") {
+                return Err(format!(
+                    "无效的界面渲染模式: {mode}（仅支持 auto、gpu 或 cpu）"
+                ));
+            }
+            snapshot.config.ui_render_mode = normalized.clone();
+            let env_note = if let Some(val) = std::env::var_os("SLINT_BACKEND") {
+                format!(
+                    "；注意：当前环境变量 SLINT_BACKEND={} 优先于此配置",
+                    val.to_string_lossy()
+                )
+            } else {
+                String::new()
+            };
+            core.emit_log(
+                LogLevel::Info,
+                "Config",
+                format!("界面渲染模式已设为: {normalized}（重启生效{env_note}）"),
+            );
+            Ok(())
+        }
         CoreCommand::SetEnableESkillClassify(enabled) => {
             snapshot.config.enable_e_skill_classify = enabled;
             core.emit_log(

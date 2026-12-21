@@ -134,6 +134,7 @@ pub enum CoreCommand {
     SetPreferredProcess(String),
     SetRestoreFocusOnLost(bool),
     SetMapGrayMode(String),
+    SetUiRenderMode(String),
     SetEnableESkillClassify(bool),
     RefreshPaths,
     SelectPath {
