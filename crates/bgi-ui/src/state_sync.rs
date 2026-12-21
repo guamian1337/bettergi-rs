@@ -821,6 +821,31 @@ fn hydrate_config_drafts(w: &AppWindow, cfg: &CoreConfig, prev: Option<&CoreConf
             );
         }
     );
+    sync_field!(|p: &CoreConfig| p.teleport_mode != cfg.teleport_mode, {
+        w.set_teleport_mode_idx(
+            match cfg.teleport_mode.trim().to_ascii_lowercase().as_str() {
+                "gemini" => 1,
+                _ => 0,
+            },
+        );
+    });
+    sync_field!(
+        |p: &CoreConfig| (p.gemini_tp_op_delay_scale - cfg.gemini_tp_op_delay_scale).abs() > 1e-3,
+        {
+            let idx = ((cfg.gemini_tp_op_delay_scale.clamp(0.2, 3.0) / 0.2).round() as i32 - 1)
+                .clamp(0, 14);
+            w.set_gemini_tp_op_delay_idx(idx);
+        }
+    );
+    sync_field!(
+        |p: &CoreConfig| (p.gemini_tp_recog_delay_scale - cfg.gemini_tp_recog_delay_scale).abs()
+            > 1e-3,
+        {
+            let idx = ((cfg.gemini_tp_recog_delay_scale.clamp(0.2, 3.0) / 0.2).round() as i32 - 1)
+                .clamp(0, 14);
+            w.set_gemini_tp_recog_delay_idx(idx);
+        }
+    );
     sync_field!(
         |p: &CoreConfig| p.enable_e_skill_classify != cfg.enable_e_skill_classify,
         {

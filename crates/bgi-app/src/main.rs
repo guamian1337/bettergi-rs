@@ -141,6 +141,11 @@ fn main() {
     let persisted_config_path = config_store::config_path();
     let (initial_config, config_load_error) =
         config_store::load_initial_config(&persisted_config_path);
+    pathing_host::set_live_teleport_mode(&initial_config.teleport_mode);
+    pathing_host::set_live_gemini_delay_scales(
+        initial_config.gemini_tp_op_delay_scale,
+        initial_config.gemini_tp_recog_delay_scale,
+    );
     let backend_decision =
         configure_slint_backend(cli.software_ui, &initial_config.ui_render_mode);
     let initial_snapshot = UiSnapshot {

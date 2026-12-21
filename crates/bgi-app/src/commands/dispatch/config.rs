@@ -296,6 +296,40 @@ pub(super) async fn try_handle(
             );
             Ok(())
         }
+        CoreCommand::SetTeleportMode(mode) => {
+            let normalized = mode.trim().to_ascii_lowercase();
+            if !matches!(normalized.as_str(), "legacy" | "gemini") {
+                return Err(format!(
+                    "无效的传送引擎: {mode}（仅支持 legacy 或 gemini）"
+                ));
+            }
+            snapshot.config.teleport_mode = normalized.clone();
+            crate::pathing_host::set_live_teleport_mode(&normalized);
+            core.emit_log(
+                LogLevel::Info,
+                "Config",
+                format!("传送引擎已设为: {normalized}（即时生效）"),
+            );
+            Ok(())
+        }
+        CoreCommand::SetGeminiTeleportDelayScales {
+            op_delay_scale,
+            recog_delay_scale,
+        } => {
+            let op = crate::pathing_host::normalize_gemini_delay_scale(op_delay_scale);
+            let recog = crate::pathing_host::normalize_gemini_delay_scale(recog_delay_scale);
+            snapshot.config.gemini_tp_op_delay_scale = op;
+            snapshot.config.gemini_tp_recog_delay_scale = recog;
+            crate::pathing_host::set_live_gemini_delay_scales(op, recog);
+            core.emit_log(
+                LogLevel::Info,
+                "Config",
+                format!(
+                    "基米传送延时倍率已设为: 操作={op:.1}×, 识别={recog:.1}×（即时生效）"
+                ),
+            );
+            Ok(())
+        }
         CoreCommand::SetEnableESkillClassify(enabled) => {
             snapshot.config.enable_e_skill_classify = enabled;
             core.emit_log(

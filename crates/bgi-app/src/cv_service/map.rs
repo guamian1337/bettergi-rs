@@ -282,6 +282,22 @@ impl CvOcrServices {
         }
     }
 
+    pub fn count_bigmap_viewport_keypoints(
+        &mut self,
+        center_x: f32,
+        center_y: f32,
+        zoom: f32,
+        map_scale_factor: f32,
+    ) -> Option<usize> {
+        if !self.active_map.is_teyvat() {
+            let kind = self.active_map;
+            let matcher = self.ensure_submap(kind).ok()?;
+            Some(matcher.count_viewport_keypoints(center_x, center_y, zoom, map_scale_factor))
+        } else {
+            let matcher = self.ensure_sift().ok()?;
+            Some(matcher.count_viewport_keypoints(center_x, center_y, zoom, map_scale_factor))
+        }
+    }
 
     pub(crate) fn probe_minimap(
         &mut self,

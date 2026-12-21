@@ -305,18 +305,32 @@ pub fn should_switch_country(
     target_x: f64,
     target_y: f64,
 ) -> Option<&'static CountryAnchor> {
-    let best = TEYVAT_COUNTRY_ANCHORS
-        .iter()
-        .map(|a| (a, distance_2d(a.x, a.y, target_x, target_y)))
-        .min_by(|a, b| a.1.total_cmp(&b.1));
+    let target_anchor = crate::tp_db::infer_teyvat_country(target_x as f32, target_y as f32)
+        .filter(|&(_, dist)| dist <= 2500.0)
+        .and_then(|(name, _)| TEYVAT_COUNTRY_ANCHORS.iter().find(|a| a.name == name))
+        .or_else(|| {
+            TEYVAT_COUNTRY_ANCHORS
+                .iter()
+                .min_by(|a, b| {
+                    distance_2d(a.x, a.y, target_x, target_y)
+                        .total_cmp(&distance_2d(b.x, b.y, target_x, target_y))
+                })
+        })?;
 
-    let (best_anchor, best_dist) = best?;
+    let best_dist = distance_2d(target_anchor.x, target_anchor.y, target_x, target_y);
     match current_center {
-        None => Some(best_anchor),
+        None => Some(target_anchor),
         Some((cx, cy)) => {
             let cur_dist = distance_2d(cx, cy, target_x, target_y);
+            let cur_country =
+                crate::tp_db::infer_teyvat_country(cx as f32, cy as f32).map(|(name, _)| name);
+            if (target_anchor.name == "稻妻") != (cur_country == Some("稻妻"))
+                && cur_dist > 700.0
+            {
+                return Some(target_anchor);
+            }
             if cur_dist > 900.0 && best_dist + 450.0 < cur_dist {
-                Some(best_anchor)
+                Some(target_anchor)
             } else {
                 None
             }
@@ -492,6 +506,19 @@ mod tests {
         // From Liyue to Inazuma -> switch to 稻妻.
         let picked = should_switch_country(Some((270.0, -666.0)), -4350.0, -3010.0).unwrap();
         assert_eq!(picked.name, "稻妻");
+
+        // Watatsumi (-755.6, -4001.1) -> 稻妻 both from None and from Liyue.
+        let wata_none = should_switch_country(None, -755.6, -4001.1).unwrap();
+        assert_eq!(wata_none.name, "稻妻");
+        let wata_liyue = should_switch_country(Some((270.0, -666.0)), -755.6, -4001.1).unwrap();
+        assert_eq!(wata_liyue.name, "稻妻");
+
+        // Nod-Krai anchor resolves to 挪德卡莱 from mainland.
+        let nk = should_switch_country(Some((270.0, -666.0)), 9542.25, 1661.84).unwrap();
+        assert_eq!(nk.name, "挪德卡莱");
+
+        // Mainland point stays within region when already nearby.
+        assert!(should_switch_country(Some((4515.0, 3631.0)), 4423.7, 4149.9).is_none());
 
         // Traditional OCR variant normalization works cleanly.
         assert_eq!(normalize_region_ocr_text(" 須 彌 "), "须弥");

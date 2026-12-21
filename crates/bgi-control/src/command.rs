@@ -63,7 +63,7 @@ pub enum CoreEvent {
 }
 
 /// Commands sent from UI/Tray to core with optional completion receipt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CoreCommand {
     RefreshWindows,
     SelectWindow {
@@ -136,6 +136,11 @@ pub enum CoreCommand {
     SetMapGrayMode(String),
     SetUiRenderMode(String),
     SetWgcReadbackMode(String),
+    SetTeleportMode(String),
+    SetGeminiTeleportDelayScales {
+        op_delay_scale: f32,
+        recog_delay_scale: f32,
+    },
     SetEnableESkillClassify(bool),
     RefreshPaths,
     SelectPath {

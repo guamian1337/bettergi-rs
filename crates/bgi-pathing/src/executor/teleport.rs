@@ -138,11 +138,12 @@ impl TpTask {
             }
         }
 
-        let mut selected = false;
+        let mut selected_click: Option<(f32, f32)> = None;
         let mut zoom_outs = 0usize;
         let mut zoom_ins = 0usize;
         let mut stall_count = 0usize;
         let mut last_center: Option<(f64, f64)> = None;
+        let mut recovery_reanchored = false;
 
         for step in 0..22 {
             if host.is_cancelled() {
@@ -205,7 +206,7 @@ impl TpTask {
                     );
                     host.mouse_left_click_client(cx.round() as i32, cy.round() as i32);
                     host.sleep_ms(450);
-                    selected = true;
+                    selected_click = Some((cx, cy));
                     break;
                 }
             }
@@ -262,24 +263,26 @@ impl TpTask {
                 let oy_i = (oy * scale).round() as i32;
                 let pad_x = (140.0 * scale).round() as i32;
                 let pad_y = (120.0 * scale).round() as i32;
-                let max_x = (w as i32) - pad_x;
-                let max_y = (h as i32) - pad_y;
-                if x1 + ox_i >= pad_x
-                    && x1 + ox_i <= max_x
-                    && x2 + ox_i >= pad_x
-                    && x2 + ox_i <= max_x
-                {
-                    x1 += ox_i;
-                    x2 += ox_i;
-                }
-                if y1 + oy_i >= pad_y
-                    && y1 + oy_i <= max_y
-                    && y2 + oy_i >= pad_y
-                    && y2 + oy_i <= max_y
-                {
-                    y1 += oy_i;
-                    y2 += oy_i;
-                }
+                let max_x = ((w as i32) - pad_x).max(pad_x);
+                let max_y = ((h as i32) - pad_y).max(pad_y);
+                let min_shift_x = (pad_x - x1.min(x2)).max(pad_x - x1.max(x2));
+                let max_shift_x = (max_x - x1.max(x2)).min(max_x - x1.min(x2));
+                let clamped_ox = if min_shift_x <= max_shift_x {
+                    ox_i.clamp(min_shift_x, max_shift_x)
+                } else {
+                    0
+                };
+                let min_shift_y = (pad_y - y1.min(y2)).max(pad_y - y1.max(y2));
+                let max_shift_y = (max_y - y1.max(y2)).min(max_y - y1.min(y2));
+                let clamped_oy = if min_shift_y <= max_shift_y {
+                    oy_i.clamp(min_shift_y, max_shift_y)
+                } else {
+                    0
+                };
+                x1 = (x1 + clamped_ox).clamp(pad_x, max_x);
+                x2 = (x2 + clamped_ox).clamp(pad_x, max_x);
+                y1 = (y1 + clamped_oy).clamp(pad_y, max_y);
+                y2 = (y2 + clamped_oy).clamp(pad_y, max_y);
             }
 
             host.on_log(
@@ -291,20 +294,101 @@ impl TpTask {
                 ),
             );
             host.mouse_drag_client(x1, y1, x2, y2);
-            host.sleep_ms(200);
+            host.sleep_ms(320);
 
             bigmap = match host.capture_bigmap()? {
                 Some(bm) if bm.inliers >= 12 => bm,
-                _ => Self::capture_bigmap_after_zoom(host, w, h, -5, 240)?
-                    .ok_or_else(|| "拖拽大地图后 SIFT 定位失效".to_string())?,
+                _ => {
+                    last_center = None;
+                    host.sleep_ms(250);
+                    if let Some(bm) = host.capture_bigmap()?
+                        && bm.inliers >= 12
+                    {
+                        bm
+                    } else if let Some(bm) = Self::capture_bigmap_after_zoom(host, w, h, -5, 240)?
+                        && bm.inliers >= 12
+                    {
+                        bm
+                    } else if let Some(bm) = Self::capture_bigmap_after_zoom(host, w, h, 3, 240)?
+                        && bm.inliers >= 12
+                    {
+                        bm
+                    } else if is_teyvat && !recovery_reanchored {
+                        recovery_reanchored = true;
+                        let target_anchor = crate::tp_db::infer_teyvat_country(tp_x as f32, tp_y as f32)
+                            .and_then(|(name, _)| {
+                                crate::planner::TEYVAT_COUNTRY_ANCHORS
+                                    .iter()
+                                    .find(|a| a.name == name)
+                            })
+                            .or_else(|| should_switch_country(None, tp_x, tp_y));
+                        if let Some(anchor) = target_anchor
+                            && Self::switch_country_map(host, anchor, w, h)?
+                        {
+                            host.sleep_ms(300);
+                            if let Some(bm) = host.capture_bigmap()?
+                                && bm.inliers >= 12
+                            {
+                                bm
+                            } else if let Some(bm) =
+                                Self::capture_bigmap_after_zoom(host, w, h, -5, 240)?
+                                && bm.inliers >= 12
+                            {
+                                bm
+                            } else {
+                                return Err("拖拽大地图后 SIFT 定位失效（重切地区后仍失败）".to_string());
+                            }
+                        } else {
+                            return Err("拖拽大地图后 SIFT 定位失效".to_string());
+                        }
+                    } else {
+                        return Err("拖拽大地图后 SIFT 定位失效".to_string());
+                    }
+                }
             };
         }
 
-        if !selected {
+        let Some((click_x, click_y)) = selected_click else {
             return Err(format!("拖拽超过上限仍未接近传送点 ({tp_x:.1}, {tp_y:.1})"));
+        };
+
+        if Self::confirm_teleport_panel(host)? {
+            return Ok(());
         }
 
-        Self::confirm_teleport_panel(host)
+        // First click missed the teleport button — retry click once, then slight zoom-in + click.
+        let w = bigmap.projection.frame_width;
+        let h = bigmap.projection.frame_height;
+        host.on_log(
+            LogLevel::Warn,
+            format!(
+                "TpTask: 首次点击 ({:.0}, {:.0}) 未识别到传送确认按钮，重试点击一次",
+                click_x, click_y
+            ),
+        );
+        host.mouse_left_click_client(click_x.round() as i32, (click_y - 6.0).round() as i32);
+        host.sleep_ms(450);
+        if Self::confirm_teleport_panel(host)? {
+            return Ok(());
+        }
+
+        host.on_log(
+            LogLevel::Warn,
+            "TpTask: 重试点击仍未命中传送面板，尝试轻微放大 (+3) 后重新定位点击".to_string(),
+        );
+        if let Some(bm) = Self::capture_bigmap_after_zoom(host, w, h, 3, 240)?
+            && bm.inliers >= 12
+            && let Some((rx, ry)) = project_bigmap_click(&bm.projection, tp_x, tp_y)
+        {
+            host.mouse_left_click_client(rx.round() as i32, ry.round() as i32);
+            host.sleep_ms(450);
+            if Self::confirm_teleport_panel(host)? {
+                return Ok(());
+            }
+        }
+
+        host.key_tap(VK_ESCAPE, 40);
+        Err("TpTask: 点击地图点位后未识别到「传送」确认按钮".to_string())
     }
 
     fn switch_to_ground_map_layer_if_needed<H: PathingHost + ?Sized>(
@@ -535,20 +619,54 @@ impl TpTask {
         Ok(false)
     }
 
-    fn confirm_teleport_panel<H: PathingHost + ?Sized>(host: &mut H) -> Result<(), String> {
-        for attempt in 0..3 {
+    fn normalize_teleport_ocr(text: &str) -> String {
+        text.trim()
+            .chars()
+            .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+            .filter(|c| !matches!(c, '·' | '，' | '。' | '、' | '！' | '？' | '：' | '；' | '（' | '）' | '「' | '」' | '【' | '】'))
+            .map(|c| match c {
+                '傳' => '传',
+                '錨' => '锚',
+                '點' => '点',
+                    '祕' => '秘',
+                _ => c,
+            })
+            .collect::<String>()
+            .to_ascii_lowercase()
+    }
+
+    fn confirm_teleport_panel<H: PathingHost + ?Sized>(host: &mut H) -> Result<bool, String> {
+        let mut clicked_candidates: Vec<(String, i32, i32)> = Vec::new();
+        let mut last_hits: Vec<String> = Vec::new();
+
+        for attempt in 0..5 {
             if host.is_cancelled() {
                 return Err("已取消".to_string());
             }
             let hits = host.capture_ocr_roi(0.55, 0.25, 0.99, 0.98)?;
-            if let Some(tp_btn) = hits
+            last_hits = hits.iter().map(|h| format!("'{}'@({},{})", h.text, h.center_x, h.center_y)).collect();
+
+            // Prioritize exact "传送" / "teleport", picking the bottom-most hit.
+            let exact = hits
                 .iter()
-                .find(|h| h.text.contains("传送") && !h.text.contains("锚点"))
-                .or_else(|| {
-                    hits.iter()
-                        .find(|h| h.text.eq_ignore_ascii_case("Teleport"))
+                .filter(|h| {
+                    let norm = Self::normalize_teleport_ocr(&h.text);
+                    norm == "传送" || norm == "teleport"
                 })
-            {
+                .max_by_key(|h| h.center_y);
+
+            let fallback = if exact.is_none() {
+                hits.iter()
+                    .filter(|h| {
+                        let norm = Self::normalize_teleport_ocr(&h.text);
+                        (norm.contains("传送") && !norm.contains("锚点")) || norm == "teleport"
+                    })
+                    .max_by_key(|h| h.center_y)
+            } else {
+                None
+            };
+
+            if let Some(tp_btn) = exact.or(fallback) {
                 host.on_log(
                     LogLevel::Info,
                     format!(
@@ -561,28 +679,48 @@ impl TpTask {
                 );
                 host.mouse_left_click_client(tp_btn.center_x, tp_btn.center_y);
                 host.sleep_ms(200);
-                return Ok(());
+                return Ok(true);
             }
 
-            if attempt < 2
+            if attempt < 4
                 && let Some(cand) = hits.iter().find(|h| {
-                    h.text.contains("传送锚点")
-                        || h.text.contains("七天神像")
-                        || h.text.contains("秘境")
+                    let norm = Self::normalize_teleport_ocr(&h.text);
+                    let is_pin = norm.contains("传送锚点")
+                        || norm.contains("七天神像")
+                        || norm.contains("秘境")
+                        || norm.contains("anchor")
+                        || norm.contains("statue")
+                        || norm.contains("domain");
+                    if !is_pin {
+                        return false;
+                    }
+                    !clicked_candidates.iter().any(|(prev_norm, px, py)| {
+                        prev_norm == &norm
+                            && (h.center_x - px).abs() <= 20
+                            && (h.center_y - py).abs() <= 20
+                    })
                 })
             {
+                let norm = Self::normalize_teleport_ocr(&cand.text);
+                clicked_candidates.push((norm, cand.center_x, cand.center_y));
                 host.on_log(
                     LogLevel::Info,
-                    format!("TpTask: 命中重叠候选「{}」，尝试展开", cand.text),
+                    format!(
+                        "TpTask: 命中重叠候选「{}」@ ({},{}), 尝试展开",
+                        cand.text, cand.center_x, cand.center_y
+                    ),
                 );
                 host.mouse_left_click_client(cand.center_x, cand.center_y);
-                host.sleep_ms(350);
+                host.sleep_ms(400);
                 continue;
             }
             host.sleep_ms(250);
         }
 
-        host.key_tap(VK_ESCAPE, 40);
-        Err("TpTask: 点击地图点位后未识别到「传送」确认按钮".to_string())
+        host.on_log(
+            LogLevel::Warn,
+            format!("TpTask: 未识别到「传送」确认按钮，末次 OCR 命中: {last_hits:?}"),
+        );
+        Ok(false)
     }
 }

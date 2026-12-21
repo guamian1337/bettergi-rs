@@ -1867,6 +1867,34 @@ pub(crate) fn wire_callbacks(
                         CoreCommand::SetWgcReadbackMode(readback_mode.to_string()),
                     );
                 }
+                let teleport_mode = match w.get_teleport_mode_idx() {
+                    1 => "gemini",
+                    _ => "legacy",
+                };
+                let cur_teleport_mode = cur_cfg.teleport_mode.trim().to_ascii_lowercase();
+                if teleport_mode != cur_teleport_mode {
+                    st.send_cmd_silent(
+                        "设置传送引擎",
+                        CoreCommand::SetTeleportMode(teleport_mode.to_string()),
+                    );
+                }
+                let op_idx = w.get_gemini_tp_op_delay_idx().clamp(0, 14) as usize;
+                let recog_idx = w.get_gemini_tp_recog_delay_idx().clamp(0, 14) as usize;
+                let op_scale = ((op_idx + 1) as f32) * 0.2;
+                let recog_scale = ((recog_idx + 1) as f32) * 0.2;
+                let op_scale = (op_scale * 10.0).round() / 10.0;
+                let recog_scale = (recog_scale * 10.0).round() / 10.0;
+                if (op_scale - cur_cfg.gemini_tp_op_delay_scale).abs() > 1e-3
+                    || (recog_scale - cur_cfg.gemini_tp_recog_delay_scale).abs() > 1e-3
+                {
+                    st.send_cmd_silent(
+                        "设置基米传送延时倍率",
+                        CoreCommand::SetGeminiTeleportDelayScales {
+                            op_delay_scale: op_scale,
+                            recog_delay_scale: recog_scale,
+                        },
+                    );
+                }
                 let e_cls = w.get_enable_e_skill_classify();
                 if e_cls != cur_cfg.enable_e_skill_classify {
                     st.send_cmd_silent("设置 E 技能分类", CoreCommand::SetEnableESkillClassify(e_cls));

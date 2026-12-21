@@ -74,6 +74,42 @@ impl SubMapSiftMatcher {
         self.layers.len()
     }
 
+    /// Counts reference SIFT keypoints inside the projected 1080p viewport across loaded submap layers.
+    pub fn count_viewport_keypoints(
+        &self,
+        center_x: f32,
+        center_y: f32,
+        zoom: f32,
+        map_scale_factor: f32,
+    ) -> usize {
+        if !center_x.is_finite()
+            || !center_y.is_finite()
+            || !zoom.is_finite()
+            || !map_scale_factor.is_finite()
+            || zoom <= 0.0
+            || map_scale_factor <= 0.0
+        {
+            return 0;
+        }
+        let (cx, cy) = self.coord.game_to_image(center_x, center_y);
+        let half_w = (960.0 * zoom / map_scale_factor) * self.coord.block_scale_to_1024;
+        let half_h = (540.0 * zoom / map_scale_factor) * self.coord.block_scale_to_1024;
+        let min_x = cx - half_w;
+        let max_x = cx + half_w;
+        let min_y = cy - half_h;
+        let max_y = cy + half_h;
+        self.layers
+            .first()
+            .map(|layer| {
+                layer
+                    .train_pts
+                    .iter()
+                    .filter(|pt| pt.x >= min_x && pt.x <= max_x && pt.y >= min_y && pt.y <= max_y)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
     pub fn ensure_loaded(&mut self) -> Result<(), CvError> {
         if !self.layers.is_empty() {
             return Ok(());

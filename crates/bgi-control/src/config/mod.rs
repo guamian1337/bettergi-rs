@@ -40,7 +40,7 @@ impl AutoSkipOptionMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CoreConfig {
     pub capture_mode: CaptureMode,
     pub preferred_process: String,
@@ -127,6 +127,15 @@ pub struct CoreConfig {
     /// "sync"（始终同步 Map），"pingpong"（始终 2 槽位双缓冲 ping-pong）。即时生效。
     #[serde(default = "default_wgc_readback_mode")]
     pub wgc_readback_mode: String,
+    /// 传送引擎："legacy"（默认传送，已修复）或 "gemini"（基米传送 / GeminiTeleport）。即时生效。
+    #[serde(default = "default_teleport_mode")]
+    pub teleport_mode: String,
+    /// 基米传送操作延时倍率（范围 [0.2, 3.0]，默认 1.0）。即时生效。
+    #[serde(default = "default_gemini_tp_delay_scale")]
+    pub gemini_tp_op_delay_scale: f32,
+    /// 基米传送识别延时倍率（范围 [0.2, 3.0]，默认 1.0）。即时生效。
+    #[serde(default = "default_gemini_tp_delay_scale")]
+    pub gemini_tp_recog_delay_scale: f32,
     #[serde(default)]
     pub enable_e_skill_classify: bool,
     #[serde(default)]
@@ -255,6 +264,14 @@ fn default_wgc_readback_mode() -> String {
     "auto".to_string()
 }
 
+fn default_teleport_mode() -> String {
+    "legacy".to_string()
+}
+
+fn default_gemini_tp_delay_scale() -> f32 {
+    1.0
+}
+
 impl Default for CoreConfig {
     fn default() -> Self {
         Self {
@@ -298,6 +315,9 @@ impl Default for CoreConfig {
             map_gray_mode: "lazy".to_string(),
             ui_render_mode: "auto".to_string(),
             wgc_readback_mode: "auto".to_string(),
+            teleport_mode: default_teleport_mode(),
+            gemini_tp_op_delay_scale: default_gemini_tp_delay_scale(),
+            gemini_tp_recog_delay_scale: default_gemini_tp_delay_scale(),
             enable_e_skill_classify: false,
             task_limits: TaskLimitsConfig::default(),
             fishing_dry_run: true,
