@@ -5,7 +5,7 @@ use opencv::core::{
 };
 use opencv::imgproc::{INTER_NEAREST, resize};
 use ort::session::Session;
-use ort::value::{Tensor, TensorElementType, ValueType};
+use ort::value::{TensorElementType, TensorRef, ValueType};
 
 use crate::InferError;
 use crate::paddle_ocr::get_or_init_ort_env;
@@ -29,6 +29,7 @@ pub struct MiningDetector {
     model_path: PathBuf,
     session: Session,
     min_confidence: f32,
+    nchw_buf: Vec<f32>,
 }
 
 impl MiningDetector {
@@ -55,10 +56,12 @@ impl MiningDetector {
                 ))
             })?;
         validate_session(&session)?;
+        let nchw_buf = vec![0.0f32; 3 * MODEL_SIZE * MODEL_SIZE];
         Ok(Self {
             model_path,
             session,
             min_confidence: min_confidence.max(DEFAULT_CONFIDENCE),
+            nchw_buf,
         })
     }
 
@@ -83,9 +86,12 @@ impl MiningDetector {
                 "采矿输入必须是非空 CV_8UC3 BGR 图像".into(),
             ));
         }
-        let (input, layout) = prepare_input(bgr)?;
-        let tensor = Tensor::from_array(([1usize, 3, MODEL_SIZE, MODEL_SIZE], input))
-            .map_err(|error| InferError::Runtime(format!("构造采矿输入 Tensor 失败: {error}")))?;
+        let layout = prepare_input_into(bgr, &mut self.nchw_buf)?;
+        let tensor = TensorRef::from_array_view((
+            [1usize, 3, MODEL_SIZE, MODEL_SIZE],
+            self.nchw_buf.as_slice(),
+        ))
+        .map_err(|error| InferError::Runtime(format!("构造采矿输入 Tensor 失败: {error}")))?;
         let outputs = self
             .session
             .run(ort::inputs!["images" => tensor])
@@ -187,7 +193,7 @@ impl Letterbox {
     }
 }
 
-fn prepare_input(bgr: &Mat) -> Result<(Vec<f32>, Letterbox), InferError> {
+fn prepare_input_into(bgr: &Mat, nchw_buf: &mut Vec<f32>) -> Result<Letterbox, InferError> {
     let layout = Letterbox::new(bgr.cols() as u32, bgr.rows() as u32)?;
     let mut resized = Mat::default();
     resize(
@@ -223,19 +229,29 @@ fn prepare_input(bgr: &Mat) -> Result<(Vec<f32>, Letterbox), InferError> {
     let bytes = padded
         .data_bytes()
         .map_err(|error| InferError::Runtime(format!("读取采矿预处理像素失败: {error}")))?;
-    Ok((bgr_to_rgb_nchw(bytes), layout))
+    bgr_to_rgb_nchw_into(bytes, nchw_buf);
+    Ok(layout)
 }
 
-fn bgr_to_rgb_nchw(bytes: &[u8]) -> Vec<f32> {
+#[cfg(test)]
+fn prepare_input(bgr: &Mat) -> Result<(Vec<f32>, Letterbox), InferError> {
+    let mut input = vec![0.0f32; 3 * MODEL_SIZE * MODEL_SIZE];
+    let layout = prepare_input_into(bgr, &mut input)?;
+    Ok((input, layout))
+}
+
+fn bgr_to_rgb_nchw_into(bytes: &[u8], input: &mut Vec<f32>) {
     let plane = MODEL_SIZE * MODEL_SIZE;
-    let mut input = vec![0.0f32; 3 * plane];
+    let total = 3 * plane;
+    if input.len() != total {
+        input.resize(total, 0.0);
+    }
     for index in 0..plane {
         let base = index * 3;
         input[index] = f32::from(bytes[base + 2]) / 255.0;
         input[plane + index] = f32::from(bytes[base + 1]) / 255.0;
         input[2 * plane + index] = f32::from(bytes[base]) / 255.0;
     }
-    input
 }
 
 fn decode_output(

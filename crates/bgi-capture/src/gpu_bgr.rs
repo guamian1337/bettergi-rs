@@ -1,4 +1,5 @@
 use std::ptr::copy_nonoverlapping;
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D11_SRV_DIMENSION_TEXTURE2D, ID3DBlob};
@@ -34,19 +35,30 @@ void main_cs(uint3 dt : SV_DispatchThreadID)
     uint p = dt.x * 4;
     if (p >= params.w) return;
 
+    uint cx = p % params.z;
+    uint cy = p / params.z;
     uint bc[4];
     uint gc[4];
     uint rc[4];
     [unroll]
     for (uint k = 0; k < 4; ++k)
     {
-        uint idx = min(p + k, params.w - 1);
-        uint x = params.x + (idx % params.z);
-        uint y = params.y + (idx / params.z);
-        float4 px = src.Load(int3(x, y, 0));
+        float4 px = src.Load(int3(params.x + cx, params.y + cy, 0));
         bc[k] = (uint)(saturate(px.z) * 255.0f + 0.5f);
         gc[k] = (uint)(saturate(px.y) * 255.0f + 0.5f);
         rc[k] = (uint)(saturate(px.x) * 255.0f + 0.5f);
+        if (p + k + 1 < params.w)
+        {
+            if (cx + 1 < params.z)
+            {
+                cx += 1;
+            }
+            else
+            {
+                cx = 0;
+                cy += 1;
+            }
+        }
     }
 
     uint o = (p / 4) * 3;
@@ -129,6 +141,8 @@ impl GpuBgr24Packer {
             width: out_w,
             height: out_h,
         } = crop;
+        let out_w = out_w.max(1);
+        let out_h = out_h.max(1);
         if let Some((cs, cb)) = self.cs.clone() {
             let total_pixels = out_w.saturating_mul(out_h).max(1);
             let aligned_bytes = total_pixels.div_ceil(4) * 12;
@@ -378,9 +392,12 @@ impl GpuBgr24Packer {
     }
 }
 
-fn compile_pack_cs(
-    device: &ID3D11Device,
-) -> Result<(ID3D11ComputeShader, ID3D11Buffer), CaptureError> {
+static PACK_CS_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn compiled_pack_cs_bytecode() -> Result<&'static [u8], CaptureError> {
+    if let Some(cached) = PACK_CS_BYTECODE.get() {
+        return Ok(cached.as_slice());
+    }
     let mut blob: Option<ID3DBlob> = None;
     unsafe {
         D3DCompile(
@@ -399,9 +416,17 @@ fn compile_pack_cs(
         .map_err(|e| CaptureError::Api(format!("D3DCompile(BGR24 CS) 失败: {e}")))?;
     }
     let blob = blob.ok_or_else(|| CaptureError::Api("D3DCompile(BGR24 CS) 返回空".into()))?;
-    let bytes = unsafe {
+    let compiled = unsafe {
         std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
+            .to_vec()
     };
+    Ok(PACK_CS_BYTECODE.get_or_init(|| compiled).as_slice())
+}
+
+fn compile_pack_cs(
+    device: &ID3D11Device,
+) -> Result<(ID3D11ComputeShader, ID3D11Buffer), CaptureError> {
+    let bytes = compiled_pack_cs_bytecode()?;
     let mut cs: Option<ID3D11ComputeShader> = None;
     unsafe {
         device

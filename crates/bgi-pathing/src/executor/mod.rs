@@ -170,6 +170,10 @@ pub trait PathingHost {
     fn set_minimap_prev_pos(&mut self, x: f32, y: f32);
     fn reset_minimap_prev_pos(&mut self);
     fn set_map_match_method(&mut self, _method: Option<&str>) {}
+    /// 在开地图传送之前单线程预加载当前地图定位资源，避免与原神传送读条抢 CPU 或占用传送超时。
+    fn prewarm_map(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     fn sleep_ms(&mut self, ms: u64);
     fn key_down(&mut self, vk: u16);
     fn key_up(&mut self, vk: u16);
@@ -331,10 +335,12 @@ impl PathExecutor {
         );
         host.focus_game_window();
         host.reset_minimap_prev_pos();
-        host.set_active_map(&task.info.map_name);
-        host.set_map_match_method(task.info.map_match_method.as_deref());
-
         let guard = KeyReleaseGuard::new(host);
+        guard.host.set_active_map(&task.info.map_name);
+        guard
+            .host
+            .set_map_match_method(task.info.map_match_method.as_deref());
+        guard.host.prewarm_map()?;
         let segments = split_segments_by_teleport(&task.positions);
 
         // 执行前汇总未支持动作：让"特殊动作没执行"在日志里一目了然，而不是静默路过。

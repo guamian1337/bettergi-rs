@@ -50,7 +50,6 @@ impl CvOcrServices {
             self.combat_classifier = Some(classifier);
             self.combat_load_e = Some(load_e);
         }
-        self.combat_classifier_last_used = Some(Instant::now());
         Ok(self.combat_classifier.as_mut().expect("just loaded"))
     }
 

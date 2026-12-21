@@ -100,7 +100,16 @@ impl CvOcrServices {
     ) -> Result<Option<MinimapObservation>, String> {
         let full_bgr =
             frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
-        let minimap_bgr = extract_minimap_bgr(&full_bgr).map_err(|e| e.to_string())?;
+        self.locate_minimap_step_ex(&full_bgr, prev_override, true)
+    }
+
+    pub(crate) fn locate_minimap_step_ex(
+        &mut self,
+        full_bgr: &opencv::core::Mat,
+        prev_override: Option<(f32, f32)>,
+        include_motion: bool,
+    ) -> Result<Option<MinimapObservation>, String> {
+        let minimap_bgr = extract_minimap_bgr(full_bgr).map_err(|e| e.to_string())?;
         if !TeyvatMiniMapLocalizer::has_terrain_contrast(&minimap_bgr) {
             return Ok(None);
         }
@@ -174,11 +183,14 @@ impl CvOcrServices {
         }
         if let Some(m) = located {
             self.consecutive_minimap_template_misses = 0;
-            let motion = self
-                .ensure_ui_matcher()?
-                .detect_motion_status(&full_bgr)
-                .map(map_motion_status)
-                .unwrap_or(MotionStatus::Normal);
+            let motion = if include_motion {
+                self.ensure_ui_matcher()?
+                    .detect_motion_status(full_bgr)
+                    .map(map_motion_status)
+                    .unwrap_or(MotionStatus::Normal)
+            } else {
+                MotionStatus::Normal
+            };
             self.last_minimap_pos = Some((m.game_x, m.game_y));
             Ok(Some(MinimapObservation {
                 game_x: m.game_x,

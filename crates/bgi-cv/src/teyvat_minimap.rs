@@ -1,10 +1,11 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Instant;
 
 use opencv::core::{self, Mat, MatTraitConst, Rect, Size};
 use opencv::imgcodecs::{IMREAD_COLOR, IMREAD_GRAYSCALE, imdecode, imread};
@@ -149,7 +150,7 @@ impl TemplateMapLayer {
         if roi.width < EXACT_SIZE || roi.height < EXACT_SIZE {
             return Ok(None);
         }
-        let big_roi = Mat::roi(gray, roi)?.clone_pointee();
+        let big_roi = Mat::roi(gray, roi)?;
         let (loc, val) = match_template_subpix(&big_roi, mini_exact, TM_SQDIFF, Some(mask_exact))?;
         Ok(Some((
             self.map_to_world(
@@ -234,16 +235,13 @@ fn decode_gray(bytes: &[u8]) -> Result<Mat, CvError> {
     Ok(mat)
 }
 
-/// 从文件头读取图像尺寸（PNG IHDR / WebP VP8、VP8L、VP8X），
+/// 从字节头读取图像尺寸（PNG IHDR / WebP VP8、VP8L、VP8X），
 /// 不做完整解码——懒加载模式下精匹配的 ROI 边界裁剪需要它在解码前就可用。
-fn image_dims(path: &Path) -> Option<(i32, i32)> {
-    let mut buf = [0u8; 64];
-    let n = fs::File::open(path).ok()?.read(&mut buf).ok()?;
-    let b = &buf[..n];
-    if b.len() >= 24 && b.starts_with(b"\x89PNG\r\n\x1a\n") {
+fn image_dims_from_bytes(b: &[u8]) -> Option<(i32, i32)> {
+    if b.len() >= 24 && b.starts_with(b"\x89PNG\r\n\x1a\n") && &b[12..16] == b"IHDR" {
         let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]) as i32;
         let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]) as i32;
-        return Some((w, h));
+        return (w > 0 && h > 0).then_some((w, h));
     }
     if b.len() >= 30 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
         return match &b[12..16] {
@@ -253,11 +251,17 @@ fn image_dims(path: &Path) -> Option<(i32, i32)> {
                 Some((w as i32 + 1, h as i32 + 1))
             }
             b"VP8 " => {
+                if &b[23..26] != b"\x9d\x01\x2a" {
+                    return None;
+                }
                 let w = u16::from_le_bytes([b[26], b[27]]) & 0x3fff;
                 let h = u16::from_le_bytes([b[28], b[29]]) & 0x3fff;
-                Some((w as i32, h as i32))
+                (w > 0 && h > 0).then_some((w as i32, h as i32))
             }
             b"VP8L" => {
+                if b[20] != 0x2f {
+                    return None;
+                }
                 let v = u32::from_le_bytes([b[21], b[22], b[23], b[24]]);
                 Some(((v & 0x3fff) as i32 + 1, ((v >> 14) & 0x3fff) as i32 + 1))
             }
@@ -267,15 +271,13 @@ fn image_dims(path: &Path) -> Option<(i32, i32)> {
     None
 }
 
-/// Template-match Teyvat minimap localizer with idle layer unloading.
+/// Template-match Teyvat minimap localizer.
 pub struct TeyvatMiniMapLocalizer {
     map_dir: PathBuf,
     load_scope: LayerLoadScope,
     preprocessor: MiniMapPreprocessor,
     layers: Vec<TemplateMapLayer>,
     prev_layer_idx: Option<usize>,
-    last_used_at: Instant,
-    idle_timeout: Duration,
     fine_gray_mode: FineGrayMode,
     /// 已解码灰度图缓存：(层索引, Mat)。队首 = 最近使用。
     /// `Resident` 模式下预填全部层且不逐出；`LazyLru` 模式容量为 [`FINE_GRAY_LRU_CAP`]。
@@ -289,15 +291,13 @@ impl TeyvatMiniMapLocalizer {
     pub fn new(
         map_dir: impl AsRef<Path>,
         load_scope: LayerLoadScope,
-        idle_timeout: Duration,
     ) -> Result<Self, CvError> {
-        Self::new_with_mode(map_dir, load_scope, idle_timeout, FineGrayMode::Resident)
+        Self::new_with_mode(map_dir, load_scope, FineGrayMode::Resident)
     }
 
     pub fn new_with_mode(
         map_dir: impl AsRef<Path>,
         load_scope: LayerLoadScope,
-        idle_timeout: Duration,
         fine_gray_mode: FineGrayMode,
     ) -> Result<Self, CvError> {
         Ok(Self {
@@ -306,8 +306,6 @@ impl TeyvatMiniMapLocalizer {
             preprocessor: MiniMapPreprocessor::new()?,
             layers: Vec::new(),
             prev_layer_idx: None,
-            last_used_at: Instant::now(),
-            idle_timeout,
             fine_gray_mode,
             fine_cache: VecDeque::new(),
             fine_gray_cap: 0,
@@ -334,23 +332,12 @@ impl TeyvatMiniMapLocalizer {
         stddev[0].max(stddev[1]).max(stddev[2]) >= 4.0
     }
 
-    pub fn unload_if_idle(&mut self) -> bool {
-        if !self.layers.is_empty() && self.last_used_at.elapsed() >= self.idle_timeout {
-            self.layers.clear();
-            self.prev_layer_idx = None;
-            self.fine_cache.clear();
-            self.fine_gray_cap = 0;
-            return true;
-        }
-        false
-    }
-
     /// 确保指定层的精匹配灰度图已解码，返回其在 [`Self::fine_cache`] 中的槽位。
     /// 命中时移到队首（LRU）；未命中时从内存压缩字节解码。
     fn fine_gray_slot(&mut self, idx: usize) -> Result<usize, CvError> {
         if let Some(pos) = self.fine_cache.iter().position(|(i, _)| *i == idx) {
-            if self.fine_cache.len() > self.fine_gray_cap {
-                // 仅 LRU 模式（cap < 已解码数）需要重排；Resident 模式全量驻留无需挪动。
+            if self.fine_gray_mode == FineGrayMode::LazyLru && pos > 0 {
+                // LazyLru 模式下命中即移至队首以维护真正的 LRU 顺序；Resident 模式全量驻留无需重排。
                 let hit = self.fine_cache.remove(pos).unwrap();
                 self.fine_cache.push_front(hit);
                 return Ok(0);
@@ -386,6 +373,22 @@ impl TeyvatMiniMapLocalizer {
             .filter(|idx| !self.fine_cache.iter().any(|(i, _)| i == idx))
             .collect();
         if misses.is_empty() {
+            return;
+        }
+        if misses.len() == 1 {
+            let idx = misses[0];
+            if let Some(bytes) = self.layers.get(idx).and_then(|l| l.gray_bytes.as_ref())
+                && let Ok(mat) = decode_gray(bytes)
+            {
+                #[cfg(test)]
+                {
+                    self.fine_decode_count += 1;
+                }
+                self.fine_cache.push_front((idx, mat));
+                if self.fine_cache.len() > self.fine_gray_cap {
+                    self.fine_cache.pop_back();
+                }
+            }
             return;
         }
         let (tx, rx) = mpsc::channel::<(usize, Result<Mat, CvError>)>();
@@ -454,9 +457,16 @@ impl TeyvatMiniMapLocalizer {
     /// Loads map layer manifests in `self.map_dir` (including `mapback*`, `city*`, `path_map*`,
     /// `layer_map*`, and `template_match_studio_*.json`) on demand.
     pub fn ensure_loaded(&mut self) -> Result<(), CvError> {
-        self.last_used_at = Instant::now();
+        let never = AtomicBool::new(false);
+        let _ = self.ensure_loaded_cancellable(&never)?;
+        Ok(())
+    }
+
+    /// 可取消的同步加载：每加载完一层前检查 `cancel`。
+    /// 返回 `Ok(true)` 表示加载完成，`Ok(false)` 表示中途被取消（内部状态已重置为空）。
+    pub fn ensure_loaded_cancellable(&mut self, cancel: &AtomicBool) -> Result<bool, CvError> {
         if !self.layers.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         self.fine_cache.clear();
         self.fine_gray_cap = 0;
@@ -484,6 +494,11 @@ impl TeyvatMiniMapLocalizer {
                 continue;
             };
             for item in items {
+                if cancel.load(Ordering::Relaxed) {
+                    self.fine_cache.clear();
+                    self.fine_gray_cap = 0;
+                    return Ok(false);
+                }
                 if self.load_scope == LayerLoadScope::SurfaceOnly
                     && (item.floor != 0 || item.layer_id.starts_with("LayeredMap_"))
                 {
@@ -504,9 +519,28 @@ impl TeyvatMiniMapLocalizer {
                     .map_err(|e| CvError::InvalidImage(e.to_string()))?;
                 let color_path = self.map_dir.join(&color_name);
                 let gray_path = self.map_dir.join(&gray_name);
-                if !color_path.exists() || !gray_path.exists() {
+                if !color_path.exists() {
                     continue;
                 }
+                let (lazy_bytes, lazy_size) = match self.fine_gray_mode {
+                    FineGrayMode::Resident => {
+                        if !gray_path.exists() {
+                            continue;
+                        }
+                        (None, None)
+                    }
+                    FineGrayMode::LazyLru => {
+                        let bytes = match fs::read(&gray_path) {
+                            Ok(b) => b,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e.into()),
+                        };
+                        let size = image_dims_from_bytes(&bytes).ok_or_else(|| {
+                            CvError::InvalidImage(format!("无法读取 gray 尺寸: {gray_path:?}"))
+                        })?;
+                        (Some(Arc::new(bytes)), Some(size))
+                    }
+                };
                 let color_mat = imread(&*color_path.to_string_lossy(), IMREAD_COLOR)?;
                 if color_mat.empty() {
                     continue;
@@ -521,9 +555,7 @@ impl TeyvatMiniMapLocalizer {
                         self.fine_cache.push_back((loaded.len(), gray_mat));
                         size
                     }
-                    FineGrayMode::LazyLru => image_dims(&gray_path).ok_or_else(|| {
-                        CvError::InvalidImage(format!("无法读取 gray 尺寸: {gray_path:?}"))
-                    })?,
+                    FineGrayMode::LazyLru => lazy_size.unwrap(),
                 };
                 let coarse_matcher =
                     FastSqDiffMatcher::new(&color_mat, Size::new(ROUGH_SIZE, ROUGH_SIZE))?;
@@ -535,10 +567,7 @@ impl TeyvatMiniMapLocalizer {
                     left: item.left,
                     top: item.top,
                     coarse_matcher,
-                    gray_bytes: match self.fine_gray_mode {
-                        FineGrayMode::Resident => None,
-                        FineGrayMode::LazyLru => Some(Arc::new(fs::read(&gray_path)?)),
-                    },
+                    gray_bytes: lazy_bytes,
                     gray_size,
                 });
             }
@@ -555,7 +584,7 @@ impl TeyvatMiniMapLocalizer {
             FineGrayMode::Resident => self.layers.len().max(1),
             FineGrayMode::LazyLru => FINE_GRAY_LRU_CAP,
         };
-        Ok(())
+        Ok(true)
     }
 
     pub fn locate(
@@ -565,6 +594,13 @@ impl TeyvatMiniMapLocalizer {
         rank: usize,
     ) -> Result<Option<MiniMapMatchOutput>, CvError> {
         self.ensure_loaded()?;
+        // Fast reject completely flat frames (black/white loading screens) before mask extraction.
+        let mut raw_mean = core::Scalar::default();
+        let mut raw_stddev = core::Scalar::default();
+        core::mean_std_dev(minimap_bgr, &mut raw_mean, &mut raw_stddev, &core::no_array())?;
+        if raw_stddev[0].max(raw_stddev[1]).max(raw_stddev[2]) < 1.0 {
+            return Ok(None);
+        }
         let (mini_bgr, mask, cam_angle, cam_conf) =
             self.preprocessor.get_minimap_and_mask(minimap_bgr)?;
 
@@ -606,35 +642,6 @@ impl TeyvatMiniMapLocalizer {
             None,
         )?;
 
-        let mut mini_gray = Mat::default();
-        imgproc::cvt_color(
-            &mini_bgr,
-            &mut mini_gray,
-            imgproc::COLOR_BGR2GRAY,
-            0,
-            core::AlgorithmHint::ALGO_HINT_DEFAULT,
-        )?;
-        let mut mini_exact = Mat::default();
-        let mut mask_exact = Mat::default();
-        imgproc::resize(
-            &mini_gray,
-            &mut mini_exact,
-            Size::new(EXACT_SIZE, EXACT_SIZE),
-            0.0,
-            0.0,
-            INTER_CUBIC,
-        )?;
-        imgproc::resize(
-            &mask,
-            &mut mask_exact,
-            Size::new(EXACT_SIZE, EXACT_SIZE),
-            0.0,
-            0.0,
-            INTER_NEAREST,
-        )?;
-        let norm_exact =
-            TemplateMatchNormalizer::from_template(&mini_exact, Some(&mask_exact), TM_SQDIFF)?;
-
         let mut best_layer_idx = None;
         let mut best_pos = (0.0f32, 0.0f32);
         let mut conf = 0.0f64;
@@ -649,6 +656,39 @@ impl TeyvatMiniMapLocalizer {
                 candidates.push((idx, pos, c));
             }
         };
+        let threshold = CONFIDENCE_THRESHOLDS[rank.min(CONFIDENCE_THRESHOLDS.len() - 1)];
+        let mut exact_tpl: Option<(Mat, Mat, TemplateMatchNormalizer)> = None;
+        let build_exact_tpl = || -> Result<(Mat, Mat, TemplateMatchNormalizer), CvError> {
+            let mut mini_gray = Mat::default();
+            imgproc::cvt_color(
+                &mini_bgr,
+                &mut mini_gray,
+                imgproc::COLOR_BGR2GRAY,
+                0,
+                core::AlgorithmHint::ALGO_HINT_DEFAULT,
+            )?;
+            let mut me = Mat::default();
+            let mut mk = Mat::default();
+            imgproc::resize(
+                &mini_gray,
+                &mut me,
+                Size::new(EXACT_SIZE, EXACT_SIZE),
+                0.0,
+                0.0,
+                INTER_CUBIC,
+            )?;
+            imgproc::resize(
+                &mask,
+                &mut mk,
+                Size::new(EXACT_SIZE, EXACT_SIZE),
+                0.0,
+                0.0,
+                INTER_NEAREST,
+            )?;
+            let ne = TemplateMatchNormalizer::from_template(&me, Some(&mk), TM_SQDIFF)?;
+            Ok((me, mk, ne))
+        };
+        let mut best_exact: Option<(usize, (f32, f32), f64)> = None;
 
         match prev_game_pos {
             Some(prev) => {
@@ -684,60 +724,112 @@ impl TeyvatMiniMapLocalizer {
                 }
             }
             None => {
-                for (idx, layer) in self.layers.iter().enumerate() {
-                    let (pos, val) = layer.rough_match_global(&masked_roughs, &mask_rough_f)?;
-                    record_candidate(idx, pos, val);
-                    if norm_rough.update(val + tpl_sum_sq) {
-                        best_layer_idx = Some(idx);
-                        best_pos = pos;
+                // Tiered global scan: MapBack_* (main surface) -> other surface -> LayeredMap_*.
+                // Only stop early after exact_match confirms >= CONFIDENCE_THRESHOLDS[0] so a
+                // false 52x52 rough hit on a surface layer can never drop recall for underground layers.
+                let mut tested_exact: Option<(usize, (f32, f32))> = None;
+                for tier in 0u8..3 {
+                    for (idx, layer) in self.layers.iter().enumerate() {
+                        let layer_tier = if layer.layer_id.starts_with("MapBack_") {
+                            0u8
+                        } else if layer.floor == 0 && !layer.layer_id.starts_with("LayeredMap_") {
+                            1u8
+                        } else {
+                            2u8
+                        };
+                        if layer_tier != tier {
+                            continue;
+                        }
+                        let (pos, val) = layer.rough_match_global(&masked_roughs, &mask_rough_f)?;
+                        record_candidate(idx, pos, val);
+                        if norm_rough.update(val + tpl_sum_sq) {
+                            best_layer_idx = Some(idx);
+                            best_pos = pos;
+                        }
+                    }
+                    conf = norm_rough.confidence();
+                    if tier < 2
+                        && let Some(top_idx) = best_layer_idx
+                        && conf >= CONFIDENCE_THRESHOLDS[0]
+                        && tested_exact != Some((top_idx, best_pos))
+                    {
+                        tested_exact = Some((top_idx, best_pos));
+                        let (mini_exact, mask_exact, norm_exact) = match &exact_tpl {
+                            Some(t) => t,
+                            None => exact_tpl.insert(build_exact_tpl()?),
+                        };
+                        let slot = self.fine_gray_slot(top_idx)?;
+                        let gray = &self.fine_cache[slot].1;
+                        if let Some((exact_pos, exact_val)) =
+                            self.layers[top_idx].exact_match(gray, mini_exact, mask_exact, best_pos)?
+                        {
+                            let mut exact_probe = norm_exact.clone();
+                            if exact_probe.update(exact_val) {
+                                let c = exact_probe.confidence();
+                                if c >= CONFIDENCE_THRESHOLDS[0] && c <= 1.0 {
+                                    best_exact = Some((top_idx, exact_pos, c));
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
-                conf = norm_rough.confidence();
             }
         }
 
-        if best_layer_idx.is_none() || conf < CONFIDENCE_THRESHOLDS[2] {
-            return Ok(None);
-        }
-
-        // Order unique layer candidates by rough confidence descending, keeping up to top 3.
-        candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
-        let mut tried_layers = Vec::with_capacity(3);
-        let mut ordered_candidates = Vec::with_capacity(3);
-        if let Some(idx) = best_layer_idx {
-            tried_layers.push(idx);
-            ordered_candidates.push((idx, best_pos));
-        }
-        for (idx, pos, c) in candidates {
-            if ordered_candidates.len() >= 3 {
-                break;
+        if best_exact.is_none() {
+            if best_layer_idx.is_none() || conf < CONFIDENCE_THRESHOLDS[2] {
+                return Ok(None);
             }
-            if c >= CONFIDENCE_THRESHOLDS[2] && !tried_layers.contains(&idx) {
+
+            // Order unique layer candidates by rough confidence descending, keeping up to top 3.
+            candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let mut tried_layers = Vec::with_capacity(3);
+            let mut ordered_candidates = Vec::with_capacity(3);
+            if let Some(idx) = best_layer_idx {
                 tried_layers.push(idx);
-                ordered_candidates.push((idx, pos));
+                ordered_candidates.push((idx, best_pos));
             }
-        }
+            for (idx, pos, c) in candidates {
+                if ordered_candidates.len() >= 3 {
+                    break;
+                }
+                if c >= CONFIDENCE_THRESHOLDS[2] && !tried_layers.contains(&idx) {
+                    tried_layers.push(idx);
+                    ordered_candidates.push((idx, pos));
+                }
+            }
 
-        let threshold = CONFIDENCE_THRESHOLDS[rank.min(CONFIDENCE_THRESHOLDS.len() - 1)];
-        let mut best_exact: Option<(usize, (f32, f32), f64)> = None;
-        // 懒加载模式：候选灰度图未命中时并行解码（结果与串行逐个解码完全一致）。
-        if self.fine_gray_mode == FineGrayMode::LazyLru {
-            let candidate_idxs: Vec<usize> =
-                ordered_candidates.iter().map(|(idx, _)| *idx).collect();
-            self.decode_fine_parallel(&candidate_idxs);
-        }
-        for (layer_idx, rough_pos) in ordered_candidates {
-            let slot = self.fine_gray_slot(layer_idx)?;
-            let gray = &self.fine_cache[slot].1;
-            let layer = &self.layers[layer_idx];
-            if let Some((exact_pos, exact_val)) =
-                layer.exact_match(gray, &mini_exact, &mask_exact, rough_pos)?
-            {
-                let mut exact_probe = norm_exact.clone();
-                if exact_probe.update(exact_val) {
-                    let c = exact_probe.confidence();
-                    if c >= threshold && c <= 1.0 && best_exact.is_none_or(|(_, _, bc)| c > bc) {
-                        best_exact = Some((layer_idx, exact_pos, c));
+            // Defer exact template construction until rough matching passes threshold.
+            let (mini_exact, mask_exact, norm_exact) = match &exact_tpl {
+                Some(t) => t,
+                None => exact_tpl.insert(build_exact_tpl()?),
+            };
+
+            let mut remaining_decoded = false;
+            for (i, &(layer_idx, rough_pos)) in ordered_candidates.iter().enumerate() {
+                if i == 1 && !remaining_decoded && self.fine_gray_mode == FineGrayMode::LazyLru {
+                    // Only decode remaining candidates when candidate #0 didn't already hit >= 0.99.
+                    let rest_idxs: Vec<usize> =
+                        ordered_candidates[1..].iter().map(|(idx, _)| *idx).collect();
+                    self.decode_fine_parallel(&rest_idxs);
+                    remaining_decoded = true;
+                }
+                let slot = self.fine_gray_slot(layer_idx)?;
+                let gray = &self.fine_cache[slot].1;
+                let layer = &self.layers[layer_idx];
+                if let Some((exact_pos, exact_val)) =
+                    layer.exact_match(gray, mini_exact, mask_exact, rough_pos)?
+                {
+                    let mut exact_probe = norm_exact.clone();
+                    if exact_probe.update(exact_val) {
+                        let c = exact_probe.confidence();
+                        if c >= threshold && c <= 1.0 && best_exact.is_none_or(|(_, _, bc)| c > bc) {
+                            best_exact = Some((layer_idx, exact_pos, c));
+                            if i == 0 && c >= CONFIDENCE_THRESHOLDS[0] {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -776,21 +868,16 @@ mod tests {
     }
 
     #[test]
-    fn loads_surface_layers_and_unloads_on_idle() {
+    fn loads_surface_layers() {
         let owned_dir = teyvat_map_dir_for_tests();
         let dir = owned_dir.as_path();
         if !dir.join("mapback_info.json").exists() {
             return;
         }
         let mut localizer =
-            TeyvatMiniMapLocalizer::new(dir, LayerLoadScope::SurfaceOnly, Duration::from_millis(1))
-                .unwrap();
+            TeyvatMiniMapLocalizer::new(dir, LayerLoadScope::SurfaceOnly).unwrap();
         localizer.ensure_loaded().unwrap();
         assert!(localizer.loaded_layer_count() >= 5);
-
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(localizer.unload_if_idle());
-        assert_eq!(localizer.loaded_layer_count(), 0);
     }
 
     #[test]
@@ -813,8 +900,7 @@ mod tests {
             ),
         ];
         let mut localizer =
-            TeyvatMiniMapLocalizer::new(dir, LayerLoadScope::SurfaceOnly, Duration::from_secs(60))
-                .unwrap();
+            TeyvatMiniMapLocalizer::new(dir, LayerLoadScope::SurfaceOnly).unwrap();
         for (path, ex, ey) in samples {
             if !Path::new(path).exists() {
                 continue;
@@ -842,8 +928,7 @@ mod tests {
             return;
         }
         let mut localizer =
-            TeyvatMiniMapLocalizer::new(dir, LayerLoadScope::SurfaceOnly, Duration::from_secs(60))
-                .unwrap();
+            TeyvatMiniMapLocalizer::new(dir, LayerLoadScope::SurfaceOnly).unwrap();
         let white = Mat::new_rows_cols_with_default(
             212,
             212,
@@ -871,8 +956,7 @@ mod tests {
         }
         let t0 = Instant::now();
         let mut localizer =
-            TeyvatMiniMapLocalizer::new(dir, LayerLoadScope::AllLayers, Duration::from_secs(180))
-                .unwrap();
+            TeyvatMiniMapLocalizer::new(dir, LayerLoadScope::AllLayers).unwrap();
         localizer.ensure_loaded().unwrap();
         let load_ms = t0.elapsed().as_secs_f32() * 1000.0;
         let count = localizer.loaded_layer_count();
@@ -924,7 +1008,6 @@ mod tests {
         let mut resident = TeyvatMiniMapLocalizer::new_with_mode(
             dir,
             LayerLoadScope::AllLayers,
-            Duration::from_secs(180),
             FineGrayMode::Resident,
         )
         .unwrap();
@@ -934,7 +1017,6 @@ mod tests {
         let mut lazy = TeyvatMiniMapLocalizer::new_with_mode(
             dir,
             LayerLoadScope::AllLayers,
-            Duration::from_secs(180),
             FineGrayMode::LazyLru,
         )
         .unwrap();
@@ -963,9 +1045,9 @@ mod tests {
         );
     }
 
-    /// 懒加载行为三连：缓存有界 / 同层第二次定位零解码 / 空闲卸载清空缓存。
+    /// 懒加载行为：缓存有界 / 同层第二次定位零解码。
     #[test]
-    fn lazy_fine_gray_cache_bounds_no_redecode_and_idle_clear() {
+    fn lazy_fine_gray_cache_bounds_and_no_redecode() {
         let owned_dir = teyvat_map_dir_for_tests();
         let dir = owned_dir.as_path();
         if !dir.join("layer_map_info.json").exists() {
@@ -983,7 +1065,6 @@ mod tests {
         let mut lazy = TeyvatMiniMapLocalizer::new_with_mode(
             dir,
             LayerLoadScope::AllLayers,
-            Duration::from_millis(1),
             FineGrayMode::LazyLru,
         )
         .unwrap();
@@ -1010,10 +1091,6 @@ mod tests {
             assert_eq!(second.floor, first.floor);
         }
 
-        lazy.last_used_at = Instant::now() - Duration::from_secs(10);
-        assert!(lazy.unload_if_idle());
-        assert_eq!(lazy.fine_cache_len(), 0);
-        assert_eq!(lazy.loaded_layer_count(), 0);
     }
 
     #[test]
@@ -1037,7 +1114,6 @@ mod tests {
         let mut surface = TeyvatMiniMapLocalizer::new_with_mode(
             &dir,
             LayerLoadScope::SurfaceOnly,
-            Duration::from_secs(60),
             FineGrayMode::LazyLru,
         )
         .unwrap();
@@ -1054,7 +1130,6 @@ mod tests {
         let mut all = TeyvatMiniMapLocalizer::new_with_mode(
             &dir,
             LayerLoadScope::AllLayers,
-            Duration::from_secs(60),
             FineGrayMode::LazyLru,
         )
         .unwrap();

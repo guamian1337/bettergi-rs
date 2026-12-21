@@ -249,7 +249,7 @@ pub(super) async fn run_core_loop(
     let mut dbg_seq = 0u64;
     let mut pace = CapturePaceState::new();
     let mut next_capture_at = tokio::time::Instant::now();
-    let mut idle_gc_interval = tokio::time::interval(Duration::from_secs(5));
+    let mut metrics_interval = tokio::time::interval(Duration::from_secs(5));
     let mut scheduler = FrameScheduler::new(Duration::from_millis(50), 4);
     let mut pending_frames: VecDeque<(u64, Option<u64>, CapturedFrame, std::time::Instant)> =
         VecDeque::new();
@@ -564,20 +564,9 @@ pub(super) async fn run_core_loop(
                 km_recorder.poll_mouse();
                 SelectAction::None
             }
-            _ = idle_gc_interval.tick() => {
+            _ = metrics_interval.tick() => {
                 snapshot.runtime_metrics = metrics_snapshot(&scheduler, &pipeline);
                 core.publish_snapshot(Arc::new(snapshot.clone()));
-                let unloaded = {
-                    let mut guard = cv_ocr.lock().unwrap();
-                    guard.unload_idle()
-                };
-                if !unloaded.is_empty() {
-                    core.emit_log(
-                        LogLevel::Info,
-                        "IdleUnload",
-                        format!("空闲超时已自动卸载缓存: {}", unloaded.join(", ")),
-                    );
-                }
                 SelectAction::None
             }
         };

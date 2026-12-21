@@ -399,7 +399,7 @@ impl PathExecutor {
             if dist < arrive_close {
                 if climb_mode && arrived_climb_steps < 5 {
                     arrived_climb_steps += 1;
-                    if host.detect_motion_status()? != MotionStatus::Climb {
+                    if obs.motion != MotionStatus::Climb {
                         host.on_log(LogLevel::Debug, "已到达路径点".to_string());
                         break;
                     }

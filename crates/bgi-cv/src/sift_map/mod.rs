@@ -1,4 +1,4 @@
-﻿mod bigmap;
+mod bigmap;
 mod coord;
 mod minimap;
 mod submap;
@@ -14,7 +14,8 @@ pub use coord::{
 pub use minimap::MiniMapSiftLocalizer;
 pub use submap::SubMapSiftMatcher;
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::Path;
 
 use opencv::core::{CV_32FC1, Mat, MatTraitConst, Point2f};
@@ -41,7 +42,7 @@ pub fn load_keypoint_points_bin(kp_path: impl AsRef<Path>) -> Result<Vec<Point2f
     Ok(pts)
 }
 
-pub fn load_descriptors_png(mat_path: impl AsRef<Path>) -> Result<Mat, CvError> {
+pub fn load_descriptors_png_u8(mat_path: impl AsRef<Path>) -> Result<Mat, CvError> {
     let path_str = mat_path.as_ref().to_string_lossy();
     let img = imread(&*path_str, IMREAD_GRAYSCALE)?;
     if img.empty() {
@@ -49,18 +50,28 @@ pub fn load_descriptors_png(mat_path: impl AsRef<Path>) -> Result<Mat, CvError> 
             "无法加载 SIFT 描述符图像: {path_str}"
         )));
     }
+    Ok(img)
+}
+
+pub fn load_descriptors_png(mat_path: impl AsRef<Path>) -> Result<Mat, CvError> {
+    let img = load_descriptors_png_u8(mat_path)?;
     let mut f32_mat = Mat::default();
     img.convert_to(&mut f32_mat, CV_32FC1, 1.0, 0.0)?;
     Ok(f32_mat)
 }
 
 fn detect_png_dimensions(path: &Path) -> Option<(u32, u32)> {
-    let bytes = fs::read(path).ok()?;
-    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+    let mut file = File::open(path).ok()?;
+    let mut bytes = [0u8; 24];
+    file.read_exact(&mut bytes).ok()?;
+    if &bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
         return None;
     }
     let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
     let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if w == 0 || h == 0 {
+        return None;
+    }
     Some((w, h))
 }
 

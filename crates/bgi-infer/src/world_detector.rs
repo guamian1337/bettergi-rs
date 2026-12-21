@@ -12,7 +12,7 @@ use opencv::core::{
 };
 use opencv::imgproc::{INTER_NEAREST, resize};
 use ort::session::Session;
-use ort::value::{Tensor, TensorElementType, ValueType};
+use ort::value::{TensorElementType, TensorRef, ValueType};
 
 use crate::InferError;
 use crate::combat_classifier::parse_names_metadata;
@@ -49,6 +49,7 @@ pub struct WorldDetector {
     layout: YoloLayout,
     session: Session,
     min_confidence: f32,
+    nchw_buf: Vec<f32>,
 }
 
 impl WorldDetector {
@@ -75,6 +76,7 @@ impl WorldDetector {
                 ))
             })?;
         let (input_name, output_name, input_size, labels, layout) = validate_session(&session)?;
+        let nchw_buf = vec![0.0f32; 3 * input_size * input_size];
         Ok(Self {
             model_path,
             input_name,
@@ -84,6 +86,7 @@ impl WorldDetector {
             layout,
             session,
             min_confidence: min_confidence.clamp(0.05, 0.99),
+            nchw_buf,
         })
     }
 
@@ -111,11 +114,14 @@ impl WorldDetector {
                 "BgiWorld 输入必须是非空 CV_8UC3 BGR 图像".into(),
             ));
         }
-        let (input, letterbox) = prepare_input(bgr, self.input_size)?;
-        let tensor = Tensor::from_array(([1usize, 3, self.input_size, self.input_size], input))
-            .map_err(|error| {
-                InferError::Runtime(format!("构造 BgiWorld 输入 Tensor 失败: {error}"))
-            })?;
+        let letterbox = prepare_input(bgr, self.input_size, &mut self.nchw_buf)?;
+        let tensor = TensorRef::from_array_view((
+            [1usize, 3, self.input_size, self.input_size],
+            self.nchw_buf.as_slice(),
+        ))
+        .map_err(|error| {
+            InferError::Runtime(format!("构造 BgiWorld 输入 Tensor 失败: {error}"))
+        })?;
         let outputs = self
             .session
             .run(ort::inputs![self.input_name.as_str() => tensor])
@@ -262,7 +268,11 @@ impl Letterbox {
     }
 }
 
-fn prepare_input(bgr: &Mat, model_size: usize) -> Result<(Vec<f32>, Letterbox), InferError> {
+fn prepare_input(
+    bgr: &Mat,
+    model_size: usize,
+    nchw_buf: &mut Vec<f32>,
+) -> Result<Letterbox, InferError> {
     let layout = Letterbox::new(bgr.cols() as u32, bgr.rows() as u32, model_size)?;
     let mut resized = Mat::default();
     resize(
@@ -286,18 +296,34 @@ fn prepare_input(bgr: &Mat, model_size: usize) -> Result<(Vec<f32>, Letterbox), 
         Scalar::all(0.0),
     )
     .map_err(|error| InferError::Runtime(format!("BgiWorld 图像填充失败: {error}")))?;
+    if padded.rows() != model_size as i32
+        || padded.cols() != model_size as i32
+        || padded.typ() != opencv::core::CV_8UC3
+        || !padded.is_continuous()
+    {
+        return Err(InferError::Runtime(format!(
+            "BgiWorld 预处理输出格式异常: {}x{}, typ={}, continuous={}",
+            padded.cols(),
+            padded.rows(),
+            padded.typ(),
+            padded.is_continuous()
+        )));
+    }
     let bytes = padded
         .data_bytes()
         .map_err(|error| InferError::Runtime(format!("读取 BgiWorld 预处理像素失败: {error}")))?;
     let plane = model_size * model_size;
-    let mut input = vec![0.0f32; 3 * plane];
+    let total = 3 * plane;
+    if nchw_buf.len() != total {
+        nchw_buf.resize(total, 0.0);
+    }
     for index in 0..plane {
         let base = index * 3;
-        input[index] = f32::from(bytes[base + 2]) / 255.0;
-        input[plane + index] = f32::from(bytes[base + 1]) / 255.0;
-        input[2 * plane + index] = f32::from(bytes[base]) / 255.0;
+        nchw_buf[index] = f32::from(bytes[base + 2]) / 255.0;
+        nchw_buf[plane + index] = f32::from(bytes[base + 1]) / 255.0;
+        nchw_buf[2 * plane + index] = f32::from(bytes[base]) / 255.0;
     }
-    Ok((input, layout))
+    Ok(layout)
 }
 
 fn decode_output(

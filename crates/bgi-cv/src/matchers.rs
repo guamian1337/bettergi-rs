@@ -1,6 +1,6 @@
 use opencv::core::{
-    self, CV_8UC1, CV_32F, CV_64F, CV_64FC1, Mat, MatTraitConst, MatTraitConstManual, NORM_L2SQR,
-    Point, Point2f, Rect, Scalar, Size, Vector,
+    self, CV_8UC1, CV_32F, CV_64F, CV_64FC1, Mat, MatTraitConst, MatTraitConstManual,
+    MatTraitManual, NORM_L2SQR, Point, Point2f, Rect, Scalar, Size, Vector,
 };
 use opencv::imgproc::{
     self, TM_CCOEFF, TM_CCOEFF_NORMED, TM_CCORR, TM_CCORR_NORMED, TM_SQDIFF, TM_SQDIFF_NORMED,
@@ -278,22 +278,66 @@ impl FastSqDiffMatcher {
 
     /// 由若干 8U 单通道图构造 `Σ_c I_c²`（单通道 CV_32F）。
     fn sq_sum_from(channels: &[Mat]) -> Result<Mat, CvError> {
-        let mut acc: Option<Mat> = None;
-        for src in channels {
-            let mut f = Mat::default();
-            src.convert_to(&mut f, CV_32F, 1.0, 0.0)?;
-            let mut sq = Mat::default();
-            core::multiply(&f, &f, &mut sq, 1.0, -1)?;
-            acc = Some(match acc {
-                None => sq,
-                Some(prev) => {
-                    let mut sum = Mat::default();
-                    core::add(&prev, &sq, &mut sum, &core::no_array(), -1)?;
-                    sum
-                }
-            });
+        const SQ_LUT: [f32; 256] = {
+            let mut lut = [0.0f32; 256];
+            let mut i = 0;
+            while i < 256 {
+                lut[i] = (i * i) as f32;
+                i += 1;
+            }
+            lut
+        };
+
+        let first = channels
+            .first()
+            .ok_or_else(|| CvError::InvalidImage("源图像没有可用通道".into()))?;
+        let rows = first.rows();
+        let cols = first.cols();
+        if rows <= 0 || cols <= 0 {
+            return Err(CvError::InvalidImage("源图像尺寸无效".into()));
         }
-        acc.ok_or_else(|| CvError::InvalidImage("源图像没有可用通道".into()))
+        for ch in channels {
+            if ch.rows() != rows || ch.cols() != cols || ch.typ() != CV_8UC1 {
+                return Err(CvError::InvalidImage(
+                    "通道尺寸或类型不匹配（期望 CV_8UC1）".into(),
+                ));
+            }
+        }
+
+        let mut out = Mat::new_rows_cols_with_default(rows, cols, CV_32F, Scalar::all(0.0))?;
+        let dst = out.data_typed_mut::<f32>()?;
+        if channels.iter().all(|c| c.is_continuous()) {
+            let src_slices: Vec<&[u8]> = channels
+                .iter()
+                .map(|c| c.data_typed::<u8>())
+                .collect::<Result<_, _>>()?;
+            let (first_src, rest_src) = src_slices.split_first().unwrap();
+            for (d, &v) in dst.iter_mut().zip(first_src.iter()) {
+                *d = SQ_LUT[v as usize];
+            }
+            for src in rest_src {
+                for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                    *d += SQ_LUT[v as usize];
+                }
+            }
+        } else {
+            let cols_usize = cols as usize;
+            let (first_ch, rest_chs) = channels.split_first().unwrap();
+            for r in 0..rows {
+                let dst_row = &mut dst[r as usize * cols_usize..(r as usize + 1) * cols_usize];
+                let src_row = first_ch.at_row::<u8>(r)?;
+                for (d, &v) in dst_row.iter_mut().zip(src_row.iter()) {
+                    *d = SQ_LUT[v as usize];
+                }
+                for ch in rest_chs {
+                    let src_row = ch.at_row::<u8>(r)?;
+                    for (d, &v) in dst_row.iter_mut().zip(src_row.iter()) {
+                        *d += SQ_LUT[v as usize];
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn width(&self) -> i32 {
@@ -405,6 +449,7 @@ impl FastSqDiffMatcher {
 
         let mut cross_corr = Mat::default();
         let mut temp = Mat::default();
+        let mut sum = Mat::default();
         imgproc::match_template(
             &source[0],
             &masked_templates[0],
@@ -420,14 +465,12 @@ impl FastSqDiffMatcher {
                 TM_CCORR,
                 &core::no_array(),
             )?;
-            let mut sum = Mat::default();
             core::add(&cross_corr, &temp, &mut sum, &core::no_array(), -1)?;
-            cross_corr = sum;
+            std::mem::swap(&mut cross_corr, &mut sum);
         }
 
-        let mut scaled = Mat::default();
-        cross_corr.convert_to(&mut scaled, -1, -2.0, 0.0)?;
-        cross_corr = scaled;
+        cross_corr.convert_to(&mut sum, -1, -2.0, 0.0)?;
+        std::mem::swap(&mut cross_corr, &mut sum);
 
         // 平方项：单通道 Σ_c I_c² 与遮罩做一次 CCORR 即可（原来按通道做 3 次再相加）。
         imgproc::match_template(
@@ -437,9 +480,8 @@ impl FastSqDiffMatcher {
             TM_CCORR,
             &core::no_array(),
         )?;
-        let mut sum = Mat::default();
         core::add(&cross_corr, &temp, &mut sum, &core::no_array(), -1)?;
-        cross_corr = sum;
+        std::mem::swap(&mut cross_corr, &mut sum);
 
         let mut min_val = 0.0;
         let mut min_loc = Point::default();
@@ -469,48 +511,45 @@ pub fn subpix_fit(src: &Mat, loc: Point) -> Result<Point2f, CvError> {
 
     let clamped_x = loc.x.clamp(1, src.cols() - 2);
     let clamped_y = loc.y.clamp(1, src.rows() - 2);
-    let roi = Mat::roi(src, Rect::new(clamped_x - 1, clamped_y - 1, 3, 3))?;
-    let cloned = roi.try_clone()?;
-    let reshaped = cloned.reshape(0, 9)?;
-    let mut neigh_f64 = Mat::default();
-    reshaped.convert_to(&mut neigh_f64, CV_64FC1, 1.0, 0.0)?;
+    let v: [f64; 9] = if src.typ() == CV_32F {
+        [
+            *src.at_2d::<f32>(clamped_y - 1, clamped_x - 1)? as f64,
+            *src.at_2d::<f32>(clamped_y - 1, clamped_x)? as f64,
+            *src.at_2d::<f32>(clamped_y - 1, clamped_x + 1)? as f64,
+            *src.at_2d::<f32>(clamped_y, clamped_x - 1)? as f64,
+            *src.at_2d::<f32>(clamped_y, clamped_x)? as f64,
+            *src.at_2d::<f32>(clamped_y, clamped_x + 1)? as f64,
+            *src.at_2d::<f32>(clamped_y + 1, clamped_x - 1)? as f64,
+            *src.at_2d::<f32>(clamped_y + 1, clamped_x)? as f64,
+            *src.at_2d::<f32>(clamped_y + 1, clamped_x + 1)? as f64,
+        ]
+    } else {
+        let roi = Mat::roi(src, Rect::new(clamped_x - 1, clamped_y - 1, 3, 3))?;
+        let mut neigh_f64 = Mat::default();
+        roi.convert_to(&mut neigh_f64, CV_64FC1, 1.0, 0.0)?;
+        let mut buf = [0.0f64; 9];
+        for r in 0..3 {
+            for c in 0..3 {
+                buf[r * 3 + c] = *neigh_f64.at_2d::<f64>(r as i32, c as i32)?;
+            }
+        }
+        buf
+    };
 
-    #[rustfmt::skip]
-    const FEATURES_DATA: [f64; 54] = [
-        1.0/6.0, -1.0/3.0, 1.0/6.0, 1.0/6.0, -1.0/3.0, 1.0/6.0, 1.0/6.0, -1.0/3.0, 1.0/6.0,
-        1.0/6.0,  1.0/6.0, 1.0/6.0,-1.0/3.0, -1.0/3.0,-1.0/3.0, 1.0/6.0,  1.0/6.0, 1.0/6.0,
-        1.0/4.0,  0.0,    -1.0/4.0, 0.0,      0.0,     0.0,    -1.0/4.0,  0.0,     1.0/4.0,
-       -1.0/6.0,  0.0,     1.0/6.0,-1.0/6.0,  0.0,     1.0/6.0,-1.0/6.0,  0.0,     1.0/6.0,
-       -1.0/6.0, -1.0/6.0,-1.0/6.0, 0.0,      0.0,     0.0,     1.0/6.0,  1.0/6.0, 1.0/6.0,
-       -1.0/9.0,  2.0/9.0,-1.0/9.0, 2.0/9.0,  5.0/9.0, 2.0/9.0,-1.0/9.0,  2.0/9.0,-1.0/9.0,
-    ];
-    let features = Mat::from_slice_2d(&[
-        &FEATURES_DATA[0..9],
-        &FEATURES_DATA[9..18],
-        &FEATURES_DATA[18..27],
-        &FEATURES_DATA[27..36],
-        &FEATURES_DATA[36..45],
-        &FEATURES_DATA[45..54],
-    ])?;
-    let mut coeff_mat = Mat::zeros(6, 1, CV_64F)?.to_mat()?;
-    core::gemm(
-        &features,
-        &neigh_f64,
-        1.0,
-        &core::no_array(),
-        0.0,
-        &mut coeff_mat,
-        0,
-    )?;
+    // Direct scalar dot products matching `SubPixMatch.cs` 3x3 quadratic fit coefficients (c0..=c4).
+    let c0 = ((v[0] + v[2] + v[3] + v[5] + v[6] + v[8]) - 2.0 * (v[1] + v[4] + v[7])) / 6.0;
+    let c1 = ((v[0] + v[1] + v[2] + v[6] + v[7] + v[8]) - 2.0 * (v[3] + v[4] + v[5])) / 6.0;
+    let c2 = (v[0] - v[2] - v[6] + v[8]) / 4.0;
+    let c3 = ((v[2] + v[5] + v[8]) - (v[0] + v[3] + v[6])) / 6.0;
+    let c4 = ((v[6] + v[7] + v[8]) - (v[0] + v[1] + v[2])) / 6.0;
 
-    let c = coeff_mat.data_typed::<f64>()?;
-    let discriminant = c[2] * c[2] - 4.0 * c[0] * c[1];
+    let discriminant = c2 * c2 - 4.0 * c0 * c1;
     if discriminant.abs() < 1e-20 {
         return Ok(Point2f::new(loc.x as f32, loc.y as f32));
     }
 
-    let offset_x: f64 = ((2.0 * c[1] * c[3] - c[2] * c[4]) / discriminant).clamp(-1.0, 1.0);
-    let offset_y: f64 = ((2.0 * c[0] * c[4] - c[2] * c[3]) / discriminant).clamp(-1.0, 1.0);
+    let offset_x: f64 = ((2.0 * c1 * c3 - c2 * c4) / discriminant).clamp(-1.0, 1.0);
+    let offset_y: f64 = ((2.0 * c0 * c4 - c2 * c3) / discriminant).clamp(-1.0, 1.0);
     let fitted_x = offset_x + clamped_x as f64;
     let fitted_y = offset_y + clamped_y as f64;
     // 平台区没有可靠的二次峰面，拟合可能把最佳点拉走数十像素。

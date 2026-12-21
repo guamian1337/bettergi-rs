@@ -32,7 +32,7 @@ use bgi_cv::ui_templates::{
 use bgi_infer::combat_classifier::{CombatClassifier, CombatModelKind};
 use bgi_infer::paddle_ocr::{NormalizedRoi, PaddleOcrEngine, PaddleOcrPaths};
 use bgi_infer::{
-    IdleUnloadPolicy, ItemIconMatch, ItemIconRecognizer, MiningDetector, OcrResult, OcrService,
+    ItemIconMatch, ItemIconRecognizer, MiningDetector, OcrResult,
     WeaponNameCatalog, WorldDetection, WorldDetector,
 };
 use bgi_pathing::{BigMapLayerButtons, MinimapObservation, MotionStatus, OcrHit};
@@ -123,10 +123,10 @@ pub(crate) struct CvOcrServices {
     weapon_name_catalog: Option<WeaponNameCatalog>,
     combat_classifier: Option<CombatClassifier>,
     combat_load_e: Option<bool>,
-    combat_classifier_last_used: Option<Instant>,
     combat_matcher: Option<CombatTemplateMatcher>,
     ocr: Option<PaddleOcrEngine>,
     map_gray_mode: FineGrayMode,
+    map_assets_gen: u64,
     last_minimap_pos: Option<(f32, f32)>,
     consecutive_minimap_template_misses: u32,
     cooking_ui_checked: Option<Instant>,
@@ -181,9 +181,9 @@ impl CvOcrServices {
             weapon_name_catalog: None,
             combat_classifier: None,
             combat_load_e: None,
-            combat_classifier_last_used: None,
             combat_matcher: None,
             ocr: None,
+            map_assets_gen: 0,
             last_minimap_pos: None,
             consecutive_minimap_template_misses: 0,
             cooking_ui_checked: None,
@@ -254,19 +254,81 @@ impl CvOcrServices {
         crate::logging::save_failed_image(tag, width, height, is_bgr24, bytes).map(Some)
     }
 
+    pub(crate) fn effective_map_gray_mode(&self) -> FineGrayMode {
+        // 环境变量 BGI_MAP_GRAY_MODE 优先于 core_config.json 的 map_gray_mode。
+        match std::env::var("BGI_MAP_GRAY_MODE") {
+            Ok(v) if !v.is_empty() => FineGrayMode::parse(&v),
+            _ => self.map_gray_mode,
+        }
+    }
+
+    pub(crate) fn set_map_gray_mode(&mut self, mode: FineGrayMode) {
+        let prev_effective = self.effective_map_gray_mode();
+        self.map_gray_mode = mode;
+        if prev_effective != self.effective_map_gray_mode() {
+            self.minimap = None;
+            self.map_assets_gen = self.map_assets_gen.wrapping_add(1);
+        }
+    }
+
+    /// 返回当前活动地图的预热参数；若对应引擎已常驻则返回 `None`。
+    pub(crate) fn map_prewarm_plan(&self) -> Option<(SceneMapKind, bool, PathBuf, FineGrayMode, u64)> {
+        let kind = self.active_map;
+        if !kind.is_teyvat() {
+            if self.submap_matchers.contains_key(&kind) {
+                return None;
+            }
+            return Some((
+                kind,
+                false,
+                self.submap_dir(kind),
+                self.effective_map_gray_mode(),
+                self.map_assets_gen,
+            ));
+        }
+        let use_sift = self.uses_sift_minimap();
+        if use_sift {
+            if self.minimap_sift.is_some() {
+                return None;
+            }
+        } else if self.minimap.is_some() {
+            return None;
+        }
+        Some((
+            kind,
+            use_sift,
+            self.teyvat_map_dir(),
+            self.effective_map_gray_mode(),
+            self.map_assets_gen,
+        ))
+    }
+
+    pub(crate) fn install_prewarmed_minimap(&mut self, assets_gen: u64, localizer: TeyvatMiniMapLocalizer) {
+        if self.map_assets_gen == assets_gen && self.minimap.is_none() {
+            self.minimap = Some(localizer);
+        }
+    }
+
+    pub(crate) fn install_prewarmed_minimap_sift(&mut self, assets_gen: u64, localizer: MiniMapSiftLocalizer) {
+        if self.map_assets_gen == assets_gen && self.minimap_sift.is_none() {
+            self.minimap_sift = Some(localizer);
+        }
+    }
+
+    pub(crate) fn install_prewarmed_submap(&mut self, assets_gen: u64, kind: SceneMapKind, matcher: SubMapSiftMatcher) {
+        if self.map_assets_gen == assets_gen && !self.submap_matchers.contains_key(&kind) {
+            self.submap_matchers.insert(kind, matcher);
+        }
+    }
+
     fn ensure_minimap(&mut self) -> Result<&mut TeyvatMiniMapLocalizer, String> {
         if self.minimap.is_none() {
             let teyvat_dir = self.teyvat_map_dir();
             let started = Instant::now();
-            // 环境变量 BGI_MAP_GRAY_MODE 优先于 core_config.json 的 map_gray_mode。
-            let mode = match std::env::var("BGI_MAP_GRAY_MODE") {
-                Ok(v) if !v.is_empty() => FineGrayMode::parse(&v),
-                _ => self.map_gray_mode,
-            };
+            let mode = self.effective_map_gray_mode();
             let mut localizer = TeyvatMiniMapLocalizer::new_with_mode(
                 &teyvat_dir,
                 LayerLoadScope::AllLayers,
-                Duration::from_secs(180),
                 mode,
             )
             .map_err(|e| e.to_string())?;
@@ -291,7 +353,7 @@ impl CvOcrServices {
             let teyvat_dir = self.teyvat_map_dir();
             let started = Instant::now();
             let mut localizer =
-                MiniMapSiftLocalizer::new(&teyvat_dir, Duration::from_secs(180))
+                MiniMapSiftLocalizer::new(&teyvat_dir)
                     .map_err(|e| e.to_string())?;
             localizer.ensure_loaded().map_err(|e| e.to_string())?;
             self.log_pub.emit(
@@ -357,12 +419,7 @@ impl CvOcrServices {
                     paths.rec_model_path.display()
                 ),
             );
-            self.ocr = Some(PaddleOcrEngine::new(
-                paths,
-                IdleUnloadPolicy {
-                    idle_timeout: Duration::from_secs(60),
-                },
-            ));
+            self.ocr = Some(PaddleOcrEngine::new(paths));
         }
         Ok(self.ocr.as_mut().unwrap())
     }
@@ -714,7 +771,7 @@ impl CvOcrServices {
         if !self.submap_matchers.contains_key(&kind) {
             let dir = self.submap_dir(kind);
             let started = Instant::now();
-            let mut matcher = SubMapSiftMatcher::new(kind, &dir, Duration::from_secs(180))
+            let mut matcher = SubMapSiftMatcher::new(kind, &dir)
                 .map_err(|e| e.to_string())?;
             matcher.ensure_loaded().map_err(|e| e.to_string())?;
             self.log_pub.emit(
@@ -777,47 +834,10 @@ impl CvOcrServices {
         self.weapon_name_catalog = None;
         self.combat_classifier = None;
         self.combat_load_e = None;
-        self.combat_classifier_last_used = None;
         self.ocr = None;
         self.last_minimap_pos = None;
         self.submap_matchers.clear();
-    }
-
-    pub(crate) fn unload_idle(&mut self) -> Vec<&'static str> {
-        let mut unloaded = Vec::new();
-        if let Some(mm) = self.minimap.as_mut()
-            && mm.unload_if_idle()
-        {
-            unloaded.push("TeyvatMiniMap");
-        }
-        if let Some(mm_sift) = self.minimap_sift.as_mut()
-            && mm_sift.unload_if_idle()
-        {
-            unloaded.push("TeyvatMiniMapSift");
-        }
-        for matcher in self.submap_matchers.values_mut() {
-            if matcher.unload_if_idle() {
-                unloaded.push(matcher.kind().as_str());
-            }
-        }
-        if let Some(ocr) = self.ocr.as_mut() {
-            let was_loaded = ocr.is_loaded();
-            ocr.unload_if_idle();
-            if was_loaded && !ocr.is_loaded() {
-                unloaded.push("PaddleOCR");
-            }
-        }
-        if self.combat_classifier.is_some()
-            && self
-                .combat_classifier_last_used
-                .is_none_or(|used| used.elapsed() >= Duration::from_secs(60))
-        {
-            self.combat_classifier = None;
-            self.combat_load_e = None;
-            self.combat_classifier_last_used = None;
-            unloaded.push("CombatClassifier");
-        }
-        unloaded
+        self.map_assets_gen = self.map_assets_gen.wrapping_add(1);
     }
 
 }

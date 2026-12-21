@@ -241,6 +241,7 @@ pub(super) async fn try_handle(
             Ok(())
         }
         CoreCommand::SetMapGrayMode(mode) => {
+            ensure_task_inactive(snapshot)?;
             let normalized = mode.trim().to_ascii_lowercase();
             if normalized != "lazy" && normalized != "resident" {
                 return Err(format!(
@@ -248,10 +249,12 @@ pub(super) async fn try_handle(
                 ));
             }
             snapshot.config.map_gray_mode = normalized.clone();
+            let parsed = bgi_cv::teyvat_minimap::FineGrayMode::parse(&normalized);
+            cv_ocr.lock().unwrap().set_map_gray_mode(parsed);
             core.emit_log(
                 LogLevel::Info,
                 "Config",
-                format!("小地图灰度缓存模式已设为: {normalized}（下次加载地图或重启后生效）"),
+                format!("小地图灰度缓存模式已设为: {normalized}（已同步，下次运行路径时按新模式加载）"),
             );
             Ok(())
         }

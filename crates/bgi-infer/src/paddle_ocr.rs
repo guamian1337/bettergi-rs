@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+
 
 use bgi_cv::matchers::frame_to_bgr_mat;
 use opencv::core::{
@@ -14,7 +14,7 @@ use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
 
-use crate::{IdleUnloadPolicy, InferError, OcrRegion, OcrResult, OcrService};
+use crate::{InferError, OcrRegion, OcrResult, OcrService};
 
 static ORT_ENV: OnceLock<Arc<Environment>> = OnceLock::new();
 
@@ -190,18 +190,14 @@ struct LoadedModels {
 
 pub struct PaddleOcrEngine {
     paths: PaddleOcrPaths,
-    idle_policy: IdleUnloadPolicy,
     models: Option<LoadedModels>,
-    last_used_at: Instant,
 }
 
 impl PaddleOcrEngine {
-    pub fn new(paths: PaddleOcrPaths, idle_policy: IdleUnloadPolicy) -> Self {
+    pub fn new(paths: PaddleOcrPaths) -> Self {
         Self {
             paths,
-            idle_policy,
             models: None,
-            last_used_at: Instant::now(),
         }
     }
 
@@ -210,7 +206,6 @@ impl PaddleOcrEngine {
     }
 
     pub fn ensure_loaded(&mut self) -> Result<(), InferError> {
-        self.last_used_at = Instant::now();
         if self.models.is_some() {
             return Ok(());
         }
@@ -404,14 +399,6 @@ impl OcrService for PaddleOcrEngine {
         self.recognize_bgr_mat(&bgr)
     }
 
-    fn unload_if_idle(&mut self) {
-        if self.models.is_some()
-            && self.idle_policy.idle_timeout > Duration::ZERO
-            && self.last_used_at.elapsed() >= self.idle_policy.idle_timeout
-        {
-            self.models = None;
-        }
-    }
 }
 
 struct DetBox {
@@ -886,7 +873,7 @@ mod tests {
     use opencv::imgcodecs::{IMREAD_COLOR, imread};
 
     #[test]
-    fn recognizes_paddle_ocr_test_image_and_unloads_idle() {
+    fn recognizes_paddle_ocr_test_image() {
         let root_buf = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -903,12 +890,7 @@ mod tests {
         }
 
         let mat = imread(&*test_img.to_string_lossy(), IMREAD_COLOR).unwrap();
-        let mut engine = PaddleOcrEngine::new(
-            paths,
-            IdleUnloadPolicy {
-                idle_timeout: Duration::from_millis(1),
-            },
-        );
+        let mut engine = PaddleOcrEngine::new(paths);
         let res = engine.recognize_bgr_mat(&mat).unwrap();
         println!("OCR output: {:?}", res.text);
         assert!(
@@ -916,10 +898,6 @@ mod tests {
             "OCR output should not be empty"
         );
         assert!(engine.is_loaded());
-
-        std::thread::sleep(Duration::from_millis(5));
-        engine.unload_if_idle();
-        assert!(!engine.is_loaded());
     }
 
     #[test]
@@ -987,12 +965,7 @@ mod tests {
         }
 
         let mat = imread(&*test_img.to_string_lossy(), IMREAD_COLOR).unwrap();
-        let mut engine = PaddleOcrEngine::new(
-            paths,
-            IdleUnloadPolicy {
-                idle_timeout: Duration::from_secs(30),
-            },
-        );
+        let mut engine = PaddleOcrEngine::new(paths);
         let res = engine.recognize_bgr_mat(&mat).unwrap();
         println!("V6 det+rec output: {:?}", res.text);
         assert!(

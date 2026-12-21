@@ -1,6 +1,5 @@
 ﻿use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use opencv::calib3d::{RANSAC, find_homography};
 use opencv::core::{self, DMatch, KeyPoint, Mat, MatTraitConst, Point2f, Size, Vector};
@@ -17,19 +16,17 @@ use crate::teyvat_minimap::MiniMapMatchOutput;
 use super::bigmap::BigMapRectMatch;
 use super::coord::{SceneMapKind, SubMapSpec, TeyvatCoordTransform};
 use super::minimap::{MiniMapSiftLayer, solve_minimap_sift_homography};
-use super::{load_descriptors_png, load_keypoint_points_bin};
+use super::{load_descriptors_png_u8, load_keypoint_points_bin};
 
 /// 非提瓦特子地图统一 SIFT 定位器（同时支持大地图与小地图，覆盖渊下宫/层岩/旧日之海/远古圣山/空之神殿/霜月）。
 ///
 /// 加载策略：
 /// 1. 若目录存在 `{MapName}_{floor}_1024_SIFT.kp.bin` + `.mat.png`（如 `MoonCanon`），直接加载预提取特征；
-/// 2. 否则扫描 `{MapName}_{floor}_1024.png` / `.webp`，按需提取 SIFT 特征并缓存至空闲超时。
+/// 2. 否则扫描 `{MapName}_{floor}_1024.png` / `.webp`，按需提取 SIFT 特征并在会话内常驻缓存。
 pub struct SubMapSiftMatcher {
     kind: SceneMapKind,
     spec: SubMapSpec,
     map_dir: PathBuf,
-    idle_ttl: Duration,
-    last_used: Option<Instant>,
     coord: TeyvatCoordTransform,
     layers: Vec<MiniMapSiftLayer>,
     prev_layer_idx: Option<usize>,
@@ -42,7 +39,6 @@ impl SubMapSiftMatcher {
     pub fn new(
         kind: SceneMapKind,
         map_dir: impl AsRef<Path>,
-        idle_ttl: Duration,
     ) -> Result<Self, CvError> {
         let spec = kind.submap_spec().ok_or_else(|| {
             CvError::InvalidImage("SubMapSiftMatcher 仅用于非提瓦特子地图".to_string())
@@ -53,8 +49,6 @@ impl SubMapSiftMatcher {
             kind,
             spec,
             map_dir: map_dir.as_ref().to_path_buf(),
-            idle_ttl,
-            last_used: None,
             coord: kind.coord_transform(),
             layers: Vec::new(),
             prev_layer_idx: None,
@@ -80,24 +74,7 @@ impl SubMapSiftMatcher {
         self.layers.len()
     }
 
-    pub fn unload_if_idle(&mut self) -> bool {
-        if !self.is_loaded() {
-            return false;
-        }
-        if self
-            .last_used
-            .is_some_and(|t| t.elapsed() >= self.idle_ttl)
-        {
-            self.layers.clear();
-            self.prev_layer_idx = None;
-            self.last_used = None;
-            return true;
-        }
-        false
-    }
-
     pub fn ensure_loaded(&mut self) -> Result<(), CvError> {
-        self.last_used = Some(Instant::now());
         if !self.layers.is_empty() {
             return Ok(());
         }
@@ -143,7 +120,7 @@ impl SubMapSiftMatcher {
         precomputed.sort_by(|a, b| b.0.cmp(&a.0));
         for (floor, kp_path, mat_path) in precomputed {
             let pts = load_keypoint_points_bin(&kp_path)?;
-            let desc = load_descriptors_png(&mat_path)?;
+            let desc = load_descriptors_png_u8(&mat_path)?;
             if pts.len() == desc.rows() as usize && !pts.is_empty() {
                 loaded_floors.insert(floor);
                 layers.push(MiniMapSiftLayer::from_features(

@@ -543,6 +543,85 @@ impl PathingHost for CorePathingHost {
         self.cv_ocr.lock().unwrap().set_active_map(map_name);
     }
 
+    fn prewarm_map(&mut self) -> Result<(), String> {
+        let plan = self.cv_ocr.lock().unwrap().map_prewarm_plan();
+        let Some((kind, use_sift, dir, mode, assets_gen)) = plan else {
+            return Ok(());
+        };
+        if self.is_cancelled() {
+            return Err("已取消".to_string());
+        }
+        let started = std::time::Instant::now();
+        if !kind.is_teyvat() {
+            self.on_log(
+                LogLevel::Info,
+                format!("[地图预加载] 正在加载子地图 {}({}) SIFT 特征库...", kind.display_name(), kind.as_str()),
+            );
+            let mut matcher = bgi_cv::sift_map::SubMapSiftMatcher::new(kind, &dir)
+                .map_err(|e| e.to_string())?;
+            matcher.ensure_loaded().map_err(|e| e.to_string())?;
+            if self.is_cancelled() {
+                return Err("已取消".to_string());
+            }
+            let layers = matcher.loaded_layer_count();
+            self.cv_ocr.lock().unwrap().install_prewarmed_submap(assets_gen, kind, matcher);
+            self.on_log(
+                LogLevel::Info,
+                format!(
+                    "[地图预加载] 子地图 {}({}) 已就绪 ({layers} 层, {:.0}ms)",
+                    kind.display_name(),
+                    kind.as_str(),
+                    started.elapsed().as_secs_f32() * 1000.0
+                ),
+            );
+        } else if use_sift {
+            self.on_log(LogLevel::Info, "[地图预加载] 正在加载 2048 小地图 SIFT 特征库...".to_string());
+            let mut localizer = bgi_cv::sift_map::MiniMapSiftLocalizer::new(&dir)
+                .map_err(|e| e.to_string())?;
+            localizer.ensure_loaded().map_err(|e| e.to_string())?;
+            if self.is_cancelled() {
+                return Err("已取消".to_string());
+            }
+            let layers = localizer.loaded_layer_count();
+            self.cv_ocr.lock().unwrap().install_prewarmed_minimap_sift(assets_gen, localizer);
+            self.on_log(
+                LogLevel::Info,
+                format!(
+                    "[地图预加载] 2048 小地图 SIFT 已就绪 ({layers} 层, {:.0}ms)",
+                    started.elapsed().as_secs_f32() * 1000.0
+                ),
+            );
+        } else {
+            self.on_log(
+                LogLevel::Info,
+                format!("[地图预加载] 正在加载小地图全量模板 (模式: {})...", mode.as_str()),
+            );
+            let mut localizer = bgi_cv::teyvat_minimap::TeyvatMiniMapLocalizer::new_with_mode(
+                &dir,
+                bgi_cv::teyvat_minimap::LayerLoadScope::AllLayers,
+                mode,
+            )
+            .map_err(|e| e.to_string())?;
+            let finished = localizer
+                .ensure_loaded_cancellable(&self.cancel)
+                .map_err(|e| e.to_string())?;
+            if !finished || self.is_cancelled() {
+                return Err("已取消".to_string());
+            }
+            let layers = localizer.loaded_layer_count();
+            self.cv_ocr.lock().unwrap().install_prewarmed_minimap(assets_gen, localizer);
+            self.on_log(
+                LogLevel::Info,
+                format!(
+                    "[地图预加载] 小地图全量模板已就绪 ({layers} 层, {:.0}ms, 模式: {})",
+                    started.elapsed().as_secs_f32() * 1000.0,
+                    mode.as_str()
+                ),
+            );
+        }
+        Ok(())
+    }
+
     fn viewport_size(&self) -> (u32, u32) {
         use windows::Win32::Foundation::{HWND, RECT};
         use windows::Win32::UI::WindowsAndMessaging::GetClientRect;

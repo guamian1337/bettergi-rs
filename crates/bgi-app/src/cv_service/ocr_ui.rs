@@ -22,14 +22,23 @@ impl CvOcrServices {
                 return category;
             }
         }
-        // 未加载小地图引擎时（独立截图器 / 纯实时触发）不再因 UI 分类去加载 288 层地图模板，
-        // 避免空闲态每 250ms 触发重匹配卡顿并常驻 ~500MB 地图缓存。
-        if self.minimap.is_none() && (!self.uses_sift_minimap() || self.minimap_sift.is_none()) {
+        // 仅当当前活动地图对应的定位引擎已加载时才做 UI 分类兜底，
+        // 避免空闲态意外触发模板/SIFT 冷加载（尤其在切换 SIFT 或子地图时）。
+        let active_minimap_ready = if !self.active_map.is_teyvat() {
+            self.submap_matchers.contains_key(&self.active_map)
+        } else if self.uses_sift_minimap() {
+            self.minimap_sift.is_some()
+        } else {
+            self.minimap.is_some()
+        };
+        if !active_minimap_ready {
             return UiCategory::Unknown;
         }
         let previous = self.last_minimap_pos;
-        let result = self.locate_minimap_step(bytes, width, height, is_bgr24, None);
+        let previous_misses = self.consecutive_minimap_template_misses;
+        let result = self.locate_minimap_step_ex(&full_bgr, None, false);
         self.last_minimap_pos = previous;
+        self.consecutive_minimap_template_misses = previous_misses;
         match result {
             Ok(Some(_)) => UiCategory::Gameplay,
             Ok(None) => UiCategory::Loading,

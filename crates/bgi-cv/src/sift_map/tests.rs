@@ -1,5 +1,5 @@
 ﻿use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use opencv::core::{self, Mat, MatTraitConst, Size};
 use opencv::imgcodecs::{IMREAD_GRAYSCALE, imread};
@@ -76,7 +76,7 @@ fn loads_real_teyvat_2048_minimap_sift_and_blocks() {
         return;
     }
     let started = Instant::now();
-    let mut localizer = MiniMapSiftLocalizer::new(dir, Duration::from_secs(60)).unwrap();
+    let mut localizer = MiniMapSiftLocalizer::new(dir).unwrap();
     localizer.ensure_loaded().unwrap();
     let load_ms = started.elapsed().as_millis();
     let layer_count = localizer.loaded_layer_count();
@@ -188,7 +188,7 @@ fn loads_real_submap_sift_if_present() {
     let moon_dir = map_root.join("MoonCanon");
     if moon_dir.join("MoonCanon_0_1024_SIFT.kp.bin").is_file() {
         let mut matcher =
-            SubMapSiftMatcher::new(SceneMapKind::MoonCanon, &moon_dir, Duration::from_secs(30))
+            SubMapSiftMatcher::new(SceneMapKind::MoonCanon, &moon_dir)
                 .unwrap();
         matcher.ensure_loaded().unwrap();
         assert_eq!(matcher.loaded_layer_count(), 1);

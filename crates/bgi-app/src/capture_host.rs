@@ -175,10 +175,10 @@ pub(crate) fn capture_once(
     pace: &mut CapturePaceState,
     core: &CoreEndpoint,
 ) -> Result<(), String> {
-    let capture_ms = snapshot.capture_stats.last_capture_ms;
     let Some((seq, frame)) = capture_frame(snapshot, capturer, pool, frame_seq, pace, core)? else {
         return Ok(());
     };
+    let capture_ms = snapshot.capture_stats.last_capture_ms;
     if snapshot.config.capture_only_no_render {
         drop(frame);
     } else {

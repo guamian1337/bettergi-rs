@@ -24,8 +24,6 @@ pub mod weapon_name;
 #[cfg(feature = "paddle-ocr")]
 pub use weapon_name::{WeaponNameCatalog, WeaponNameMatch, normalize_weapon_name};
 
-use std::time::Duration;
-
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -39,19 +37,6 @@ pub enum InferError {
     #[cfg(any(feature = "paddle-ocr", feature = "combat"))]
     #[error("OpenCV 前后处理失败: {0}")]
     Cv(#[from] bgi_cv::CvError),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IdleUnloadPolicy {
-    pub idle_timeout: Duration,
-}
-
-impl Default for IdleUnloadPolicy {
-    fn default() -> Self {
-        Self {
-            idle_timeout: Duration::from_secs(60),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -70,7 +55,7 @@ pub struct OcrResult {
     pub regions: Vec<OcrRegion>,
 }
 
-/// Phase 2 trait boundary for PaddleOCR with idle-unload support.
+/// Phase 2 trait boundary for PaddleOCR.
 pub trait OcrService: Send + Sync {
     fn recognize_bgra(
         &mut self,
@@ -78,5 +63,4 @@ pub trait OcrService: Send + Sync {
         width: u32,
         height: u32,
     ) -> Result<OcrResult, InferError>;
-    fn unload_if_idle(&mut self);
 }

@@ -1,6 +1,5 @@
-﻿use std::fs;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use opencv::calib3d::{RANSAC, find_homography};
 use opencv::core::{self, DMatch, KeyPoint, Mat, MatTraitConst, Point2f, Size, Vector};
@@ -8,6 +7,7 @@ use opencv::features2d::{BFMatcher, Feature2DTrait, FlannBasedMatcher, SIFT};
 use opencv::imgproc::{self, INTER_CUBIC, INTER_NEAREST};
 use opencv::prelude::{
     DescriptorMatcherTrait, DescriptorMatcherTraitConst, KeyPointTraitConst, MatTraitConstManual,
+    MatTraitManual,
 };
 
 use crate::CvError;
@@ -17,7 +17,7 @@ use super::coord::{
     TEYVAT_BLOCK_WIDTH_2048, TEYVAT_MAP_COLS, TEYVAT_MAP_ROWS, TEYVAT_MAP_UP_ROWS_15,
     TEYVAT_MAP_UP_ROWS_19, TeyvatCoordTransform,
 };
-use super::{detect_png_dimensions, load_descriptors_png, load_keypoint_points_bin};
+use super::{detect_png_dimensions, load_descriptors_png_u8, load_keypoint_points_bin};
 
 struct CachedMergedSiftBlock {
     center_row: i32,
@@ -67,6 +67,35 @@ impl MiniMapSiftLayer {
             let c = ((pt.x / cell_width as f32) as i32).clamp(0, split_cols - 1);
             cells[(r * split_cols + c) as usize].push(idx as u32);
         }
+        if train_pts.len() != train_desc.rows() as usize {
+            return Err(CvError::InvalidImage(format!(
+                "SIFT 特征点与描述符行数不匹配: pts={}, rows={}",
+                train_pts.len(),
+                train_desc.rows()
+            )));
+        }
+        if train_desc.channels() != 1 || train_desc.cols() <= 0 {
+            return Err(CvError::InvalidImage(format!(
+                "SIFT 描述符格式非法: channels={}, cols={}",
+                train_desc.channels(),
+                train_desc.cols()
+            )));
+        }
+        let train_desc = if train_desc.depth() == core::CV_8U {
+            if train_desc.is_continuous() {
+                train_desc
+            } else {
+                train_desc.try_clone()?
+            }
+        } else {
+            let mut u8_desc = Mat::default();
+            train_desc.convert_to(&mut u8_desc, core::CV_8U, 1.0, 0.0)?;
+            if u8_desc.is_continuous() {
+                u8_desc
+            } else {
+                u8_desc.try_clone()?
+            }
+        };
         Ok(Self {
             floor,
             train_pts,
@@ -89,7 +118,7 @@ impl MiniMapSiftLayer {
         map_cols: i32,
     ) -> Result<Self, CvError> {
         let train_pts = load_keypoint_points_bin(kp_path)?;
-        let train_desc = load_descriptors_png(desc_path)?;
+        let train_desc = load_descriptors_png_u8(desc_path)?;
         Self::from_features(
             floor,
             train_pts,
@@ -120,22 +149,28 @@ impl MiniMapSiftLayer {
             }
             let dim = self.train_desc.cols() as usize;
             let mut pts = Vec::with_capacity(total);
-            let mut buf = Vec::with_capacity(total * dim);
-            let src_slice = self.train_desc.data_typed::<f32>()?;
-            for r in r0..=r1 {
-                for c in c0..=c1 {
-                    for &idx in &self.cells[(r * self.split_cols + c) as usize] {
-                        let i = idx as usize;
-                        pts.push(self.train_pts[i]);
-                        let row_start = i * dim;
-                        buf.extend_from_slice(&src_slice[row_start..row_start + dim]);
-                    }
-                }
-            }
             let desc = if total == 0 {
                 Mat::default()
             } else {
-                Mat::from_slice(&buf)?.reshape(1, total as i32)?.try_clone()?
+                let mut desc = Mat::new_rows_cols_with_default(total as i32, dim as i32, core::CV_32FC1, core::Scalar::all(0.0))?;
+                let src_slice = self.train_desc.data_typed::<u8>()?;
+                let dst_slice = desc.data_typed_mut::<f32>()?;
+                let mut out_row = 0usize;
+                for r in r0..=r1 {
+                    for c in c0..=c1 {
+                        for &idx in &self.cells[(r * self.split_cols + c) as usize] {
+                            let i = idx as usize;
+                            pts.push(self.train_pts[i]);
+                            let row_start = i * dim;
+                            let dst_start = out_row * dim;
+                            for j in 0..dim {
+                                dst_slice[dst_start + j] = src_slice[row_start + j] as f32;
+                            }
+                            out_row += 1;
+                        }
+                    }
+                }
+                desc
             };
             self.cached_block = Some(CachedMergedSiftBlock {
                 center_row,
@@ -151,10 +186,14 @@ impl MiniMapSiftLayer {
     pub(super) fn ensure_global_flann(&mut self) -> Result<&mut opencv::core::Ptr<FlannBasedMatcher>, CvError> {
         if self.global_flann.is_none() {
             let mut flann = FlannBasedMatcher::create()?;
+            let mut train_desc_f32 = Mat::default();
+            self.train_desc
+                .convert_to(&mut train_desc_f32, core::CV_32FC1, 1.0, 0.0)?;
             let mut train_vec = Vector::<Mat>::new();
-            train_vec.push(self.train_desc.try_clone()?);
+            train_vec.push(train_desc_f32);
             flann.add(&train_vec)?;
             flann.train()?;
+            drop(train_vec);
             self.global_flann = Some(flann);
         }
         Ok(self.global_flann.as_mut().unwrap())
@@ -164,8 +203,6 @@ impl MiniMapSiftLayer {
 /// 2048 分块 SIFT 小地图定位器（对齐 C# `TeyvatMap` / `SceneBaseMap`，用于至冬及 `map_match_method == "SIFT"` 路线）。
 pub struct MiniMapSiftLocalizer {
     map_dir: PathBuf,
-    idle_ttl: Duration,
-    last_used: Option<Instant>,
     pub(super) coord: TeyvatCoordTransform,
     map_rows: i32,
     pub(super) layers: Vec<MiniMapSiftLayer>,
@@ -176,13 +213,11 @@ pub struct MiniMapSiftLocalizer {
 }
 
 impl MiniMapSiftLocalizer {
-    pub fn new(map_dir: impl AsRef<Path>, idle_ttl: Duration) -> Result<Self, CvError> {
+    pub fn new(map_dir: impl AsRef<Path>) -> Result<Self, CvError> {
         let sift = SIFT::create(0, 3, 0.04, 10.0, 1.6, false)?;
         let bf_matcher = BFMatcher::create(core::NORM_L2, false)?;
         Ok(Self {
             map_dir: map_dir.as_ref().to_path_buf(),
-            idle_ttl,
-            last_used: None,
             coord: TeyvatCoordTransform::default(),
             map_rows: TEYVAT_MAP_ROWS,
             layers: Vec::new(),
@@ -201,24 +236,7 @@ impl MiniMapSiftLocalizer {
         self.layers.len()
     }
 
-    pub fn unload_if_idle(&mut self) -> bool {
-        if !self.is_loaded() {
-            return false;
-        }
-        let idle = self
-            .last_used
-            .is_some_and(|t| t.elapsed() >= self.idle_ttl);
-        if idle {
-            self.layers.clear();
-            self.prev_layer_idx = None;
-            self.last_used = None;
-            return true;
-        }
-        false
-    }
-
     pub fn ensure_loaded(&mut self) -> Result<(), CvError> {
-        self.last_used = Some(Instant::now());
         if !self.layers.is_empty() {
             return Ok(());
         }
@@ -280,7 +298,6 @@ impl MiniMapSiftLocalizer {
             )?);
         }
         self.layers = layers;
-        self.last_used = Some(Instant::now());
         Ok(())
     }
 

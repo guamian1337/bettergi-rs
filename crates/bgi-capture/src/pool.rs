@@ -1,5 +1,7 @@
 use std::sync::{Arc, Mutex};
 
+const SMALL_BUFFER_THRESHOLD: usize = 512 * 1024;
+
 /// Fixed-capacity buffer pool to prevent high-frequency frame heap churn.
 #[derive(Clone)]
 pub struct FrameBufferPool {
@@ -8,24 +10,24 @@ pub struct FrameBufferPool {
 }
 
 struct PoolState {
-    free: Vec<Vec<u8>>,
+    free_large: Vec<Vec<u8>>,
+    free_small: Vec<Vec<u8>>,
 }
 
 impl FrameBufferPool {
     pub fn new(max_buffers: usize) -> Self {
+        let cap = max_buffers.max(1);
         Self {
             inner: Arc::new(Mutex::new(PoolState {
-                free: Vec::with_capacity(max_buffers),
+                free_large: Vec::with_capacity(cap),
+                free_small: Vec::with_capacity(cap),
             })),
-            max_buffers: max_buffers.max(1),
+            max_buffers: cap,
         }
     }
 
     pub fn checkout(&self, required_bytes: usize) -> PooledBuffer {
-        let mut buf = {
-            let mut guard = self.inner.lock().unwrap();
-            guard.free.pop().unwrap_or_default()
-        };
+        let mut buf = self.pop_buffer(required_bytes);
         if buf.len() != required_bytes {
             buf.resize(required_bytes, 0);
         }
@@ -35,11 +37,41 @@ impl FrameBufferPool {
         }
     }
 
-    fn return_buffer(&self, mut buf: Vec<u8>) {
+    /// Checks out a buffer initialized with `src` without zero-filling unused bytes first.
+    pub fn checkout_copy(&self, src: &[u8]) -> PooledBuffer {
+        let mut buf = self.pop_buffer(src.len());
+        buf.clear();
+        buf.reserve(src.len());
+        buf.extend_from_slice(src);
+        PooledBuffer {
+            data: Some(buf),
+            pool: self.clone(),
+        }
+    }
+
+    fn pop_buffer(&self, required_bytes: usize) -> Vec<u8> {
         let mut guard = self.inner.lock().unwrap();
-        if guard.free.len() < self.max_buffers {
+        let bucket = if required_bytes <= SMALL_BUFFER_THRESHOLD {
+            &mut guard.free_small
+        } else {
+            &mut guard.free_large
+        };
+        bucket.pop().unwrap_or_default()
+    }
+
+    fn return_buffer(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap();
+        let bucket = if buf.capacity() <= SMALL_BUFFER_THRESHOLD {
+            &mut guard.free_small
+        } else {
+            &mut guard.free_large
+        };
+        if bucket.len() < self.max_buffers {
             buf.clear();
-            guard.free.push(buf);
+            bucket.push(buf);
         }
     }
 }
@@ -96,6 +128,26 @@ mod tests {
         assert_eq!(reused.len(), 1024);
         let _ = ptr1;
         let guard = pool.inner.lock().unwrap();
-        assert!(guard.free.len() <= 2);
+        assert!(guard.free_small.len() <= 2);
+        assert!(guard.free_large.is_empty());
+    }
+
+    #[test]
+    fn checkout_copy_and_bucket_isolation() {
+        let pool = FrameBufferPool::new(2);
+        let large_src = vec![7u8; SMALL_BUFFER_THRESHOLD + 64];
+        let small_src = vec![3u8; 1024];
+
+        let large = pool.checkout_copy(&large_src);
+        assert_eq!(large.as_slice(), large_src.as_slice());
+        drop(large);
+
+        let small = pool.checkout_copy(&small_src);
+        assert_eq!(small.as_slice(), small_src.as_slice());
+        drop(small);
+
+        let guard = pool.inner.lock().unwrap();
+        assert_eq!(guard.free_large.len(), 1);
+        assert_eq!(guard.free_small.len(), 1);
     }
 }

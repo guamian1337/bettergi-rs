@@ -1,19 +1,20 @@
-﻿use std::path::Path;
+use std::path::Path;
 
 use opencv::calib3d::{RANSAC, find_homography};
 use opencv::core::{self, DMatch, KeyPoint, Mat, MatTraitConst, Point2f, Size, Vector};
 use opencv::features2d::{Feature2DTrait, FlannBasedMatcher, SIFT};
 use opencv::imgproc::{self, INTER_AREA};
-use opencv::prelude::{DescriptorMatcherTraitConst, KeyPointTraitConst, MatTraitConstManual};
+use opencv::prelude::{DescriptorMatcherTrait, DescriptorMatcherTraitConst, KeyPointTraitConst, MatTraitConstManual};
 
 use crate::CvError;
 use super::coord::{BIGMAP_256_SCALE_TO_2048, TeyvatCoordTransform};
-use super::{infer_teyvat_coord_transform, load_descriptors_png, load_keypoint_points_bin};
+use super::{infer_teyvat_coord_transform, load_descriptors_png_u8, load_keypoint_points_bin};
 
 pub struct BigMapSiftMatcher {
     sift: opencv::core::Ptr<SIFT>,
     matcher: opencv::core::Ptr<FlannBasedMatcher>,
     train_pts: Vec<Point2f>,
+    #[cfg(test)]
     pub(super) train_desc: Mat,
     coord: TeyvatCoordTransform,
 }
@@ -24,17 +25,25 @@ impl BigMapSiftMatcher {
         let kp_path = dir.join("Teyvat_0_256_SIFT.kp.bin");
         let desc_path = dir.join("Teyvat_0_256_SIFT.mat.png");
         let train_pts = load_keypoint_points_bin(kp_path)?;
-        let train_desc = load_descriptors_png(desc_path)?;
+        let train_desc_u8 = load_descriptors_png_u8(desc_path)?;
         let coord = infer_teyvat_coord_transform(dir, &train_pts);
 
         let sift = SIFT::create(0, 3, 0.04, 10.0, 1.6, false)?;
-        let matcher = FlannBasedMatcher::create()?;
+        let mut matcher = FlannBasedMatcher::create()?;
+        let mut train_desc_f32 = Mat::default();
+        train_desc_u8.convert_to(&mut train_desc_f32, core::CV_32FC1, 1.0, 0.0)?;
+        let mut train_vec = Vector::<Mat>::new();
+        train_vec.push(train_desc_f32);
+        matcher.add(&train_vec)?;
+        matcher.train()?;
+        drop(train_vec);
 
         Ok(Self {
             sift,
             matcher,
             train_pts,
-            train_desc,
+            #[cfg(test)]
+            train_desc: train_desc_u8,
             coord,
         })
     }
@@ -55,18 +64,21 @@ impl BigMapSiftMatcher {
         let frame_width = frame_bgr_or_gray.cols().max(1) as u32;
         let frame_height = frame_bgr_or_gray.rows().max(1) as u32;
 
-        let mut gray = Mat::default();
-        if frame_bgr_or_gray.channels() == 3 {
+        let gray_buf;
+        let gray: &Mat = if frame_bgr_or_gray.channels() == 3 {
+            let mut m = Mat::default();
             imgproc::cvt_color(
                 frame_bgr_or_gray,
-                &mut gray,
+                &mut m,
                 imgproc::COLOR_BGR2GRAY,
                 0,
                 core::AlgorithmHint::ALGO_HINT_DEFAULT,
             )?;
+            gray_buf = m;
+            &gray_buf
         } else {
-            gray = frame_bgr_or_gray.try_clone()?;
-        }
+            frame_bgr_or_gray
+        };
 
         // Mirrors C# CaptureContent.DeriveTo1080P() + TeyvatMap.GetBigMapPosition (1/4 for 256-level SIFT map)
         let resize_scale = if frame_height >= 720 {
@@ -76,7 +88,7 @@ impl BigMapSiftMatcher {
         };
         let mut resized = Mat::default();
         imgproc::resize(
-            &gray,
+            gray,
             &mut resized,
             Size::new(0, 0),
             resize_scale,
@@ -104,7 +116,7 @@ impl BigMapSiftMatcher {
 
         let mut knn_matches = Vector::<Vector<DMatch>>::new();
         self.matcher
-            .knn_train_match_def(&query_desc, &self.train_desc, &mut knn_matches, 2)?;
+            .knn_match_def(&query_desc, &mut knn_matches, 2)?;
 
         let mut src_pts = Vector::<Point2f>::new();
         let mut dst_pts = Vector::<Point2f>::new();
