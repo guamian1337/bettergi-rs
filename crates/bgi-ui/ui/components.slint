@@ -254,9 +254,10 @@ export component BgiToggleRow inherits Rectangle {
     in property <bool> enabled: true;
     callback toggled(bool);
 
-    min-height: root.description == "" ? 30px : 44px;
+    min-height: root.description == "" ? 32px : 46px;
     border-radius: Theme.radius-block;
-    background: touch.has-hover && root.enabled ? Theme.bg-hover : transparent;
+    background: touch.has-hover && root.enabled ? Theme.bg-row-hover : transparent;
+    animate background { duration: Theme.anim-fast; }
     border-width: 0px;
     opacity: root.enabled ? 1.0 : 0.6;
 
@@ -270,10 +271,10 @@ export component BgiToggleRow inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 0px;
-        padding-right: 0px;
-        padding-top: 4px;
-        padding-bottom: 4px;
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: 5px;
+        padding-bottom: 5px;
         spacing: 12px;
         alignment: space-between;
 
@@ -593,18 +594,38 @@ export component ConfirmDialog inherits Rectangle {
     }
 }
 
+export component BgiSubTabBar inherits Rectangle {
+    height: 34px;
+    border-radius: 7px;
+    background: Theme.bg-seg-track;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+    horizontal-stretch: 0;
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 2px;
+        alignment: start;
+        @children
+    }
+}
+
 export component BgiSubTab inherits Rectangle {
     in property <string> label;
     in property <bool> active;
     callback clicked();
 
-    height: 28px;
-    border-radius: Theme.radius-block;
-    background: root.active ? Theme.accent-blue : (touch.has-hover ? Theme.bg-hover : Theme.bg-card-alt);
-    border-width: root.active ? 0px : 1px;
-    border-color: Theme.border-subtle;
+    height: 26px;
+    border-radius: 5px;
+    background: root.active ? Theme.bg-seg-thumb : (touch.has-hover ? Theme.bg-chrome-pill-hover : transparent);
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.border-seg-thumb;
+    drop-shadow-blur: root.active ? 4px : 0px;
+    drop-shadow-offset-y: root.active ? 1px : 0px;
+    drop-shadow-color: Theme.shadow-seg-thumb;
 
     animate background { duration: Theme.anim-fast; }
+    animate border-color { duration: Theme.anim-fast; }
 
     HorizontalLayout {
         padding-left: 12px;
@@ -612,9 +633,9 @@ export component BgiSubTab inherits Rectangle {
         alignment: center;
         Text {
             text: root.label;
-            font-size: Theme.font-ui;
+            font-size: Theme.font-body;
             font-weight: root.active ? 600 : 500;
-            color: root.active ? #ffffff : Theme.text-primary;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
             vertical-alignment: center;
         }
     }
@@ -622,6 +643,25 @@ export component BgiSubTab inherits Rectangle {
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
+    }
+}
+
+export component BgiLegendItem inherits HorizontalLayout {
+    in property <IconName> icon;
+    in property <string> label;
+    spacing: 4px;
+    alignment: center;
+    BgiIcon {
+        name: root.icon;
+        size: 11px;
+        tint: Theme.text-muted;
+        y: (parent.height - self.height) / 2;
+    }
+    Text {
+        text: root.label;
+        font-size: Theme.font-caption;
+        color: Theme.text-muted;
+        vertical-alignment: center;
     }
 }
 

@@ -43,22 +43,70 @@ export {
     JsSettingField,
 }
 
-component NavTabButton inherits Rectangle {
+component NavGroupHeader inherits Rectangle {
+    in property <string> title;
+    in property <bool> compact: false;
+
+    height: root.compact ? 14px : 26px;
+    background: transparent;
+
+    if !root.compact : Text {
+        x: 10px;
+        y: 8px;
+        text: root.title;
+        font-size: 11px;
+        font-weight: 600;
+        color: Theme.text-muted;
+    }
+
+    if root.compact : Rectangle {
+        x: 10px;
+        y: 7px;
+        width: parent.width - 20px;
+        height: 1px;
+        background: Theme.border-divider;
+    }
+}
+
+component NavSidebarItem inherits Rectangle {
     in property <string> label;
+    in property <string> short-label;
     in property <string> badge: "";
     in property <bool> active: false;
+    in property <bool> compact: false;
     in property <bool> has-dot: false;
     in property <color> dot-color: Theme.accent-green;
     callback clicked();
 
-    height: 36px;
-    background: touch.has-hover && !root.active ? Theme.bg-hover : transparent;
+    height: 32px;
+    border-radius: 6px;
+    background: root.active ? Theme.soft-blue : (touch.has-hover ? Theme.bg-chrome-pill-hover : transparent);
+    animate background { duration: Theme.anim-fast; }
 
-    HorizontalLayout {
+    if root.active : Rectangle {
+        x: 0px;
+        y: 8px;
+        width: 3px;
+        height: 16px;
+        border-radius: 1.5px;
+        background: Theme.accent-blue;
+    }
+
+    if !root.compact : HorizontalLayout {
         padding-left: 11px;
-        padding-right: 11px;
-        spacing: 5px;
-        alignment: center;
+        padding-right: 8px;
+        spacing: 7px;
+        alignment: start;
+
+        Text {
+            text: root.label;
+            font-size: Theme.font-ui;
+            font-weight: root.active ? 600 : 500;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
 
         if root.has-dot : Rectangle {
             width: 6px;
@@ -68,40 +116,41 @@ component NavTabButton inherits Rectangle {
             y: (parent.height - self.height) / 2;
         }
 
-        Text {
-            text: root.label;
-            font-size: Theme.font-ui;
-            font-weight: root.active ? 600 : 500;
-            color: root.active ? Theme.text-primary : Theme.text-secondary;
-            vertical-alignment: center;
-        }
-
-        if root.badge != "" : Rectangle {
-            height: 16px;
-            border-radius: 8px;
-            background: root.active ? Theme.soft-blue : Theme.bg-card-alt;
+        if root.badge != "" && root.badge != "0" : Rectangle {
+            height: 17px;
+            border-radius: 8.5px;
+            background: root.active ? Theme.bg-nav-badge-active : Theme.bg-nav-badge;
             y: (parent.height - self.height) / 2;
             HorizontalLayout {
-                padding-left: 5px;
-                padding-right: 5px;
+                padding-left: 6px;
+                padding-right: 6px;
                 Text {
                     text: root.badge;
                     font-size: 10px;
-                    font-weight: 600;
-                    color: root.active ? Theme.text-sky : Theme.text-secondary;
+                    font-weight: 500;
+                    color: root.active ? Theme.text-sky : Theme.text-muted;
                     vertical-alignment: center;
                 }
             }
         }
     }
 
-    if root.active : Rectangle {
-        x: 8px;
-        y: parent.height - 2px;
-        width: parent.width - 16px;
-        height: 2px;
-        border-radius: 1px;
-        background: Theme.accent-blue;
+    if root.compact : Text {
+        text: root.short-label;
+        font-size: Theme.font-body;
+        font-weight: root.active ? 700 : 500;
+        color: root.active ? Theme.text-primary : Theme.text-secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if root.compact && root.has-dot : Rectangle {
+        x: parent.width - 10px;
+        y: 5px;
+        width: 6px;
+        height: 6px;
+        border-radius: 3px;
+        background: root.dot-color;
     }
 
     touch := TouchArea {
@@ -114,13 +163,26 @@ export component AppWindow inherits Window {
     in property <string> window-title: "BetterGI-RS";
     title: root.window-title;
     default-font-family: "MiSans";
-    preferred-width: 1120px;
-    preferred-height: 740px;
+    preferred-width: 1280px;
+    preferred-height: 820px;
     min-width: 360px;
     min-height: root.pip-active ? 104px : 240px;
     background: Theme.bg-canvas;
 
-    private property <bool> compact-topbar: root.width < 980px;
+    private property <bool> sidebar-compact: root.width < 1020px;
+    private property <bool> compact-topbar: root.width < 920px;
+    private property <length> sidebar-width: root.sidebar-compact ? 58px : 196px;
+    private property <string> current-page-title:
+        root.active-tab == 0 ? "主页" :
+        root.active-tab == 1 ? "自动拾取" :
+        root.active-tab == 2 ? "刷本日常" :
+        root.active-tab == 3 ? "资源仓库" :
+        root.active-tab == 4 ? "任务合集" :
+        root.active-tab == 5 ? "脚本管理" :
+        root.active-tab == 6 ? "采集路线" :
+        root.active-tab == 7 ? "画面调试" :
+        root.active-tab == 8 ? "快捷键" :
+        root.active-tab == 9 ? "运行日志" : "设置";
 
     init => {
         Theme.dark = root.dark-theme;
@@ -720,314 +782,330 @@ export component AppWindow inherits Window {
             }
         }
 
-        // Normal full UI
-        if !root.pip-active : VerticalLayout {
+        // Normal full UI: Left Grouped Sidebar + Right Unified Topbar & Content
+        if !root.pip-active : HorizontalLayout {
             spacing: 0px;
 
-            // Top Bar
+            // Left Grouped Sidebar (Linear / Fluent desktop style)
             Rectangle {
-                height: 44px;
-                background: Theme.bg-topbar;
-                HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 14px;
-                    spacing: 8px;
-                    alignment: space-between;
+                width: root.sidebar-width;
+                background: Theme.bg-sidebar;
 
-                    HorizontalLayout {
-                        spacing: 8px;
-                        // App logo
-                        Image {
-                            width: 26px;
-                            height: 26px;
-                            source: @image-url("../../../assets/logo.png");
-                            image-fit: contain;
-                            y: (parent.height - self.height) / 2;
-                        }
-                        if !root.compact-topbar : Text { text: "BetterGI"; font-size: Theme.font-display; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
-                        if !root.compact-topbar : BgiBadge { label: "RS"; text-color: Theme.text-sky; bg-color: Theme.soft-sky; y: (parent.height - self.height) / 2; }
+                VerticalLayout {
+                    spacing: 0px;
 
-                        // Status pill
-                        Rectangle {
-                            height: 24px; border-radius: 12px;
-                            max-width: root.compact-topbar ? 110px : 180px;
-                            background: Theme.bg-card-alt;
-                            border-width: 1px; border-color: Theme.border-subtle;
-                            y: (parent.height - self.height) / 2;
-                            HorizontalLayout {
-                                padding-left: 8px; padding-right: 10px; spacing: 6px;
-                                Rectangle {
-                                    width: 7px; height: 7px; border-radius: 4px;
-                                    background: root.status-dot-color;
-                                    y: (parent.height - self.height) / 2;
-                                }
-                                Text {
-                                    text: root.task-busy ? "任务运行中" : root.status-summary;
-                                    font-size: Theme.font-body;
-                                    color: Theme.text-primary;
-                                    vertical-alignment: center;
-                                    overflow: elide;
+                    // Brand Header (48px, aligned with right Top Bar divider)
+                    Rectangle {
+                        height: 48px;
+                        HorizontalLayout {
+                            padding-left: root.sidebar-compact ? 0px : 14px;
+                            padding-right: root.sidebar-compact ? 0px : 12px;
+                            spacing: 8px;
+                            alignment: root.sidebar-compact ? center : start;
+
+                            Image {
+                                width: 22px;
+                                height: 22px;
+                                source: @image-url("../../../assets/logo.png");
+                                image-fit: contain;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            if !root.sidebar-compact : Text {
+                                text: "BetterGI";
+                                font-size: 15px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                            if !root.sidebar-compact : Rectangle {
+                                height: 18px;
+                                border-radius: 4px;
+                                background: Theme.bg-chrome-pill;
+                                y: (parent.height - self.height) / 2;
+                                HorizontalLayout {
+                                    padding-left: 5px;
+                                    padding-right: 5px;
+                                    Text {
+                                        text: "RS";
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                        color: Theme.text-muted;
+                                        vertical-alignment: center;
+                                    }
                                 }
                             }
                         }
-
-                        if root.auto-saved-visible : BgiBadge {
-                            label: "✓ 已自动保存";
-                            text-color: Theme.text-green;
-                            bg-color: Theme.soft-green;
-                            y: (parent.height - self.height) / 2;
-                        }
-
-                        // Window picker
-                        ComboBox {
-                            width: root.compact-topbar ? 132px : 190px;
-                            height: 28px;
-                            y: (parent.height - self.height) / 2;
-                            model: root.window-options;
-                            current-index <=> root.selected-window-idx;
-                            selected(_) => { root.select-window(root.selected-window-idx); }
-                        }
-                        BgiButton {
-                            label: root.compact-topbar ? "" : "刷新窗口";
-                            variant: ButtonVariant.subtle;
-                            has-icon: true;
-                            icon-name: IconName.refresh;
-                            compact: true;
-                            y: (parent.height - self.height) / 2;
-                            clicked => { root.refresh-windows(); }
-                        }
                     }
 
-                    HorizontalLayout {
-                        spacing: 6px;
-                        Rectangle {
-                            height: 28px;
-                            border-radius: Theme.radius-block;
-                            background: search-touch.has-hover ? Theme.bg-hover : Theme.bg-input;
-                            border-width: 1px;
-                            border-color: search-touch.has-hover ? Theme.border-strong : Theme.border-subtle;
-                            y: (parent.height - self.height) / 2;
+                    Rectangle { height: 1px; background: Theme.border-hairline; }
 
-                            HorizontalLayout {
-                                padding-left: 9px;
-                                padding-right: 9px;
-                                spacing: 6px;
-                                alignment: center;
-                                BgiIcon {
-                                    name: IconName.search;
-                                    size: 13px;
-                                    tint: Theme.text-muted;
-                                    y: (parent.height - self.height) / 2;
-                                }
-                                if !root.compact-topbar : Text {
-                                    text: "搜索";
-                                    font-size: Theme.font-body;
-                                    color: Theme.text-muted;
-                                    vertical-alignment: center;
-                                }
-                                Rectangle {
-                                    height: 18px;
-                                    border-radius: 4px;
-                                    background: Theme.bg-card-alt;
-                                    border-width: 1px;
-                                    border-color: Theme.border-subtle;
-                                    y: (parent.height - self.height) / 2;
-                                    HorizontalLayout {
-                                        padding-left: 5px;
-                                        padding-right: 5px;
-                                        Text {
-                                            text: "Ctrl+K";
-                                            font-size: 10px;
-                                            color: Theme.text-secondary;
-                                            vertical-alignment: center;
-                                        }
+                    // Scrollable Grouped Nav Items (NavTab indices 0..=10 preserved verbatim)
+                    Flickable {
+                        vertical-stretch: 1;
+                        content-height: nav-col.preferred-height;
+
+                        nav-col := VerticalLayout {
+                            width: parent.width;
+                            padding-top: 8px;
+                            padding-bottom: 12px;
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 2px;
+                            alignment: start;
+
+                            NavGroupHeader { title: "日常自动化"; compact: root.sidebar-compact; }
+                            NavSidebarItem { label: "主页"; short-label: "主"; active: root.active-tab == 0; compact: root.sidebar-compact; has-dot: root.capturer-active; dot-color: Theme.accent-green; clicked => { root.active-tab = 0; } }
+                            NavSidebarItem { label: "自动拾取"; short-label: "拾"; badge: root.trigger-badge; active: root.active-tab == 1; compact: root.sidebar-compact; clicked => { root.active-tab = 1; } }
+                            NavSidebarItem { label: "刷本日常"; short-label: "本"; active: root.active-tab == 2; compact: root.sidebar-compact; has-dot: root.task-busy; dot-color: Theme.accent-amber; clicked => { root.active-tab = 2; } }
+
+                            Rectangle { height: 6px; }
+                            NavGroupHeader { title: "编排与资源"; compact: root.sidebar-compact; }
+                            NavSidebarItem { label: "资源仓库"; short-label: "仓"; badge: root.repo-badge; active: root.active-tab == 3; compact: root.sidebar-compact; has-dot: root.repo-has-dot; dot-color: Theme.accent-amber; clicked => { root.active-tab = 3; } }
+                            NavSidebarItem { label: "任务合集"; short-label: "集"; badge: root.group-badge; active: root.active-tab == 4; compact: root.sidebar-compact; has-dot: root.script-group-running; dot-color: Theme.accent-sky; clicked => { root.active-tab = 4; } }
+                            NavSidebarItem { label: "脚本管理"; short-label: "脚"; active: root.active-tab == 5; compact: root.sidebar-compact; has-dot: root.active-script-name != ""; dot-color: Theme.accent-green; clicked => { root.active-tab = 5; } }
+                            NavSidebarItem { label: "采集路线"; short-label: "路"; badge: root.path-badge; active: root.active-tab == 6; compact: root.sidebar-compact; clicked => { root.active-tab = 6; } }
+
+                            Rectangle { height: 6px; }
+                            NavGroupHeader { title: "系统与工具"; compact: root.sidebar-compact; }
+                            NavSidebarItem { label: "画面调试"; short-label: "调"; active: root.active-tab == 7; compact: root.sidebar-compact; clicked => { root.active-tab = 7; } }
+                            NavSidebarItem { label: "快捷键"; short-label: "键"; active: root.active-tab == 8; compact: root.sidebar-compact; clicked => { root.active-tab = 8; } }
+                            NavSidebarItem { label: "运行日志"; short-label: "志"; active: root.active-tab == 9; compact: root.sidebar-compact; clicked => { root.active-tab = 9; } }
+                            NavSidebarItem { label: "设置"; short-label: "设"; active: root.active-tab == 10; compact: root.sidebar-compact; clicked => { root.active-tab = 10; } }
+                        }
+                    }
+                }
+            }
+
+            // Vertical divider between sidebar and main column
+            Rectangle { width: 1px; background: Theme.border-subtle; }
+
+            // Right Main Column: Unified 48px Top Bar + Optional Progress + Content Canvas
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 0px;
+
+                // Unified Top Bar (48px, 30px control alignment, minimal border noise)
+                Rectangle {
+                    height: 48px;
+                    background: Theme.bg-topbar;
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 14px;
+                        spacing: 10px;
+                        alignment: space-between;
+
+                        // Left: Page Title + Borderless Status Pill + Auto-saved Badge
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: root.current-page-title;
+                                font-size: 15px;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                height: 24px;
+                                border-radius: 12px;
+                                max-width: root.compact-topbar ? 115px : 176px;
+                                background: Theme.bg-chrome-pill;
+                                y: (parent.height - self.height) / 2;
+                                HorizontalLayout {
+                                    padding-left: 9px;
+                                    padding-right: 10px;
+                                    spacing: 6px;
+                                    Rectangle {
+                                        width: 6px;
+                                        height: 6px;
+                                        border-radius: 3px;
+                                        background: root.status-dot-color;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                    Text {
+                                        text: root.task-busy ? "任务运行中" : root.status-summary;
+                                        font-size: Theme.font-body;
+                                        color: Theme.text-secondary;
+                                        vertical-alignment: center;
+                                        overflow: elide;
                                     }
                                 }
                             }
 
-                            search-touch := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.command-palette-selected = 0; root.command-palette-open = true; root.command-palette-filter-changed(root.command-palette-query); }
+                            if root.auto-saved-visible : BgiBadge {
+                                label: "已自动保存";
+                                text-color: Theme.text-green;
+                                bg-color: Theme.soft-green;
+                                y: (parent.height - self.height) / 2;
                             }
                         }
-                        BgiButton {
-                            label: root.capturer-active ? "停止监听" : (root.capturer-starting ? "正在启动" : "开始监听");
-                            variant: root.capturer-active ? ButtonVariant.subtle : ButtonVariant.success;
-                            loading: !root.capturer-active && root.capturer-starting;
-                            has-icon: true;
-                            icon-name: root.capturer-active ? IconName.stop : IconName.play;
-                            compact: true;
-                            y: (parent.height - self.height) / 2;
-                            clicked => { root.toggle-capturer(); }
-                        }
-                        BgiButton {
-                            label: "悬浮小窗";
-                            variant: ButtonVariant.subtle;
-                            compact: true;
-                            y: (parent.height - self.height) / 2;
-                            clicked => { root.toggle-pip(); }
-                        }
-                        BgiButton {
-                            label: "退出";
-                            variant: ButtonVariant.subtle;
-                            compact: true;
-                            y: (parent.height - self.height) / 2;
-                            clicked => { root.quit-app(); }
+
+                        // Right: Window Picker + Icon Refresh + Search + Single Primary Action + Ghost Tools
+                        HorizontalLayout {
+                            spacing: 6px;
+
+                            ComboBox {
+                                width: root.compact-topbar ? 128px : 178px;
+                                height: 30px;
+                                y: (parent.height - self.height) / 2;
+                                model: root.window-options;
+                                current-index <=> root.selected-window-idx;
+                                selected(_) => { root.select-window(root.selected-window-idx); }
+                            }
+                            BgiButton {
+                                variant: ButtonVariant.ghost;
+                                has-icon: true;
+                                icon-name: IconName.refresh;
+                                compact: true;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.refresh-windows(); }
+                            }
+
+                            Rectangle {
+                                height: 28px;
+                                border-radius: 7px;
+                                background: search-touch.has-hover ? Theme.bg-chrome-pill-hover : Theme.bg-chrome-pill;
+                                border-width: 1px;
+                                border-color: search-touch.has-hover ? Theme.border-subtle : Theme.border-hairline;
+                                y: (parent.height - self.height) / 2;
+
+                                HorizontalLayout {
+                                    padding-left: 9px;
+                                    padding-right: 7px;
+                                    spacing: 6px;
+                                    alignment: center;
+                                    BgiIcon {
+                                        name: IconName.search;
+                                        size: 13px;
+                                        tint: Theme.text-muted;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                    if !root.compact-topbar : Text {
+                                        text: "搜索";
+                                        font-size: Theme.font-body;
+                                        color: Theme.text-muted;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        height: 18px;
+                                        border-radius: 4px;
+                                        background: Theme.bg-keycap;
+                                        y: (parent.height - self.height) / 2;
+                                        HorizontalLayout {
+                                            padding-left: 5px;
+                                            padding-right: 5px;
+                                            Text {
+                                                text: "Ctrl+K";
+                                                font-size: 10px;
+                                                color: Theme.text-secondary;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                search-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.command-palette-selected = 0; root.command-palette-open = true; root.command-palette-filter-changed(root.command-palette-query); }
+                                }
+                            }
+
+                            BgiButton {
+                                label: root.capturer-active ? "停止监听" : (root.capturer-starting ? "正在启动" : "开始监听");
+                                variant: root.capturer-active ? ButtonVariant.subtle : ButtonVariant.success;
+                                loading: !root.capturer-active && root.capturer-starting;
+                                has-icon: true;
+                                icon-name: root.capturer-active ? IconName.stop : IconName.play;
+                                compact: true;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.toggle-capturer(); }
+                            }
+
+                            Rectangle {
+                                width: 1px;
+                                height: 14px;
+                                background: Theme.border-divider;
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            BgiButton {
+                                label: "悬浮小窗";
+                                variant: ButtonVariant.ghost;
+                                compact: true;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.toggle-pip(); }
+                            }
+                            BgiButton {
+                                label: "退出";
+                                variant: ButtonVariant.ghost;
+                                compact: true;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.quit-app(); }
+                            }
                         }
                     }
                 }
-            }
 
-            // Global active-task progress bar (26px, shown only when task-busy)
-            if root.task-busy : Rectangle {
-                height: 26px;
-                background: Theme.soft-sky;
-                border-width: 1px;
-                border-color: Theme.border-subtle;
-                HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 14px;
-                    spacing: 10px;
-                    BgiIcon {
-                        name: IconName.zap;
-                        size: 13px;
-                        tint: Theme.text-sky;
-                        y: (parent.height - self.height) / 2;
-                    }
-                    Text {
-                        text: root.task-progress-detail != "" ? root.task-progress-detail : root.active-task-label;
-                        font-size: Theme.font-body;
-                        font-weight: 600;
-                        color: Theme.text-sky;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                    BgiProgressBar {
-                        horizontal-stretch: 1;
-                        ratio: root.task-progress-ratio;
-                        bar-height: 5px;
-                        bar-color: Theme.accent-sky;
-                        y: (parent.height - self.height) / 2;
-                    }
-                    if root.emergency-stop-hotkey != "" : BgiBadge {
-                        label: "急停 " + root.emergency-stop-hotkey;
-                        text-color: Theme.text-red;
-                        bg-color: Theme.soft-red;
-                        y: (parent.height - self.height) / 2;
-                    }
-                    if root.emergency-stop-hotkey == "" : BgiButton {
-                        label: "未设急停键";
-                        variant: ButtonVariant.ghost;
-                        compact: true;
-                        y: (parent.height - self.height) / 2;
-                        clicked => { root.active-tab = 8; }
-                    }
-                    BgiButton {
-                        label: "急停";
-                        variant: ButtonVariant.danger;
-                        compact: true;
-                        y: (parent.height - self.height) / 2;
-                        clicked => { root.emergency-stop(); }
-                    }
-                }
-            }
+                Rectangle { height: 1px; background: Theme.border-hairline; }
 
-            // Top bar divider
-            Rectangle { height: 1px; background: Theme.border-subtle; }
-
-        // Navigation bar (horizontally scrollable on narrow windows, Linear underline tabs)
-        Rectangle {
-            height: 36px;
-            background: Theme.bg-sidebar;
-            clip: true;
-
-            HorizontalLayout {
-                width: 100%;
-                height: 100%;
-                spacing: 0px;
-
-                if nav-row.preferred-width > root.width && nav-flick.content-x < 0px : Rectangle {
-                    width: 26px;
-                    height: 36px;
-                    background: Theme.bg-sidebar;
+                // Global active-task progress bar (26px, shown only when task-busy)
+                if root.task-busy : Rectangle {
+                    height: 26px;
+                    background: Theme.soft-sky;
                     border-width: 1px;
                     border-color: Theme.border-subtle;
-                    Text {
-                        text: "‹";
-                        font-size: 16px;
-                        font-weight: 600;
-                        color: Theme.text-primary;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { nav-flick.content-x = Math.min(0px, nav-flick.content-x + 180px); }
-                    }
-                }
-
-                nav-flick := Flickable {
-                    horizontal-stretch: 1;
-                    height: 36px;
-                    content-width: Math.max(self.width, nav-row.preferred-width);
-                    content-height: 36px;
-
-                    nav-row := HorizontalLayout {
-                        width: parent.content-width;
-                        height: 36px;
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        spacing: 2px;
-                        alignment: start;
-
-                    NavTabButton { label: "主页"; active: root.active-tab == 0; has-dot: root.capturer-active; dot-color: Theme.accent-green; clicked => { root.active-tab = 0; } }
-                    NavTabButton { label: "自动拾取"; badge: root.trigger-badge; active: root.active-tab == 1; clicked => { root.active-tab = 1; } }
-                    NavTabButton { label: "刷本日常"; active: root.active-tab == 2; has-dot: root.task-busy; dot-color: Theme.accent-amber; clicked => { root.active-tab = 2; } }
-                    NavTabButton { label: "资源仓库"; badge: root.repo-badge; active: root.active-tab == 3; has-dot: root.repo-has-dot; dot-color: Theme.accent-amber; clicked => { root.active-tab = 3; } }
-                    NavTabButton { label: "任务合集"; badge: root.group-badge; active: root.active-tab == 4; has-dot: root.script-group-running; dot-color: Theme.accent-sky; clicked => { root.active-tab = 4; } }
-                    NavTabButton { label: "脚本管理"; active: root.active-tab == 5; has-dot: root.active-script-name != ""; dot-color: Theme.accent-green; clicked => { root.active-tab = 5; } }
-                    NavTabButton { label: "采集路线"; badge: root.path-badge; active: root.active-tab == 6; clicked => { root.active-tab = 6; } }
-                    NavTabButton { label: "画面调试"; active: root.active-tab == 7; clicked => { root.active-tab = 7; } }
-                    NavTabButton { label: "快捷键"; active: root.active-tab == 8; clicked => { root.active-tab = 8; } }
-                    NavTabButton { label: "运行日志"; active: root.active-tab == 9; clicked => { root.active-tab = 9; } }
-                        NavTabButton { label: "设置"; active: root.active-tab == 10; clicked => { root.active-tab = 10; } }
-                    }
-                }
-
-                if nav-row.preferred-width > root.width && nav-flick.content-x > (root.width - (nav-flick.content-x < 0px ? 52px : 26px)) - nav-row.preferred-width + 2px : Rectangle {
-                    width: 18px;
-                    height: 36px;
-                    background: @linear-gradient(90deg, transparent 0%, Theme.bg-sidebar 100%);
-                }
-                if nav-row.preferred-width > root.width && nav-flick.content-x > (root.width - (nav-flick.content-x < 0px ? 52px : 26px)) - nav-row.preferred-width + 2px : Rectangle {
-                    width: 26px;
-                    height: 36px;
-                    background: Theme.bg-sidebar;
-                    border-width: 1px;
-                    border-color: Theme.border-subtle;
-                    Text {
-                        text: "›";
-                        font-size: 16px;
-                        font-weight: 600;
-                        color: Theme.text-primary;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { nav-flick.content-x = Math.max(nav-flick.width - nav-row.preferred-width, nav-flick.content-x - 180px); }
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 10px;
+                        BgiIcon {
+                            name: IconName.zap;
+                            size: 13px;
+                            tint: Theme.text-sky;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Text {
+                            text: root.task-progress-detail != "" ? root.task-progress-detail : root.active-task-label;
+                            font-size: Theme.font-body;
+                            font-weight: 600;
+                            color: Theme.text-sky;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        BgiProgressBar {
+                            horizontal-stretch: 1;
+                            ratio: root.task-progress-ratio;
+                            bar-height: 5px;
+                            bar-color: Theme.accent-sky;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        if root.emergency-stop-hotkey != "" : BgiBadge {
+                            label: "急停 " + root.emergency-stop-hotkey;
+                            text-color: Theme.text-red;
+                            bg-color: Theme.soft-red;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        if root.emergency-stop-hotkey == "" : BgiButton {
+                            label: "未设急停键";
+                            variant: ButtonVariant.ghost;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.active-tab = 8; }
+                        }
+                        BgiButton {
+                            label: "急停";
+                            variant: ButtonVariant.danger;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.emergency-stop(); }
+                        }
                     }
                 }
-            }
-        }
 
-        // Nav divider
-        Rectangle { height: 1px; background: Theme.border-subtle; }
-
-        // Main Content Area
-        Rectangle {
-            vertical-stretch: 1;
-            background: Theme.bg-canvas;
+                // Main Content Area
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.bg-canvas;
 
             if root.active-tab == 0 : HomePage {
                 width: 100%; height: 100%;
@@ -1443,34 +1521,35 @@ export component AppWindow inherits Window {
                 test-notification(ch) => { root.test-notification(ch); }
                 open-hotkeys-tab => { root.active-tab = 8; }
             }
-        }
+                }
+            }
         }
 
         // Z-Order 2: Floating bottom-right Toast (compact pill, never full-height)
         if root.toast-text != "" : Rectangle {
-            width: Math.min(parent.width - 32px, 480px);
-            height: Math.max(38px, toast-row.preferred-height);
+            width: Math.min(parent.width - 32px, 420px);
+            height: Math.max(40px, toast-row.preferred-height);
             x: parent.width - self.width - 16px;
             y: parent.height - self.height - 16px;
             border-radius: Theme.radius-block;
             background: Theme.bg-card;
-            drop-shadow-blur: 10px;
-            drop-shadow-offset-y: 3px;
-            drop-shadow-color: rgba(0, 0, 0, 0.25);
+            drop-shadow-blur: 18px;
+            drop-shadow-offset-y: 6px;
+            drop-shadow-color: rgba(0, 0, 0, 0.45);
 
             Rectangle {
                 width: 100%;
                 height: 100%;
                 border-radius: Theme.radius-block;
                 border-width: 1px;
-                border-color: root.toast-is-error ? Theme.accent-red : Theme.accent-sky;
+                border-color: root.toast-is-error ? rgba(248, 113, 113, 0.38) : rgba(56, 189, 248, 0.38);
                 background: Theme.bg-card;
                 clip: true;
 
                 Rectangle {
                     x: 0px;
                     y: 0px;
-                    width: 4px;
+                    width: 3px;
                     height: parent.height;
                     background: root.toast-is-error ? Theme.accent-red : Theme.accent-sky;
                 }
@@ -1482,7 +1561,6 @@ export component AppWindow inherits Window {
                     padding-top: 8px;
                     padding-bottom: 8px;
                     spacing: 8px;
-                    alignment: start;
 
                     BgiIcon {
                         name: root.toast-is-error ? IconName.alert : IconName.check;
@@ -1495,7 +1573,7 @@ export component AppWindow inherits Window {
                         text: root.toast-text;
                         font-size: Theme.font-body;
                         font-weight: 500;
-                        color: root.toast-is-error ? Theme.text-red : Theme.text-primary;
+                        color: Theme.text-primary;
                         vertical-alignment: center;
                         wrap: word-wrap;
                     }

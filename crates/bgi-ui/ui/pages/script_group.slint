@@ -1,5 +1,5 @@
 import { Theme, ScriptGroupItem, GroupProjectItem, ButtonVariant, IconName } from "../theme.slint";
-import { BgiButton, BgiCard, BgiToggleRow, BgiBadge, BgiEmptyState } from "../components.slint";
+import { BgiButton, BgiCard, BgiToggleRow, BgiBadge, BgiEmptyState, BgiLegendItem } from "../components.slint";
 import { ScrollView, LineEdit } from "std-widgets.slint";
 
 export component ScriptGroupPage inherits HorizontalLayout {
@@ -13,7 +13,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
     in-out property <string> new-group-name;
     in-out property <string> rename-group-draft;
 
-    private property <bool> narrow-mode: root.width < 1050px;
+    private property <bool> narrow-mode: root.width < 900px;
     private property <bool> show-rename-bar: false;
     private property <bool> sidebar-collapsed: false;
     private property <bool> effective-collapsed: root.narrow-mode && root.sidebar-collapsed;
@@ -42,7 +42,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
 
     // Left: groups list (auto-narrows on < 1050px, collapsible)
     BgiCard {
-        width: root.effective-collapsed ? 52px : (root.narrow-mode ? 210px : 280px);
+        width: root.effective-collapsed ? 52px : (root.narrow-mode ? 200px : 240px);
 
         HorizontalLayout {
             spacing: 4px;
@@ -83,7 +83,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
             }
             BgiButton {
                 label: "新建";
-                variant: ButtonVariant.primary;
+                variant: ButtonVariant.soft-blue;
                 compact: true;
                 clicked => { root.create-group(root.new-group-name); }
             }
@@ -222,18 +222,19 @@ export component ScriptGroupPage inherits HorizontalLayout {
             if root.selected-projects.length > 0 : HorizontalLayout {
                 padding-left: 4px;
                 padding-right: 10px;
+                spacing: 10px;
                 Text {
-                    text: "共 " + root.selected-projects.length + " 项 · 拖拽 ⋮⋮ 调整顺序";
+                    text: "共 " + root.selected-projects.length + " 项 · 拖动左侧手柄调整顺序";
                     font-size: Theme.font-caption;
                     color: Theme.text-muted;
                     horizontal-stretch: 1;
                     vertical-alignment: center;
                 }
-                Text {
-                    text: "▷ 从这运行 · ⚙ 次数/参数 · 🗑 移除";
-                    font-size: Theme.font-caption;
-                    color: Theme.text-muted;
-                    vertical-alignment: center;
+                HorizontalLayout {
+                    spacing: 10px;
+                    BgiLegendItem { icon: IconName.play; label: "从这运行"; }
+                    BgiLegendItem { icon: IconName.settings; label: "次数/参数"; }
+                    BgiLegendItem { icon: IconName.trash; label: "移除"; }
                 }
             }
 
@@ -360,11 +361,11 @@ export component ScriptGroupPage inherits HorizontalLayout {
                                 HorizontalLayout {
                                     spacing: 6px;
                                     Text { text: (idx + 1) + ". " + proj.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; overflow: elide; vertical-alignment: center; }
-                                    BgiBadge { label: proj.project-type == "Pathing" ? "采集路线" : ((proj.project-type == "Javascript" || proj.project-type == "JsScript") ? "JS 脚本" : proj.project-type); y: (parent.height - self.height) / 2; }
+                                    BgiBadge { label: proj.project-type == "Pathing" ? "采集路线" : ((proj.project-type == "Javascript" || proj.project-type == "JsScript") ? "JS 脚本" : (proj.project-type == "Builtin" ? "内置任务" : "其他任务")); y: (parent.height - self.height) / 2; }
                                     if proj.run-num > 1 : BgiBadge { label: "×" + proj.run-num; text-color: Theme.text-secondary; bg-color: Theme.bg-subtle-btn; bordered: true; y: (parent.height - self.height) / 2; }
                                     Rectangle { horizontal-stretch: 1; }
                                 }
-                                if proj.folder-name != "" && proj.folder-name != proj.name : Text {
+                                if proj.project-type != "Builtin" && proj.folder-name != "" && proj.folder-name != proj.name : Text {
                                     text: proj.folder-name;
                                     font-size: Theme.font-caption;
                                     color: Theme.text-muted;

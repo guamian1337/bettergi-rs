@@ -33,21 +33,35 @@ export global Theme {
     // 4-layer surface hierarchy (dark & light grayscale separation)
     // Layer 0: app canvas
     out property <color> bg-canvas: dark ? #0c1017 : #e8eef5;
-    // Layer 1: chrome / navigation bars
-    out property <color> bg-sidebar: dark ? #151a25 : #f8fafc;
-    out property <color> bg-topbar: dark ? #151a25 : #f8fafc;
+    // Layer 1: chrome / navigation bars (clear separation from Layer 2 cards)
+    out property <color> bg-sidebar: dark ? #111620 : #f8fafc;
+    out property <color> bg-topbar: dark ? #111620 : #f8fafc;
     // Layer 2: elevated cards
-    out property <color> bg-card: dark ? #161c29 : #ffffff;
+    out property <color> bg-card: dark ? #161d2b : #ffffff;
     // Layer 3: nested panels / subtle wells / inputs
-    out property <color> bg-card-alt: dark ? #1f2737 : #f1f5f9;
+    out property <color> bg-card-alt: dark ? #1c2536 : #f1f5f9;
     out property <color> bg-input: dark ? #111620 : #f8fafc;
-    out property <color> bg-hover: dark ? #273146 : #e2e8f0;
+    out property <color> bg-hover: dark ? #253044 : #e2e8f0;
+    out property <color> bg-row-hover: dark ? rgba(148, 163, 184, 0.08) : rgba(15, 23, 42, 0.04);
     out property <color> bg-subtle-btn: dark ? #263044 : #eef2f7;
     out property <color> bg-subtle-btn-hover: dark ? #33415c : #dde5ef;
 
-    out property <color> border-subtle: dark ? rgba(255, 255, 255, 0.08) : #cbd5e1;
+    out property <color> border-subtle: dark ? rgba(255, 255, 255, 0.09) : #cbd5e1;
+    out property <color> border-hairline: dark ? rgba(255, 255, 255, 0.06) : rgba(15, 23, 42, 0.08);
+    out property <color> border-divider: dark ? rgba(255, 255, 255, 0.06) : #e2e8f0;
     out property <color> border-strong: dark ? #3a4762 : #94a3b8;
     out property <color> card-shadow: dark ? transparent : rgba(15, 23, 42, 0.06);
+
+    // Unified chrome & segmented control surface tokens
+    out property <color> bg-chrome-pill: dark ? rgba(255, 255, 255, 0.04) : rgba(15, 23, 42, 0.04);
+    out property <color> bg-chrome-pill-hover: dark ? rgba(255, 255, 255, 0.08) : rgba(15, 23, 42, 0.07);
+    out property <color> bg-keycap: dark ? rgba(255, 255, 255, 0.07) : rgba(15, 23, 42, 0.07);
+    out property <color> bg-seg-track: dark ? #111620 : rgba(15, 23, 42, 0.06);
+    out property <color> bg-seg-thumb: dark ? #1f2838 : #ffffff;
+    out property <color> border-seg-thumb: dark ? rgba(255, 255, 255, 0.10) : rgba(15, 23, 42, 0.08);
+    out property <color> shadow-seg-thumb: dark ? rgba(0, 0, 0, 0.28) : rgba(15, 23, 42, 0.08);
+    out property <color> bg-nav-badge: dark ? rgba(255, 255, 255, 0.06) : rgba(15, 23, 42, 0.06);
+    out property <color> bg-nav-badge-active: dark ? rgba(59, 130, 246, 0.18) : rgba(37, 99, 235, 0.11);
 
     // WCAG AA contrast text tokens
     out property <color> text-primary: dark ? #f1f5f9 : #0f172a;

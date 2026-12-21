@@ -50,7 +50,7 @@ export component HomePage inherits ScrollView {
         alignment: start;
 
         // Top KPI row (4-col wide, 2x2 narrow)
-        if root.width >= 920px : HorizontalLayout {
+        if root.width >= 840px : HorizontalLayout {
             spacing: 10px;
             BgiStatBox {
                 horizontal-stretch: 1;
@@ -79,7 +79,7 @@ export component HomePage inherits ScrollView {
                 accent-color: transparent;
             }
         }
-        if root.width < 920px : VerticalLayout {
+        if root.width < 840px : VerticalLayout {
             spacing: 8px;
             HorizontalLayout {
                 spacing: 8px;
@@ -122,7 +122,7 @@ export component HomePage inherits ScrollView {
             HorizontalLayout {
                 spacing: 8px;
                 BgiButton {
-                    label: "① 启动原神";
+                    label: "1. 启动原神";
                     variant: ButtonVariant.primary;
                     compact: true;
                     clicked => { root.launch-genshin(); }
@@ -135,7 +135,7 @@ export component HomePage inherits ScrollView {
                     clicked => { root.toggle-capturer(); }
                 }
                 BgiButton {
-                    label: "③ 去资源仓库下载路线与策略";
+                    label: "3. 去资源仓库下载路线与策略";
                     variant: ButtonVariant.subtle;
                     compact: true;
                     clicked => { root.open-repo-tab(); }

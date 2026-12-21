@@ -1,5 +1,5 @@
 import { Theme, LogItem, HotkeyItem , IconName } from "../theme.slint";
-import { BgiButton, ButtonVariant, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiSubTab, BgiBadge, BgiEmptyState } from "../components.slint";
+import { BgiButton, ButtonVariant, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiSubTab, BgiSubTabBar, BgiBadge, BgiEmptyState } from "../components.slint";
 import { ScrollView, ListView, ComboBox, LineEdit } from "std-widgets.slint";
 
 export component CapturePage inherits VerticalLayout {
@@ -38,9 +38,11 @@ export component CapturePage inherits VerticalLayout {
     spacing: 10px;
 
     HorizontalLayout {
-        spacing: 6px;
-        BgiSubTab { label: "实时抓图与预览"; active: root.sub-tab == 0; clicked => { root.sub-tab = 0; } }
-        BgiSubTab { label: "画面识别调试 (CV)"; active: root.sub-tab == 1; clicked => { root.sub-tab = 1; } }
+        spacing: 8px;
+        BgiSubTabBar {
+            BgiSubTab { label: "实时抓图与预览"; active: root.sub-tab == 0; clicked => { root.sub-tab = 0; } }
+            BgiSubTab { label: "画面识别调试"; active: root.sub-tab == 1; clicked => { root.sub-tab = 1; } }
+        }
         Rectangle { horizontal-stretch: 1; }
         Text { text: root.capture-stats-text; font-size: Theme.font-body; color: Theme.text-secondary; vertical-alignment: center; }
     }
@@ -137,7 +139,7 @@ export component CapturePage inherits VerticalLayout {
                 subtitle: "针对当前游戏画面即时执行小地图定位、大地图 SIFT、OCR 与业务识别测试。";
                 HorizontalLayout {
                     spacing: 8px;
-                    BgiButton { label: "小地图 CV"; variant: ButtonVariant.primary; compact: true; clicked => { root.probe-minimap(); } }
+                    BgiButton { label: "小地图 CV"; variant: ButtonVariant.subtle; compact: true; clicked => { root.probe-minimap(); } }
                     BgiButton { label: "大地图 SIFT"; variant: ButtonVariant.subtle; compact: true; clicked => { root.probe-bigmap(); } }
                     BgiButton { label: "全屏 OCR"; variant: ButtonVariant.subtle; compact: true; clicked => { root.probe-ocr(); } }
                     BgiButton { label: "奖励结算卡片"; variant: ButtonVariant.subtle; compact: true; clicked => { root.probe-reward-cards(); } }
@@ -327,7 +329,7 @@ export component LogsPage inherits VerticalLayout {
         }
         BgiButton {
             label: root.auto-scroll ? "自动滚底: 开" : "自动滚底: 关";
-            variant: root.auto-scroll ? ButtonVariant.primary : ButtonVariant.subtle;
+            variant: root.auto-scroll ? ButtonVariant.soft-blue : ButtonVariant.subtle;
             compact: true;
             clicked => { root.auto-scroll = !root.auto-scroll; }
         }
@@ -337,7 +339,7 @@ export component LogsPage inherits VerticalLayout {
             root.clear-logs();
         } }
         BgiButton { label: "打开日志目录"; variant: ButtonVariant.subtle; compact: true; clicked => { root.open-log-dir(); } }
-        BgiButton { label: "导出诊断包"; variant: ButtonVariant.primary; compact: true; clicked => { root.export-diagnostic-bundle(); } }
+        BgiButton { label: "导出诊断包"; variant: ButtonVariant.subtle; compact: true; clicked => { root.export-diagnostic-bundle(); } }
     }
 
     Rectangle {

@@ -1,5 +1,5 @@
 import { Theme, PathItem, ButtonVariant, IconName } from "../theme.slint";
-import { BgiButton, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiBadge, BgiEmptyState } from "../components.slint";
+import { BgiButton, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiBadge, BgiEmptyState, BgiLegendItem } from "../components.slint";
 import { ComboBox, LineEdit, ListView } from "std-widgets.slint";
 
 export component PathingPage inherits VerticalLayout {
@@ -156,12 +156,7 @@ export component PathingPage inherits VerticalLayout {
             horizontal-stretch: 1;
             vertical-alignment: center;
         }
-        Text {
-            text: "▷ 立即运行";
-            font-size: Theme.font-caption;
-            color: Theme.text-muted;
-            vertical-alignment: center;
-        }
+        BgiLegendItem { icon: IconName.play; label: "立即运行"; }
     }
 
     // Virtualized ListView (fixed 55px row height)

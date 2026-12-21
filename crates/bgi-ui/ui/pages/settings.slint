@@ -1,5 +1,5 @@
 import { Theme } from "../theme.slint";
-import { BgiButton, ButtonVariant, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiSubTab, BgiStatBox } from "../components.slint";
+import { BgiButton, ButtonVariant, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiSubTab, BgiSubTabBar, BgiStatBox } from "../components.slint";
 import { ScrollView, ComboBox } from "std-widgets.slint";
 
 export component SettingsPage inherits VerticalLayout {
@@ -58,11 +58,12 @@ export component SettingsPage inherits VerticalLayout {
         alignment: center;
         HorizontalLayout {
             width: min(max(320px, root.width - 44px), 860px);
-            spacing: 6px;
-            BgiSubTab { label: "常规设置"; active: root.sub-tab == 0; clicked => { root.sub-tab = 0; } }
-            BgiSubTab { label: "性能与超时"; active: root.sub-tab == 1; clicked => { root.sub-tab = 1; } }
-            BgiSubTab { label: "消息通知"; active: root.sub-tab == 2; clicked => { root.sub-tab = 2; } }
-            BgiSubTab { label: "关于"; active: root.sub-tab == 3; clicked => { root.sub-tab = 3; } }
+            BgiSubTabBar {
+                BgiSubTab { label: "常规设置"; active: root.sub-tab == 0; clicked => { root.sub-tab = 0; } }
+                BgiSubTab { label: "性能与超时"; active: root.sub-tab == 1; clicked => { root.sub-tab = 1; } }
+                BgiSubTab { label: "消息通知"; active: root.sub-tab == 2; clicked => { root.sub-tab = 2; } }
+                BgiSubTab { label: "关于"; active: root.sub-tab == 3; clicked => { root.sub-tab = 3; } }
+            }
             Rectangle { horizontal-stretch: 1; }
         }
     }
@@ -159,7 +160,6 @@ export component SettingsPage inherits VerticalLayout {
             }
 
             if root.sub-tab == 1 : VerticalLayout {
-                max-width: 780px;
                 spacing: 10px;
                 BgiCollapsibleCard {
                     title: "运行时管线指标（开发者）";
@@ -217,7 +217,6 @@ export component SettingsPage inherits VerticalLayout {
             }
 
             if root.sub-tab == 2 : VerticalLayout {
-                max-width: 780px;
                 spacing: 10px;
                 BgiCard {
                     title: "全局推送与权限设置";
@@ -275,7 +274,6 @@ export component SettingsPage inherits VerticalLayout {
             }
 
             if root.sub-tab == 3 : BgiCard {
-                max-width: 780px;
                 title: "关于 BetterGI-RS";
                 Text {
                     text: "BetterGI-RS v0.67.0";

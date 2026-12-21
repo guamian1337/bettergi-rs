@@ -1,5 +1,5 @@
 import { Theme, LeaseItem } from "../theme.slint";
-import { BgiButton, ButtonVariant, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiTextAreaRow, BgiSubTab, BgiBadge, BgiEmptyState } from "../components.slint";
+import { BgiButton, ButtonVariant, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiTextAreaRow, BgiSubTab, BgiSubTabBar, BgiBadge, BgiEmptyState } from "../components.slint";
 import { ScrollView, ComboBox } from "std-widgets.slint";
 
 component AutoPickCard inherits BgiCard {
@@ -218,10 +218,11 @@ export component TriggersPage inherits VerticalLayout {
     spacing: 10px;
 
     HorizontalLayout {
-        spacing: 6px;
-        BgiSubTab { label: "拾取与剧情"; active: root.sub-tab == 0; clicked => { root.sub-tab = 0; } }
-        BgiSubTab { label: "游戏内悬浮提示"; active: root.sub-tab == 1; clicked => { root.sub-tab = 1; } }
-        BgiSubTab { label: "高级：动态占用 (" + root.trigger-leases.length + ")"; active: root.sub-tab == 2; clicked => { root.sub-tab = 2; } }
+        BgiSubTabBar {
+            BgiSubTab { label: "拾取与剧情"; active: root.sub-tab == 0; clicked => { root.sub-tab = 0; } }
+            BgiSubTab { label: "游戏内悬浮提示"; active: root.sub-tab == 1; clicked => { root.sub-tab = 1; } }
+            BgiSubTab { label: "动态占用 (" + root.trigger-leases.length + ")"; active: root.sub-tab == 2; clicked => { root.sub-tab = 2; } }
+        }
         Rectangle { horizontal-stretch: 1; }
     }
 
@@ -271,7 +272,7 @@ export component TriggersPage inherits VerticalLayout {
                     }
                 }
 
-                if root.width >= 960px : HorizontalLayout {
+                if root.width >= 840px : HorizontalLayout {
                     spacing: 10px;
                     AutoPickCard {
                         horizontal-stretch: 1;
@@ -298,7 +299,7 @@ export component TriggersPage inherits VerticalLayout {
                     }
                 }
 
-                if root.width < 960px : VerticalLayout {
+                if root.width < 840px : VerticalLayout {
                     spacing: 10px;
                     AutoPickCard {
                         auto-pick-enabled <=> root.auto-pick-enabled;

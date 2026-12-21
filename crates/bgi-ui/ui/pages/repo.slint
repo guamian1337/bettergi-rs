@@ -1,5 +1,5 @@
 import { Theme, RepoItem, ButtonVariant, IconName } from "../theme.slint";
-import { BgiButton, BgiCard, BgiSubTab, BgiBadge, BgiToggleRow, BgiEmptyState } from "../components.slint";
+import { BgiButton, BgiCard, BgiSubTab, BgiSubTabBar, BgiBadge, BgiToggleRow, BgiEmptyState } from "../components.slint";
 import { ComboBox, LineEdit, ListView } from "std-widgets.slint";
 
 export component RepoPage inherits VerticalLayout {
@@ -121,20 +121,18 @@ export component RepoPage inherits VerticalLayout {
     VerticalLayout {
         spacing: 6px;
         HorizontalLayout {
-            spacing: 6px;
-            BgiSubTab { label: "全部"; active: root.category-filter == 0; clicked => { root.category-filter = 0; root.group-idx = 0; root.folder-idx = 0; root.filter-changed(); } }
-            BgiSubTab { label: "地图追踪"; active: root.category-filter == 1; clicked => { root.category-filter = 1; root.group-idx = 0; root.folder-idx = 0; root.filter-changed(); } }
-            BgiSubTab { label: "自动化脚本"; active: root.category-filter == 2; clicked => { root.category-filter = 2; root.group-idx = 0; root.folder-idx = 0; root.filter-changed(); } }
-            BgiSubTab { label: "战斗策略"; active: root.category-filter == 3; clicked => { root.category-filter = 3; root.group-idx = 0; root.folder-idx = 0; root.filter-changed(); } }
-            BgiSubTab { label: "七圣召唤"; active: root.category-filter == 4; clicked => { root.category-filter = 4; root.group-idx = 0; root.folder-idx = 0; root.filter-changed(); } }
-            Rectangle {
-                width: 1px;
-                height: 18px;
-                y: (parent.height - self.height) / 2;
-                background: Theme.border-strong;
+            spacing: 8px;
+            BgiSubTabBar {
+                BgiSubTab { label: "全部"; active: root.category-filter == 0; clicked => { root.category-filter = 0; root.group-idx = 0; root.folder-idx = 0; root.filter-changed(); } }
+                BgiSubTab { label: "地图追踪"; active: root.category-filter == 1; clicked => { root.category-filter = 1; root.group-idx = 0; root.folder-idx = 0; root.filter-changed(); } }
+                BgiSubTab { label: "自动化脚本"; active: root.category-filter == 2; clicked => { root.category-filter = 2; root.group-idx = 0; root.folder-idx = 0; root.filter-changed(); } }
+                BgiSubTab { label: "战斗策略"; active: root.category-filter == 3; clicked => { root.category-filter = 3; root.group-idx = 0; root.folder-idx = 0; root.filter-changed(); } }
+                BgiSubTab { label: "七圣召唤"; active: root.category-filter == 4; clicked => { root.category-filter = 4; root.group-idx = 0; root.folder-idx = 0; root.filter-changed(); } }
             }
-            BgiSubTab { label: "已订阅"; active: root.category-filter == 5; clicked => { root.category-filter = 5; root.group-idx = 0; root.folder-idx = 0; root.filter-changed(); } }
-            BgiSubTab { label: "可更新"; active: root.category-filter == 6; clicked => { root.category-filter = 6; root.group-idx = 0; root.folder-idx = 0; root.filter-changed(); } }
+            BgiSubTabBar {
+                BgiSubTab { label: "已订阅"; active: root.category-filter == 5; clicked => { root.category-filter = 5; root.group-idx = 0; root.folder-idx = 0; root.filter-changed(); } }
+                BgiSubTab { label: "可更新"; active: root.category-filter == 6; clicked => { root.category-filter = 6; root.group-idx = 0; root.folder-idx = 0; root.filter-changed(); } }
+            }
             Rectangle { horizontal-stretch: 1; }
             if root.count-text != "" : BgiBadge {
                 label: root.count-text;
