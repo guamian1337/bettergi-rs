@@ -219,12 +219,12 @@ fn detect_fishing_bar(full_bgr: &Mat) -> Result<Option<FishingBar>, CvError> {
     )?;
     let mut boxes = Vec::new();
     for contour in contours {
-        let rotated = imgproc::min_area_rect(&contour)?;
+        let rotated = opencv::geometry::min_area_rect(&contour)?;
         let angle = rotated.angle.rem_euclid(45.0);
         if angle.min(45.0 - angle) > MAX_ANGLE_ERROR {
             continue;
         }
-        let bounds = imgproc::bounding_rect(&contour)?;
+        let bounds = opencv::geometry::bounding_rect(&contour)?;
         if bounds.width > 0 && bounds.height > 0 {
             boxes.push(bounds);
         }

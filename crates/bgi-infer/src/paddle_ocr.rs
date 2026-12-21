@@ -182,14 +182,47 @@ fn unescape_yaml_scalar(raw: &str) -> String {
     s.to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OcrBackend {
+    #[default]
+    Ort,
+    OpenCvDnn,
+}
+
+impl OcrBackend {
+    pub fn from_config_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "opencv" | "opencv_dnn" | "opencv-dnn" | "dnn" => Self::OpenCvDnn,
+            _ => Self::Ort,
+        }
+    }
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Ort => "ort",
+            Self::OpenCvDnn => "opencv_dnn",
+        }
+    }
+}
+
+struct SendSyncNet(opencv::dnn::Net);
+// SAFETY: `SendSyncNet` is only mutated/invoked through `&mut self` on `PaddleOcrEngine`.
+unsafe impl Send for SendSyncNet {}
+unsafe impl Sync for SendSyncNet {}
+
+enum ModelBackend {
+    Ort { det: Session, rec: Session },
+    OpenCvDnn { det: SendSyncNet, rec: SendSyncNet },
+}
+
 struct LoadedModels {
-    det: Session,
-    rec: Session,
+    backend: ModelBackend,
     labels: Vec<String>,
 }
 
 pub struct PaddleOcrEngine {
     paths: PaddleOcrPaths,
+    backend: OcrBackend,
     models: Option<LoadedModels>,
 }
 
@@ -197,7 +230,19 @@ impl PaddleOcrEngine {
     pub fn new(paths: PaddleOcrPaths) -> Self {
         Self {
             paths,
+            backend: OcrBackend::Ort,
             models: None,
+        }
+    }
+
+    pub fn backend(&self) -> OcrBackend {
+        self.backend
+    }
+
+    pub fn set_backend(&mut self, backend: OcrBackend) {
+        if self.backend != backend {
+            self.backend = backend;
+            self.models = None;
         }
     }
 
@@ -210,22 +255,44 @@ impl PaddleOcrEngine {
             return Ok(());
         }
 
-        let env = get_or_init_ort_env(self.paths.ort_dll_path.as_deref())?;
         let labels = parse_character_dict(&self.paths.rec_yml_path)?;
-        let det = Session::builder(&env)
-            .and_then(|b| {
-                b.with_intra_threads(2)?
-                    .commit_from_file(&self.paths.det_model_path)
-            })
-            .map_err(|e| InferError::Runtime(format!("加载 Det 模型失败: {e}")))?;
-        let rec = Session::builder(&env)
-            .and_then(|b| {
-                b.with_intra_threads(2)?
-                    .commit_from_file(&self.paths.rec_model_path)
-            })
-            .map_err(|e| InferError::Runtime(format!("加载 Rec 模型失败: {e}")))?;
+        let backend = match self.backend {
+            OcrBackend::Ort => {
+                let env = get_or_init_ort_env(self.paths.ort_dll_path.as_deref())?;
+                let det = Session::builder(&env)
+                    .and_then(|b| {
+                        b.with_intra_threads(2)?
+                            .commit_from_file(&self.paths.det_model_path)
+                    })
+                    .map_err(|e| InferError::Runtime(format!("加载 Det 模型失败: {e}")))?;
+                let rec = Session::builder(&env)
+                    .and_then(|b| {
+                        b.with_intra_threads(2)?
+                            .commit_from_file(&self.paths.rec_model_path)
+                    })
+                    .map_err(|e| InferError::Runtime(format!("加载 Rec 模型失败: {e}")))?;
+                ModelBackend::Ort { det, rec }
+            }
+            OcrBackend::OpenCvDnn => {
+                use opencv::dnn::{
+                    DNN_BACKEND_OPENCV, DNN_TARGET_CPU, ENGINE_AUTO, NetTrait, read_net_from_onnx,
+                };
+                let mut det = read_net_from_onnx(&self.paths.det_model_path, ENGINE_AUTO)
+                    .map_err(|e| InferError::Runtime(format!("OpenCV DNN 加载 Det 模型失败: {e}")))?;
+                let mut rec = read_net_from_onnx(&self.paths.rec_model_path, ENGINE_AUTO)
+                    .map_err(|e| InferError::Runtime(format!("OpenCV DNN 加载 Rec 模型失败: {e}")))?;
+                let _ = det.set_preferable_backend(DNN_BACKEND_OPENCV);
+                let _ = det.set_preferable_target(DNN_TARGET_CPU);
+                let _ = rec.set_preferable_backend(DNN_BACKEND_OPENCV);
+                let _ = rec.set_preferable_target(DNN_TARGET_CPU);
+                ModelBackend::OpenCvDnn {
+                    det: SendSyncNet(det),
+                    rec: SendSyncNet(rec),
+                }
+            }
+        };
 
-        self.models = Some(LoadedModels { det, rec, labels });
+        self.models = Some(LoadedModels { backend, labels });
         Ok(())
     }
 
@@ -250,7 +317,7 @@ impl PaddleOcrEngine {
         let _guard = span.enter();
         self.ensure_loaded()?;
         let loaded = self.models.as_mut().unwrap();
-        let (text, score) = match run_rec(&mut loaded.rec, bgr, &loaded.labels) {
+        let (text, score) = match run_rec(&mut loaded.backend, bgr, &loaded.labels) {
             Ok(v) => v,
             Err(e) => {
                 span.record("ok", false);
@@ -295,7 +362,7 @@ impl PaddleOcrEngine {
         let _guard = span.enter();
         self.ensure_loaded()?;
         let loaded = self.models.as_mut().unwrap();
-        let boxes = match run_det(&mut loaded.det, bgr) {
+        let boxes = match run_det(&mut loaded.backend, bgr) {
             Ok(b) => b,
             Err(e) => {
                 span.record("ok", false);
@@ -312,9 +379,9 @@ impl PaddleOcrEngine {
         let mut texts = Vec::with_capacity(boxes.len());
         for b in boxes {
             let crop = get_rotate_crop_image(bgr, &b.points)?;
-            let (text, score) = run_rec(&mut loaded.rec, &crop, &loaded.labels)?;
+            let (text, score) = run_rec(&mut loaded.backend, &crop, &loaded.labels)?;
             if score >= 0.5 && !text.is_empty() {
-                let rr = imgproc::min_area_rect(&Vector::<Point2f>::from_slice(&b.points))
+                let rr = opencv::geometry::min_area_rect(&Vector::<Point2f>::from_slice(&b.points))
                     .map_err(|e| InferError::Runtime(e.message))?;
                 let br = rr
                     .bounding_rect()
@@ -499,7 +566,60 @@ fn mat_to_nchw_norm(
     Ok(out)
 }
 
-fn run_det(session: &mut Session, src_bgr: &Mat) -> Result<Vec<DetBox>, InferError> {
+fn run_opencv_dnn_nchw(
+    net: &mut opencv::dnn::Net,
+    nchw: &[f32],
+    h: i32,
+    w: i32,
+) -> Result<(Vec<usize>, Vec<f32>), InferError> {
+    use opencv::dnn::NetTrait;
+    use opencv::prelude::MatTraitManual;
+    let dims = [1i32, 3, h, w];
+    let mut blob = Mat::new_nd_with_default(&dims, core::CV_32F, Scalar::default())
+        .map_err(|e| InferError::Runtime(format!("构造 DNN Blob 失败: {e}")))?;
+    let dst = blob
+        .data_bytes_mut()
+        .map_err(|e| InferError::Runtime(format!("读取 DNN Blob 缓冲失败: {e}")))?;
+    let src_bytes = unsafe {
+        std::slice::from_raw_parts(nchw.as_ptr() as *const u8, std::mem::size_of_val(nchw))
+    };
+    if dst.len() != src_bytes.len() {
+        return Err(InferError::Runtime(format!(
+            "DNN Blob 字节数不匹配: dst={} src={}",
+            dst.len(),
+            src_bytes.len()
+        )));
+    }
+    dst.copy_from_slice(src_bytes);
+    net.set_input(&blob, "", 1.0, Scalar::default())
+        .map_err(|e| InferError::Runtime(format!("OpenCV DNN set_input 失败: {e}")))?;
+    let out = net
+        .forward_single("")
+        .map_err(|e| InferError::Runtime(format!("OpenCV DNN 推理失败: {e}")))?;
+    let out = if out.is_continuous() {
+        out
+    } else {
+        out.try_clone()
+            .map_err(|e| InferError::Runtime(format!("OpenCV DNN 输出连续化失败: {e}")))?
+    };
+    let size = out.mat_size();
+    let shape: Vec<usize> = size.iter().map(|&d| d.max(0) as usize).collect();
+    let total: usize = shape.iter().product();
+    if out.typ() != core::CV_32F {
+        return Err(InferError::Runtime(format!(
+            "OpenCV DNN 输出类型异常: {:?} (期望 CV_32F)",
+            out.typ()
+        )));
+    }
+    let data = if total == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(out.data() as *const f32, total) }.to_vec()
+    };
+    Ok((shape, data))
+}
+
+fn run_det(backend: &mut ModelBackend, src_bgr: &Mat) -> Result<Vec<DetBox>, InferError> {
     let resized = det_resize_for_test(src_bgr, 960)?;
     let rw = resized.cols();
     let rh = resized.rows();
@@ -510,24 +630,33 @@ fn run_det(session: &mut Session, src_bgr: &Mat) -> Result<Vec<DetBox>, InferErr
         [0.229, 0.224, 0.225],
         1.0 / 255.0,
     )?;
-    let input_tensor = Tensor::from_array(([1usize, 3, rh as usize, rw as usize], nchw))
-        .map_err(|e| InferError::Runtime(format!("Det Tensor 构造失败: {e}")))?;
 
-    let input_name = session.inputs()[0].name().to_string();
-    let outputs = session
-        .run(ort::inputs![input_name => input_tensor])
-        .map_err(|e| InferError::Runtime(format!("Det 推理失败: {e}")))?;
+    let (out_h, pred_vec) = match backend {
+        ModelBackend::Ort { det: session, .. } => {
+            let input_tensor = Tensor::from_array(([1usize, 3, rh as usize, rw as usize], nchw))
+                .map_err(|e| InferError::Runtime(format!("Det Tensor 构造失败: {e}")))?;
+            let input_name = session.inputs()[0].name().to_string();
+            let outputs = session
+                .run(ort::inputs![input_name => input_tensor])
+                .map_err(|e| InferError::Runtime(format!("Det 推理失败: {e}")))?;
+            let (shape, pred_slice) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| InferError::Runtime(format!("读取 Det 输出失败: {e}")))?;
+            if shape.len() != 4 {
+                return Err(InferError::Runtime(format!("Det 输出维度异常: {shape:?}")));
+            }
+            (shape[2] as i32, pred_slice.to_vec())
+        }
+        ModelBackend::OpenCvDnn { det, .. } => {
+            let (shape, data) = run_opencv_dnn_nchw(&mut det.0, &nchw, rh, rw)?;
+            if shape.len() != 4 {
+                return Err(InferError::Runtime(format!("Det 输出维度异常: {shape:?}")));
+            }
+            (shape[2] as i32, data)
+        }
+    };
 
-    let (shape, pred_slice) = outputs[0]
-        .try_extract_tensor::<f32>()
-        .map_err(|e| InferError::Runtime(format!("读取 Det 输出失败: {e}")))?;
-    if shape.len() != 4 {
-        return Err(InferError::Runtime(format!("Det 输出维度异常: {shape:?}")));
-    }
-    let out_h = shape[2] as i32;
-    let _out_w = shape[3] as i32;
-
-    let pred_base = Mat::from_slice(pred_slice).map_err(|e| InferError::Runtime(e.message))?;
+    let pred_base = Mat::from_slice(&pred_vec).map_err(|e| InferError::Runtime(e.message))?;
     let pred = pred_base
         .reshape(1, out_h)
         .map_err(|e| InferError::Runtime(e.message))?
@@ -608,7 +737,7 @@ fn db_post_process(pred: &Mat, src_w: i32, src_h: i32) -> Result<Vec<DetBox>, In
 }
 
 fn min_box_from_points(pts: &Vector<Point2f>) -> Result<([Point2f; 4], f32), InferError> {
-    let rect = imgproc::min_area_rect(pts).map_err(|e| InferError::Runtime(e.message))?;
+    let rect = opencv::geometry::min_area_rect(pts).map_err(|e| InferError::Runtime(e.message))?;
     Ok(min_box_from_rect(&rect))
 }
 
@@ -635,7 +764,7 @@ fn min_box_from_rect(rect: &RotatedRect) -> ([Point2f; 4], f32) {
 }
 
 fn inflate_rect_box(pts: &Vector<Point2f>, distance: f32) -> Result<RotatedRect, InferError> {
-    let mut rr = imgproc::min_area_rect(pts).map_err(|e| InferError::Runtime(e.message))?;
+    let mut rr = opencv::geometry::min_area_rect(pts).map_err(|e| InferError::Runtime(e.message))?;
     rr.size.width += 2.0 * distance;
     rr.size.height += 2.0 * distance;
     Ok(rr)
@@ -769,7 +898,7 @@ fn get_rotate_crop_image(src: &Mat, pts: &[Point2f; 4]) -> Result<Mat, InferErro
 
     let src_m = Mat::from_slice(&src_arr).map_err(|e| InferError::Runtime(e.message))?;
     let dst_m = Mat::from_slice(&dst_arr).map_err(|e| InferError::Runtime(e.message))?;
-    let transform = imgproc::get_perspective_transform(&src_m, &dst_m, core::DECOMP_LU)
+    let transform = opencv::geometry::get_perspective_transform(&src_m, &dst_m, core::DECOMP_LU)
         .map_err(|e| InferError::Runtime(e.message))?;
 
     let mut cropped = Mat::default();
@@ -781,6 +910,7 @@ fn get_rotate_crop_image(src: &Mat, pts: &[Point2f; 4]) -> Result<Mat, InferErro
         INTER_CUBIC,
         BORDER_REPLICATE,
         Scalar::default(),
+        core::AlgorithmHint::ALGO_HINT_DEFAULT,
     )
     .map_err(|e| InferError::Runtime(e.message))?;
 
@@ -794,7 +924,7 @@ fn get_rotate_crop_image(src: &Mat, pts: &[Point2f; 4]) -> Result<Mat, InferErro
 }
 
 fn run_rec(
-    session: &mut Session,
+    backend: &mut ModelBackend,
     crop_bgr: &Mat,
     labels: &[String],
 ) -> Result<(String, f32), InferError> {
@@ -813,24 +943,61 @@ fn run_rec(
     )
     .map_err(|e| InferError::Runtime(e.message))?;
 
-    let nchw = mat_to_nchw_norm(&resized, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], 1.0 / 255.0)?;
-    let tensor = Tensor::from_array(([1usize, 3, MODEL_H as usize, target_w as usize], nchw))
-        .map_err(|e| InferError::Runtime(format!("Rec Tensor 构造失败: {e}")))?;
+    let (input_w, input_mat) = if matches!(backend, ModelBackend::OpenCvDnn { .. }) && target_w < 320 {
+        // OpenCV 5.1 new graph engine crashes (0xc0000409) when dynamic Rec width grows mid-session.
+        // Right-padding to a fixed 320px width avoids re-shaping the Rec graph on every text box.
+        let mut padded = Mat::zeros(MODEL_H, 320, resized.typ())
+            .map_err(|e| InferError::Runtime(e.message))?
+            .to_mat()
+            .map_err(|e| InferError::Runtime(e.message))?;
+        let mut roi = Mat::roi_mut(&mut padded, Rect::new(0, 0, target_w, MODEL_H))
+            .map_err(|e| InferError::Runtime(e.message))?;
+        resized
+            .copy_to(&mut roi)
+            .map_err(|e| InferError::Runtime(e.message))?;
+        (320, padded)
+    } else if matches!(backend, ModelBackend::OpenCvDnn { .. }) && target_w > 320 {
+        let mut shrunk = Mat::default();
+        imgproc::resize(
+            &resized,
+            &mut shrunk,
+            Size::new(320, MODEL_H),
+            0.0,
+            0.0,
+            INTER_LINEAR,
+        )
+        .map_err(|e| InferError::Runtime(e.message))?;
+        (320, shrunk)
+    } else {
+        (target_w, resized)
+    };
 
-    let input_name = session.inputs()[0].name().to_string();
-    let outputs = session
-        .run(ort::inputs![input_name => tensor])
-        .map_err(|e| InferError::Runtime(format!("Rec 推理失败: {e}")))?;
+    let nchw = mat_to_nchw_norm(&input_mat, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], 1.0 / 255.0)?;
 
-    let (shape, arr) = outputs[0]
-        .try_extract_tensor::<f32>()
-        .map_err(|e| InferError::Runtime(format!("读取 Rec 输出失败: {e}")))?;
-    if shape.len() != 3 {
-        return Err(InferError::Runtime(format!("Rec 输出维度异常: {shape:?}")));
-    }
-
-    let char_count = shape[1] as usize;
-    let label_count = shape[2] as usize;
+    let (char_count, label_count, arr) = match backend {
+        ModelBackend::Ort { rec: session, .. } => {
+            let tensor = Tensor::from_array(([1usize, 3, MODEL_H as usize, input_w as usize], nchw))
+                .map_err(|e| InferError::Runtime(format!("Rec Tensor 构造失败: {e}")))?;
+            let input_name = session.inputs()[0].name().to_string();
+            let outputs = session
+                .run(ort::inputs![input_name => tensor])
+                .map_err(|e| InferError::Runtime(format!("Rec 推理失败: {e}")))?;
+            let (shape, slice) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| InferError::Runtime(format!("读取 Rec 输出失败: {e}")))?;
+            if shape.len() != 3 {
+                return Err(InferError::Runtime(format!("Rec 输出维度异常: {shape:?}")));
+            }
+            (shape[1] as usize, shape[2] as usize, slice.to_vec())
+        }
+        ModelBackend::OpenCvDnn { rec, .. } => {
+            let (shape, data) = run_opencv_dnn_nchw(&mut rec.0, &nchw, MODEL_H, input_w)?;
+            if shape.len() != 3 {
+                return Err(InferError::Runtime(format!("Rec 输出维度异常: {shape:?}")));
+            }
+            (shape[1], shape[2], data)
+        }
+    };
 
     let mut out_text = String::new();
     let mut last_idx = 0usize;

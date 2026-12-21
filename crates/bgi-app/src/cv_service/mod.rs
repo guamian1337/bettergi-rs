@@ -125,6 +125,7 @@ pub(crate) struct CvOcrServices {
     combat_load_e: Option<bool>,
     combat_matcher: Option<CombatTemplateMatcher>,
     ocr: Option<PaddleOcrEngine>,
+    ocr_backend: bgi_infer::paddle_ocr::OcrBackend,
     map_gray_mode: FineGrayMode,
     map_assets_gen: u64,
     last_minimap_pos: Option<(f32, f32)>,
@@ -183,6 +184,7 @@ impl CvOcrServices {
             combat_load_e: None,
             combat_matcher: None,
             ocr: None,
+            ocr_backend: bgi_infer::paddle_ocr::OcrBackend::Ort,
             map_assets_gen: 0,
             last_minimap_pos: None,
             consecutive_minimap_template_misses: 0,
@@ -414,14 +416,28 @@ impl CvOcrServices {
                 LogLevel::Info,
                 "OCR",
                 format!(
-                    "已配置 PaddleOCR 模型: det={}, rec={}",
+                    "已配置 PaddleOCR 模型: backend={}, det={}, rec={}",
+                    self.ocr_backend.as_config_str(),
                     paths.det_model_path.display(),
                     paths.rec_model_path.display()
                 ),
             );
-            self.ocr = Some(PaddleOcrEngine::new(paths));
+            let mut engine = PaddleOcrEngine::new(paths);
+            engine.set_backend(self.ocr_backend);
+            self.ocr = Some(engine);
+        } else if let Some(engine) = self.ocr.as_mut() {
+            engine.set_backend(self.ocr_backend);
         }
         Ok(self.ocr.as_mut().unwrap())
+    }
+
+    pub(crate) fn set_ocr_backend(&mut self, backend: bgi_infer::paddle_ocr::OcrBackend) {
+        if self.ocr_backend != backend {
+            self.ocr_backend = backend;
+            if let Some(engine) = self.ocr.as_mut() {
+                engine.set_backend(backend);
+            }
+        }
     }
 
     /// Loads all combat models before the first capture. E is optional and is never

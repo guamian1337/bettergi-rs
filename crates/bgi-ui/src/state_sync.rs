@@ -821,6 +821,14 @@ fn hydrate_config_drafts(w: &AppWindow, cfg: &CoreConfig, prev: Option<&CoreConf
             );
         }
     );
+    sync_field!(|p: &CoreConfig| p.ocr_backend != cfg.ocr_backend, {
+        w.set_ocr_backend_idx(
+            match cfg.ocr_backend.trim().to_ascii_lowercase().as_str() {
+                "opencv" | "opencv_dnn" | "opencv-dnn" | "dnn" => 1,
+                _ => 0,
+            },
+        );
+    });
     sync_field!(|p: &CoreConfig| p.teleport_mode != cfg.teleport_mode, {
         w.set_teleport_mode_idx(
             match cfg.teleport_mode.trim().to_ascii_lowercase().as_str() {

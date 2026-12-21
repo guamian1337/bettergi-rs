@@ -296,6 +296,18 @@ pub(super) async fn try_handle(
             );
             Ok(())
         }
+        CoreCommand::SetOcrBackend(mode) => {
+            let backend = bgi_infer::paddle_ocr::OcrBackend::from_config_str(&mode);
+            let normalized = backend.as_config_str().to_string();
+            snapshot.config.ocr_backend = normalized.clone();
+            cv_ocr.lock().unwrap().set_ocr_backend(backend);
+            core.emit_log(
+                LogLevel::Info,
+                "OCR",
+                format!("OCR 推理后端已设为: {normalized}（即时生效）"),
+            );
+            Ok(())
+        }
         CoreCommand::SetTeleportMode(mode) => {
             let normalized = mode.trim().to_ascii_lowercase();
             if !matches!(normalized.as_str(), "legacy" | "gemini") {

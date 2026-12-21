@@ -1,7 +1,7 @@
 ﻿use std::fs;
 use std::path::{Path, PathBuf};
 
-use opencv::calib3d::{RANSAC, find_homography};
+use opencv::geometry::{RANSAC, find_homography};
 use opencv::core::{self, DMatch, KeyPoint, Mat, MatTraitConst, Point2f, Size, Vector};
 use opencv::features2d::{BFMatcher, Feature2DTrait, SIFT};
 use opencv::imgcodecs::{IMREAD_GRAYSCALE, imread};
@@ -304,7 +304,7 @@ impl SubMapSiftMatcher {
                 continue;
             }
             let mut mask = Mat::default();
-            let h_mat = find_homography(&src_pts, &dst_pts, &mut mask, RANSAC, 3.0)?;
+            let h_mat = find_homography(&src_pts, &dst_pts, RANSAC, 3.0, &mut mask, 2000, 0.995)?;
             if h_mat.empty() {
                 last_err = Some("RANSAC 单应矩阵计算失败".to_string());
                 continue;

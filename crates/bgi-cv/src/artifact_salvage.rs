@@ -367,7 +367,7 @@ fn has_colored_contour(
     if points.is_empty() {
         return Ok(false);
     }
-    let bounds = imgproc::bounding_rect(&Vector::<Point>::from_iter(points))?;
+    let bounds = opencv::geometry::bounding_rect(&Vector::<Point>::from_iter(points))?;
     let (width_ratio, height_ratio) = if left_side_only {
         (0.07, 0.3)
     } else {

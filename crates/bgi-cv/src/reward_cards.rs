@@ -2,9 +2,10 @@ use bgi_task::RewardCardRect;
 use opencv::core::{
     self, CV_8UC1, CV_32S, Mat, MatTraitConst, Point, Rect, Scalar, Size, ToInputArray, Vector,
 };
+use opencv::geometry::bounding_rect;
 use opencv::imgproc::{
     self, CHAIN_APPROX_SIMPLE, COLOR_BGR2HSV, INTER_LINEAR, MORPH_CLOSE, MORPH_OPEN, RETR_EXTERNAL,
-    bounding_rect, find_contours, morphology_ex, resize,
+    find_contours, morphology_ex, resize,
 };
 use opencv::prelude::{MatExprTraitConst, MatTrait};
 

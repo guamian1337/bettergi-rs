@@ -136,6 +136,7 @@ pub enum CoreCommand {
     SetMapGrayMode(String),
     SetUiRenderMode(String),
     SetWgcReadbackMode(String),
+    SetOcrBackend(String),
     SetTeleportMode(String),
     SetGeminiTeleportDelayScales {
         op_delay_scale: f32,

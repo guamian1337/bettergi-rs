@@ -49,7 +49,9 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dyn
 opencv = { version = "0.102.0", default-features = false, features = [
     "calib3d",
     "clang-runtime",
+    "dnn",
     "features2d",
+    "geometry",
     "imgcodecs",
     "imgproc",
 ] }
@@ -93,3 +95,6 @@ windows = { version = "0.62.2", features = [
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
+
+[patch.crates-io]
+opencv-binding-generator = { path = "vendor/opencv-binding-generator" }

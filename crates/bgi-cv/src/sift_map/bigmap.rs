@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use opencv::calib3d::{RANSAC, find_homography};
+use opencv::geometry::{RANSAC, find_homography};
 use opencv::core::{self, DMatch, KeyPoint, Mat, MatTraitConst, Point2f, Size, Vector};
 use opencv::features2d::{Feature2DTrait, FlannBasedMatcher, SIFT};
 use opencv::imgproc::{self, INTER_AREA};
@@ -173,7 +173,7 @@ impl BigMapSiftMatcher {
         }
 
         let mut mask = Mat::default();
-        let h_mat = find_homography(&src_pts, &dst_pts, &mut mask, RANSAC, 3.0)?;
+        let h_mat = find_homography(&src_pts, &dst_pts, RANSAC, 3.0, &mut mask, 2000, 0.995)?;
         if h_mat.empty() {
             return Err(CvError::MatchFailed(format!(
                 "RANSAC 单应矩阵计算失败 (good={good_count}, query_kps={kp_count}, src={frame_width}x{frame_height})"

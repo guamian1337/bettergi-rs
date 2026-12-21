@@ -127,6 +127,9 @@ pub struct CoreConfig {
     /// "sync"（始终同步 Map），"pingpong"（始终 2 槽位双缓冲 ping-pong）。即时生效。
     #[serde(default = "default_wgc_readback_mode")]
     pub wgc_readback_mode: String,
+    /// OCR 推理后端："ort"（ONNX Runtime，默认）或 "opencv_dnn"（OpenCV 5.1 DNN CPU 图引擎）。即时生效。
+    #[serde(default = "default_ocr_backend")]
+    pub ocr_backend: String,
     /// 传送引擎："legacy"（默认传送，已修复）或 "gemini"（基米传送 / GeminiTeleport）。即时生效。
     #[serde(default = "default_teleport_mode")]
     pub teleport_mode: String,
@@ -264,6 +267,10 @@ fn default_wgc_readback_mode() -> String {
     "auto".to_string()
 }
 
+fn default_ocr_backend() -> String {
+    "ort".to_string()
+}
+
 fn default_teleport_mode() -> String {
     "legacy".to_string()
 }
@@ -315,6 +322,7 @@ impl Default for CoreConfig {
             map_gray_mode: "lazy".to_string(),
             ui_render_mode: "auto".to_string(),
             wgc_readback_mode: "auto".to_string(),
+            ocr_backend: default_ocr_backend(),
             teleport_mode: default_teleport_mode(),
             gemini_tp_op_delay_scale: default_gemini_tp_delay_scale(),
             gemini_tp_recog_delay_scale: default_gemini_tp_delay_scale(),

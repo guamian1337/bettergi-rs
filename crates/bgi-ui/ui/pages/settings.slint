@@ -9,6 +9,7 @@ export component SettingsPage inherits VerticalLayout {
     in-out property <bool> dark-theme: true;
     in-out property <int> ui-render-mode-idx; // 0=auto, 1=gpu, 2=cpu
     in-out property <int> wgc-readback-mode-idx; // 0=auto, 1=sync, 2=pingpong
+    in-out property <int> ocr-backend-idx; // 0=ort, 1=opencv_dnn
     in-out property <int> teleport-mode-idx; // 0=legacy, 1=gemini
     in-out property <int> gemini-tp-op-delay-idx; // 0..=14 => 0.2..=3.0 (step 0.2), default 4 (1.0)
     in-out property <int> gemini-tp-recog-delay-idx; // 0..=14 => 0.2..=3.0 (step 0.2), default 4 (1.0)
@@ -116,6 +117,19 @@ export component SettingsPage inherits VerticalLayout {
                             height: 30px;
                             model: ["自动（低帧率零延迟 / 60FPS 吞吐）", "零延迟同步（FFmpeg 方案，推荐）", "双缓冲高吞吐（OBS 方案，+1 帧延迟）"];
                             current-index <=> root.wgc-readback-mode-idx;
+                            selected(_) => { root.save-general-settings(); }
+                        }
+                        Text { text: "即时生效"; font-size: Theme.font-caption; color: Theme.text-muted; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "OCR 推理后端"; width: 140px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+                        ComboBox {
+                            width: 340px;
+                            height: 30px;
+                            model: ["ONNX Runtime（默认）", "OpenCV 5.1 DNN（CPU 图引擎）"];
+                            current-index <=> root.ocr-backend-idx;
                             selected(_) => { root.save-general-settings(); }
                         }
                         Text { text: "即时生效"; font-size: Theme.font-caption; color: Theme.text-muted; vertical-alignment: center; }

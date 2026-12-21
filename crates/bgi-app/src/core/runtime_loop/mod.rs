@@ -81,6 +81,9 @@ pub(super) async fn run_core_loop(
         core.log_publisher(),
         bgi_cv::teyvat_minimap::FineGrayMode::parse(&snapshot.config.map_gray_mode),
     )));
+    cv_ocr.lock().unwrap().set_ocr_backend(
+        bgi_infer::paddle_ocr::OcrBackend::from_config_str(&snapshot.config.ocr_backend),
+    );
 
     let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<RawInputSignal>();
     let raw_hub = match RawInputHub::start(snapshot.config.hotkeys.clone(), move |sig| {

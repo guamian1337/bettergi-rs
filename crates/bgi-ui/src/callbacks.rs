@@ -1867,6 +1867,17 @@ pub(crate) fn wire_callbacks(
                         CoreCommand::SetWgcReadbackMode(readback_mode.to_string()),
                     );
                 }
+                let ocr_backend = match w.get_ocr_backend_idx() {
+                    1 => "opencv_dnn",
+                    _ => "ort",
+                };
+                let cur_ocr_backend = cur_cfg.ocr_backend.trim().to_ascii_lowercase();
+                if ocr_backend != cur_ocr_backend {
+                    st.send_cmd_silent(
+                        "设置 OCR 推理后端",
+                        CoreCommand::SetOcrBackend(ocr_backend.to_string()),
+                    );
+                }
                 let teleport_mode = match w.get_teleport_mode_idx() {
                     1 => "gemini",
                     _ => "legacy",

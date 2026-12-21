@@ -385,6 +385,7 @@ impl CameraOrientationCalculator {
             INTER_LINEAR,
             BORDER_CONSTANT,
             Scalar::default(),
+            core::AlgorithmHint::ALGO_HINT_DEFAULT,
         )?;
         imgproc::remap(
             mask,
@@ -394,6 +395,7 @@ impl CameraOrientationCalculator {
             INTER_NEAREST,
             BORDER_CONSTANT,
             Scalar::default(),
+            core::AlgorithmHint::ALGO_HINT_DEFAULT,
         )?;
 
         let mut hls = Mat::default();
@@ -682,7 +684,7 @@ pub fn compute_character_orientation(minimap_bgr: &Mat) -> Result<Option<i32>, C
     let mut max_rect = Rect::default();
     let mut max_idx = 0usize;
     for i in 0..contours.len() {
-        let box_r = imgproc::bounding_rect(&contours.get(i)?)?;
+        let box_r = opencv::geometry::bounding_rect(&contours.get(i)?)?;
         if box_r.width * box_r.height > max_rect.width * max_rect.height {
             max_rect = box_r;
             max_idx = i;
@@ -693,9 +695,9 @@ pub fn compute_character_orientation(minimap_bgr: &Mat) -> Result<Option<i32>, C
     }
 
     let max_contour = contours.get(max_idx)?;
-    let perimeter = imgproc::arc_length(&max_contour, true)?;
+    let perimeter = opencv::geometry::arc_length(&max_contour, true)?;
     let mut approx = Vector::<Point>::new();
-    imgproc::approx_poly_dp(&max_contour, &mut approx, 0.08 * perimeter, true)?;
+    opencv::geometry::approx_poly_dp(&max_contour, &mut approx, 0.08 * perimeter, true)?;
     if approx.len() != 3 {
         return Ok(None);
     }

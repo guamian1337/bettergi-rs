@@ -419,6 +419,7 @@ export component AppWindow inherits Window {
     in-out property <int> map-gray-mode-idx: 0;
     in-out property <int> ui-render-mode-idx: 0;
     in-out property <int> wgc-readback-mode-idx: 0;
+    in-out property <int> ocr-backend-idx: 0;
     in-out property <int> teleport-mode-idx: 0;
     in-out property <int> gemini-tp-op-delay-idx: 4;
     in-out property <int> gemini-tp-recog-delay-idx: 4;
@@ -1488,6 +1489,7 @@ export component AppWindow inherits Window {
                 map-gray-mode-idx <=> root.map-gray-mode-idx;
                 ui-render-mode-idx <=> root.ui-render-mode-idx;
                 wgc-readback-mode-idx <=> root.wgc-readback-mode-idx;
+                ocr-backend-idx <=> root.ocr-backend-idx;
                 teleport-mode-idx <=> root.teleport-mode-idx;
                 gemini-tp-op-delay-idx <=> root.gemini-tp-op-delay-idx;
                 gemini-tp-recog-delay-idx <=> root.gemini-tp-recog-delay-idx;
