@@ -8,6 +8,7 @@ export component SettingsPage inherits VerticalLayout {
     // General
     in-out property <bool> dark-theme: true;
     in-out property <int> ui-render-mode-idx; // 0=auto, 1=gpu, 2=cpu
+    in-out property <int> wgc-readback-mode-idx; // 0=auto, 1=sync, 2=pingpong
     in-out property <string> preferred-process;
     in-out property <string> assets-dir;
     in-out property <bool> restore-focus-on-lost;
@@ -102,6 +103,19 @@ export component SettingsPage inherits VerticalLayout {
                             selected(_) => { root.save-general-settings(); }
                         }
                         Text { text: "重启生效"; font-size: Theme.font-caption; color: Theme.text-muted; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "WGC 回读策略"; width: 140px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+                        ComboBox {
+                            width: 340px;
+                            height: 30px;
+                            model: ["自动（低帧率零延迟 / 60FPS 吞吐）", "零延迟同步（FFmpeg 方案，推荐）", "双缓冲高吞吐（OBS 方案，+1 帧延迟）"];
+                            current-index <=> root.wgc-readback-mode-idx;
+                            selected(_) => { root.save-general-settings(); }
+                        }
+                        Text { text: "即时生效"; font-size: Theme.font-caption; color: Theme.text-muted; vertical-alignment: center; }
                         Rectangle { horizontal-stretch: 1; }
                     }
                     HorizontalLayout {

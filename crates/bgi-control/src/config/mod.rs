@@ -123,6 +123,10 @@ pub struct CoreConfig {
     /// 环境变量 `SLINT_BACKEND` 优先级高于此配置，修改后需重启生效。
     #[serde(default = "default_ui_render_mode")]
     pub ui_render_mode: String,
+    /// WGC 回读策略："auto"（<=20ms/60FPS 使用 OBS 双缓冲 ping-pong，>20ms 使用 FFmpeg 0 帧延迟同步 Map），
+    /// "sync"（始终同步 Map），"pingpong"（始终 2 槽位双缓冲 ping-pong）。即时生效。
+    #[serde(default = "default_wgc_readback_mode")]
+    pub wgc_readback_mode: String,
     #[serde(default)]
     pub enable_e_skill_classify: bool,
     #[serde(default)]
@@ -247,6 +251,10 @@ fn default_ui_render_mode() -> String {
     "auto".to_string()
 }
 
+fn default_wgc_readback_mode() -> String {
+    "auto".to_string()
+}
+
 impl Default for CoreConfig {
     fn default() -> Self {
         Self {
@@ -289,6 +297,7 @@ impl Default for CoreConfig {
             auto_cook_timeout_ms: default_auto_cook_timeout(),
             map_gray_mode: "lazy".to_string(),
             ui_render_mode: "auto".to_string(),
+            wgc_readback_mode: "auto".to_string(),
             enable_e_skill_classify: false,
             task_limits: TaskLimitsConfig::default(),
             fishing_dry_run: true,

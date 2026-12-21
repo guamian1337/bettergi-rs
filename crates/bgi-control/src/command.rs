@@ -135,6 +135,7 @@ pub enum CoreCommand {
     SetRestoreFocusOnLost(bool),
     SetMapGrayMode(String),
     SetUiRenderMode(String),
+    SetWgcReadbackMode(String),
     SetEnableESkillClassify(bool),
     RefreshPaths,
     SelectPath {

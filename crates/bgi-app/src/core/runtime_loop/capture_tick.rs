@@ -210,7 +210,7 @@ pub(super) fn handle_capture_tick(
                 && core.is_preview_consumer_active()
             {
                 if last_preview_sent.elapsed()
-                    >= preview_period.saturating_sub(Duration::from_millis(2))
+                    >= Duration::from_millis(((preview_period.as_millis() as u64) * 4 / 5).max(1))
                 {
                     *last_preview_sent = tokio::time::Instant::now();
                     core.publish_preview(frame_to_preview(

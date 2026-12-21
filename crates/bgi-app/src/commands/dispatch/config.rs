@@ -281,6 +281,21 @@ pub(super) async fn try_handle(
             );
             Ok(())
         }
+        CoreCommand::SetWgcReadbackMode(mode) => {
+            let normalized = mode.trim().to_ascii_lowercase();
+            if !matches!(normalized.as_str(), "auto" | "sync" | "pingpong") {
+                return Err(format!(
+                    "无效的 WGC 回读策略: {mode}（仅支持 auto、sync 或 pingpong）"
+                ));
+            }
+            snapshot.config.wgc_readback_mode = normalized.clone();
+            core.emit_log(
+                LogLevel::Info,
+                "Capture",
+                format!("WGC 回读策略已设为: {normalized}（即时生效）"),
+            );
+            Ok(())
+        }
         CoreCommand::SetEnableESkillClassify(enabled) => {
             snapshot.config.enable_e_skill_classify = enabled;
             core.emit_log(

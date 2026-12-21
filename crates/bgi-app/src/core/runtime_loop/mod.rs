@@ -515,6 +515,7 @@ pub(super) async fn run_core_loop(
                 if (!was_preview && snapshot.preview_enabled)
                     || (!was_capturing && snapshot.capturer_active)
                     || previous_config.preview_fps != snapshot.config.preview_fps
+                    || previous_config.wgc_readback_mode != snapshot.config.wgc_readback_mode
                 {
                     pace.reset();
                     next_capture_at = tokio::time::Instant::now();

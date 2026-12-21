@@ -13,7 +13,7 @@ pub use bitblt::BitBltCapturer;
 pub use dwm_shared::DwmSharedCapturer;
 pub use pool::{FrameBufferPool, PooledBuffer};
 pub use replay::{FrameRecord, FrameRecorder, FrameReplay, ReplayError};
-pub use wgc::WgcCapturer;
+pub use wgc::{WgcCapturer, WgcReadbackMode};
 pub use windows_enum::enumerate_candidate_windows;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +71,12 @@ impl CapturerBackend {
     pub fn set_min_update_interval_ms(&self, min_update_interval_ms: u32) {
         if let Self::Wgc(wgc) = self {
             wgc.set_min_update_interval_ms(min_update_interval_ms);
+        }
+    }
+
+    pub fn set_wgc_readback_mode(&self, mode: WgcReadbackMode) {
+        if let Self::Wgc(wgc) = self {
+            wgc.set_readback_mode(mode);
         }
     }
 

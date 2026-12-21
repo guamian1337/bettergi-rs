@@ -1855,6 +1855,18 @@ pub(crate) fn wire_callbacks(
                         CoreCommand::SetUiRenderMode(render_mode.to_string()),
                     );
                 }
+                let readback_mode = match w.get_wgc_readback_mode_idx() {
+                    1 => "sync",
+                    2 => "pingpong",
+                    _ => "auto",
+                };
+                let cur_readback_mode = cur_cfg.wgc_readback_mode.trim().to_ascii_lowercase();
+                if readback_mode != cur_readback_mode {
+                    st.send_cmd_silent(
+                        "设置 WGC 回读策略",
+                        CoreCommand::SetWgcReadbackMode(readback_mode.to_string()),
+                    );
+                }
                 let e_cls = w.get_enable_e_skill_classify();
                 if e_cls != cur_cfg.enable_e_skill_classify {
                     st.send_cmd_silent("设置 E 技能分类", CoreCommand::SetEnableESkillClassify(e_cls));

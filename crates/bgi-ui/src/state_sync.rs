@@ -810,6 +810,18 @@ fn hydrate_config_drafts(w: &AppWindow, cfg: &CoreConfig, prev: Option<&CoreConf
         });
     });
     sync_field!(
+        |p: &CoreConfig| p.wgc_readback_mode != cfg.wgc_readback_mode,
+        {
+            w.set_wgc_readback_mode_idx(
+                match cfg.wgc_readback_mode.trim().to_ascii_lowercase().as_str() {
+                    "sync" => 1,
+                    "pingpong" => 2,
+                    _ => 0,
+                },
+            );
+        }
+    );
+    sync_field!(
         |p: &CoreConfig| p.enable_e_skill_classify != cfg.enable_e_skill_classify,
         {
             w.set_enable_e_skill_classify(cfg.enable_e_skill_classify);

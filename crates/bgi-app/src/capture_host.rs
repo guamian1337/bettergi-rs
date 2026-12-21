@@ -77,6 +77,9 @@ pub(crate) fn sync_capturer_interval(
         close_capturer(capturer, core);
     } else if let Some((_, _, backend)) = capturer.as_ref() {
         backend.set_min_update_interval_ms(interval_ms);
+        backend.set_wgc_readback_mode(bgi_capture::WgcReadbackMode::parse(
+            &snapshot.config.wgc_readback_mode,
+        ));
     }
 }
 
@@ -100,6 +103,9 @@ fn ensure_capturer<'a>(
         let interval_ms = desired_wgc_interval_ms(snapshot);
         let backend =
             CapturerBackend::open(win.hwnd, mode, interval_ms).map_err(|e| e.to_string())?;
+        backend.set_wgc_readback_mode(bgi_capture::WgcReadbackMode::parse(
+            &snapshot.config.wgc_readback_mode,
+        ));
         if let Some(diag) = backend.diagnostics() {
             core.emit_log(LogLevel::Info, "Capture", format!("会话启动: {diag}"));
         }

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -66,8 +66,58 @@ struct WgcMailbox {
 // Safety: WinRT Direct3D11CaptureFrame from CreateFreeThreaded is MTA agile.
 unsafe impl Send for WgcMailbox {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WgcReadbackMode {
+    Auto,
+    Sync,
+    PingPong,
+}
+
+impl WgcReadbackMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sync" => Self::Sync,
+            "pingpong" => Self::PingPong,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Sync => "sync",
+            Self::PingPong => "pingpong",
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Sync => 1,
+            Self::PingPong => 2,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Sync,
+            2 => Self::PingPong,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn use_pingpong(self, soft_interval_ms: u32) -> bool {
+        match self {
+            Self::Sync => false,
+            Self::PingPong => true,
+            Self::Auto => soft_interval_ms <= 20,
+        }
+    }
+}
+
 struct WgcTelemetry {
     interval_ms: AtomicU32,
+    readback_mode: AtomicU8,
     arrivals: AtomicU64,
     copied_frames: AtomicU64,
     throttled_skips: AtomicU64,
@@ -81,6 +131,7 @@ impl WgcTelemetry {
     fn new(interval_ms: u32) -> Self {
         Self {
             interval_ms: AtomicU32::new(interval_ms),
+            readback_mode: AtomicU8::new(WgcReadbackMode::Auto.to_u8()),
             arrivals: AtomicU64::new(0),
             copied_frames: AtomicU64::new(0),
             throttled_skips: AtomicU64::new(0),
@@ -192,7 +243,6 @@ pub struct WgcCapturer {
     last_capture_at: Option<Instant>,
     pending_slot: Option<(usize, bool, u32, u32, i64)>,
     next_slot: usize,
-    os_interval_desc: String,
 }
 
 unsafe impl Send for WgcCapturer {}
@@ -258,17 +308,6 @@ impl WgcCapturer {
             .gpu_bgr_cs
             .store(packer.is_gpu_cs_active(), Ordering::Relaxed);
 
-        let effective_ms = effective_min_interval_ms(min_update_interval_ms);
-        let os_interval_desc = if shared
-            .telemetry
-            .min_interval_supported
-            .load(Ordering::Acquire)
-        {
-            format!("{effective_ms}ms")
-        } else {
-            "SoftOnly".to_string()
-        };
-
         Ok(Self {
             hwnd: hwnd_win,
             d3d_device: init.d3d_device,
@@ -291,7 +330,6 @@ impl WgcCapturer {
             last_capture_at: None,
             pending_slot: None,
             next_slot: 0,
-            os_interval_desc,
         })
     }
 
@@ -317,6 +355,13 @@ impl WgcCapturer {
         }
     }
 
+    pub fn set_readback_mode(&self, mode: WgcReadbackMode) {
+        self.shared
+            .telemetry
+            .readback_mode
+            .store(mode.to_u8(), Ordering::Relaxed);
+    }
+
     pub fn needs_reopen_for_interval(&self, _interval_ms: u32) -> bool {
         // Never tear down and rebuild D3D11 + WGC on older Windows where
         // SetMinUpdateInterval is unsupported; rely on soft throttling instead.
@@ -336,11 +381,29 @@ impl WgcCapturer {
         } else {
             "CPU-BGR24"
         };
+        let soft_ms = self.shared.telemetry.interval_ms.load(Ordering::Relaxed);
+        let os_interval_desc = if self
+            .shared
+            .telemetry
+            .min_interval_supported
+            .load(Ordering::Acquire)
+        {
+            format!("{}ms", effective_min_interval_ms(soft_ms))
+        } else {
+            "SoftOnly".to_string()
+        };
+        let readback_mode = match WgcReadbackMode::from_u8(
+            self.shared.telemetry.readback_mode.load(Ordering::Relaxed),
+        ) {
+            WgcReadbackMode::Auto => "Auto",
+            WgcReadbackMode::Sync => "Sync",
+            WgcReadbackMode::PingPong => "PingPong",
+        };
         format!(
-            "self-wgc(Pool=2, PingPong, {bgr_mode}), adapter={}, min_interval={} (soft={}ms), arrivals={}, copied={}, recreates={}, throttled_skips={}",
+            "self-wgc(Pool=2, {readback_mode}, {bgr_mode}), adapter={}, min_interval={} (soft={}ms), arrivals={}, copied={}, recreates={}, throttled_skips={}",
             adapter,
-            self.os_interval_desc,
-            self.shared.telemetry.interval_ms.load(Ordering::Relaxed),
+            os_interval_desc,
+            soft_ms,
             self.shared.telemetry.arrivals.load(Ordering::Relaxed),
             self.shared.telemetry.copied_frames.load(Ordering::Relaxed),
             self.shared.telemetry.recreates.load(Ordering::Relaxed),
@@ -376,13 +439,18 @@ impl WgcCapturer {
         }
 
         let now = Instant::now();
+        let soft_interval = self.shared.telemetry.interval_ms.load(Ordering::Relaxed);
+        let readback_mode = WgcReadbackMode::from_u8(
+            self.shared.telemetry.readback_mode.load(Ordering::Relaxed),
+        );
+        let use_pingpong = readback_mode.use_pingpong(soft_interval);
         let mut completed_pending = false;
         if let Some((slot, used_cs, out_w, out_h, frame_ts)) = self.pending_slot {
             match self.packer.try_map_staged_bgr24(
                 &self.d3d_context,
                 used_cs,
                 slot,
-                false,
+                !use_pingpong,
                 out_w,
                 out_h,
                 &mut self.cached_bgr,
@@ -408,21 +476,19 @@ impl WgcCapturer {
             }
         }
 
-        let soft_interval = self.shared.telemetry.interval_ms.load(Ordering::Relaxed);
         let stage_interval_ms = effective_stage_interval_ms(soft_interval);
         if self.pending_slot.is_none()
+            && !completed_pending
             && !bypass_soft_throttle
             && self.cached_w > 0
             && should_throttle_capture(self.last_capture_at, true, stage_interval_ms, now)
         {
-            if !completed_pending {
-                self.shared
-                    .telemetry
-                    .throttled_skips
-                    .fetch_add(1, Ordering::Relaxed);
-            }
+            self.shared
+                .telemetry
+                .throttled_skips
+                .fetch_add(1, Ordering::Relaxed);
             let (w, h, buf) = self.checkout_cached_full(pool);
-            return Ok((w, h, buf, !completed_pending));
+            return Ok((w, h, buf, true));
         }
 
         // Only submit a new frame when no staging slot is in flight.
@@ -512,8 +578,8 @@ impl WgcCapturer {
                 self.next_slot = (slot + 1) & 1;
                 self.last_capture_at = Some(now);
 
-                if self.cached_w == 0 {
-                    // Cold-start: map synchronously so the very first frame returns immediately.
+                if self.cached_w == 0 || !use_pingpong {
+                    // Cold-start or FFmpeg-style sync mode: map immediately for zero extra frame latency.
                     self.packer.try_map_staged_bgr24(
                         &self.d3d_context,
                         used_cs,
@@ -534,7 +600,7 @@ impl WgcCapturer {
                     return Ok((w, h, buf, false));
                 }
 
-                // Steady-state: leave GPU readback in flight and poll it on the next call.
+                // PingPong mode: leave GPU readback in flight and poll it on the next call.
                 self.pending_slot = Some((slot, used_cs, out_w, out_h, frame_ts));
             }
         }
@@ -1161,12 +1227,20 @@ fn clamp_client_crop(offsets: ClientAreaOffsets, src_w: u32, src_h: u32) -> (u32
 }
 
 fn effective_min_interval_ms(requested_ms: u32) -> u32 {
-    if requested_ms == 0 { 16 } else { requested_ms }
+    // Feed the WGC mailbox faster than the app's poll/soft-throttle period
+    // (2x headroom, floored at 16ms) so slight DWM/frame-phase jitter doesn't
+    // miss a tick and halve the effective FPS (e.g. 20 FPS -> ~12.8 FPS).
+    if requested_ms <= 16 {
+        16
+    } else {
+        (requested_ms / 2).max(16)
+    }
 }
 
 fn effective_stage_interval_ms(soft_interval_ms: u32) -> u32 {
+    // Absorb Windows 11 15.625ms timer jitter (e.g. 50ms -> 40ms) so early wakeups don't skip frames.
     if soft_interval_ms >= 20 {
-        soft_interval_ms - 2
+        (soft_interval_ms * 4 / 5).max(16)
     } else {
         soft_interval_ms
     }
@@ -1239,8 +1313,36 @@ mod tests {
             100,
             t0 + Duration::from_millis(100)
         ));
-        assert_eq!(effective_stage_interval_ms(50), 48);
+        assert_eq!(effective_stage_interval_ms(50), 40);
         assert_eq!(effective_stage_interval_ms(16), 16);
+        assert_eq!(effective_min_interval_ms(0), 16);
+        assert_eq!(effective_min_interval_ms(16), 16);
+        assert_eq!(effective_min_interval_ms(33), 16);
+        assert_eq!(effective_min_interval_ms(50), 25);
+        assert_eq!(effective_min_interval_ms(100), 50);
+    }
+
+    #[test]
+    fn readback_mode_parses_and_selects_pingpong_threshold() {
+        assert_eq!(WgcReadbackMode::parse("auto"), WgcReadbackMode::Auto);
+        assert_eq!(WgcReadbackMode::parse(" SYNC "), WgcReadbackMode::Sync);
+        assert_eq!(WgcReadbackMode::parse("PingPong"), WgcReadbackMode::PingPong);
+        assert_eq!(WgcReadbackMode::parse("unknown"), WgcReadbackMode::Auto);
+        assert_eq!(WgcReadbackMode::Auto.as_str(), "auto");
+        assert_eq!(WgcReadbackMode::Sync.as_str(), "sync");
+        assert_eq!(WgcReadbackMode::PingPong.as_str(), "pingpong");
+        assert_eq!(WgcReadbackMode::from_u8(WgcReadbackMode::Auto.to_u8()), WgcReadbackMode::Auto);
+        assert_eq!(WgcReadbackMode::from_u8(WgcReadbackMode::Sync.to_u8()), WgcReadbackMode::Sync);
+        assert_eq!(
+            WgcReadbackMode::from_u8(WgcReadbackMode::PingPong.to_u8()),
+            WgcReadbackMode::PingPong
+        );
+        assert!(WgcReadbackMode::Auto.use_pingpong(16));
+        assert!(WgcReadbackMode::Auto.use_pingpong(20));
+        assert!(!WgcReadbackMode::Auto.use_pingpong(21));
+        assert!(!WgcReadbackMode::Auto.use_pingpong(50));
+        assert!(!WgcReadbackMode::Sync.use_pingpong(16));
+        assert!(WgcReadbackMode::PingPong.use_pingpong(100));
     }
 
     #[test]
