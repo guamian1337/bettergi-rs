@@ -63,6 +63,14 @@ impl PathExecutor {
         })
     }
 
+    fn release_move_keys<H: PathingHost + ?Sized>(host: &mut H, sprint_held: bool) {
+        host.key_up(VK_W);
+        if sprint_held {
+            host.mouse_right_up();
+            host.key_up(VK_LSHIFT);
+        }
+    }
+
     pub(super) fn move_to<H: PathingHost + ?Sized>(
         host: &mut H,
         item: &PlannedWaypoint,
@@ -84,18 +92,24 @@ impl PathExecutor {
                 initial.game_x, initial.game_y, wp.x, wp.y, wp.move_mode, initial.camera_angle
             ),
         );
-        Self::wait_until_rotated_to(host, init_angle, 5.0, 30)?;
+        if let Err(err) = Self::wait_until_rotated_to(host, init_angle, 5.0, 30) {
+            if host.is_cancelled() || err == "已取消" {
+                return Err(err);
+            }
+            host.on_log(LogLevel::Warn, format!("[{idx1}/{total}] {err}，继续移动"));
+        }
 
         let dpi = host.dpi_scale();
-        // 到达判定：统一 1.0u（按用户调参；接近 C# 判定粒度且高于小地图
-        // 定位噪声，快机器 1~2 帧收敛，慢机器不易过冲震荡）。
-        let arrive_dist = 1.0;
+        // 到达判定：对齐 C# PathExecutor.cs:816（distance < 4）。
+        let arrive_dist = 4.0;
         let start = Instant::now();
         let mut last_telemetry = Instant::now();
         let mut last_dash = Instant::now() - Duration::from_secs(3);
         let mut last_jump = Instant::now() - Duration::from_secs(2);
         let mut sprint_held = false;
         let mut miss_count = 0usize;
+        let mut prev_not_too_far_pos = (initial.game_x, initial.game_y);
+        let mut too_far_count = 0usize;
         let mut stuck = StuckMonitor::new(Duration::from_secs(1), 3.0);
         stuck.reset();
         let mut angle_offset = 0.0f32;
@@ -104,16 +118,17 @@ impl PathExecutor {
 
         loop {
             if host.is_cancelled() {
-                host.key_up(VK_W);
-                if sprint_held {
-                    host.mouse_right_up();
-                    host.key_up(VK_LSHIFT);
-                }
+                Self::release_move_keys(host, sprint_held);
                 return Err("已取消".to_string());
             }
             // 失焦软暂停：阻塞等切回，期间不发送任何输入；暂停后位移基准失效，重置脱困监测。
-            if host.ensure_focus()? {
-                stuck.reset();
+            match host.ensure_focus() {
+                Ok(true) => stuck.reset(),
+                Ok(false) => {}
+                Err(err) => {
+                    Self::release_move_keys(host, sprint_held);
+                    return Err(err);
+                }
             }
             // 每帧补按 W（对齐 C# PathExecutor.cs:801-804）：拾取/失焦/加载会清掉
             // 游戏侧的按住状态，不补按角色就会一直站到脱困超限。
@@ -121,15 +136,17 @@ impl PathExecutor {
                 host.key_down(VK_W);
             }
             if start.elapsed() > Duration::from_secs(240) {
-                host.key_up(VK_W);
-                if sprint_held {
-                    host.mouse_right_up();
-                    host.key_up(VK_LSHIFT);
-                }
+                Self::release_move_keys(host, sprint_held);
                 return Err(format!("[{idx1}/{total}] 移动超时 (240s)"));
             }
 
-            let obs_opt = host.capture_minimap(None)?;
+            let obs_opt = match host.capture_minimap(None) {
+                Ok(obs) => obs,
+                Err(err) => {
+                    Self::release_move_keys(host, sprint_held);
+                    return Err(err);
+                }
+            };
             let Some(obs) = obs_opt else {
                 miss_count += 1;
                 if miss_count.is_multiple_of(5) {
@@ -142,11 +159,7 @@ impl PathExecutor {
                     );
                 }
                 if miss_count > 24 {
-                    host.key_up(VK_W);
-                    if sprint_held {
-                        host.mouse_right_up();
-                        host.key_up(VK_LSHIFT);
-                    }
+                    Self::release_move_keys(host, sprint_held);
                     return Err(format!("[{idx1}/{total}] 连续 24 帧小地图丢失"));
                 }
                 host.sleep_ms(75);
@@ -158,24 +171,51 @@ impl PathExecutor {
             if dist <= arrive_dist {
                 break;
             }
-            if dist > 600.0 {
-                host.key_up(VK_W);
-                if sprint_held {
-                    host.mouse_right_up();
-                    host.key_up(VK_LSHIFT);
+            // 对齐 C# PathExecutor.cs:822-866：单帧过远离群值重试最多 50 次，
+            // 每 5 次告警，每 10 次重置到上次正常坐标并短暂等待淡入淡出。
+            if dist > 500.0 {
+                too_far_count += 1;
+                if too_far_count > 50 {
+                    Self::release_move_keys(host, sprint_held);
+                    return Err(format!("[{idx1}/{total}] 距离异常过远 ({dist:.1})"));
                 }
-                return Err(format!("[{idx1}/{total}] 距离异常过远 ({dist:.1})"));
+                if too_far_count.is_multiple_of(5) {
+                    host.on_log(
+                        LogLevel::Warn,
+                        format!(
+                            "[{idx1}/{total}] 距离过远（{:.1},{:.1}）->（{:.1},{:.1}）={dist:.1}，重试 #{too_far_count}",
+                            obs.game_x, obs.game_y, wp.x, wp.y
+                        ),
+                    );
+                }
+                if too_far_count.is_multiple_of(10) {
+                    host.on_log(
+                        LogLevel::Info,
+                        format!(
+                            "[{idx1}/{total}] 重置到上次正确识别的坐标 ({:.1},{:.1})",
+                            prev_not_too_far_pos.0, prev_not_too_far_pos.1
+                        ),
+                    );
+                    Self::release_move_keys(host, sprint_held);
+                    sprint_held = false;
+                    host.set_minimap_prev_pos(prev_not_too_far_pos.0, prev_not_too_far_pos.1);
+                    host.sleep_ms(500);
+                    host.key_down(VK_W);
+                } else {
+                    host.sleep_ms(50);
+                }
+                continue;
+            } else {
+                prev_not_too_far_pos = (obs.game_x, obs.game_y);
+                too_far_count = 0;
             }
 
-            if stuck.observe((obs.game_x as f64, obs.game_y as f64)) {
+            // 非攀爬状态下才检测卡死脱困（对齐 C# PathExecutor.cs:869）。
+            if wp.move_mode != "climb" && stuck.observe((obs.game_x as f64, obs.game_y as f64)) {
                 // 对齐 C# _inTrap：跨点位、跨段重试累计，不清零；第 3 次抛错走段重试。
                 *in_trap += 1;
                 if *in_trap > 2 {
-                    host.key_up(VK_W);
-                    if sprint_held {
-                        host.mouse_right_up();
-                        host.key_up(VK_LSHIFT);
-                    }
+                    Self::release_move_keys(host, sprint_held);
                     return Err(format!(
                         "[{idx1}/{total}] 此路线累计出现3次卡死，重试一次路线或放弃此路线！"
                     ));
@@ -205,6 +245,7 @@ impl PathExecutor {
                 host.sleep_ms(hold_ms.saturating_sub(300));
                 host.key_up(dir_vk);
                 host.key_down(VK_W);
+                stuck.reset();
                 let jitter = ((*in_trap as u64).wrapping_mul(2654435761) % 16) as f32;
                 angle_offset = if *in_trap % 2 == 0 { 1.0 } else { -1.0 } * (30.0 + jitter);
             } else if angle_offset.abs() > 0.1 && dist > 12.0 {
@@ -225,7 +266,13 @@ impl PathExecutor {
                     host.key_up(VK_LSHIFT);
                     sprint_held = false;
                 }
-                Self::wait_until_rotated_to(host, target_angle, 5.0, 20)?;
+                if let Err(err) = Self::wait_until_rotated_to(host, target_angle, 5.0, 20) {
+                    if host.is_cancelled() || err == "已取消" {
+                        Self::release_move_keys(host, sprint_held);
+                        return Err(err);
+                    }
+                    host.on_log(LogLevel::Warn, format!("[{idx1}/{total}] {err}，继续移动"));
+                }
                 host.key_down(VK_W);
             } else {
                 let dx = turn_mouse_dx(diff, dpi);
@@ -321,11 +368,7 @@ impl PathExecutor {
             host.sleep_ms(75);
         }
 
-        host.key_up(VK_W);
-        if sprint_held {
-            host.mouse_right_up();
-            host.key_up(VK_LSHIFT);
-        }
+        Self::release_move_keys(host, sprint_held);
         Ok(())
     }
 
@@ -375,12 +418,10 @@ impl PathExecutor {
         climb_mode: bool,
     ) -> Result<(), String> {
         let mut steps = 0usize;
-        // 到位阈值：非 climb 目标统一 1.0u（碎步粒度 ~0.45u，2~3 步收敛，
-        // 高于定位噪声，不会因凑不进阈值烧满 30 步）；
-        // climb 目标维持 2.0u 触发续爬——调查点挂在崖壁上，横向 <2u ≠ 高度到位，
-        // 横向到位后继续长按 W 上爬，直到离开攀爬态（翻上崖顶）或爬满额外步数；
+        // 到位阈值：对齐 C# PathExecutor.cs:1104（distance < 2）。
+        // climb 目标在横向 <2u 后仍继续续爬最多 5 步，直到离开攀爬态或爬满额外步数；
         // 途中调查提示出现时 auto-pick 触发器会自动拾取（C# 同款表现）。
-        let arrive_close = if climb_mode { 2.0 } else { 1.0 };
+        let arrive_close = 2.0;
         let mut arrived_climb_steps = 0usize;
         loop {
             if host.is_cancelled() {

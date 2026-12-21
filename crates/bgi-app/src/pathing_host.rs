@@ -884,13 +884,23 @@ impl PathingHost for CorePathingHost {
             self.on_log(LogLevel::Error, "linnea_mining: 队伍中未找到莉奈娅！".into());
             return Ok(());
         };
-        if !bgi_task::fight::engine::try_switch(self, &mut team[linnea_idx], 4, false)
-            .unwrap_or_else(|err| {
+        match bgi_task::fight::engine::try_switch(self, &mut team[linnea_idx], 4, false) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(err)
+                if matches!(
+                    err,
+                    bgi_task::fight::io::FightError::Revive(_)
+                        | bgi_task::fight::io::FightError::Swimming(_)
+                ) =>
+            {
                 self.on_log(LogLevel::Error, format!("linnea_mining: 切人到莉奈娅失败: {err}"));
-                false
-            })
-        {
-            return Ok(());
+                return Err(err.to_string());
+            }
+            Err(err) => {
+                self.on_log(LogLevel::Error, format!("linnea_mining: 切人到莉奈娅失败: {err}"));
+                return Ok(());
+            }
         }
         self.sleep_ms(500);
 

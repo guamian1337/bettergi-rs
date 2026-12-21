@@ -59,6 +59,24 @@ fn is_retryable_error(err: &str) -> bool {
         || err.contains("回血完成后重试")
 }
 
+/// 对齐 C# `PathExecutor.IsTargetPoint`（PathExecutor.cs:309-327）与
+/// `ActionEnum.cs` 中的 `ActionUseWaypointTypeEnum` 映射：
+/// - `orientation` 点位或 `up_down_grab_leaf` 动作 -> `false`
+/// - `UseWaypointTypeEnum.Target`（四种元素力采集）-> `true`
+/// - `UseWaypointTypeEnum.Path`（`fight`）-> `false`
+/// - 其余（`Custom` 或无动作）-> `wp.waypoint_type == "target"`
+fn is_target_point(wp: &Waypoint) -> bool {
+    let action = wp.action.as_deref().map(str::trim);
+    if wp.waypoint_type == "orientation" || action == Some("up_down_grab_leaf") {
+        return false;
+    }
+    match action {
+        Some("hydro_collect" | "electro_collect" | "anemo_collect" | "pyro_collect") => true,
+        Some("fight") => false,
+        _ => wp.waypoint_type == "target",
+    }
+}
+
 pub const VK_W: u16 = 0x57;
 pub const VK_A: u16 = 0x41;
 pub const VK_S: u16 = 0x53;
@@ -594,7 +612,7 @@ impl PathExecutor {
         // 再执行动作处理器；fly+stop_flying 例外——收伞落地后才能精确接近
         // （对应 C# BeforeMoveCloseToTarget）。
         let mut stop_fly_done = false;
-        if wp.waypoint_type == "target" {
+        if is_target_point(wp) {
             if wp.move_mode == "fly" && wp.action.as_deref().map(str::trim) == Some("stop_flying") {
                 let wait_ms = wp
                     .action_params

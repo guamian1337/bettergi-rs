@@ -92,11 +92,23 @@ fn pick_up_collect(host: &mut CorePathingHost, params: Option<&str>) -> Result<(
         let Some(index) = team.iter().position(|a| a.name == base_name) else {
             continue;
         };
-        if !try_switch(host, &mut team[index], 4, false).unwrap_or_else(|error| {
-            log(host, FightLogLevel::Error, format!("切人失败: {error}"));
-            false
-        }) {
-            continue;
+        match try_switch(host, &mut team[index], 4, false) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error)
+                if matches!(
+                    error,
+                    bgi_task::fight::io::FightError::Revive(_)
+                        | bgi_task::fight::io::FightError::Swimming(_)
+                ) =>
+            {
+                log(host, FightLogLevel::Error, format!("切人失败: {error}"));
+                return Err(error.to_string());
+            }
+            Err(error) => {
+                log(host, FightLogLevel::Error, format!("切人失败: {error}"));
+                continue;
+            }
         }
         wait_skill_cd(host, &mut team[index]);
 
@@ -159,16 +171,35 @@ fn nahida_collect(host: &mut CorePathingHost) -> Result<(), String> {
         );
         return Ok(());
     };
-    if !try_switch(host, &mut team[nahida_index], 4, false).unwrap_or_else(|error| {
-        log(
-            host,
-            FightLogLevel::Error,
-            format!("切人到纳西妲失败: {error}"),
-        );
-        false
-    }) {
-        log(host, FightLogLevel::Error, "切人到纳西妲失败".to_string());
-        return Ok(());
+    match try_switch(host, &mut team[nahida_index], 4, false) {
+        Ok(true) => {}
+        Ok(false) => {
+            log(host, FightLogLevel::Error, "切人到纳西妲失败".to_string());
+            return Ok(());
+        }
+        Err(error)
+            if matches!(
+                error,
+                bgi_task::fight::io::FightError::Revive(_)
+                    | bgi_task::fight::io::FightError::Swimming(_)
+            ) =>
+        {
+            log(
+                host,
+                FightLogLevel::Error,
+                format!("切人到纳西妲失败: {error}"),
+            );
+            return Err(error.to_string());
+        }
+        Err(error) => {
+            log(
+                host,
+                FightLogLevel::Error,
+                format!("切人到纳西妲失败: {error}"),
+            );
+            log(host, FightLogLevel::Error, "切人到纳西妲失败".to_string());
+            return Ok(());
+        }
     }
     wait_skill_cd(host, &mut team[nahida_index]);
 
@@ -231,10 +262,24 @@ fn element_collect(host: &mut CorePathingHost, element: &str) -> Result<(), Stri
         {
             continue;
         }
-        if try_switch(host, avatar, 4, false).unwrap_or_else(|error| {
-            log(host, FightLogLevel::Error, format!("切人失败: {error}"));
-            false
-        }) {
+        let switched = match try_switch(host, avatar, 4, false) {
+            Ok(ok) => ok,
+            Err(error)
+                if matches!(
+                    error,
+                    bgi_task::fight::io::FightError::Revive(_)
+                        | bgi_task::fight::io::FightError::Swimming(_)
+                ) =>
+            {
+                log(host, FightLogLevel::Error, format!("切人失败: {error}"));
+                return Err(error.to_string());
+            }
+            Err(error) => {
+                log(host, FightLogLevel::Error, format!("切人失败: {error}"));
+                false
+            }
+        };
+        if switched {
             if cfg.normal_attack {
                 // Attack(100)：一次点击 + 200ms
                 PathingHost::mouse_left_click(host);

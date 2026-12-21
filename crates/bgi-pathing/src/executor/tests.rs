@@ -1285,3 +1285,158 @@ fn revive_in_fight_retries_current_segment_instead_of_aborting_route() {
     assert!(host.minimap_resets >= 2);
     assert!(host.events.iter().any(|e| e.contains("重试当前段")));
 }
+
+#[test]
+fn move_to_arrives_at_3_5u() {
+    let item = PlannedWaypoint {
+        index: 0,
+        waypoint: Waypoint {
+            x: 3.5,
+            y: 0.0,
+            waypoint_type: "path".into(),
+            move_mode: "walk".into(),
+            ..Default::default()
+        },
+        basic_action_supported: true,
+    };
+    let mut host = MockHost::new((0.0, 0.0));
+    host.move_step = 0.0;
+    let mut in_trap = 0usize;
+    PathExecutor::move_to(&mut host, &item, 1, &mut in_trap).unwrap();
+    assert!(!host.w_down);
+    assert_eq!(host.pos, (0.0, 0.0));
+}
+
+struct OutlierMoveMockHost {
+    capture_calls: usize,
+    w_down: bool,
+    events: Vec<String>,
+}
+
+impl PathingHost for OutlierMoveMockHost {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+    fn dpi_scale(&self) -> f32 {
+        1.0
+    }
+    fn focus_game_window(&mut self) {}
+    fn capture_minimap(
+        &mut self,
+        _: Option<(f32, f32)>,
+    ) -> Result<Option<MinimapObservation>, String> {
+        self.capture_calls += 1;
+        // Call 1: initial locate at (0, 0) -> dist 10.0 to (-10, 0), angle 0°.
+        // Call 2: wait_until_rotated_to at (0, 0) -> diff 0°, returns Ok immediately.
+        // Call 3: loop frame 1 single-frame outlier at (851.2, 0) -> dist 861.2 to (-10, 0).
+        // Call 4+: recovered frame at (-8.0, 0) -> dist 2.0 <= 4.0, arrives.
+        let pos = match self.capture_calls {
+            1 | 2 => (0.0, 0.0),
+            3 => (851.2, 0.0),
+            _ => (-8.0, 0.0),
+        };
+        Ok(Some(MinimapObservation {
+            game_x: pos.0,
+            game_y: pos.1,
+            confidence: 0.99,
+            camera_angle: 0.0,
+            camera_confidence: 0.95,
+            motion: MotionStatus::Normal,
+        }))
+    }
+    fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+        Ok(None)
+    }
+    fn capture_ocr_roi(
+        &mut self,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+    ) -> Result<Vec<OcrHit>, String> {
+        Ok(Vec::new())
+    }
+    fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+    fn reset_minimap_prev_pos(&mut self) {}
+    fn sleep_ms(&mut self, _: u64) {}
+    fn key_down(&mut self, vk: u16) {
+        if vk == VK_W {
+            self.w_down = true;
+        }
+    }
+    fn key_up(&mut self, vk: u16) {
+        if vk == VK_W {
+            self.w_down = false;
+        }
+    }
+    fn key_tap(&mut self, _: u16, _: u64) {}
+    fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+    fn mouse_left_click(&mut self) {}
+    fn mouse_left_click_client(&mut self, _: i32, _: i32) {}
+    fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+    fn mouse_wheel(&mut self, _: i32) {}
+    fn release_all_keys(&mut self) {
+        self.w_down = false;
+    }
+    fn on_progress(&mut self, _: usize, _: usize) {}
+    fn on_log(&mut self, _: LogLevel, msg: String) {
+        self.events.push(msg);
+    }
+}
+
+#[test]
+fn move_to_survives_single_frame_outlier_and_recovers() {
+    let item = PlannedWaypoint {
+        index: 0,
+        waypoint: Waypoint {
+            x: -10.0,
+            y: 0.0,
+            waypoint_type: "path".into(),
+            move_mode: "walk".into(),
+            ..Default::default()
+        },
+        basic_action_supported: true,
+    };
+    let mut host = OutlierMoveMockHost {
+        capture_calls: 0,
+        w_down: false,
+        events: Vec::new(),
+    };
+    let mut in_trap = 0usize;
+    PathExecutor::move_to(&mut host, &item, 1, &mut in_trap).unwrap();
+    assert!(!host.w_down);
+    assert!(host.capture_calls >= 4);
+}
+
+#[test]
+fn move_to_skips_stuck_escape_when_climb() {
+    let item = PlannedWaypoint {
+        index: 0,
+        waypoint: Waypoint {
+            x: -10.0,
+            y: 0.0,
+            waypoint_type: "path".into(),
+            move_mode: "climb".into(),
+            ..Default::default()
+        },
+        basic_action_supported: true,
+    };
+    let mut host = MockHost::new((0.0, 0.0));
+    host.move_step = 2.0;
+    let mut in_trap = 0usize;
+    PathExecutor::move_to(&mut host, &item, 1, &mut in_trap).unwrap();
+    assert_eq!(in_trap, 0);
+    assert!(!host.w_down);
+    assert!(!host.events.iter().any(|e| e.contains("执行脱困")));
+}
+
+#[test]
+fn move_close_to_finishes_at_1_5u() {
+    let mut host = MockHost::new((0.0, 0.0));
+    host.move_step = 0.0;
+    PathExecutor::move_close_to(&mut host, 1.5, 0.0, false).unwrap();
+    assert!(!host.w_down);
+    assert_eq!(host.pos, (0.0, 0.0));
+    assert!(!host.events.iter().any(|e| e.contains("精确接近超时")));
+}
+
