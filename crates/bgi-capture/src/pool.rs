@@ -49,6 +49,17 @@ impl FrameBufferPool {
         }
     }
 
+    /// Checks out an empty buffer sized for `required_bytes` without zero-filling it.
+    pub(crate) fn checkout_empty(&self, required_bytes: usize) -> PooledBuffer {
+        let mut buf = self.pop_buffer(required_bytes);
+        buf.clear();
+        buf.reserve(required_bytes);
+        PooledBuffer {
+            data: Some(buf),
+            pool: self.clone(),
+        }
+    }
+
     fn pop_buffer(&self, required_bytes: usize) -> Vec<u8> {
         let mut guard = self.inner.lock().unwrap();
         let bucket = if required_bytes <= SMALL_BUFFER_THRESHOLD {
@@ -89,6 +100,10 @@ impl PooledBuffer {
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         self.data.as_deref_mut().unwrap_or(&mut [])
+    }
+
+    pub(crate) fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+        self.data.as_mut().expect("PooledBuffer already dropped")
     }
 
     pub fn len(&self) -> usize {

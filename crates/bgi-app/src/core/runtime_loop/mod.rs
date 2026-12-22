@@ -48,6 +48,7 @@ pub(super) struct LoopCtx<'a> {
     pub pending_vision: &'a mut Option<PendingVision>,
     pub last_preview_sent: &'a mut tokio::time::Instant,
     pub force_trigger_eval: &'a mut bool,
+    pub latest_frame_hub: &'a Arc<bgi_capture::LatestFrameHub>,
     pub auto_pick_matcher_cache: &'a Arc<Mutex<Option<bgi_cv::auto_pick_templates::AutoPickPromptMatcher>>>,
     pub core: &'a CoreEndpoint,
 }
@@ -282,6 +283,9 @@ pub(super) async fn run_core_loop(
     let mut pending_vision: Option<PendingVision> = None;
     let mut last_preview_sent = tokio::time::Instant::now() - Duration::from_secs(1);
     let mut force_trigger_eval = false;
+    let latest_frame_hub = Arc::new(bgi_capture::LatestFrameHub::new());
+    let mut frame_arrived_rx: Option<tokio::sync::watch::Receiver<u64>> = None;
+    let mut last_event_capture = tokio::time::Instant::now() - Duration::from_secs(1);
     let auto_pick_matcher_cache = cv_ocr.lock().unwrap().auto_pick_matcher_cache();
 
     let (dialog_tx, mut dialog_rx) = mpsc::unbounded_channel::<CoreCommand>();
@@ -365,6 +369,21 @@ pub(super) async fn run_core_loop(
         } else {
             preview_period
         };
+
+        let event_mode_wanted =
+            crate::capture_host::is_event_delivery_mode(&snapshot)
+                && capture_needed
+                && !trigger_runtime.is_replaying();
+        if !event_mode_wanted {
+            if frame_arrived_rx.take().is_some() {
+                latest_frame_hub.clear();
+            }
+        } else if frame_arrived_rx.is_none() {
+            if let Ok(cap_guard) = capturer.try_lock() {
+                frame_arrived_rx = crate::capture_host::subscribe_wgc_frame_arrived(&cap_guard);
+            }
+        }
+        let use_event_select = event_mode_wanted && frame_arrived_rx.is_some();
 
         let next_recognition_at = scheduler
             .next_deadline()
@@ -519,8 +538,11 @@ pub(super) async fn run_core_loop(
                     || (!was_capturing && snapshot.capturer_active)
                     || previous_config.preview_fps != snapshot.config.preview_fps
                     || previous_config.wgc_readback_mode != snapshot.config.wgc_readback_mode
+                    || previous_config.capture_delivery_mode != snapshot.config.capture_delivery_mode
                 {
                     pace.reset();
+                    frame_arrived_rx = None;
+                    latest_frame_hub.clear();
                     next_capture_at = tokio::time::Instant::now();
                 }
                 if !was_capturing && snapshot.capturer_active {
@@ -563,7 +585,29 @@ pub(super) async fn run_core_loop(
                 std::future::poll_fn(|cx| std::pin::Pin::new(&mut *join).poll(cx)).await
             }, if pending_vision.is_some() => SelectAction::Vision(vision_res),
             _ = tokio::time::sleep_until(next_recognition_at.unwrap_or(tokio::time::Instant::now())), if next_recognition_at.is_some() => SelectAction::RecognitionTick,
-            _ = tokio::time::sleep_until(next_capture_at), if capture_needed => SelectAction::CaptureTick,
+            res = async {
+                let rx = frame_arrived_rx.as_mut().expect("guarded event rx");
+                rx.changed().await
+            }, if use_event_select => {
+                match res {
+                    Ok(()) => {
+                        if force_trigger_eval || last_event_capture.elapsed() >= preview_interval {
+                            last_event_capture = tokio::time::Instant::now();
+                            SelectAction::CaptureTick
+                        } else {
+                            SelectAction::None
+                        }
+                    }
+                    Err(_) => {
+                        // WGC session dropped/recreated; fall back to Poll until resubscribed.
+                        frame_arrived_rx = None;
+                        latest_frame_hub.clear();
+                        next_capture_at = tokio::time::Instant::now();
+                        SelectAction::None
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(next_capture_at), if capture_needed && !use_event_select => SelectAction::CaptureTick,
             _ = km_poll_interval.tick(), if km_recorder.is_active() => {
                 km_recorder.poll_mouse();
                 SelectAction::None
@@ -618,6 +662,7 @@ pub(super) async fn run_core_loop(
                 pending_vision: &mut pending_vision,
                 last_preview_sent: &mut last_preview_sent,
                 force_trigger_eval: &mut force_trigger_eval,
+                latest_frame_hub: &latest_frame_hub,
                 auto_pick_matcher_cache: &auto_pick_matcher_cache,
                 core: &core,
             };

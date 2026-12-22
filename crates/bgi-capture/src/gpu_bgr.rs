@@ -145,8 +145,10 @@ impl GpuBgr24Packer {
         let out_h = out_h.max(1);
         if let Some((cs, cb)) = self.cs.clone() {
             let total_pixels = out_w.saturating_mul(out_h).max(1);
-            let aligned_bytes = total_pixels.div_ceil(4) * 12;
-            self.ensure_pack_buffers(device, aligned_bytes)?;
+            // Align buffer ByteWidth to 256 bytes: avoids Intel Arc B580 D3D11 staging
+            // readback falling off the fast DMA path (~16x slower when unaligned to 64B).
+            let aligned_bytes = align_pack_bytes(total_pixels);
+            self.ensure_pack_buffers(device, aligned_bytes, slot_idx)?;
 
             let mut srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
                 Format: src_format,
@@ -317,77 +319,77 @@ impl GpuBgr24Packer {
         &mut self,
         device: &ID3D11Device,
         bytes: u32,
+        slot_idx: usize,
     ) -> Result<(), CaptureError> {
-        if self.pack_gpu.is_some()
-            && self.pack_staging[0].is_some()
-            && self.pack_staging[1].is_some()
-            && self.pack_bytes == bytes
-        {
-            return Ok(());
-        }
-        self.pack_uav = None;
-        self.pack_gpu = None;
-        self.pack_staging = [None, None];
+        let need_recreate = self.pack_gpu.is_none()
+            || self.pack_uav.is_none()
+            || self.pack_bytes != bytes;
+        if need_recreate {
+            self.pack_uav = None;
+            self.pack_gpu = None;
+            self.pack_staging = [None, None];
 
-        let gpu_desc = D3D11_BUFFER_DESC {
-            ByteWidth: bytes,
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
-            StructureByteStride: 4,
-        };
-        let mut gpu_buf: Option<ID3D11Buffer> = None;
-        unsafe {
-            device
-                .CreateBuffer(&gpu_desc, None, Some(&mut gpu_buf))
-                .map_err(|e| CaptureError::Api(format!("CreateBuffer(BGR24 GPU) 失败: {e}")))?;
-        }
-        let gpu_buf = gpu_buf.unwrap();
+            let gpu_desc = D3D11_BUFFER_DESC {
+                ByteWidth: bytes,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
+                StructureByteStride: 4,
+            };
+            let mut gpu_buf: Option<ID3D11Buffer> = None;
+            unsafe {
+                device
+                    .CreateBuffer(&gpu_desc, None, Some(&mut gpu_buf))
+                    .map_err(|e| CaptureError::Api(format!("CreateBuffer(BGR24 GPU) 失败: {e}")))?;
+            }
+            let gpu_buf = gpu_buf.unwrap();
 
-        let uav_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_UNKNOWN,
-            ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D11_BUFFER_UAV {
-                    FirstElement: 0,
-                    NumElements: bytes / 4,
-                    Flags: 0,
+            let uav_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D11_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: bytes / 4,
+                        Flags: 0,
+                    },
                 },
-            },
-        };
-        let mut uav: Option<ID3D11UnorderedAccessView> = None;
-        unsafe {
-            device
-                .CreateUnorderedAccessView(&gpu_buf, Some(&uav_desc), Some(&mut uav))
-                .map_err(|e| {
-                    CaptureError::Api(format!("CreateUnorderedAccessView(BGR24) 失败: {e}"))
-                })?;
+            };
+            let mut uav: Option<ID3D11UnorderedAccessView> = None;
+            unsafe {
+                device
+                    .CreateUnorderedAccessView(&gpu_buf, Some(&uav_desc), Some(&mut uav))
+                    .map_err(|e| {
+                        CaptureError::Api(format!("CreateUnorderedAccessView(BGR24) 失败: {e}"))
+                    })?;
+            }
+
+            self.pack_gpu = Some(gpu_buf);
+            self.pack_uav = uav;
+            self.pack_bytes = bytes;
         }
 
-        let staging_desc = D3D11_BUFFER_DESC {
-            ByteWidth: bytes,
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
-            StructureByteStride: 4,
-        };
-        let mut staging_0: Option<ID3D11Buffer> = None;
-        let mut staging_1: Option<ID3D11Buffer> = None;
-        unsafe {
-            device
-                .CreateBuffer(&staging_desc, None, Some(&mut staging_0))
-                .map_err(|e| CaptureError::Api(format!("CreateBuffer(BGR24 Staging0) 失败: {e}")))?;
-            device
-                .CreateBuffer(&staging_desc, None, Some(&mut staging_1))
-                .map_err(|e| CaptureError::Api(format!("CreateBuffer(BGR24 Staging1) 失败: {e}")))?;
+        // Lazily allocate each staging slot so Sync mode never pays for slot 1.
+        if self.pack_staging[slot_idx].is_none() {
+            let staging_desc = D3D11_BUFFER_DESC {
+                ByteWidth: bytes,
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
+                StructureByteStride: 4,
+            };
+            let mut staging: Option<ID3D11Buffer> = None;
+            unsafe {
+                device
+                    .CreateBuffer(&staging_desc, None, Some(&mut staging))
+                    .map_err(|e| {
+                        CaptureError::Api(format!("CreateBuffer(BGR24 Staging{slot_idx}) 失败: {e}"))
+                    })?;
+            }
+            self.pack_staging[slot_idx] = staging;
         }
-
-        self.pack_gpu = Some(gpu_buf);
-        self.pack_uav = uav;
-        self.pack_staging = [staging_0, staging_1];
-        self.pack_bytes = bytes;
         Ok(())
     }
 }
@@ -451,21 +453,28 @@ fn compile_pack_cs(
     Ok((cs.unwrap(), cb.unwrap()))
 }
 
+fn align_pack_bytes(total_pixels: u32) -> u32 {
+    let min_bytes = total_pixels.div_ceil(4).saturating_mul(12);
+    min_bytes.div_ceil(256).saturating_mul(256)
+}
+
 fn ensure_bgra_staging(
     device: &ID3D11Device,
     slot: &mut Option<(u32, u32, ID3D11Texture2D)>,
     width: u32,
     height: u32,
 ) -> Result<(), CaptureError> {
+    let aligned_w = width.div_ceil(64) * 64;
+    let aligned_h = height.div_ceil(64) * 64;
     if let Some((w, h, _)) = slot
-        && *w == width
-        && *h == height
+        && *w == aligned_w
+        && *h == aligned_h
     {
         return Ok(());
     }
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: width,
-        Height: height,
+        Width: aligned_w,
+        Height: aligned_h,
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -484,7 +493,7 @@ fn ensure_bgra_staging(
             .CreateTexture2D(&desc, None, Some(&mut tex))
             .map_err(|e| CaptureError::Api(format!("CreateTexture2D(staging) 失败: {e}")))?;
     }
-    *slot = Some((width, height, tex.unwrap()));
+    *slot = Some((aligned_w, aligned_h, tex.unwrap()));
     Ok(())
 }
 
@@ -509,6 +518,15 @@ mod tests {
         D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
         D3D11_SUBRESOURCE_DATA, D3D11CreateDevice,
     };
+
+    #[test]
+    fn pack_bytes_are_256_aligned_and_cover_exact_output() {
+        for (w, h) in [(1920u32, 1080u32), (1914, 1063), (3, 2), (1, 1)] {
+            let aligned = align_pack_bytes(w * h);
+            assert_eq!(aligned % 256, 0, "must be 256-byte aligned for {w}x{h}");
+            assert!(aligned >= w * h * 3);
+        }
+    }
 
     #[test]
     fn gpu_cs_packs_bgra_texture_crop_to_tight_bgr24() {

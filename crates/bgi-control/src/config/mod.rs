@@ -123,10 +123,15 @@ pub struct CoreConfig {
     /// 环境变量 `SLINT_BACKEND` 优先级高于此配置，修改后需重启生效。
     #[serde(default = "default_ui_render_mode")]
     pub ui_render_mode: String,
-    /// WGC 回读策略："auto"（<=20ms/60FPS 使用 OBS 双缓冲 ping-pong，>20ms 使用 FFmpeg 0 帧延迟同步 Map），
-    /// "sync"（始终同步 Map），"pingpong"（始终 2 槽位双缓冲 ping-pong）。即时生效。
+    /// WGC 回读策略："auto"（默认低延迟 Sync），"sync"（始终同步 Map），
+    /// "pingpong"（始终 2 槽位双缓冲 ping-pong）。即时生效。
     #[serde(default = "default_wgc_readback_mode")]
     pub wgc_readback_mode: String,
+    /// 截图调度模式："poll"（默认 20Hz 定时轮询，兼容全部后端），
+    /// "event"（WGC `FrameArrived` -> `tokio::sync::watch` 异步唤醒 + `ArcSwap` 共享最新帧，
+    /// 非 WGC 或回放模式自动回退 `poll`）。即时生效。
+    #[serde(default = "default_capture_delivery_mode")]
+    pub capture_delivery_mode: String,
     /// OCR 推理后端："ort"（ONNX Runtime，默认）或 "opencv_dnn"（OpenCV 5.1 DNN CPU 图引擎）。即时生效。
     #[serde(default = "default_ocr_backend")]
     pub ocr_backend: String,
@@ -267,6 +272,10 @@ fn default_wgc_readback_mode() -> String {
     "auto".to_string()
 }
 
+fn default_capture_delivery_mode() -> String {
+    "poll".to_string()
+}
+
 fn default_ocr_backend() -> String {
     "ort".to_string()
 }
@@ -322,6 +331,7 @@ impl Default for CoreConfig {
             map_gray_mode: "lazy".to_string(),
             ui_render_mode: "auto".to_string(),
             wgc_readback_mode: "auto".to_string(),
+            capture_delivery_mode: default_capture_delivery_mode(),
             ocr_backend: default_ocr_backend(),
             teleport_mode: default_teleport_mode(),
             gemini_tp_op_delay_scale: default_gemini_tp_delay_scale(),

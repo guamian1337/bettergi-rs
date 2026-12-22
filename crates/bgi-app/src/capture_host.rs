@@ -115,6 +115,19 @@ fn ensure_capturer<'a>(
     Ok(&mut capturer.as_mut().unwrap().2)
 }
 
+pub(crate) fn is_event_delivery_mode(snapshot: &UiSnapshot) -> bool {
+    bgi_capture::CaptureDeliveryMode::parse(&snapshot.config.capture_delivery_mode)
+        == bgi_capture::CaptureDeliveryMode::Event
+}
+
+pub(crate) fn subscribe_wgc_frame_arrived(
+    capturer: &ActiveCapturer,
+) -> Option<tokio::sync::watch::Receiver<u64>> {
+    capturer
+        .as_ref()
+        .and_then(|(_, _, backend)| backend.subscribe_frame_arrived())
+}
+
 pub(crate) fn capture_raw_frame(
     snapshot: &UiSnapshot,
     capturer: &mut ActiveCapturer,

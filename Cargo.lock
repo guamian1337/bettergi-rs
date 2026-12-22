@@ -372,8 +372,10 @@ dependencies = [
 name = "bgi-capture"
 version = "0.67.0"
 dependencies = [
+ "arc-swap",
  "bgi-control",
  "thiserror 2.0.21",
+ "tokio",
  "windows",
 ]
 

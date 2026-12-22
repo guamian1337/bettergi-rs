@@ -45,6 +45,7 @@ pub(super) async fn process_raw_signal(sig: RawInputSignal, ctx: &mut LoopCtx<'_
     let pending_vision: &mut Option<PendingVision> = ctx.pending_vision;
     let last_preview_sent: &mut tokio::time::Instant = ctx.last_preview_sent;
     let force_trigger_eval: &mut bool = ctx.force_trigger_eval;
+    let latest_frame_hub: &Arc<bgi_capture::LatestFrameHub> = ctx.latest_frame_hub;
     let auto_pick_matcher_cache: &Arc<Mutex<Option<bgi_cv::auto_pick_templates::AutoPickPromptMatcher>>> = ctx.auto_pick_matcher_cache;
     let core: &CoreEndpoint = ctx.core;
     if let RawInputSignal::KeyObserved { vk, pressed, .. } = &sig {
@@ -178,6 +179,7 @@ pub(super) fn handle_capture_tick(
     let pending_vision: &mut Option<PendingVision> = ctx.pending_vision;
     let last_preview_sent: &mut tokio::time::Instant = ctx.last_preview_sent;
     let force_trigger_eval: &mut bool = ctx.force_trigger_eval;
+    let latest_frame_hub: &Arc<bgi_capture::LatestFrameHub> = ctx.latest_frame_hub;
     let auto_pick_matcher_cache: &Arc<Mutex<Option<bgi_cv::auto_pick_templates::AutoPickPromptMatcher>>> = ctx.auto_pick_matcher_cache;
     let core: &CoreEndpoint = ctx.core;
     let capture_started = std::time::Instant::now();
@@ -204,6 +206,18 @@ pub(super) fn handle_capture_tick(
     match captured {
         Ok(Some((seq, frame))) => {
             pipeline.observe(PipelineStage::Capture, capture_started.elapsed());
+            if !frame.reused
+                && crate::capture_host::is_event_delivery_mode(snapshot)
+                && latest_frame_hub.has_subscribers()
+            {
+                latest_frame_hub.publish(bgi_capture::SharedFrame {
+                    seq,
+                    width: frame.width,
+                    height: frame.height,
+                    format: frame.format,
+                    data: frame.data.as_slice().to_vec(),
+                });
+            }
             if !frame.reused
                 && snapshot.preview_enabled
                 && !snapshot.config.capture_only_no_render

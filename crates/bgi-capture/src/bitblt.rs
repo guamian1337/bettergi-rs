@@ -2,7 +2,7 @@ use std::ptr::{copy_nonoverlapping, null_mut};
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
     SelectObject,
 };
@@ -117,6 +117,7 @@ impl BitBltCapturer {
         }
 
         unsafe {
+            // Omit CAPTUREBLT to avoid capturing layered overlays (e.g. BetterGI MaskOverlay).
             BitBlt(
                 self.hdc_dest,
                 0,
@@ -126,18 +127,82 @@ impl BitBltCapturer {
                 Some(self.hdc_src),
                 0,
                 0,
-                SRCCOPY | CAPTUREBLT,
+                SRCCOPY,
             )
             .map_err(|e| CaptureError::Api(format!("BitBlt 失败: {e}")))?;
         }
 
         let byte_len = (self.width as usize) * (self.height as usize) * 4;
-        let mut out = pool.checkout(byte_len);
-        unsafe {
-            copy_nonoverlapping(self.bits_ptr, out.as_mut_slice().as_mut_ptr(), byte_len);
-        }
+        // Skip zero-filling ~8MB before overwriting every pixel.
+        let src = unsafe { std::slice::from_raw_parts(self.bits_ptr, byte_len) };
+        let out = pool.checkout_copy(src);
 
         Ok((self.width as u32, self.height as u32, out))
+    }
+
+    /// Captures a client sub-rectangle directly via GDI `BitBlt` instead of copying the full screen.
+    pub fn capture_roi(
+        &mut self,
+        pool: &FrameBufferPool,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32, PooledBuffer), CaptureError> {
+        if width == 0 || height == 0 {
+            return Err(CaptureError::Api("ROI 宽高不能为 0".into()));
+        }
+        if unsafe { !IsWindow(Some(self.hwnd)).as_bool() } {
+            return Err(CaptureError::InvalidWindow);
+        }
+        if unsafe { IsIconic(self.hwnd).as_bool() } {
+            return Err(CaptureError::WindowMinimized);
+        }
+
+        let (cur_w, cur_h) = client_size(self.hwnd)?;
+        if cur_w != self.width || cur_h != self.height {
+            let new_sess = Self::create_session(self.hwnd, cur_w, cur_h)?;
+            *self = new_sess;
+        }
+
+        let fw = self.width as u32;
+        let fh = self.height as u32;
+        let rx = x.min(fw.saturating_sub(1));
+        let ry = y.min(fh.saturating_sub(1));
+        let rw = width.min(fw - rx).max(1);
+        let rh = height.min(fh - ry).max(1);
+
+        unsafe {
+            BitBlt(
+                self.hdc_dest,
+                0,
+                0,
+                rw as i32,
+                rh as i32,
+                Some(self.hdc_src),
+                rx as i32,
+                ry as i32,
+                SRCCOPY,
+            )
+            .map_err(|e| CaptureError::Api(format!("BitBlt(ROI) 失败: {e}")))?;
+        }
+
+        let row_bytes = (rw as usize) * 4;
+        let src_stride = (self.width as usize) * 4;
+        let total = row_bytes * (rh as usize);
+        let mut out = pool.checkout_empty(total);
+        let dst = out.as_mut_vec();
+        dst.resize(total, 0);
+        unsafe {
+            for row in 0..(rh as usize) {
+                copy_nonoverlapping(
+                    self.bits_ptr.add(row * src_stride),
+                    dst.as_mut_ptr().add(row * row_bytes),
+                    row_bytes,
+                );
+            }
+        }
+        Ok((rw, rh, out))
     }
 }
 

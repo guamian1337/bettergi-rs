@@ -9,12 +9,93 @@ pub mod windows_enum;
 use bgi_control::{CaptureMode, FramePreview};
 use thiserror::Error;
 
+use arc_swap::ArcSwapOption;
+use tokio::sync::watch;
+
 pub use bitblt::BitBltCapturer;
 pub use dwm_shared::DwmSharedCapturer;
 pub use pool::{FrameBufferPool, PooledBuffer};
 pub use replay::{FrameRecord, FrameRecorder, FrameReplay, ReplayError};
 pub use wgc::{WgcCapturer, WgcReadbackMode};
 pub use windows_enum::enumerate_candidate_windows;
+
+/// Capture scheduling delivery strategy:
+/// - `Poll`: traditional timer-driven polling (works with all backends).
+/// - `Event`: WGC `FrameArrived` wakes `tokio::sync::watch` and publishes latest frame via `ArcSwap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureDeliveryMode {
+    Poll,
+    Event,
+}
+
+impl CaptureDeliveryMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "event" => Self::Event,
+            _ => Self::Poll,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Poll => "poll",
+            Self::Event => "event",
+        }
+    }
+}
+
+/// Immutable frame snapshot published through `ArcSwap` for zero-copy multi-consumer reads.
+pub struct SharedFrame {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub data: Vec<u8>,
+}
+
+/// Combined `ArcSwap` (latest-frame sharing) + `tokio::sync::watch` (async wakeup) hub.
+pub struct LatestFrameHub {
+    latest: ArcSwapOption<SharedFrame>,
+    seq_tx: watch::Sender<u64>,
+}
+
+impl LatestFrameHub {
+    pub fn new() -> Self {
+        let (seq_tx, _seq_rx) = watch::channel(0u64);
+        Self {
+            latest: ArcSwapOption::empty(),
+            seq_tx,
+        }
+    }
+
+    pub fn publish(&self, frame: SharedFrame) {
+        let seq = frame.seq;
+        self.latest.store(Some(std::sync::Arc::new(frame)));
+        self.seq_tx.send_replace(seq);
+    }
+
+    pub fn load(&self) -> Option<std::sync::Arc<SharedFrame>> {
+        self.latest.load_full()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.seq_tx.subscribe()
+    }
+
+    pub fn has_subscribers(&self) -> bool {
+        self.seq_tx.receiver_count() > 0
+    }
+
+    pub fn clear(&self) {
+        self.latest.store(None);
+    }
+}
+
+impl Default for LatestFrameHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
@@ -77,6 +158,15 @@ impl CapturerBackend {
     pub fn set_wgc_readback_mode(&self, mode: WgcReadbackMode) {
         if let Self::Wgc(wgc) = self {
             wgc.set_readback_mode(mode);
+        }
+    }
+
+    /// Returns a `tokio::sync::watch` receiver notified on every WGC `FrameArrived`.
+    /// Returns `None` for polling-only backends (`BitBlt` / `DwmShared`).
+    pub fn subscribe_frame_arrived(&self) -> Option<watch::Receiver<u64>> {
+        match self {
+            Self::Wgc(wgc) => Some(wgc.subscribe_frame_arrived()),
+            Self::BitBlt(_) | Self::DwmShared(_) => None,
         }
     }
 
@@ -168,29 +258,12 @@ impl CapturerBackend {
                 })
             }
             Self::BitBlt(c) => {
-                let (fw, fh, full) = c.capture(pool)?;
-                if fw == 0 || fh == 0 || width == 0 || height == 0 {
-                    return Err(CaptureError::Api("ROI 宽高不能为 0".into()));
-                }
-                let rx = x.min(fw - 1);
-                let ry = y.min(fh - 1);
-                let rw = width.min(fw - rx).max(1);
-                let rh = height.min(fh - ry).max(1);
-                let mut out = pool.checkout((rw as usize) * (rh as usize) * 4);
-                let src = full.as_slice();
-                let dst = out.as_mut_slice();
-                let row_bytes = (rw as usize) * 4;
-                let src_stride = (fw as usize) * 4;
-                for row in 0..(rh as usize) {
-                    let s_off = ((ry as usize) + row) * src_stride + (rx as usize) * 4;
-                    let d_off = row * row_bytes;
-                    dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
-                }
+                let (rw, rh, data) = c.capture_roi(pool, x, y, width, height)?;
                 Ok(CapturedFrame {
                     width: rw,
                     height: rh,
                     format: PixelFormat::Bgra32,
-                    data: out,
+                    data,
                     reused: false,
                 })
             }
@@ -336,6 +409,35 @@ mod tests {
         assert_eq!(preview.width, 2);
         assert_eq!(preview.height, 2);
         assert_eq!(&preview.rgba[0..4], &[30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn delivery_mode_parses_and_hub_publishes_latest() {
+        assert_eq!(CaptureDeliveryMode::parse("poll"), CaptureDeliveryMode::Poll);
+        assert_eq!(CaptureDeliveryMode::parse(" EVENT "), CaptureDeliveryMode::Event);
+        assert_eq!(CaptureDeliveryMode::parse("unknown"), CaptureDeliveryMode::Poll);
+        assert_eq!(CaptureDeliveryMode::Poll.as_str(), "poll");
+        assert_eq!(CaptureDeliveryMode::Event.as_str(), "event");
+
+        let hub = LatestFrameHub::new();
+        let rx = hub.subscribe();
+        assert_eq!(*rx.borrow(), 0);
+        assert!(hub.load().is_none());
+
+        hub.publish(SharedFrame {
+            seq: 42,
+            width: 2,
+            height: 2,
+            format: PixelFormat::Bgr24,
+            data: vec![1; 12],
+        });
+        assert_eq!(*rx.borrow(), 42);
+        let snap = hub.load().expect("latest frame present");
+        assert_eq!(snap.seq, 42);
+        assert_eq!(snap.data.len(), 12);
+
+        hub.clear();
+        assert!(hub.load().is_none());
     }
 
     #[test]

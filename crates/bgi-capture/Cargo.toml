@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arc-swap.workspace = true
 bgi-control = { path = "../bgi-control" }
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 windows.workspace = true

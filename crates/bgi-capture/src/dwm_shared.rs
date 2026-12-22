@@ -64,7 +64,6 @@ pub struct DwmSharedCapturer {
     cached_bgr: Vec<u8>,
     cached_w: u32,
     cached_h: u32,
-    scratch_roi: Vec<u8>,
 }
 
 unsafe impl Send for DwmSharedCapturer {}
@@ -95,7 +94,6 @@ impl DwmSharedCapturer {
             cached_bgr: Vec::new(),
             cached_w: 0,
             cached_h: 0,
-            scratch_roi: Vec::new(),
         })
     }
 
@@ -219,15 +217,9 @@ impl DwmSharedCapturer {
         drop(src_tex);
 
         if roi.is_some() {
-            self.packer.map_staged_bgr24(
-                &self.context,
-                used_cs,
-                out_w,
-                out_h,
-                &mut self.scratch_roi,
-            )?;
-            let mut out = pool.checkout(self.scratch_roi.len());
-            out.as_mut_slice().copy_from_slice(&self.scratch_roi);
+            let mut out = pool.checkout_empty((out_w as usize) * (out_h as usize) * 3);
+            self.packer
+                .map_staged_bgr24(&self.context, used_cs, out_w, out_h, out.as_mut_vec())?;
             return Ok((out_w, out_h, out));
         }
 
@@ -240,8 +232,7 @@ impl DwmSharedCapturer {
     }
 
     fn checkout_cached_full(&self, pool: &FrameBufferPool) -> (u32, u32, PooledBuffer) {
-        let mut out = pool.checkout(self.cached_bgr.len());
-        out.as_mut_slice().copy_from_slice(&self.cached_bgr);
+        let out = pool.checkout_copy(&self.cached_bgr);
         (self.cached_w, self.cached_h, out)
     }
 }

@@ -101,14 +101,9 @@ codegen-units = 256
 codegen-units = 16
 
 [profile.release]
-lto = "thin"
-codegen-units = 1
+codegen-units = 16
+incremental = true
 strip = "debuginfo"
-
-[profile.profiling]
-inherits = "release"
-debug = "line-tables-only"
-strip = "none"
 
 [patch.crates-io]
 opencv-binding-generator = { path = "vendor/opencv-binding-generator" }
