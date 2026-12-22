@@ -106,22 +106,35 @@ pub(super) async fn handle_repo(
                 .await;
                 match res {
                     Ok((Ok((_, changed)), cat)) => {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        let msg = if changed {
-                            format!("脚本仓库更新成功（共 {} 条资源）", cat.entries.len())
+                        if !cat.repo_ready {
+                            let _ = rtx.send(RepoAsyncResult {
+                                catalog: cat,
+                                rescan_local: false,
+                                toast_log: Some((
+                                    LogLevel::Error,
+                                    "脚本仓库已拉取，但 repo.json 缺失或解析失败".to_string(),
+                                )),
+                                updated_config_time: None,
+                                add_to_group: None,
+                            });
                         } else {
-                            format!("脚本仓库已是最新版本（共 {} 条资源）", cat.entries.len())
-                        };
-                        let _ = rtx.send(RepoAsyncResult {
-                            catalog: cat,
-                            rescan_local: false,
-                            toast_log: Some((LogLevel::Info, msg)),
-                            updated_config_time: Some(now),
-                            add_to_group: None,
-                        });
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            let msg = if changed {
+                                format!("脚本仓库更新成功（共 {} 条资源）", cat.entries.len())
+                            } else {
+                                format!("脚本仓库已是最新版本（共 {} 条资源）", cat.entries.len())
+                            };
+                            let _ = rtx.send(RepoAsyncResult {
+                                catalog: cat,
+                                rescan_local: false,
+                                toast_log: Some((LogLevel::Info, msg)),
+                                updated_config_time: Some(now),
+                                add_to_group: None,
+                            });
+                        }
                     }
                     Ok((Err(e), cat)) => {
                         let _ = rtx.send(RepoAsyncResult {

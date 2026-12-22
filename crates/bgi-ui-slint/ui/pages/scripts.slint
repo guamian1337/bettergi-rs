@@ -212,7 +212,7 @@ export component ScriptsPage inherits VerticalLayout {
                                 has-icon: item.in-target-group;
                                 icon-name: IconName.check;
                                 compact: true;
-                                opacity: (row-active || item.in-target-group) ? 1.0 : 0.72;
+                                muted: !(row-active || item.in-target-group);
                                 y: (parent.height - self.height) / 2;
                                 clicked => { ScriptsStore.add-js-to-group(item.folder-name); }
                             }
@@ -224,7 +224,7 @@ export component ScriptsPage inherits VerticalLayout {
                                 has-icon: true;
                                 icon-name: IconName.settings;
                                 tooltip: "配置脚本参数";
-                                opacity: (row-active || self.hovered) ? 1.0 : 0.70;
+                                muted: !(row-active || self.hovered);
                                 y: (parent.height - self.height) / 2;
                                 clicked => { ScriptsStore.open-js-settings(item.folder-name); }
                             }
@@ -235,7 +235,7 @@ export component ScriptsPage inherits VerticalLayout {
                                 icon-name: item.running ? IconName.stop : IconName.play;
                                 tooltip: item.running ? "停止运行" : "立即运行";
                                 compact: true;
-                                opacity: (row-active || item.running) ? 1.0 : 0.72;
+                                muted: !(row-active || item.running);
                                 y: (parent.height - self.height) / 2;
                                 clicked => {
                                     if item.running { ScriptsStore.stop-active-script(); } else { ScriptsStore.start-js-script(item.folder-name); }
@@ -371,7 +371,7 @@ export component ScriptsPage inherits VerticalLayout {
                             icon-name: IconName.play;
                             tooltip: "回放键鼠脚本";
                             compact: true;
-                            opacity: row-active ? 1.0 : 0.72;
+                            muted: !row-active;
                             y: (parent.height - self.height) / 2;
                             clicked => { ScriptsStore.start-key-mouse-script(name); }
                         }

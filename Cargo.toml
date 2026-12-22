@@ -105,5 +105,10 @@ lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
 
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"
+
 [patch.crates-io]
 opencv-binding-generator = { path = "vendor/opencv-binding-generator" }

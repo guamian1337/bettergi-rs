@@ -168,3 +168,65 @@ fn checkout_preserves_js_saved_files_and_resolves_packages() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn parses_repo_json_with_explicit_null_fields() {
+    let root = temp_dir("null_fields");
+    let repos_dir = root.join("Repos");
+    let repo_dir = repos_dir.join("bettergi-scripts-list");
+    let user_dir = root.join("User");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(&user_dir).unwrap();
+
+    std::fs::write(
+        repo_dir.join("repo.json"),
+        r#"{
+            "time": null,
+            "indexes": [
+                {
+                    "name": "js",
+                    "type": "directory",
+                    "children": [
+                        {
+                            "name": "食材加工极速版",
+                            "type": "directory",
+                            "version": null,
+                            "author": null,
+                            "authors": null,
+                            "description": null,
+                            "tags": null,
+                            "lastUpdated": null,
+                            "children": null
+                        }
+                    ]
+                },
+                {
+                    "name": "combat",
+                    "type": "directory",
+                    "children": [
+                        {
+                            "name": "0命火神净土副本.txt",
+                            "type": "file",
+                            "version": "20260211014952",
+                            "author": "",
+                            "authors": null,
+                            "description": "test",
+                            "tags": ["玛薇卡"],
+                            "lastUpdated": "2026-02-11 01:49:52"
+                        }
+                    ]
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let cfg = ScriptRepoConfig::default();
+    let snap = build_repo_catalog_snapshot(&repos_dir, &user_dir, &cfg, false, String::new());
+    assert!(snap.repo_ready);
+    assert_eq!(snap.entries.len(), 2);
+    assert!(snap.entries.iter().any(|e| e.rel_path == "js/食材加工极速版"));
+    assert!(snap.entries.iter().any(|e| e.rel_path == "combat/0命火神净土副本.txt"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -51,6 +51,7 @@ export component BgiButton inherits Rectangle {
     in property <bool> has-icon: false;
     in property <IconName> icon-name: IconName.play;
     in property <length> icon-size: 13px;
+    in property <bool> muted: false;
     out property <bool> hovered: touch.has-hover;
     callback clicked();
 
@@ -65,10 +66,22 @@ export component BgiButton inherits Rectangle {
     private property <bool> interactive: root.enabled && !root.loading;
     private property <bool> is-ghost-like: root.variant == ButtonVariant.ghost || root.variant == ButtonVariant.ghost-danger;
     private property <bool> is-neutral: root.variant == ButtonVariant.subtle || root.is-ghost-like;
-    private property <color> fg-color: !root.enabled ? Theme.text-disabled :
-                                       root.variant == ButtonVariant.soft-blue ? Theme.text-sky :
-                                       root.variant == ButtonVariant.ghost-danger ? Theme.text-red :
-                                       (root.is-neutral ? Theme.text-primary : Theme.text-on-accent);
+    private property <color> base-fg-color: !root.enabled ? Theme.text-disabled :
+                                            root.variant == ButtonVariant.soft-blue ? Theme.text-sky :
+                                            root.variant == ButtonVariant.ghost-danger ? Theme.text-red :
+                                            (root.is-neutral ? Theme.text-primary : Theme.text-on-accent);
+    private property <color> fg-color: (!root.enabled) ? Theme.text-disabled :
+                                       root.loading ? root.base-fg-color.with-alpha(0.72) :
+                                       root.muted ? root.base-fg-color.with-alpha(0.70) :
+                                       root.base-fg-color;
+    private property <color> base-bg-color: !root.enabled ? (root.is-ghost-like ? transparent : Theme.bg-input-disabled) :
+                                            root.variant == ButtonVariant.primary      ? (touch.has-hover ? Theme.accent-blue-hover : Theme.accent-blue) :
+                                            root.variant == ButtonVariant.soft-blue    ? (touch.has-hover ? Theme.soft-blue-hover : Theme.soft-blue) :
+                                            root.variant == ButtonVariant.success      ? (touch.has-hover ? Theme.accent-green-hover : Theme.accent-green-btn) :
+                                            root.variant == ButtonVariant.danger       ? (touch.has-hover ? Theme.accent-red-hover : Theme.accent-red) :
+                                            root.variant == ButtonVariant.ghost-danger ? (touch.has-hover ? Theme.soft-red : transparent) :
+                                            root.variant == ButtonVariant.ghost        ? (touch.has-hover ? Theme.bg-hover : transparent) :
+                                            (touch.has-hover ? Theme.bg-subtle-btn-hover : Theme.bg-subtle-btn);
 
     height: root.compact ? 28px : 32px;
     min-width: root.label == "" ? (root.compact ? 28px : 32px) : (root.compact ? 50px : 68px);
@@ -84,15 +97,9 @@ export component BgiButton inherits Rectangle {
                       root.variant == ButtonVariant.soft-blue ? (touch.has-hover && root.interactive ? Theme.accent-sky : Theme.border-soft-blue) :
                       root.variant == ButtonVariant.ghost-danger ? Theme.toast-border-error :
                       (touch.has-hover && root.interactive ? Theme.accent-sky : Theme.border-strong);
-        background: !root.enabled ? (root.is-ghost-like ? transparent : Theme.bg-input-disabled) :
-                    root.variant == ButtonVariant.primary      ? (touch.has-hover ? Theme.accent-blue-hover : Theme.accent-blue) :
-                    root.variant == ButtonVariant.soft-blue    ? (touch.has-hover ? Theme.soft-blue-hover : Theme.soft-blue) :
-                    root.variant == ButtonVariant.success      ? (touch.has-hover ? Theme.accent-green-hover : Theme.accent-green-btn) :
-                    root.variant == ButtonVariant.danger       ? (touch.has-hover ? Theme.accent-red-hover : Theme.accent-red) :
-                    root.variant == ButtonVariant.ghost-danger ? (touch.has-hover ? Theme.soft-red : transparent) :
-                    root.variant == ButtonVariant.ghost        ? (touch.has-hover ? Theme.bg-hover : transparent) :
-                    (touch.has-hover ? Theme.bg-subtle-btn-hover : Theme.bg-subtle-btn);
-        opacity: root.loading ? 0.72 : (touch.pressed && root.interactive ? 0.82 : 1.0);
+        background: root.loading ? root.base-bg-color.with-alpha(0.72) :
+                    (touch.pressed && root.interactive) ? root.base-bg-color.with-alpha(0.82) :
+                    root.base-bg-color;
 
         animate background { duration: Theme.anim-fast; }
         animate border-color { duration: Theme.anim-fast; }
@@ -971,8 +978,8 @@ export component BgiDragHandle inherits Rectangle {
     border-radius: Theme.radius-sm;
     border-width: drag-focus.has-focus ? 1.5px : 0px;
     border-color: Theme.accent-sky;
-    opacity: (root.row-active || drag-focus.has-focus) ? 0.95 : 0.65;
-    animate opacity { duration: Theme.anim-fast; }
+    private property <color> dot-color: (root.row-active || drag-focus.has-focus) ? Theme.text-secondary : Theme.text-muted.with-alpha(0.65);
+    animate dot-color { duration: Theme.anim-fast; }
 
     drag-focus := FocusScope {
         enabled: root.focusable;
@@ -989,12 +996,12 @@ export component BgiDragHandle inherits Rectangle {
         }
     }
 
-    Rectangle { x: 4px; y: 5px;  width: 2.5px; height: 2.5px; border-radius: 1.25px; background: Theme.text-muted; }
-    Rectangle { x: 9px; y: 5px;  width: 2.5px; height: 2.5px; border-radius: 1.25px; background: Theme.text-muted; }
-    Rectangle { x: 4px; y: 11px; width: 2.5px; height: 2.5px; border-radius: 1.25px; background: Theme.text-muted; }
-    Rectangle { x: 9px; y: 11px; width: 2.5px; height: 2.5px; border-radius: 1.25px; background: Theme.text-muted; }
-    Rectangle { x: 4px; y: 17px; width: 2.5px; height: 2.5px; border-radius: 1.25px; background: Theme.text-muted; }
-    Rectangle { x: 9px; y: 17px; width: 2.5px; height: 2.5px; border-radius: 1.25px; background: Theme.text-muted; }
+    Rectangle { x: 4px; y: 5px;  width: 2.5px; height: 2.5px; border-radius: 1.25px; background: root.dot-color; }
+    Rectangle { x: 9px; y: 5px;  width: 2.5px; height: 2.5px; border-radius: 1.25px; background: root.dot-color; }
+    Rectangle { x: 4px; y: 11px; width: 2.5px; height: 2.5px; border-radius: 1.25px; background: root.dot-color; }
+    Rectangle { x: 9px; y: 11px; width: 2.5px; height: 2.5px; border-radius: 1.25px; background: root.dot-color; }
+    Rectangle { x: 4px; y: 17px; width: 2.5px; height: 2.5px; border-radius: 1.25px; background: root.dot-color; }
+    Rectangle { x: 9px; y: 17px; width: 2.5px; height: 2.5px; border-radius: 1.25px; background: root.dot-color; }
 
     @children
 }

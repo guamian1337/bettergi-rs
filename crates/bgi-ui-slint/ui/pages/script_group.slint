@@ -253,22 +253,23 @@ export component ScriptGroupPage inherits HorizontalLayout {
                 Rectangle { horizontal-stretch: 1; }
             }
 
-            Flickable {
+            if ScriptGroupStore.selected-group-projects.length > 0 : ListView {
                 vertical-stretch: 1;
-                content-width: self.width;
-                content-height: group-proj-col.preferred-height;
-                group-proj-col := VerticalLayout {
-                    width: parent.width;
-                    spacing: 5px;
-                    alignment: start;
-                    for proj[idx] in ScriptGroupStore.selected-group-projects : row-rect := Rectangle {
+                for proj[idx] in ScriptGroupStore.selected-group-projects : Rectangle {
+                    height: 58px;
+                    background: transparent;
+
+                    row-rect := Rectangle {
                         property <bool> row-active: row-touch.has-hover || handle-touch.has-hover || row-switch.hovered || run-btn.hovered || edit-btn.hovered || del-btn.hovered || root.drag-from-idx == idx;
 
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width - 6px;
+                        height: 52px;
                         border-radius: Theme.radius-block;
                         background: root.drag-from-idx == idx ? Theme.soft-blue : (row-active ? Theme.bg-hover : Theme.bg-card-alt);
                         border-width: 1px;
                         border-color: root.drag-from-idx == idx ? Theme.accent-blue : Theme.border-subtle;
-                        opacity: root.drag-from-idx == idx ? 0.78 : 1.0;
 
                         row-touch := TouchArea {}
 
@@ -279,8 +280,6 @@ export component ScriptGroupPage inherits HorizontalLayout {
                         HorizontalLayout {
                             padding-left: 8px;
                             padding-right: 10px;
-                            padding-top: 8px;
-                            padding-bottom: 8px;
                             spacing: 8px;
 
                             // Left 2x3 dot drag-to-reorder handle (supports mouse drag + keyboard Up/Down)
@@ -331,10 +330,10 @@ export component ScriptGroupPage inherits HorizontalLayout {
                                         }
                                     }
                                     moved => {
-                                        if root.drag-from-idx == idx && row-rect.height > 0px {
+                                        if root.drag-from-idx == idx {
                                             root.drag-target-idx = max(0, min(
                                                 ScriptGroupStore.selected-group-projects.length - 1,
-                                                idx + round((self.mouse-y - self.pressed-y) / (row-rect.height + 5px))
+                                                idx + round((self.mouse-y - self.pressed-y) / 58px)
                                             ));
                                         }
                                     }
@@ -378,7 +377,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                                     has-icon: true;
                                     icon-name: IconName.play;
                                     tooltip: "从此项开始运行";
-                                    opacity: row-active ? 1.0 : 0.72;
+                                    muted: !row-active;
                                     y: (parent.height - self.height) / 2;
                                     clicked => { ScriptGroupStore.start-group(ScriptGroupStore.selected-group-name, proj.index); }
                                 }
@@ -388,7 +387,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                                     has-icon: true;
                                     icon-name: IconName.settings;
                                     tooltip: "编辑次数与参数";
-                                    opacity: row-active ? 1.0 : 0.70;
+                                    muted: !row-active;
                                     y: (parent.height - self.height) / 2;
                                     clicked => { ScriptGroupStore.edit-project(ScriptGroupStore.selected-group-name, proj.index); }
                                 }
@@ -398,31 +397,33 @@ export component ScriptGroupPage inherits HorizontalLayout {
                                     has-icon: true;
                                     icon-name: IconName.trash;
                                     tooltip: "从合集中移除";
-                                    opacity: row-active ? 1.0 : 0.70;
+                                    muted: !row-active;
                                     y: (parent.height - self.height) / 2;
                                     clicked => { ScriptGroupStore.remove-project(ScriptGroupStore.selected-group-name, proj.index); }
                                 }
                             }
                         }
                     }
-                    if ScriptGroupStore.selected-group-projects.length == 0 : VerticalLayout {
-                        spacing: 8px;
-                        BgiEmptyState {
-                            title: "该任务合集暂无项目";
-                            description: "可在「采集路线」或「脚本管理」页面中添加路线或脚本到此合集。";
-                            icon-name: IconName.folder;
-                            action-label: "去采集路线添加";
-                            action-clicked => { root.open-pathing-tab(); }
-                        }
-                        HorizontalLayout {
-                            alignment: center;
-                            BgiButton {
-                                label: "或去脚本管理添加";
-                                variant: ButtonVariant.ghost;
-                                compact: true;
-                                clicked => { root.open-scripts-tab(); }
-                            }
-                        }
+                }
+            }
+            if ScriptGroupStore.selected-group-projects.length == 0 : VerticalLayout {
+                vertical-stretch: 1;
+                alignment: center;
+                spacing: 8px;
+                BgiEmptyState {
+                    title: "该任务合集暂无项目";
+                    description: "可在「采集路线」或「脚本管理」页面中添加路线或脚本到此合集。";
+                    icon-name: IconName.folder;
+                    action-label: "去采集路线添加";
+                    action-clicked => { root.open-pathing-tab(); }
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    BgiButton {
+                        label: "或去脚本管理添加";
+                        variant: ButtonVariant.ghost;
+                        compact: true;
+                        clicked => { root.open-scripts-tab(); }
                     }
                 }
             }

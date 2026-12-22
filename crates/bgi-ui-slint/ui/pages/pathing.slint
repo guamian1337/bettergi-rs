@@ -290,7 +290,7 @@ export component PathingPage inherits VerticalLayout {
                             has-icon: item.in-target-group;
                             icon-name: IconName.check;
                             compact: true;
-                            opacity: (row-active || item.in-target-group) ? 1.0 : 0.72;
+                            muted: !(row-active || item.in-target-group);
                             y: (parent.height - self.height) / 2;
                             clicked => { PathingStore.add-path-to-group(item.file-path); }
                         }
@@ -301,7 +301,7 @@ export component PathingPage inherits VerticalLayout {
                             icon-name: (PathingStore.pathing-running && item.active) ? IconName.stop : IconName.play;
                             tooltip: (PathingStore.pathing-running && item.active) ? "停止运行" : "立即运行";
                             compact: true;
-                            opacity: (row-active || (PathingStore.pathing-running && item.active)) ? 1.0 : 0.72;
+                            muted: !(row-active || (PathingStore.pathing-running && item.active));
                             y: (parent.height - self.height) / 2;
                             clicked => {
                                 if PathingStore.pathing-running && item.active {

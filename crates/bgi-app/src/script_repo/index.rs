@@ -429,41 +429,49 @@ fn compute_sub_rev(subscribed_paths: &[String], updatable_count: usize) -> u64 {
     h.finish() | 1
 }
 
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    Ok(<Option<T> as serde::Deserialize<'de>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(serde::Deserialize)]
 struct RawAuthor {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     name: String,
 }
 
 #[derive(serde::Deserialize)]
 struct RawRepoNode {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     name: String,
-    #[serde(default, rename = "type")]
+    #[serde(default, rename = "type", deserialize_with = "null_to_default")]
     node_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     version: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     author: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     authors: Vec<RawAuthor>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     description: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     tags: Vec<String>,
-    #[serde(default, rename = "lastUpdated")]
+    #[serde(default, rename = "lastUpdated", deserialize_with = "null_to_default")]
     last_updated: String,
     #[serde(default, rename = "hasUpdate")]
     has_update: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     children: Vec<RawRepoNode>,
 }
 
 #[derive(serde::Deserialize)]
 struct RawRepoRoot {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     time: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     indexes: Vec<RawRepoNode>,
 }
 
@@ -643,34 +651,42 @@ pub fn build_repo_catalog_snapshot(
         };
     };
 
-    let Ok(text) = std::fs::read_to_string(&json_path) else {
-        return RepoCatalogSnapshot {
-            repo_ready: false,
-            repo_folder_name,
-            repo_time: String::new(),
-            updating,
-            progress_text,
-            entries: Vec::new(),
-            subscribed_paths,
-            updatable_count: 0,
-            entries_rev: empty_entries_rev,
-            sub_rev: empty_sub_rev,
-        };
+    let text = match std::fs::read_to_string(&json_path) {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::warn!("读取脚本仓库索引失败 ({}): {err}", json_path.display());
+            return RepoCatalogSnapshot {
+                repo_ready: false,
+                repo_folder_name,
+                repo_time: String::new(),
+                updating,
+                progress_text,
+                entries: Vec::new(),
+                subscribed_paths,
+                updatable_count: 0,
+                entries_rev: empty_entries_rev,
+                sub_rev: empty_sub_rev,
+            };
+        }
     };
 
-    let Ok(root) = serde_json::from_str::<RawRepoRoot>(&text) else {
-        return RepoCatalogSnapshot {
-            repo_ready: false,
-            repo_folder_name,
-            repo_time: String::new(),
-            updating,
-            progress_text,
-            entries: Vec::new(),
-            subscribed_paths,
-            updatable_count: 0,
-            entries_rev: empty_entries_rev,
-            sub_rev: empty_sub_rev,
-        };
+    let root = match serde_json::from_str::<RawRepoRoot>(&text) {
+        Ok(root) => root,
+        Err(err) => {
+            tracing::warn!("解析脚本仓库索引失败 ({}): {err}", json_path.display());
+            return RepoCatalogSnapshot {
+                repo_ready: false,
+                repo_folder_name,
+                repo_time: String::new(),
+                updating,
+                progress_text,
+                entries: Vec::new(),
+                subscribed_paths,
+                updatable_count: 0,
+                entries_rev: empty_entries_rev,
+                sub_rev: empty_sub_rev,
+            };
+        }
     };
 
     let repo_time = root.time;

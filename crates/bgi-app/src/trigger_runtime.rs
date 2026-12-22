@@ -149,7 +149,8 @@ impl TriggerRuntime {
                 self.task_leases()
                     .lease(
                         builtin_triggers::AUTO_PICK_TRIGGER_NAME,
-                        serde_json::json!({"request_every_n": 4}),
+                        // 对齐公版 TaskTriggerDispatcher (50ms 每帧检测，不抽帧)。
+                        serde_json::json!({"request_every_n": 1}),
                     )
                     .map_err(|e| format!("创建自动拾取触发器租约失败: {e}"))?,
             );

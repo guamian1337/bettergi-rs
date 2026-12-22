@@ -1287,11 +1287,12 @@ fn revive_in_fight_retries_current_segment_instead_of_aborting_route() {
 }
 
 #[test]
-fn move_to_arrives_at_3_5u() {
+fn move_to_arrives_at_1_5u() {
+    // 公版 MoveTo 阈值在 TeyvatMap 2048 块为 4，折算世界坐标为 2.0。
     let item = PlannedWaypoint {
         index: 0,
         waypoint: Waypoint {
-            x: 3.5,
+            x: 1.5,
             y: 0.0,
             waypoint_type: "path".into(),
             move_mode: "walk".into(),
@@ -1329,7 +1330,7 @@ impl PathingHost for OutlierMoveMockHost {
         // Call 1: initial locate at (0, 0) -> dist 10.0 to (-10, 0), angle 0°.
         // Call 2: wait_until_rotated_to at (0, 0) -> diff 0°, returns Ok immediately.
         // Call 3: loop frame 1 single-frame outlier at (851.2, 0) -> dist 861.2 to (-10, 0).
-        // Call 4+: recovered frame at (-8.0, 0) -> dist 2.0 <= 4.0, arrives.
+        // Call 4+: recovered frame at (-8.0, 0) -> dist 2.0 <= 2.0, arrives.
         let pos = match self.capture_calls {
             1 | 2 => (0.0, 0.0),
             3 => (851.2, 0.0),
@@ -1431,12 +1432,22 @@ fn move_to_skips_stuck_escape_when_climb() {
 }
 
 #[test]
-fn move_close_to_finishes_at_1_5u() {
+fn move_close_to_finishes_at_0_8u() {
+    // 公版 MoveCloseTo 阈值在 TeyvatMap 2048 块为 2，折算世界坐标为 1.0。
+    let mut host = MockHost::new((0.0, 0.0));
+    host.move_step = 0.0;
+    PathExecutor::move_close_to(&mut host, 0.8, 0.0, false).unwrap();
+    assert!(!host.w_down);
+    assert_eq!(host.pos, (0.0, 0.0));
+    assert!(!host.events.iter().any(|e| e.contains("精确接近超时")));
+}
+
+#[test]
+fn move_close_to_does_not_stop_early_at_1_5u() {
     let mut host = MockHost::new((0.0, 0.0));
     host.move_step = 0.0;
     PathExecutor::move_close_to(&mut host, 1.5, 0.0, false).unwrap();
     assert!(!host.w_down);
-    assert_eq!(host.pos, (0.0, 0.0));
-    assert!(!host.events.iter().any(|e| e.contains("精确接近超时")));
+    assert!(host.events.iter().any(|e| e.contains("精确接近超时")));
 }
 

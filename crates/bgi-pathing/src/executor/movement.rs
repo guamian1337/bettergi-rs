@@ -100,8 +100,9 @@ impl PathExecutor {
         }
 
         let dpi = host.dpi_scale();
-        // 到达判定：对齐 C# PathExecutor.cs:816（distance < 4）。
-        let arrive_dist = 4.0;
+        // 到达判定：公版 PathExecutor.cs:816 的 distance < 4 为 TeyvatMap 2048 块图像坐标（2× 世界坐标），
+        // 折算到本项目的世界坐标为 2.0。
+        let arrive_dist = 2.0;
         let start = Instant::now();
         let mut last_telemetry = Instant::now();
         let mut last_dash = Instant::now() - Duration::from_secs(3);
@@ -110,7 +111,8 @@ impl PathExecutor {
         let mut miss_count = 0usize;
         let mut prev_not_too_far_pos = (initial.game_x, initial.game_y);
         let mut too_far_count = 0usize;
-        let mut stuck = StuckMonitor::new(Duration::from_secs(1), 3.0);
+        // 公版 PathExecutor.cs:878 为 2048 块图像坐标 |dx|+|dy| < 3，折算世界坐标为 1.5。
+        let mut stuck = StuckMonitor::new(Duration::from_secs(1), 1.5);
         stuck.reset();
         let mut angle_offset = 0.0f32;
 
@@ -171,9 +173,9 @@ impl PathExecutor {
             if dist <= arrive_dist {
                 break;
             }
-            // 对齐 C# PathExecutor.cs:822-866：单帧过远离群值重试最多 50 次，
-            // 每 5 次告警，每 10 次重置到上次正常坐标并短暂等待淡入淡出。
-            if dist > 500.0 {
+            // 对齐 C# PathExecutor.cs:822-866：公版 500 为 2048 块图像坐标（世界坐标 250.0）；
+            // 单帧过远离群值重试最多 50 次，每 5 次告警，每 10 次重置到上次正常坐标并短暂等待淡入淡出。
+            if dist > 250.0 {
                 too_far_count += 1;
                 if too_far_count > 50 {
                     Self::release_move_keys(host, sprint_held);
@@ -309,7 +311,8 @@ impl PathExecutor {
                     }
                 }
                 "run" => {
-                    let want = dist > 15.0 && obs.motion == MotionStatus::Normal;
+                    // 公版 PathExecutor.cs:967 为 2048 块图像坐标 distance > 20，折算世界坐标 10.0。
+                    let want = dist > 10.0 && obs.motion == MotionStatus::Normal;
                     if want && !sprint_held {
                         host.mouse_right_down();
                         sprint_held = true;
@@ -338,12 +341,13 @@ impl PathExecutor {
                     }
                 }
                 // `walk` / `swim` / unknown: periodic short dash over longer straight spans (AutoRun).
+                // 公版 PathExecutor.cs:1021 为 2048 块图像坐标 distance > 20，折算世界坐标 10.0。
                 _ => {
                     if sprint_held {
                         host.mouse_right_up();
                         sprint_held = false;
                     }
-                    if dist > 20.0
+                    if dist > 10.0
                         && obs.motion == MotionStatus::Normal
                         && last_dash.elapsed() >= Duration::from_millis(2500)
                     {
@@ -418,10 +422,11 @@ impl PathExecutor {
         climb_mode: bool,
     ) -> Result<(), String> {
         let mut steps = 0usize;
-        // 到位阈值：对齐 C# PathExecutor.cs:1104（distance < 2）。
-        // climb 目标在横向 <2u 后仍继续续爬最多 5 步，直到离开攀爬态或爬满额外步数；
+        // 到位阈值：公版 PathExecutor.cs:1104 的 distance < 2 为 TeyvatMap 2048 块图像坐标（2× 世界坐标），
+        // 折算到本项目的世界坐标为 1.0。
+        // climb 目标在横向 <1u 后仍继续续爬最多 5 步，直到离开攀爬态或爬满额外步数；
         // 途中调查提示出现时 auto-pick 触发器会自动拾取（C# 同款表现）。
-        let arrive_close = 2.0;
+        let arrive_close = 1.0;
         let mut arrived_climb_steps = 0usize;
         loop {
             if host.is_cancelled() {
