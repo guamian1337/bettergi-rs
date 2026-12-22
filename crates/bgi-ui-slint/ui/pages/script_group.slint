@@ -1,0 +1,431 @@
+import { Theme, ButtonVariant, IconName } from "../theme.slint";
+import { ScriptGroupStore } from "../stores.slint";
+import { BgiButton, BgiCard, BgiToggleRow, BgiSwitch, BgiBadge, BgiEmptyState, BgiDragHandle, BgiDropIndicator } from "../components.slint";
+import { ListView, LineEdit } from "std-widgets.slint";
+
+export component ScriptGroupPage inherits HorizontalLayout {
+    in property <bool> task-busy: false;
+
+    private property <bool> narrow-mode: root.width < 900px;
+    private property <bool> show-rename-bar: false;
+    private property <bool> sidebar-collapsed: false;
+    private property <bool> effective-collapsed: root.narrow-mode && root.sidebar-collapsed;
+    private property <int> drag-from-idx: -1;
+    private property <int> drag-from-proj-index: -1;
+    private property <int> drag-target-idx: -1;
+
+    callback open-pathing-tab();
+    callback open-scripts-tab();
+
+    padding: 14px;
+    spacing: 12px;
+
+    // Left: groups list (auto-narrows on < 900px, collapsible)
+    BgiCard {
+        accessible-role: groupbox;
+        accessible-label: "任务合集列表";
+        width: root.effective-collapsed ? 52px : (root.narrow-mode ? 200px : 240px);
+
+        HorizontalLayout {
+            spacing: 4px;
+            alignment: root.effective-collapsed ? center : space-between;
+            if !root.effective-collapsed : Text {
+                text: "任务合集列表";
+                font-size: Theme.font-title;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            if root.narrow-mode : BgiButton {
+                variant: ButtonVariant.ghost;
+                compact: true;
+                has-icon: true;
+                icon-name: root.effective-collapsed ? IconName.chevron-right : IconName.chevron-down;
+                tooltip: root.effective-collapsed ? "展开合集列表" : "折叠合集列表";
+                clicked => { root.sidebar-collapsed = !root.sidebar-collapsed; }
+            }
+            if !root.effective-collapsed : BgiButton {
+                variant: ButtonVariant.ghost;
+                compact: true;
+                has-icon: true;
+                icon-name: IconName.refresh;
+                tooltip: "刷新任务合集列表";
+                clicked => { ScriptGroupStore.refresh-groups(); }
+            }
+        }
+
+        if !root.effective-collapsed : HorizontalLayout {
+            spacing: 6px;
+            LineEdit {
+                horizontal-stretch: 1;
+                height: 30px;
+                text <=> ScriptGroupStore.new-group-name;
+                placeholder-text: "输入新合集名称...";
+                accepted(v) => { if v != "" { ScriptGroupStore.create-group(v); } }
+            }
+            BgiButton {
+                label: "新建";
+                variant: ButtonVariant.soft-blue;
+                compact: true;
+                y: (parent.height - self.height) / 2;
+                enabled: ScriptGroupStore.new-group-name != "";
+                clicked => { ScriptGroupStore.create-group(ScriptGroupStore.new-group-name); }
+            }
+        }
+
+        if !root.effective-collapsed && ScriptGroupStore.script-groups.length > 0 : ListView {
+            vertical-stretch: 1;
+            for g in ScriptGroupStore.script-groups : Rectangle {
+                height: 50px;
+                background: transparent;
+
+                Rectangle {
+                    y: 0px;
+                    width: parent.width;
+                    height: 46px;
+                    border-radius: Theme.radius-block;
+                    background: g.selected ? Theme.soft-blue : (touch.has-hover ? Theme.bg-hover : Theme.bg-card-alt);
+                    border-width: 1px;
+                    border-color: g.selected ? Theme.accent-blue : Theme.border-subtle;
+                    accessible-role: button;
+                    accessible-label: g.name;
+
+                    touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { ScriptGroupStore.rename-group-draft = ""; root.show-rename-bar = false; ScriptGroupStore.select-group(g.name); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 6px;
+                        alignment: space-between;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text { text: g.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; overflow: elide; }
+                            Text { text: "启用 " + g.enabled-count + " / 共 " + g.project-count + " 项"; font-size: Theme.font-caption; color: Theme.text-secondary; }
+                        }
+                    }
+                }
+            }
+        }
+        if !root.effective-collapsed && ScriptGroupStore.script-groups.length == 0 : Text {
+            text: "暂无任务合集，请在上方输入名称新建。";
+            font-size: Theme.font-body;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+    }
+
+    // Right: group details
+    BgiCard {
+        accessible-role: groupbox;
+        accessible-label: "合集任务编排";
+        horizontal-stretch: 1;
+        title: ScriptGroupStore.selected-group-name;
+
+        if ScriptGroupStore.script-group-progress-text != "" : Rectangle {
+            border-radius: Theme.radius-block;
+            background: Theme.soft-sky;
+            border-width: 1px;
+            border-color: Theme.accent-sky;
+            HorizontalLayout {
+                padding: 8px;
+                spacing: 8px;
+                Text { text: ScriptGroupStore.script-group-progress-text; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-sky; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+            }
+        }
+
+        if ScriptGroupStore.selected-group-name == "" : BgiEmptyState {
+            vertical-stretch: 1;
+            title: "未选中任务合集";
+            description: "请在左侧选择或新建一个任务合集来编排执行顺序。";
+            icon-name: IconName.folder;
+        }
+
+        if ScriptGroupStore.selected-group-name != "" : VerticalLayout {
+            spacing: 8px;
+            vertical-stretch: 1;
+
+            HorizontalLayout {
+                spacing: 6px;
+                BgiButton {
+                    label: ScriptGroupStore.script-group-running ? (root.narrow-mode ? "停止" : "停止并记住进度") : "从头运行";
+                    variant: ScriptGroupStore.script-group-running ? ButtonVariant.danger : ButtonVariant.success;
+                    enabled: ScriptGroupStore.script-group-running || !root.task-busy;
+                    tooltip: (!ScriptGroupStore.script-group-running && root.task-busy) ? "当前已有其他任务运行中" : "";
+                    has-icon: true;
+                    icon-name: ScriptGroupStore.script-group-running ? IconName.stop : IconName.play;
+                    compact: true;
+                    clicked => {
+                        if ScriptGroupStore.script-group-running {
+                            ScriptGroupStore.stop-group();
+                        } else {
+                            ScriptGroupStore.start-group(ScriptGroupStore.selected-group-name, -1);
+                        }
+                    }
+                }
+                BgiButton { label: "+ 添加路线"; variant: ButtonVariant.subtle; compact: true; clicked => { root.open-pathing-tab(); } }
+                BgiButton { label: "+ 添加脚本"; variant: ButtonVariant.subtle; compact: true; clicked => { root.open-scripts-tab(); } }
+                Rectangle { horizontal-stretch: 1; }
+                BgiButton {
+                    label: root.show-rename-bar ? "收起" : "重命名/复制";
+                    variant: ButtonVariant.subtle;
+                    compact: true;
+                    clicked => { root.show-rename-bar = !root.show-rename-bar; }
+                }
+                BgiButton { label: root.narrow-mode ? "删除" : "删除合集"; variant: ButtonVariant.ghost-danger; compact: true; has-icon: true; icon-name: IconName.trash; tooltip: "删除当前合集"; clicked => { ScriptGroupStore.delete-group(ScriptGroupStore.selected-group-name); } }
+            }
+
+            if root.show-rename-bar : HorizontalLayout {
+                spacing: 6px;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    min-width: 140px;
+                    max-width: 260px;
+                    height: 30px;
+                    text <=> ScriptGroupStore.rename-group-draft;
+                    placeholder-text: "输入重命名或复制后的名称...";
+                    accepted(v) => {
+                        if v != "" {
+                            ScriptGroupStore.rename-group(ScriptGroupStore.selected-group-name, v);
+                            root.show-rename-bar = false;
+                        }
+                    }
+                }
+                BgiButton {
+                    label: "重命名";
+                    compact: true;
+                    y: (parent.height - self.height) / 2;
+                    enabled: ScriptGroupStore.rename-group-draft != "";
+                    clicked => {
+                        ScriptGroupStore.rename-group(ScriptGroupStore.selected-group-name, ScriptGroupStore.rename-group-draft);
+                        root.show-rename-bar = false;
+                    }
+                }
+                BgiButton {
+                    label: "复制为新合集";
+                    compact: true;
+                    y: (parent.height - self.height) / 2;
+                    enabled: ScriptGroupStore.rename-group-draft != "";
+                    clicked => {
+                        ScriptGroupStore.duplicate-group(ScriptGroupStore.selected-group-name, ScriptGroupStore.rename-group-draft);
+                        root.show-rename-bar = false;
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            BgiToggleRow {
+                title: "完成后发送消息提醒";
+                description: "需在「设置 → 消息通知」中开启至少一种通知方式";
+                checked <=> ScriptGroupStore.selected-group-notify;
+                toggled(v) => { ScriptGroupStore.set-group-notify(ScriptGroupStore.selected-group-name, v); }
+            }
+
+            if ScriptGroupStore.selected-group-projects.length > 0 : HorizontalLayout {
+                padding-left: 4px;
+                padding-right: 10px;
+                spacing: 8px;
+                Text {
+                    text: "拖动左侧手柄排序";
+                    font-size: Theme.font-caption;
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                }
+                BgiButton {
+                    label: "全部启用";
+                    variant: ButtonVariant.subtle;
+                    compact: true;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { ScriptGroupStore.set-all-projects-enabled(ScriptGroupStore.selected-group-name, true); }
+                }
+                BgiButton {
+                    label: "全部禁用";
+                    variant: ButtonVariant.subtle;
+                    compact: true;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { ScriptGroupStore.set-all-projects-enabled(ScriptGroupStore.selected-group-name, false); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            Flickable {
+                vertical-stretch: 1;
+                content-width: self.width;
+                content-height: group-proj-col.preferred-height;
+                group-proj-col := VerticalLayout {
+                    width: parent.width;
+                    spacing: 5px;
+                    alignment: start;
+                    for proj[idx] in ScriptGroupStore.selected-group-projects : row-rect := Rectangle {
+                        property <bool> row-active: row-touch.has-hover || handle-touch.has-hover || row-switch.hovered || run-btn.hovered || edit-btn.hovered || del-btn.hovered || root.drag-from-idx == idx;
+
+                        border-radius: Theme.radius-block;
+                        background: root.drag-from-idx == idx ? Theme.soft-blue : (row-active ? Theme.bg-hover : Theme.bg-card-alt);
+                        border-width: 1px;
+                        border-color: root.drag-from-idx == idx ? Theme.accent-blue : Theme.border-subtle;
+                        opacity: root.drag-from-idx == idx ? 0.78 : 1.0;
+
+                        row-touch := TouchArea {}
+
+                        // Crisp drop indicator bar when dragging another row onto this slot
+                        if root.drag-from-idx >= 0 && root.drag-target-idx == idx && root.drag-from-idx > idx : BgiDropIndicator { top-edge: true; }
+                        if root.drag-from-idx >= 0 && root.drag-target-idx == idx && root.drag-from-idx < idx : BgiDropIndicator { top-edge: false; }
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 10px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            spacing: 8px;
+
+                            // Left 2x3 dot drag-to-reorder handle (supports mouse drag + keyboard Up/Down)
+                            BgiDragHandle {
+                                row-active: row-active;
+                                y: (parent.height - self.height) / 2;
+                                move-up => {
+                                    if idx > 0 {
+                                        ScriptGroupStore.move-project(
+                                            ScriptGroupStore.selected-group-name,
+                                            proj.index,
+                                            ScriptGroupStore.selected-group-projects[idx - 1].index
+                                        );
+                                    }
+                                }
+                                move-down => {
+                                    if idx + 1 < ScriptGroupStore.selected-group-projects.length {
+                                        ScriptGroupStore.move-project(
+                                            ScriptGroupStore.selected-group-name,
+                                            proj.index,
+                                            ScriptGroupStore.selected-group-projects[idx + 1].index
+                                        );
+                                    }
+                                }
+
+                                handle-touch := TouchArea {
+                                    mouse-cursor: row-resize;
+                                    pointer-event(ev) => {
+                                        if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                                            root.drag-from-idx = idx;
+                                            root.drag-from-proj-index = proj.index;
+                                            root.drag-target-idx = idx;
+                                        } else if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left {
+                                            if root.drag-from-idx >= 0 && root.drag-target-idx >= 0 && root.drag-target-idx < ScriptGroupStore.selected-group-projects.length && root.drag-target-idx != root.drag-from-idx {
+                                                ScriptGroupStore.move-project(
+                                                    ScriptGroupStore.selected-group-name,
+                                                    root.drag-from-proj-index,
+                                                    ScriptGroupStore.selected-group-projects[root.drag-target-idx].index
+                                                );
+                                            }
+                                            root.drag-from-idx = -1;
+                                            root.drag-from-proj-index = -1;
+                                            root.drag-target-idx = -1;
+                                        } else if ev.kind == PointerEventKind.cancel {
+                                            root.drag-from-idx = -1;
+                                            root.drag-from-proj-index = -1;
+                                            root.drag-target-idx = -1;
+                                        }
+                                    }
+                                    moved => {
+                                        if root.drag-from-idx == idx && row-rect.height > 0px {
+                                            root.drag-target-idx = max(0, min(
+                                                ScriptGroupStore.selected-group-projects.length - 1,
+                                                idx + round((self.mouse-y - self.pressed-y) / (row-rect.height + 5px))
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Compact toggle switch
+                            row-switch := BgiSwitch {
+                                checked: proj.enabled;
+                                a11y-label: proj.name;
+                                y: (parent.height - self.height) / 2;
+                                toggled(v) => { ScriptGroupStore.toggle-project(ScriptGroupStore.selected-group-name, proj.index, v); }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                alignment: center;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text { text: (idx + 1) + ". " + proj.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; overflow: elide; min-width: 0px; vertical-alignment: center; }
+                                    BgiBadge { label: proj.project-type == "Pathing" ? "采集路线" : ((proj.project-type == "Javascript" || proj.project-type == "JsScript") ? "自动化脚本" : (proj.project-type == "Builtin" ? "内置任务" : "其他任务")); y: (parent.height - self.height) / 2; }
+                                    if proj.run-num > 1 : BgiBadge { label: "×" + proj.run-num; text-color: Theme.text-secondary; bg-color: Theme.bg-subtle-btn; bordered: true; y: (parent.height - self.height) / 2; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                if proj.project-type == "Pathing" && proj.folder-name != "" && proj.folder-name != proj.name : Text {
+                                    text: proj.folder-name;
+                                    font-size: Theme.font-caption;
+                                    color: Theme.text-muted;
+                                    overflow: elide;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 4px;
+                                alignment: center;
+                                run-btn := BgiButton {
+                                    variant: row-active ? ButtonVariant.soft-blue : ButtonVariant.ghost;
+                                    enabled: !root.task-busy;
+                                    compact: true;
+                                    has-icon: true;
+                                    icon-name: IconName.play;
+                                    tooltip: "从此项开始运行";
+                                    opacity: row-active ? 1.0 : 0.72;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { ScriptGroupStore.start-group(ScriptGroupStore.selected-group-name, proj.index); }
+                                }
+                                edit-btn := BgiButton {
+                                    variant: ButtonVariant.ghost;
+                                    compact: true;
+                                    has-icon: true;
+                                    icon-name: IconName.settings;
+                                    tooltip: "编辑次数与参数";
+                                    opacity: row-active ? 1.0 : 0.70;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { ScriptGroupStore.edit-project(ScriptGroupStore.selected-group-name, proj.index); }
+                                }
+                                del-btn := BgiButton {
+                                    variant: ButtonVariant.ghost-danger;
+                                    compact: true;
+                                    has-icon: true;
+                                    icon-name: IconName.trash;
+                                    tooltip: "从合集中移除";
+                                    opacity: row-active ? 1.0 : 0.70;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { ScriptGroupStore.remove-project(ScriptGroupStore.selected-group-name, proj.index); }
+                                }
+                            }
+                        }
+                    }
+                    if ScriptGroupStore.selected-group-projects.length == 0 : VerticalLayout {
+                        spacing: 8px;
+                        BgiEmptyState {
+                            title: "该任务合集暂无项目";
+                            description: "可在「采集路线」或「脚本管理」页面中添加路线或脚本到此合集。";
+                            icon-name: IconName.folder;
+                            action-label: "去采集路线添加";
+                            action-clicked => { root.open-pathing-tab(); }
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            BgiButton {
+                                label: "或去脚本管理添加";
+                                variant: ButtonVariant.ghost;
+                                compact: true;
+                                clicked => { root.open-scripts-tab(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -10,6 +10,7 @@ members = [
     "crates/bgi-pathing",
     "crates/bgi-script",
     "crates/bgi-task",
+    "crates/bgi-ui-slint",
     "crates/bgi-ui",
     "crates/bgi-app",
 ]
@@ -90,6 +91,14 @@ windows = { version = "0.62.2", features = [
     "Graphics_DirectX_Direct3D11",
     "System",
 ] }
+
+[profile.dev.package.bgi-ui-slint]
+opt-level = 0
+debug = false
+codegen-units = 256
+
+[profile.release.package.bgi-ui-slint]
+codegen-units = 16
 
 [profile.release]
 lto = "thin"

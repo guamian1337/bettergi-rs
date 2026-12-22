@@ -247,6 +247,10 @@ pub struct RepoCatalogSnapshot {
     #[serde(default)]
     pub subscribed_paths: Vec<String>,
     pub updatable_count: usize,
+    #[serde(default)]
+    pub entries_rev: u64,
+    #[serde(default)]
+    pub sub_rev: u64,
 }
 
 /// JS 脚本 `settings.json` 控件定义摘要（用于 UI 动态表单渲染）。

@@ -4,6 +4,7 @@
 //! 校验帧缓冲非全黑、非纯色且浅色主题亮度高于深色主题。
 
 use std::cell::RefCell;
+use bgi_ui::ShellStore;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::cell::Cell;
@@ -178,8 +179,8 @@ fn toast_renders_compactly_and_clears() {
     let mut base = vec![Rgb8Pixel::default(); (w * h) as usize];
     render_frame(&mut base);
 
-    app.set_toast_text("测试紧凑通知".into());
-    app.set_toast_is_error(false);
+    app.global::<ShellStore>().set_toast_text("测试紧凑通知".into());
+    app.global::<ShellStore>().set_toast_is_error(false);
     let mut with_toast = vec![Rgb8Pixel::default(); (w * h) as usize];
     render_frame(&mut with_toast);
 
@@ -195,7 +196,7 @@ fn toast_renders_compactly_and_clears() {
         "Toast 占用面积过大（疑似高度未约束）: changed={changed_pixels}/{total_pixels}"
     );
 
-    app.set_toast_text("".into());
+    app.global::<ShellStore>().set_toast_text("".into());
     let mut cleared = vec![Rgb8Pixel::default(); (w * h) as usize];
     render_frame(&mut cleared);
     assert_eq!(base, cleared, "Toast 清除后画面应恢复原样");

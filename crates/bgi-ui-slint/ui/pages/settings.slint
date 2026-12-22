@@ -1,0 +1,811 @@
+import { Theme } from "../theme.slint";
+import { SettingsStore } from "../stores.slint";
+import { BgiButton, ButtonVariant, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiSubTab, BgiSubTabBar, BgiBadge, BgiComboBox } from "../components.slint";
+
+component PresetCard inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> active: false;
+    callback clicked();
+
+    horizontal-stretch: 1;
+    background: transparent;
+    accessible-role: button;
+    accessible-label: root.title;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: Theme.radius-block;
+        background: root.active ? Theme.soft-blue : (touch.has-hover ? Theme.bg-hover : Theme.bg-card-alt);
+        border-width: card-focus.has-focus ? 1.5px : 1px;
+        border-color: card-focus.has-focus ? Theme.accent-sky : (root.active ? Theme.accent-blue : Theme.border-subtle);
+        animate background { duration: Theme.anim-fast; }
+        animate border-color { duration: Theme.anim-fast; }
+    }
+
+    card-focus := FocusScope {
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == Key.Space || ev.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 3px;
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: root.title;
+                font-size: Theme.font-ui;
+                font-weight: 600;
+                color: root.active ? Theme.text-sky : Theme.text-primary;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: root.active ? Theme.accent-blue : Theme.border-strong;
+                y: (parent.height - self.height) / 2;
+            }
+        }
+        Text {
+            text: root.subtitle;
+            font-size: Theme.font-caption;
+            color: root.active ? Theme.text-secondary : Theme.text-muted;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component SettingSegmentRow inherits Rectangle {
+    in property <string> title;
+    in property <string> description: "";
+    in property <string> badge-label: "";
+    in property <bool> badge-warn: false;
+
+    border-radius: Theme.radius-block;
+    background: row-touch.has-hover ? Theme.bg-row-hover : transparent;
+    animate background { duration: Theme.anim-fast; }
+
+    row-touch := TouchArea {}
+
+    HorizontalLayout {
+        padding-top: 7px;
+        padding-bottom: 7px;
+        spacing: 12px;
+        alignment: space-between;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    text: root.title;
+                    font-size: Theme.font-ui;
+                    font-weight: 500;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                }
+                if root.badge-label != "" : BgiBadge {
+                    label: root.badge-label;
+                    text-color: root.badge-warn ? Theme.text-amber : Theme.text-green;
+                    bg-color: root.badge-warn ? Theme.soft-amber : Theme.soft-green;
+                    y: (parent.height - self.height) / 2;
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.description != "" : Text {
+                text: root.description;
+                font-size: Theme.font-caption;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+        }
+
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            @children
+        }
+    }
+}
+
+component NotifyChannelCard inherits Rectangle {
+    in property <string> title;
+    in property <string> description: "";
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+
+    border-radius: Theme.radius-block;
+    background: root.checked ? Theme.bg-card-alt : transparent;
+    border-width: 1px;
+    border-color: root.checked ? Theme.border-strong : Theme.border-subtle;
+    clip: true;
+    animate background { duration: Theme.anim-fast; }
+    animate border-color { duration: Theme.anim-fast; }
+
+    Rectangle {
+        visible: root.checked;
+        x: 0px;
+        y: 0px;
+        width: 3px;
+        height: 100%;
+        background: Theme.accent-blue;
+    }
+
+    VerticalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: 4px;
+        padding-bottom: root.checked ? 10px : 4px;
+        spacing: root.checked ? 8px : 0px;
+
+        BgiToggleRow {
+            title: root.title;
+            description: root.description;
+            checked <=> root.checked;
+            toggled(v) => { root.toggled(v); }
+        }
+
+        VerticalLayout {
+            spacing: 8px;
+            @children
+        }
+    }
+}
+
+export component SettingsPage inherits VerticalLayout {
+    in-out property <int> sub-tab: 0; // 0=常规设置, 1=性能与超时, 2=消息通知, 3=关于
+
+    // General
+    in-out property <bool> dark-theme: true;
+
+    // Performance & Limits
+    in-out property <string> limit-fishing-timeout;
+
+    // Notifications
+
+    callback toggle-theme(bool);
+    callback open-hotkeys-tab();
+
+    padding: 14px;
+    spacing: 10px;
+
+    HorizontalLayout {
+        alignment: center;
+        HorizontalLayout {
+            width: min(max(320px, root.width - 44px), 860px);
+            BgiSubTabBar {
+                for label[idx] in ["常规设置", "性能与超时", "消息通知", "关于"] : BgiSubTab {
+                    label: label;
+                    active: root.sub-tab == idx;
+                    clicked => { root.sub-tab = idx; }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+
+    Flickable {
+        vertical-stretch: 1;
+        content-width: self.width;
+        content-height: settings-wrap.preferred-height;
+        settings-wrap := HorizontalLayout {
+            width: parent.width;
+            alignment: center;
+
+            VerticalLayout {
+                width: min(max(320px, root.width - 44px), 860px);
+                spacing: 12px;
+                alignment: start;
+
+            if root.sub-tab == 0 : VerticalLayout {
+                spacing: 10px;
+
+                BgiCard {
+                    accessible-role: groupbox;
+                    accessible-label: "外观与基础配置";
+                    title: "外观与基础配置";
+
+                    SettingSegmentRow {
+                        title: "界面主题";
+                        description: root.dark-theme ? "深色护眼主题，适合长时间挂机与暗光环境" : "浅色明亮主题，高对比度清晰通透";
+                        BgiSubTabBar {
+                            y: (parent.height - self.height) / 2;
+                            for label[idx] in ["深色", "浅色"] : BgiSubTab {
+                                label: label;
+                                active: idx == 0 ? root.dark-theme : !root.dark-theme;
+                                clicked => { root.dark-theme = idx == 0; root.toggle-theme(idx == 0); }
+                            }
+                        }
+                    }
+
+                    BgiToggleRow {
+                        title: "失焦时自动激活游戏窗口";
+                        description: "关闭后切出游戏窗口时会自动暂停，切回窗口后继续";
+                        checked <=> SettingsStore.restore-focus-on-lost;
+                        toggled(_) => { SettingsStore.save-general-settings(); }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-divider; }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow {
+                            horizontal-stretch: 1;
+                            label: "优先绑定的游戏版本";
+                            label-width: 132px;
+                            text <=> SettingsStore.preferred-process;
+                            placeholder: "YuanShen.exe / GenshinImpact.exe";
+                            edited(_) => { SettingsStore.save-general-settings(); }
+                            accepted(_) => { SettingsStore.save-general-settings(); }
+                        }
+                        BgiSubTabBar {
+                            y: (parent.height - self.height) / 2;
+                            for item in [
+                                { label: "国服", proc: "YuanShen.exe" },
+                                { label: "国际服", proc: "GenshinImpact.exe" },
+                            ] : BgiSubTab {
+                                label: item.label;
+                                active: SettingsStore.preferred-process == item.proc;
+                                clicked => { SettingsStore.preferred-process = item.proc; SettingsStore.save-general-settings(); }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        BgiInputRow {
+                            horizontal-stretch: 1;
+                            label: "资源目录";
+                            label-width: 132px;
+                            text <=> SettingsStore.assets-dir;
+                            placeholder: "留空使用默认 assets 目录";
+                            edited(_) => { SettingsStore.save-general-settings(); }
+                            accepted(_) => { SettingsStore.save-general-settings(); }
+                        }
+                        if SettingsStore.assets-dir != "" : BgiButton {
+                            label: "恢复默认";
+                            variant: ButtonVariant.ghost;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { SettingsStore.assets-dir = ""; SettingsStore.save-general-settings(); }
+                        }
+                    }
+                }
+
+                BgiCard {
+                    accessible-role: groupbox;
+                    accessible-label: "传送设置";
+                    title: "传送设置";
+                    subtitle: "寻路或任务需要大地图传送时使用的定位方式，切换后即时生效。";
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        PresetCard {
+                            title: "默认传送（推荐）";
+                            subtitle: "标准大地图拖动与锚点识别，稳定性高，适合绝大多数机器与路线。";
+                            active: SettingsStore.teleport-mode-idx == 0;
+                            clicked => { SettingsStore.teleport-mode-idx = 0; SettingsStore.save-general-settings(); }
+                        }
+                        PresetCard {
+                            title: "高速传送（低延迟）";
+                            subtitle: "高速大地图定位算法，跨国与长距离传送更快，支持按帧率微调延时。";
+                            active: SettingsStore.teleport-mode-idx == 1;
+                            clicked => { SettingsStore.teleport-mode-idx = 1; SettingsStore.save-general-settings(); }
+                        }
+                    }
+
+                    if SettingsStore.teleport-mode-idx == 1 : Rectangle {
+                        border-radius: Theme.radius-block;
+                        background: Theme.bg-card-alt;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: "延时预设";
+                                    width: 92px;
+                                    font-size: Theme.font-body;
+                                    font-weight: 600;
+                                    color: Theme.text-secondary;
+                                    vertical-alignment: center;
+                                }
+                                BgiSubTabBar {
+                                    for item in [
+                                        { label: "极速 0.6×", val: 2 },
+                                        { label: "默认 1.0×", val: 4 },
+                                        { label: "稳健 1.4×", val: 6 },
+                                        { label: "低帧 2.0×", val: 9 },
+                                    ] : BgiSubTab {
+                                        label: item.label;
+                                        active: SettingsStore.gemini-tp-op-delay-idx == item.val && SettingsStore.gemini-tp-recog-delay-idx == item.val;
+                                        clicked => {
+                                            SettingsStore.gemini-tp-op-delay-idx = item.val;
+                                            SettingsStore.gemini-tp-recog-delay-idx = item.val;
+                                            SettingsStore.save-general-settings();
+                                        }
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            HorizontalLayout {
+                                spacing: 14px;
+                                HorizontalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 8px;
+                                    Text { text: "操作间隔倍率"; width: 92px; font-size: Theme.font-body; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; }
+                                    BgiComboBox {
+                                        horizontal-stretch: 1;
+                                        min-width: 120px;
+                                        height: 30px;
+                                        model: ["0.2× (极快)", "0.4×", "0.6× (较快)", "0.8×", "1.0× (默认)", "1.2×", "1.4× (稳健)", "1.6×", "1.8×", "2.0× (低帧/高延迟)", "2.2×", "2.4×", "2.6×", "2.8×", "3.0× (极慢)"];
+                                        current-index <=> SettingsStore.gemini-tp-op-delay-idx;
+                                        selected(_) => { SettingsStore.save-general-settings(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 8px;
+                                    Text { text: "识别等待倍率"; width: 92px; font-size: Theme.font-body; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; }
+                                    BgiComboBox {
+                                        horizontal-stretch: 1;
+                                        min-width: 120px;
+                                        height: 30px;
+                                        model: ["0.2× (极快)", "0.4×", "0.6× (较快)", "0.8×", "1.0× (默认)", "1.2×", "1.4× (稳健)", "1.6×", "1.8×", "2.0× (低帧/高延迟)", "2.2×", "2.4×", "2.6×", "2.8×", "3.0× (极慢)"];
+                                        current-index <=> SettingsStore.gemini-tp-recog-delay-idx;
+                                        selected(_) => { SettingsStore.save-general-settings(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                BgiCard {
+                    accessible-role: groupbox;
+                    accessible-label: "渲染、抓屏与识别引擎";
+                    title: "渲染、抓屏与识别引擎";
+                    subtitle: "按使用场景一键套用预设，或在下方分段切换单项策略。";
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        PresetCard {
+                            title: "日常推荐";
+                            subtitle: "自动渲染 · 自动抓屏 · 高精度识别 · 省内存";
+                            active: SettingsStore.ui-render-mode-idx == 0 && SettingsStore.wgc-readback-mode-idx == 0 && SettingsStore.ocr-backend-idx == 0 && SettingsStore.map-gray-mode-idx == 0;
+                            clicked => {
+                                SettingsStore.ui-render-mode-idx = 0;
+                                SettingsStore.wgc-readback-mode-idx = 0;
+                                SettingsStore.ocr-backend-idx = 0;
+                                SettingsStore.map-gray-mode-idx = 0;
+                                SettingsStore.save-general-settings();
+                            }
+                        }
+                        PresetCard {
+                            title: "多开 / 远程桌面";
+                            subtitle: "纯 CPU · 低延迟同步 · 轻量识别 · 省内存";
+                            active: SettingsStore.ui-render-mode-idx == 2 && SettingsStore.wgc-readback-mode-idx == 1 && SettingsStore.ocr-backend-idx == 1 && SettingsStore.map-gray-mode-idx == 0;
+                            clicked => {
+                                SettingsStore.ui-render-mode-idx = 2;
+                                SettingsStore.wgc-readback-mode-idx = 1;
+                                SettingsStore.ocr-backend-idx = 1;
+                                SettingsStore.map-gray-mode-idx = 0;
+                                SettingsStore.save-general-settings();
+                            }
+                        }
+                        PresetCard {
+                            title: "本地高性能";
+                            subtitle: "显卡加速 · 双缓冲高帧 · 高精度识别 · 全量常驻";
+                            active: SettingsStore.ui-render-mode-idx == 1 && SettingsStore.wgc-readback-mode-idx == 2 && SettingsStore.ocr-backend-idx == 0 && SettingsStore.map-gray-mode-idx == 1;
+                            clicked => {
+                                SettingsStore.ui-render-mode-idx = 1;
+                                SettingsStore.wgc-readback-mode-idx = 2;
+                                SettingsStore.ocr-backend-idx = 0;
+                                SettingsStore.map-gray-mode-idx = 1;
+                                SettingsStore.save-general-settings();
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-divider; }
+
+                    SettingSegmentRow {
+                        title: "界面渲染方式";
+                        badge-label: "重启生效";
+                        badge-warn: true;
+                        description: SettingsStore.ui-render-mode-idx == 0
+                            ? "本地优先显卡加速，远程桌面 (RDP) 自动切纯 CPU 防白屏"
+                            : (SettingsStore.ui-render-mode-idx == 1
+                                ? "强制显卡硬件加速，动画最流畅，适合本地独显/核显"
+                                : "不占用显存与 GPU 队列，适合多开、远程桌面或驱动异常");
+                        BgiSubTabBar {
+                            y: (parent.height - self.height) / 2;
+                            for label[idx] in ["自动", "显卡加速", "纯 CPU"] : BgiSubTab {
+                                label: label;
+                                active: SettingsStore.ui-render-mode-idx == idx;
+                                clicked => { SettingsStore.ui-render-mode-idx = idx; SettingsStore.save-general-settings(); }
+                            }
+                        }
+                    }
+
+                    SettingSegmentRow {
+                        title: "抓屏缓冲策略";
+                        badge-label: "即时生效";
+                        description: SettingsStore.wgc-readback-mode-idx == 0
+                            ? "低帧率零延迟同步，60FPS 高频抓帧时自动切双缓冲"
+                            : (SettingsStore.wgc-readback-mode-idx == 1
+                                ? "每帧立即同步回读，画面延迟最低，日常拾取与寻路首选"
+                                : "双缓冲流水线高帧更稳，但会多 1 帧画面延迟");
+                        BgiSubTabBar {
+                            y: (parent.height - self.height) / 2;
+                            for label[idx] in ["自动", "低延迟同步", "双缓冲高帧"] : BgiSubTab {
+                                label: label;
+                                active: SettingsStore.wgc-readback-mode-idx == idx;
+                                clicked => { SettingsStore.wgc-readback-mode-idx = idx; SettingsStore.save-general-settings(); }
+                            }
+                        }
+                    }
+
+                    SettingSegmentRow {
+                        title: "文字识别引擎";
+                        badge-label: "即时生效";
+                        description: SettingsStore.ocr-backend-idx == 0
+                            ? "标准高精度识别引擎（ONNX），精度与兼容性最佳"
+                            : "轻量省内存引擎（OpenCV），内存占用更低，适合多开";
+                        BgiSubTabBar {
+                            y: (parent.height - self.height) / 2;
+                            for label[idx] in ["标准高精度", "轻量省内存"] : BgiSubTab {
+                                label: label;
+                                active: SettingsStore.ocr-backend-idx == idx;
+                                clicked => { SettingsStore.ocr-backend-idx = idx; SettingsStore.save-general-settings(); }
+                            }
+                        }
+                    }
+
+                    SettingSegmentRow {
+                        title: "小地图内存策略";
+                        badge-label: "即时生效";
+                        description: SettingsStore.map-gray-mode-idx == 0
+                            ? "按需加载当前区域灰度图，约节省 430 MB 内存（推荐）"
+                            : "全提瓦特常驻内存，跨国零加载等待，需额外 ~430 MB 内存";
+                        BgiSubTabBar {
+                            y: (parent.height - self.height) / 2;
+                            for label[idx] in ["省内存模式", "全量常驻"] : BgiSubTab {
+                                label: label;
+                                active: SettingsStore.map-gray-mode-idx == idx;
+                                clicked => { SettingsStore.map-gray-mode-idx = idx; SettingsStore.save-general-settings(); }
+                            }
+                        }
+                    }
+                }
+                BgiCollapsibleCard {
+                    title: "高级与诊断选项（开发者）";
+                    subtitle: "用于问题反馈与算法调试，普通玩家保持默认即可。";
+                    expanded: false;
+                    BgiToggleRow {
+                        title: "自动识别角色 E 技能冷却";
+                        description: "辅助识别角色元素战技冷却与状态，普通玩家保持默认即可";
+                        checked <=> SettingsStore.enable-e-skill-classify;
+                        toggled(_) => { SettingsStore.save-general-settings(); }
+                    }
+                    BgiToggleRow {
+                        title: "开启全量诊断日志录制";
+                        description: "记录详细运行轨迹，仅在排查或反馈问题时开启";
+                        checked <=> SettingsStore.telemetry-jsonl-enabled;
+                        toggled(v) => { SettingsStore.toggle-telemetry(v); }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        BgiButton { label: "打开日志目录"; variant: ButtonVariant.subtle; compact: true; clicked => { SettingsStore.open-traces-dir(); } }
+                    }
+                }
+            }
+
+            if root.sub-tab == 1 : VerticalLayout {
+                spacing: 10px;
+                BgiCard {
+                    accessible-role: groupbox;
+                    accessible-label: "任务超时与安全上限";
+                    title: "任务超时与安全上限";
+                    subtitle: "单位为毫秒（1000 毫秒 = 1 秒，60000 = 1 分钟），防止任务异常卡死。";
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PresetCard {
+                            title: "标准默认（推荐）";
+                            subtitle: "领奖 30s · 开箱 60s · 采矿 3m";
+                            active: SettingsStore.limit-reward-timeout == "30000" && SettingsStore.limit-chest-timeout == "60000" && SettingsStore.limit-mining-timeout == "180000";
+                            clicked => {
+                                SettingsStore.limit-reward-clicks = "30";
+                                SettingsStore.limit-reward-timeout = "30000";
+                                SettingsStore.limit-chest-timeout = "60000";
+                                SettingsStore.limit-wood-timeout = "120000";
+                                root.limit-fishing-timeout = "300000";
+                                SettingsStore.limit-mining-timeout = "180000";
+                                SettingsStore.limit-mining-shots = "3";
+                                SettingsStore.save-task-limits();
+                            }
+                        }
+                        PresetCard {
+                            title: "宽松 / 低配防误停";
+                            subtitle: "全项超时 ×1.5，适合低帧或远程桌面";
+                            active: SettingsStore.limit-reward-timeout == "45000" && SettingsStore.limit-chest-timeout == "90000" && SettingsStore.limit-mining-timeout == "270000";
+                            clicked => {
+                                SettingsStore.limit-reward-clicks = "40";
+                                SettingsStore.limit-reward-timeout = "45000";
+                                SettingsStore.limit-chest-timeout = "90000";
+                                SettingsStore.limit-wood-timeout = "180000";
+                                root.limit-fishing-timeout = "450000";
+                                SettingsStore.limit-mining-timeout = "270000";
+                                SettingsStore.limit-mining-shots = "4";
+                                SettingsStore.save-task-limits();
+                            }
+                        }
+                        PresetCard {
+                            title: "紧凑快速失败";
+                            subtitle: "全项超时 ×0.7，异常卡住更快跳过";
+                            active: SettingsStore.limit-reward-timeout == "21000" && SettingsStore.limit-chest-timeout == "42000" && SettingsStore.limit-mining-timeout == "126000";
+                            clicked => {
+                                SettingsStore.limit-reward-clicks = "20";
+                                SettingsStore.limit-reward-timeout = "21000";
+                                SettingsStore.limit-chest-timeout = "42000";
+                                SettingsStore.limit-wood-timeout = "84000";
+                                root.limit-fishing-timeout = "210000";
+                                SettingsStore.limit-mining-timeout = "126000";
+                                SettingsStore.limit-mining-shots = "2";
+                                SettingsStore.save-task-limits();
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        border-radius: Theme.radius-block;
+                        background: Theme.bg-card-alt;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 24px;
+                                BgiInputRow { horizontal-stretch: 1; label: "领奖最大点击 (次)"; label-width: 126px; text <=> SettingsStore.limit-reward-clicks; placeholder: "30"; edited(_) => { SettingsStore.save-task-limits(); } }
+                                BgiInputRow { horizontal-stretch: 1; label: "领奖超时 (毫秒)"; label-width: 126px; text <=> SettingsStore.limit-reward-timeout; placeholder: "30000"; edited(_) => { SettingsStore.save-task-limits(); } }
+                            }
+                            HorizontalLayout {
+                                spacing: 24px;
+                                BgiInputRow { horizontal-stretch: 1; label: "开箱超时 (毫秒)"; label-width: 126px; text <=> SettingsStore.limit-chest-timeout; placeholder: "60000"; edited(_) => { SettingsStore.save-task-limits(); } }
+                                BgiInputRow { horizontal-stretch: 1; label: "砍树超时 (毫秒)"; label-width: 126px; text <=> SettingsStore.limit-wood-timeout; placeholder: "120000"; edited(_) => { SettingsStore.save-task-limits(); } }
+                            }
+                            HorizontalLayout {
+                                spacing: 24px;
+                                BgiInputRow { horizontal-stretch: 1; label: "钓鱼超时 (毫秒)"; label-width: 126px; text <=> root.limit-fishing-timeout; placeholder: "300000"; edited(_) => { SettingsStore.save-task-limits(); } }
+                                BgiInputRow { horizontal-stretch: 1; label: "采矿超时 (毫秒)"; label-width: 126px; text <=> SettingsStore.limit-mining-timeout; placeholder: "180000"; edited(_) => { SettingsStore.save-task-limits(); } }
+                            }
+                            HorizontalLayout {
+                                spacing: 24px;
+                                BgiInputRow { horizontal-stretch: 1; label: "采矿最大射击 (次)"; label-width: 126px; text <=> SettingsStore.limit-mining-shots; placeholder: "3"; edited(_) => { SettingsStore.save-task-limits(); } }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                        }
+                    }
+                }
+                BgiCollapsibleCard {
+                    title: "高级：运行耗时统计";
+                    subtitle: "用于排查帧率与调度延迟，普通玩家无需关注。";
+                    expanded: false;
+                    Text {
+                        text: SettingsStore.runtime-metrics-summary != "" ? SettingsStore.runtime-metrics-summary : "暂无管线指标采样。";
+                        font-size: Theme.font-body;
+                        color: Theme.text-sky;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if root.sub-tab == 2 : VerticalLayout {
+                spacing: 10px;
+                BgiCard {
+                    accessible-role: groupbox;
+                    accessible-label: "全局推送与权限设置";
+                    title: "全局推送与权限设置";
+                    BgiToggleRow {
+                        title: "允许自动化脚本联网访问 (HTTP)";
+                        description: "关闭后自动化脚本无法发起外部网络请求，可提升运行安全性";
+                        checked <=> SettingsStore.notify-allow-js-http;
+                        toggled(_) => { SettingsStore.save-notification-config(); }
+                    }
+                    BgiToggleRow {
+                        title: "允许自动化脚本发送外部通知";
+                        description: "允许自动化脚本调用下方已启用的推送通道发送提醒";
+                        checked <=> SettingsStore.notify-js-enabled;
+                        toggled(_) => { SettingsStore.save-notification-config(); }
+                    }
+                    BgiToggleRow {
+                        title: "包含任务事件通知";
+                        description: "任务完成、异常中断或急停时自动推送汇总消息";
+                        checked <=> SettingsStore.notify-include-task-events;
+                        toggled(_) => { SettingsStore.save-notification-config(); }
+                    }
+                    Rectangle { height: 1px; background: Theme.border-divider; }
+                    if root.width >= 680px : HorizontalLayout {
+                        spacing: 10px;
+                        BgiInputRow { width: 256px; label: "服务器时区偏移 (分钟)"; label-width: 152px; input-width: 96px; text <=> SettingsStore.notify-server-tz-offset; placeholder: "480"; edited(_) => { SettingsStore.save-notification-config(); } }
+                        BgiSubTabBar {
+                            y: (parent.height - self.height) / 2;
+                            for item in [
+                                { label: "亚服/国服 +8", offset: "480" },
+                                { label: "欧服 +1", offset: "60" },
+                                { label: "美服 -5", offset: "-300" },
+                            ] : BgiSubTab {
+                                label: item.label;
+                                active: SettingsStore.notify-server-tz-offset == item.offset;
+                                clicked => { SettingsStore.notify-server-tz-offset = item.offset; SettingsStore.save-notification-config(); }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    if root.width < 680px : VerticalLayout {
+                        spacing: 8px;
+                        BgiInputRow { width: 256px; label: "服务器时区偏移 (分钟)"; label-width: 152px; input-width: 96px; text <=> SettingsStore.notify-server-tz-offset; placeholder: "480"; edited(_) => { SettingsStore.save-notification-config(); } }
+                        HorizontalLayout {
+                            BgiSubTabBar {
+                                for item in [
+                                    { label: "亚服/国服 +8", offset: "480" },
+                                    { label: "欧服 +1", offset: "60" },
+                                    { label: "美服 -5", offset: "-300" },
+                                ] : BgiSubTab {
+                                    label: item.label;
+                                    active: SettingsStore.notify-server-tz-offset == item.offset;
+                                    clicked => { SettingsStore.notify-server-tz-offset = item.offset; SettingsStore.save-notification-config(); }
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
+
+                BgiCard {
+                    accessible-role: groupbox;
+                    accessible-label: "通知通道配置";
+                    title: "通知通道配置";
+                    subtitle: "开启对应通道并填写地址后，点右侧「测试」验证推送；iOS 推荐 Bark，群通知推荐飞书。";
+
+                    NotifyChannelCard {
+                        title: "飞书群机器人推送";
+                        description: "适合国内团队群或个人自建通知群";
+                        checked <=> SettingsStore.notify-feishu-enabled;
+                        toggled(_) => { SettingsStore.save-notification-config(); }
+                        if SettingsStore.notify-feishu-enabled : HorizontalLayout {
+                            spacing: 8px;
+                            BgiInputRow { horizontal-stretch: 1; label: "推送地址"; label-width: 96px; text <=> SettingsStore.notify-feishu-url; placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/..."; edited(_) => { SettingsStore.save-notification-config(); } }
+                            BgiButton { label: "测试"; variant: ButtonVariant.soft-blue; compact: true; enabled: SettingsStore.notify-feishu-url != ""; y: (parent.height - self.height) / 2; clicked => { SettingsStore.test-notification("feishu"); } }
+                        }
+                    }
+
+                    NotifyChannelCard {
+                        title: "Bark 推送（iOS 推荐）";
+                        description: "苹果手机零延迟弹窗推送，支持自建服务端";
+                        checked <=> SettingsStore.notify-bark-enabled;
+                        toggled(_) => { SettingsStore.save-notification-config(); }
+                        if SettingsStore.notify-bark-enabled : VerticalLayout {
+                            spacing: 8px;
+                            BgiInputRow { horizontal-stretch: 1; label: "Bark 端点"; label-width: 96px; text <=> SettingsStore.notify-bark-endpoint; placeholder: "https://api.day.app"; edited(_) => { SettingsStore.save-notification-config(); } }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                BgiInputRow { horizontal-stretch: 1; label: "设备密钥"; label-width: 96px; text <=> SettingsStore.notify-bark-keys; placeholder: "App 内复制的 Key"; edited(_) => { SettingsStore.save-notification-config(); } }
+                                BgiButton { label: "测试"; variant: ButtonVariant.soft-blue; compact: true; enabled: SettingsStore.notify-bark-endpoint != "" && SettingsStore.notify-bark-keys != ""; y: (parent.height - self.height) / 2; clicked => { SettingsStore.test-notification("bark"); } }
+                            }
+                        }
+                    }
+
+                    NotifyChannelCard {
+                        title: "自定义推送地址（Webhook）";
+                        description: "向指定接收地址推送任务状态消息，适合自建推送服务";
+                        checked <=> SettingsStore.notify-webhook-enabled;
+                        toggled(_) => { SettingsStore.save-notification-config(); }
+                        if SettingsStore.notify-webhook-enabled : HorizontalLayout {
+                            spacing: 8px;
+                            BgiInputRow { horizontal-stretch: 1; label: "推送地址"; label-width: 96px; text <=> SettingsStore.notify-webhook-url; placeholder: "https://example.com/webhook（接收 JSON 推送）"; edited(_) => { SettingsStore.save-notification-config(); } }
+                            BgiButton { label: "测试"; variant: ButtonVariant.soft-blue; compact: true; enabled: SettingsStore.notify-webhook-url != ""; y: (parent.height - self.height) / 2; clicked => { SettingsStore.test-notification("webhook"); } }
+                        }
+                    }
+
+                    NotifyChannelCard {
+                        title: "Discord 消息推送";
+                        description: "通过频道推送地址发送任务状态卡片";
+                        checked <=> SettingsStore.notify-discord-enabled;
+                        toggled(_) => { SettingsStore.save-notification-config(); }
+                        if SettingsStore.notify-discord-enabled : HorizontalLayout {
+                            spacing: 8px;
+                            BgiInputRow { horizontal-stretch: 1; label: "频道推送地址"; label-width: 96px; text <=> SettingsStore.notify-discord-url; placeholder: "https://discord.com/api/webhooks/..."; edited(_) => { SettingsStore.save-notification-config(); } }
+                            BgiButton { label: "测试"; variant: ButtonVariant.soft-blue; compact: true; enabled: SettingsStore.notify-discord-url != ""; y: (parent.height - self.height) / 2; clicked => { SettingsStore.test-notification("discord"); } }
+                        }
+                    }
+
+                    NotifyChannelCard {
+                        title: "Telegram 机器人推送";
+                        description: "通过 Telegram 机器人私聊或群组推送";
+                        checked <=> SettingsStore.notify-telegram-enabled;
+                        toggled(_) => { SettingsStore.save-notification-config(); }
+                        if SettingsStore.notify-telegram-enabled : VerticalLayout {
+                            spacing: 8px;
+                            BgiInputRow { horizontal-stretch: 1; label: "机器人密钥"; label-width: 96px; text <=> SettingsStore.notify-telegram-token; placeholder: "Bot Token，如 123456:ABC-DEF..."; edited(_) => { SettingsStore.save-notification-config(); } }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                BgiInputRow { horizontal-stretch: 1; label: "对话 ID"; label-width: 96px; text <=> SettingsStore.notify-telegram-chat-id; placeholder: "Chat ID（数字 ID）"; edited(_) => { SettingsStore.save-notification-config(); } }
+                                BgiButton { label: "测试"; variant: ButtonVariant.soft-blue; compact: true; enabled: SettingsStore.notify-telegram-token != "" && SettingsStore.notify-telegram-chat-id != ""; y: (parent.height - self.height) / 2; clicked => { SettingsStore.test-notification("telegram"); } }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.sub-tab == 3 : BgiCard {
+                accessible-role: groupbox;
+                accessible-label: "关于 BetterGI-RS";
+                title: "关于 BetterGI-RS";
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "BetterGI-RS";
+                        font-size: Theme.font-title;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+                    BgiBadge {
+                        label: "v0.67.0";
+                        text-color: Theme.text-sky;
+                        bg-color: Theme.soft-blue;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    BgiBadge {
+                        label: "GPL-3.0-only";
+                        text-color: Theme.text-green;
+                        bg-color: Theme.soft-green;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                Text {
+                    text: "开源免费的原神自动化辅助工具（Rust 原生重构版），基于 Slint 桌面界面、OpenCV 5.1 计算机视觉与双引擎 OCR 推理。";
+                    font-size: Theme.font-body;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    BgiBadge { label: "Rust"; text-color: Theme.text-secondary; bg-color: Theme.bg-card-alt; bordered: true; }
+                    BgiBadge { label: "Slint UI"; text-color: Theme.text-secondary; bg-color: Theme.bg-card-alt; bordered: true; }
+                    BgiBadge { label: "OpenCV 5.1"; text-color: Theme.text-secondary; bg-color: Theme.bg-card-alt; bordered: true; }
+                    BgiBadge { label: "ONNX Runtime"; text-color: Theme.text-secondary; bg-color: Theme.bg-card-alt; bordered: true; }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+            }
+        }
+    }
+}

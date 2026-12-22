@@ -3,6 +3,7 @@ export enum ButtonVariant {
     soft-blue,
     success,
     danger,
+    ghost-danger,
     subtle,
     ghost,
 }
@@ -44,11 +45,19 @@ export global Theme {
     out property <color> bg-subtle-btn: dark ? #263044 : #eef2f7;
     out property <color> bg-subtle-btn-hover: dark ? #33415c : #dde5ef;
 
-    out property <color> border-subtle: dark ? rgba(255, 255, 255, 0.09) : #cbd5e1;
+    out property <color> border-subtle: dark ? rgba(255, 255, 255, 0.11) : #cbd5e1;
     out property <color> border-hairline: dark ? rgba(255, 255, 255, 0.06) : rgba(15, 23, 42, 0.08);
     out property <color> border-divider: dark ? rgba(255, 255, 255, 0.06) : #e2e8f0;
-    out property <color> border-strong: dark ? #3a4762 : #94a3b8;
+    out property <color> border-strong: dark ? #586b8a : #7b8ba1;
     out property <color> card-shadow: dark ? transparent : rgba(15, 23, 42, 0.06);
+    out property <color> toast-shadow: dark ? rgba(0, 0, 0, 0.45) : rgba(15, 23, 42, 0.14);
+    out property <color> modal-shadow: dark ? rgba(0, 0, 0, 0.45) : rgba(15, 23, 42, 0.22);
+    out property <color> modal-backdrop: dark ? rgba(0, 0, 0, 0.55) : rgba(15, 23, 42, 0.42);
+    out property <color> border-switch-thumb: dark ? transparent : rgba(15, 23, 42, 0.14);
+    out property <color> border-soft-blue: dark ? rgba(37, 99, 235, 0.45) : rgba(37, 99, 235, 0.28);
+    out property <color> toast-border-info: dark ? rgba(56, 189, 248, 0.38) : rgba(2, 132, 199, 0.32);
+    out property <color> toast-border-error: dark ? rgba(248, 113, 113, 0.38) : rgba(220, 38, 38, 0.32);
+    out property <color> text-on-accent: #ffffff;
 
     // Unified chrome & segmented control surface tokens
     out property <color> bg-chrome-pill: dark ? rgba(255, 255, 255, 0.04) : rgba(15, 23, 42, 0.04);
@@ -58,13 +67,18 @@ export global Theme {
     out property <color> bg-seg-thumb: dark ? #1f2838 : #ffffff;
     out property <color> border-seg-thumb: dark ? rgba(255, 255, 255, 0.10) : rgba(15, 23, 42, 0.08);
     out property <color> shadow-seg-thumb: dark ? rgba(0, 0, 0, 0.28) : rgba(15, 23, 42, 0.08);
-    out property <color> bg-nav-badge: dark ? rgba(255, 255, 255, 0.06) : rgba(15, 23, 42, 0.06);
-    out property <color> bg-nav-badge-active: dark ? rgba(59, 130, 246, 0.18) : rgba(37, 99, 235, 0.11);
+    out property <color> bg-nav-badge: dark ? rgba(255, 255, 255, 0.06) : rgba(15, 23, 42, 0.10);
+    out property <color> bg-nav-badge-active: dark ? rgba(59, 130, 246, 0.18) : rgba(37, 99, 235, 0.14);
+
+    // Semantic disabled input tokens (WCAG AA readable in both dark & light modes)
+    out property <color> bg-input-disabled: dark ? #0e1420 : #f1f5f9;
+    out property <color> border-disabled: dark ? rgba(255, 255, 255, 0.08) : #cbd5e1;
+    out property <color> text-disabled: dark ? #8193ab : #526074;
 
     // WCAG AA contrast text tokens
     out property <color> text-primary: dark ? #f1f5f9 : #0f172a;
     out property <color> text-secondary: dark ? #a8b6cc : #334155;
-    out property <color> text-muted: dark ? #8b9bb4 : #475569;
+    out property <color> text-muted: dark ? #94a3b8 : #475569;
 
     // Accent fill / border colors
     out property <color> accent-blue: #2563eb;
@@ -76,33 +90,28 @@ export global Theme {
     out property <color> accent-amber: dark ? #f59e0b : #b45309;
     out property <color> accent-red: #dc2626;
     out property <color> accent-red-hover: #b91c1c;
-    out property <color> accent-purple: dark ? #a855f7 : #7e22ce;
 
     // High-contrast semantic text colors (WCAG AA on card/input/soft surfaces)
-    out property <color> text-sky: dark ? #7dd3fc : #0369a1;
-    out property <color> text-green: dark ? #4ade80 : #15803d;
+    out property <color> text-sky: dark ? #7dd3fc : #075985;
+    out property <color> text-green: dark ? #4ade80 : #166534;
     out property <color> text-amber: dark ? #fbbf24 : #92400e;
     out property <color> text-red: dark ? #f87171 : #b91c1c;
-    out property <color> text-purple: dark ? #c084fc : #7e22ce;
 
     out property <color> soft-blue: dark ? rgba(37, 99, 235, 0.18) : rgba(37, 99, 235, 0.10);
+    out property <color> soft-blue-hover: dark ? rgba(37, 99, 235, 0.28) : rgba(37, 99, 235, 0.16);
     out property <color> soft-sky: dark ? rgba(56, 189, 248, 0.15) : rgba(2, 132, 199, 0.10);
     out property <color> soft-green: dark ? rgba(34, 197, 94, 0.16) : rgba(21, 128, 61, 0.10);
     out property <color> soft-amber: dark ? rgba(245, 158, 11, 0.16) : rgba(180, 83, 9, 0.11);
     out property <color> soft-red: dark ? rgba(220, 38, 38, 0.18) : rgba(220, 38, 38, 0.10);
-    out property <color> soft-purple: dark ? rgba(168, 85, 247, 0.16) : rgba(126, 34, 206, 0.10);
 
-    out property <length> space-xs: 4px;
-    out property <length> space-s: 6px;
-    out property <length> space-m: 8px;
-    out property <length> space-l: 12px;
-
+    out property <length> font-micro: 10px;
     out property <length> font-caption: 11px;
     out property <length> font-body: 12px;
     out property <length> font-ui: 13px;
+    out property <length> font-heading: 15px;
     out property <length> font-title: 16px;
-    out property <length> font-display: 19px;
 
+    out property <length> radius-sm: 4px;
     out property <length> radius-card: 10px;
     out property <length> radius-block: 6px;
 

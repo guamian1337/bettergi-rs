@@ -1,0 +1,440 @@
+import {
+    Theme, RepoItem, ScriptGroupItem, GroupProjectItem, JsScriptItem, PathItem, LogItem,
+    LeaseItem, OneDragonStepRow, HotkeyItem, CommandPaletteItem, JsSettingField,
+} from "theme.slint";
+
+export global HomeStore {
+    in property <int> path-count: 0;
+    in property <int> group-count: 0;
+    in property <int> js-script-count: 0;
+    in-out property <bool> linked-start-enabled: true;
+    in-out property <bool> auto-enter-game-enabled: true;
+    in-out property <bool> auto-disable-hdr: true;
+    in-out property <string> genshin-install-path: "";
+    in-out property <string> genshin-start-args: "";
+    in property <[LogItem]> recent-logs: [];
+
+    callback launch-genshin();
+    callback detect-genshin-path();
+    callback browse-genshin-path();
+    callback save-genshin-start-config();
+}
+
+export global RepoStore {
+    in-out property <bool> repo-ready: false;
+    in-out property <bool> repo-updating: false;
+    in-out property <string> repo-folder-name: "";
+    in-out property <string> repo-time: "";
+    in-out property <string> repo-progress-text: "";
+    in-out property <int> repo-updatable-count: 0;
+    in-out property <int> repo-subscribed-count: 0;
+    in-out property <int> repo-channel-idx: 0;
+    in-out property <string> repo-custom-url: "";
+    in-out property <int> repo-category-filter: 0;
+    in-out property <[string]> repo-group-options: ["全部大类"];
+    in-out property <int> repo-group-idx: 0;
+    in-out property <[string]> repo-folder-options: ["全部目录"];
+    in-out property <int> repo-folder-idx: 0;
+    in-out property <string> repo-count-text: "";
+    in-out property <int> repo-alt-match-count: 0;
+    in-out property <string> repo-search-text: "";
+    in-out property <bool> repo-delete-local-on-unsub: false;
+    in-out property <[RepoItem]> repo-entries: [];
+
+    callback save-repo-config();
+    callback update-repo();
+    callback update-all-subscribed();
+    callback browse-import-zip();
+    callback import-repo-uri(string);
+    callback open-repos-dir();
+    callback reset-repo();
+    callback repo-filter-changed();
+    callback repo-delete-local-toggled(bool);
+    callback subscribe-entry(string);
+    callback subscribe-entry-to-group(string, string);
+    callback unsubscribe-entry(string);
+}
+
+export global ScriptGroupStore {
+    in-out property <[ScriptGroupItem]> script-groups: [];
+    in-out property <[string]> group-names: [];
+    in-out property <string> selected-group-name: "";
+    in-out property <bool> selected-group-notify: false;
+    in-out property <[GroupProjectItem]> selected-group-projects: [];
+    in-out property <string> script-group-progress-text: "";
+    in-out property <bool> script-group-running: false;
+    in-out property <string> new-group-name: "";
+    in-out property <string> rename-group-draft: "";
+
+    callback refresh-groups();
+    callback select-group(string);
+    callback create-group(string);
+    callback rename-group(string, string);
+    callback duplicate-group(string, string);
+    callback delete-group(string);
+    callback start-group(string, int);
+    callback stop-group();
+    callback set-group-notify(string, bool);
+    callback toggle-project(string, int, bool);
+    callback set-all-projects-enabled(string, bool);
+    callback move-project(string, int, int);
+    callback edit-project(string, int);
+    callback remove-project(string, int);
+}
+
+export global ScriptsStore {
+    in-out property <[JsScriptItem]> js-scripts: [];
+    in-out property <string> js-search-filter: "";
+    in-out property <string> js-count-text: "";
+    in-out property <bool> js-only-unadded: false;
+    in-out property <bool> js-only-has-settings: false;
+    in-out property <[string]> key-mouse-scripts: [];
+    in-out property <string> active-script-name: "";
+    in-out property <bool> key-mouse-recording: false;
+    in-out property <string> recording-save-name: "";
+
+    callback refresh-js-scripts();
+    callback js-filter-changed();
+    callback open-js-dir();
+    callback browse-import-js();
+    callback start-js-script(string);
+    callback stop-active-script();
+    callback open-js-settings(string);
+    callback add-js-to-group(string);
+    callback add-all-filtered-js-to-group();
+    callback start-key-mouse-script(string);
+    callback start-key-mouse-recording();
+    callback stop-key-mouse-recording(string);
+}
+
+export global PathingStore {
+    in-out property <string> pathing-dir: "";
+    in-out property <string> pathing-runs: "1";
+    in-out property <string> pathing-loop-delay-ms: "1000";
+    in-out property <bool> pathing-wait-loading: false;
+    in-out property <bool> pathing-auto-pick: true;
+    in-out property <string> path-search-filter: "";
+    in-out property <[string]> path-group-options: ["全部大类"];
+    in-out property <int> path-group-idx: 0;
+    in-out property <[string]> path-folder-options: ["全部目录"];
+    in-out property <int> path-folder-idx: 0;
+    in-out property <bool> path-only-unadded: false;
+    in-out property <string> path-count-text: "";
+    in-out property <string> path-target-group: "";
+    in-out property <string> active-path-file: "";
+    in-out property <bool> pathing-running: false;
+    in-out property <[PathItem]> path-items: [];
+
+    callback save-pathing-dir();
+    callback browse-pathing-dir();
+    callback open-pathing-dir();
+    callback browse-import-paths();
+    callback refresh-paths();
+    callback save-pathing-options();
+    callback path-filter-changed();
+    callback select-path(string);
+    callback add-path-to-group(string);
+    callback add-all-filtered-paths-to-group();
+    callback start-single-path(string);
+    callback start-pathing();
+    callback stop-pathing();
+}
+
+export global LogsStore {
+    in-out property <int> log-min-level-idx: 1;
+    in-out property <string> log-filter-text: "";
+    in-out property <[LogItem]> filtered-logs: [];
+
+    callback log-filter-changed();
+    callback clear-logs();
+    callback open-log-dir();
+}
+
+export global TriggersStore {
+    in-out property <bool> auto-pick-enabled: true;
+    in-out property <int> auto-pick-mode-idx: 0;
+    in-out property <bool> auto-pick-fuzzy: false;
+    in-out property <bool> auto-pick-rec-only: true;
+    in-out property <string> auto-pick-key: "F";
+    in-out property <string> auto-pick-custom-words: "";
+    in-out property <bool> auto-skip-enabled: false;
+    in-out property <bool> auto-skip-quick-advance: true;
+    in-out property <string> auto-skip-interval-ms: "200";
+    in-out property <int> auto-skip-option-mode-idx: 1;
+    in-out property <string> auto-skip-option-delay-ms: "300";
+    in-out property <bool> auto-skip-submit-goods: true;
+    in-out property <string> auto-skip-custom-options: "";
+    in-out property <bool> auto-eat-enabled: false;
+    in-out property <string> auto-eat-recover-ms: "1000";
+    in-out property <string> auto-eat-revive-ms: "2000";
+    in-out property <bool> quick-tp-enabled: false;
+    in-out property <string> quick-tp-list-delay-ms: "150";
+    in-out property <string> quick-tp-panel-delay-ms: "120";
+    in-out property <bool> quick-tp-require-alt: false;
+    in-out property <bool> skill-cd-enabled: false;
+    in-out property <bool> skill-cd-trigger-on-use: false;
+    in-out property <bool> skill-cd-hide-zero: false;
+    in-out property <string> skill-cd-px: "1520";
+    in-out property <string> skill-cd-py: "245";
+    in-out property <string> skill-cd-gap: "91.2";
+    in-out property <string> skill-cd-scale: "1.0";
+    in-out property <string> skill-cd-rules: "";
+    in-out property <bool> map-mask-enabled: false;
+    in-out property <bool> map-mask-waypoints: true;
+    in-out property <bool> map-mask-domains: true;
+    in-out property <string> map-mask-custom-json: "";
+    in-out property <bool> html-mask-enabled: false;
+    in-out property <bool> html-mask-click-through: true;
+    in-out property <string> html-mask-template: "";
+    in-out property <[LeaseItem]> trigger-leases: [];
+    in-out property <string> mask-overlay-status: "";
+    in-out property <string> map-markers-json-error: "";
+    callback toggle-auto-pick(bool);
+    callback save-auto-pick-options();
+    callback toggle-auto-skip(bool);
+    callback save-auto-skip-options();
+    callback toggle-auto-eat(bool);
+    callback save-auto-eat-options();
+    callback toggle-quick-tp(bool);
+    callback save-quick-tp-options();
+    callback save-skill-cd-config();
+    callback save-map-mask-config();
+    callback save-html-mask-config();
+}
+
+export global TasksStore {
+    in-out property <[string]> fight-strategy-names: ["(自动按队伍选择)"];
+    in-out property <int> fight-strategy-idx: 0;
+    in-out property <string> fight-team-names: "";
+    in-out property <string> fight-timeout-secs: "120";
+    in-out property <bool> fight-finish-detect: true;
+    in-out property <bool> fight-fast-check: false;
+    in-out property <bool> fight-kazuha-pickup: true;
+    in-out property <bool> fight-pick-drops: true;
+    in-out property <string> fight-guardian-slot: "0";
+    in-out property <[string]> domain-names: [];
+    in-out property <int> domain-idx: 0;
+    in-out property <string> domain-rounds: "0";
+    in-out property <string> domain-party-name: "";
+    in-out property <bool> domain-prefer-condensed: true;
+    in-out property <bool> domain-use-transient: false;
+    in-out property <bool> domain-use-fragile: false;
+    in-out property <string> boss-country: "蒙德";
+    in-out property <string> boss-name: "急冻树";
+    in-out property <string> boss-rounds: "2";
+    in-out property <bool> boss-return-statue: false;
+    in-out property <string> stygian-rounds: "3";
+    in-out property <bool> stygian-prefer-condensed: true;
+    in-out property <string> one-dragon-profile: "默认日常";
+    in-out property <bool> one-dragon-notify: true;
+    in-out property <[OneDragonStepRow]> one-dragon-steps: [];
+    in-out property <string> leyline-country: "蒙德";
+    in-out property <string> leyline-type: "启示之花";
+    in-out property <string> leyline-count: "4";
+    in-out property <bool> leyline-prefer-condensed: true;
+    in-out property <string> redeem-codes-text: "";
+    in-out property <string> auto-cook-interval-ms: "10";
+    in-out property <string> auto-cook-timeout-ms: "120000";
+    in-out property <bool> auto-cook-stop-on-recover: true;
+    in-out property <bool> music-use-capture: true;
+    in-out property <string> music-hold-min-ms: "80";
+    in-out property <string> macro-enhance-delay-ms: "100";
+    in-out property <string> macro-turn-dx: "200";
+    in-out property <string> profile-captured-at: "";
+    in-out property <string> profile-summary: "";
+    in-out property <[string]> profile-details: [];
+    in-out property <string> last-report-summary: "";
+    callback refresh-fight-strategies();
+    callback save-auto-fight();
+    callback start-auto-fight();
+    callback save-auto-domain();
+    callback start-auto-domain();
+    callback save-auto-boss();
+    callback start-auto-boss();
+    callback save-auto-stygian();
+    callback start-auto-stygian();
+    callback toggle-one-dragon-step(string, bool);
+    callback move-one-dragon-step(int, int);
+    callback save-one-dragon();
+    callback start-one-dragon();
+    callback save-leyline();
+    callback start-leyline();
+    callback start-one-key-expedition();
+    callback claim-current-rewards();
+    callback claim-visible-rewards();
+    callback start-serenitea-pot();
+    callback start-quick-buy();
+    callback start-quick-forge();
+    callback start-redeem-codes();
+    callback start-auto-cook();
+    callback save-auto-cook();
+    callback start-auto-wood(bool);
+    callback start-mining();
+    callback open-current-chest();
+    callback save-auto-music();
+    callback start-auto-music();
+    callback save-macro-config();
+    callback run-enhance-artifact();
+    callback run-turn-around();
+    callback probe-character-profile();
+    callback probe-weapon-details();
+    callback probe-talent-details();
+    callback probe-character-attributes();
+}
+
+export global CaptureStore {
+    in-out property <image> preview-image;
+    in-out property <bool> preview-enabled: false;
+    in-out property <int> capture-mode-idx: 0;
+    in-out property <bool> capture-no-render: false;
+    in-out property <string> preview-fps: "10";
+    in-out property <string> capture-stats-text: "";
+    in-out property <bool> frame-recording: false;
+    in-out property <bool> frame-replaying: false;
+    in-out property <string> record-dir-draft: "";
+    in-out property <string> cv-debug-summary: "";
+    in-out property <string> cv-ocr-text: "";
+    in-out property <[HotkeyItem]> hotkeys: [];
+    in-out property <[string]> raw-key-history: [];
+    callback set-capture-mode(int);
+    callback set-preview-enabled(bool);
+    callback set-capture-no-render(bool);
+    callback set-preview-fps();
+    callback toggle-frame-recording();
+    callback toggle-frame-replaying();
+    callback probe-minimap();
+    callback probe-bigmap();
+    callback probe-ocr();
+    callback probe-reward-cards();
+    callback probe-expedition();
+    callback probe-mining();
+    callback begin-hotkey-capture(string);
+    callback cancel-hotkey-capture();
+    callback reset-hotkey(string);
+    callback clear-hotkey(string);
+    callback reset-all-hotkeys();
+    callback test-input-key(int);
+}
+
+export global SettingsStore {
+    in-out property <string> preferred-process: "YuanShen.exe";
+    in-out property <string> assets-dir: "";
+    in-out property <bool> restore-focus-on-lost: false;
+    in-out property <int> map-gray-mode-idx: 0;
+    in-out property <int> ui-render-mode-idx: 0;
+    in-out property <int> wgc-readback-mode-idx: 0;
+    in-out property <int> ocr-backend-idx: 0;
+    in-out property <int> teleport-mode-idx: 0;
+    in-out property <int> gemini-tp-op-delay-idx: 4;
+    in-out property <int> gemini-tp-recog-delay-idx: 4;
+    in-out property <bool> enable-e-skill-classify: false;
+    in-out property <bool> telemetry-jsonl-enabled: false;
+    in-out property <string> runtime-metrics-summary: "";
+    in-out property <string> limit-reward-clicks: "30";
+    in-out property <string> limit-reward-timeout: "30000";
+    in-out property <string> limit-chest-timeout: "60000";
+    in-out property <string> limit-wood-timeout: "120000";
+    in-out property <string> limit-mining-timeout: "180000";
+    in-out property <string> limit-mining-shots: "3";
+    in-out property <bool> notify-allow-js-http: false;
+    in-out property <bool> notify-js-enabled: false;
+    in-out property <bool> notify-include-task-events: true;
+    in-out property <string> notify-server-tz-offset: "480";
+    in-out property <bool> notify-webhook-enabled: false;
+    in-out property <string> notify-webhook-url: "";
+    in-out property <bool> notify-discord-enabled: false;
+    in-out property <string> notify-discord-url: "";
+    in-out property <bool> notify-feishu-enabled: false;
+    in-out property <string> notify-feishu-url: "";
+    in-out property <bool> notify-bark-enabled: false;
+    in-out property <string> notify-bark-endpoint: "";
+    in-out property <string> notify-bark-keys: "";
+    in-out property <bool> notify-telegram-enabled: false;
+    in-out property <string> notify-telegram-token: "";
+    in-out property <string> notify-telegram-chat-id: "";
+    callback save-general-settings();
+    callback toggle-telemetry(bool);
+    callback open-traces-dir();
+    callback export-diagnostic-bundle();
+    callback save-task-limits();
+    callback save-notification-config();
+    callback test-notification(string);
+}
+
+export global ModalStore {
+    // Repo Subscription URI Import
+    in-out property <bool> repo-uri-modal-open: false;
+    in-out property <string> repo-uri-draft: "";
+
+    // JS Settings / Group Project Editor
+    in-out property <bool> settings-modal-open: false;
+    in property <string> settings-modal-title: "";
+    in property <bool> settings-modal-show-run-num: false;
+    in-out property <string> settings-modal-run-num: "1";
+    in property <[JsSettingField]> settings-modal-fields: [];
+    callback update-modal-field-str(int, string);
+    callback update-modal-field-bool(int, bool);
+    callback update-modal-field-opt(int, int);
+    callback save-settings-modal();
+    callback cancel-settings-modal();
+
+    // ConfirmDialog
+    in property <bool> confirm-dialog-open: false;
+    in property <string> confirm-dialog-title: "";
+    in property <string> confirm-dialog-message: "";
+    in property <string> confirm-dialog-confirm-label: "确认";
+    in property <bool> confirm-dialog-danger: true;
+    callback confirm-dialog-accept();
+    callback confirm-dialog-cancel();
+
+    // CommandPalette (Ctrl+K)
+    in-out property <bool> command-palette-open: false;
+    in-out property <string> command-palette-query: "";
+    in-out property <int> command-palette-selected: 0;
+    in property <[CommandPaletteItem]> command-palette-items: [];
+    callback command-palette-filter-changed(string);
+    callback command-palette-execute(string);
+}
+
+export global ShellStore {
+    in property <bool> pip-active: false;
+    in property <bool> capturer-active: false;
+    in property <bool> capturer-starting: false;
+    in property <bool> auto-saved-visible: false;
+    in property <bool> triggers-active: false;
+    in property <bool> task-busy: false;
+    in property <float> task-progress-ratio: -1.0;
+    in property <string> task-progress-detail: "";
+    in property <string> emergency-stop-hotkey: "";
+    in property <bool> any-hotkey-capturing: false;
+    in property <bool> raw-input-active: false;
+    in property <string> raw-input-error: "";
+    in property <string> last-raw-key: "";
+    in property <string> status-summary: "空闲";
+    in property <color> status-dot-color: Theme.text-muted;
+    in property <string> selected-window-label: "未选择窗口";
+    in property <string> active-task-label: "空闲";
+    in property <string> capture-fps-text: "0.0 FPS";
+    in property <string> trigger-badge: "1/5";
+    in property <string> group-badge: "0";
+    in property <string> path-badge: "0";
+    in property <string> repo-badge: "";
+    in property <bool> repo-has-dot: false;
+    in property <[string]> window-options: ["(自动/未选择)"];
+    in-out property <int> selected-window-idx: 0;
+    in property <string> toast-text: "";
+    in property <bool> toast-is-error: false;
+    in property <bool> has-preview: false;
+
+    callback refresh-windows();
+    callback select-window(int);
+    callback toggle-capturer();
+    callback emergency-stop();
+    callback toggle-pip();
+    callback quit-app();
+    callback toggle-theme(bool);
+    callback dismiss-toast();
+    callback open-error-logs();
+    callback show-info-toast(string);
+    callback capture-single-frame();
+}

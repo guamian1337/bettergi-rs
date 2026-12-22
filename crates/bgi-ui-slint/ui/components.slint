@@ -1,0 +1,1057 @@
+import { Theme, ButtonVariant, IconName } from "theme.slint";
+export { ButtonVariant }
+import { ComboBox, LineEdit, TextEdit } from "std-widgets.slint";
+
+global BgiIcons {
+    public pure function resolve(name: IconName) -> image {
+        if name == IconName.play          { return @image-url("icons/play.svg"); }
+        if name == IconName.stop          { return @image-url("icons/stop.svg"); }
+        if name == IconName.refresh       { return @image-url("icons/refresh.svg"); }
+        if name == IconName.chevron-down  { return @image-url("icons/chevron-down.svg"); }
+        if name == IconName.chevron-right { return @image-url("icons/chevron-right.svg"); }
+        if name == IconName.arrow-up      { return @image-url("icons/arrow-up.svg"); }
+        if name == IconName.arrow-down    { return @image-url("icons/arrow-down.svg"); }
+        if name == IconName.trash         { return @image-url("icons/trash.svg"); }
+        if name == IconName.settings      { return @image-url("icons/settings.svg"); }
+        if name == IconName.folder        { return @image-url("icons/folder.svg"); }
+        if name == IconName.search        { return @image-url("icons/search.svg"); }
+        if name == IconName.close         { return @image-url("icons/close.svg"); }
+        if name == IconName.zap           { return @image-url("icons/zap.svg"); }
+        if name == IconName.check         { return @image-url("icons/check.svg"); }
+        return @image-url("icons/alert.svg");
+    }
+}
+
+export component BgiIcon inherits Rectangle {
+    in property <IconName> name;
+    in property <length> size: 14px;
+    in property <color> tint: Theme.text-primary;
+
+    width: root.size;
+    height: root.size;
+    background: transparent;
+
+    Image {
+        width: 100%;
+        height: 100%;
+        image-fit: contain;
+        colorize: root.tint;
+        source: BgiIcons.resolve(root.name);
+    }
+}
+
+export component BgiButton inherits Rectangle {
+    in property <string> label: "";
+    in property <string> tooltip: "";
+    in property <ButtonVariant> variant: ButtonVariant.subtle;
+    in property <bool> enabled: true;
+    in property <bool> compact: false;
+    in property <bool> focusable: true;
+    in property <bool> loading: false;
+    in property <bool> has-icon: false;
+    in property <IconName> icon-name: IconName.play;
+    in property <length> icon-size: 13px;
+    out property <bool> hovered: touch.has-hover;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.tooltip != "" ? root.tooltip : root.label;
+    accessible-enabled: root.enabled;
+
+    public function focus-button() {
+        focus-scope.focus();
+    }
+
+    private property <bool> interactive: root.enabled && !root.loading;
+    private property <bool> is-ghost-like: root.variant == ButtonVariant.ghost || root.variant == ButtonVariant.ghost-danger;
+    private property <bool> is-neutral: root.variant == ButtonVariant.subtle || root.is-ghost-like;
+    private property <color> fg-color: !root.enabled ? Theme.text-disabled :
+                                       root.variant == ButtonVariant.soft-blue ? Theme.text-sky :
+                                       root.variant == ButtonVariant.ghost-danger ? Theme.text-red :
+                                       (root.is-neutral ? Theme.text-primary : Theme.text-on-accent);
+
+    height: root.compact ? 28px : 32px;
+    min-width: root.label == "" ? (root.compact ? 28px : 32px) : (root.compact ? 50px : 68px);
+    background: transparent;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: Theme.radius-block;
+        border-width: focus-scope.has-focus ? 1.5px : ((root.variant == ButtonVariant.subtle || root.variant == ButtonVariant.soft-blue || (root.variant == ButtonVariant.ghost-danger && touch.has-hover && root.interactive) || (!root.enabled && !root.is-ghost-like)) ? 1px : 0px);
+        border-color: focus-scope.has-focus ? Theme.accent-sky :
+                      !root.enabled ? Theme.border-disabled :
+                      root.variant == ButtonVariant.soft-blue ? (touch.has-hover && root.interactive ? Theme.accent-sky : Theme.border-soft-blue) :
+                      root.variant == ButtonVariant.ghost-danger ? Theme.toast-border-error :
+                      (touch.has-hover && root.interactive ? Theme.accent-sky : Theme.border-strong);
+        background: !root.enabled ? (root.is-ghost-like ? transparent : Theme.bg-input-disabled) :
+                    root.variant == ButtonVariant.primary      ? (touch.has-hover ? Theme.accent-blue-hover : Theme.accent-blue) :
+                    root.variant == ButtonVariant.soft-blue    ? (touch.has-hover ? Theme.soft-blue-hover : Theme.soft-blue) :
+                    root.variant == ButtonVariant.success      ? (touch.has-hover ? Theme.accent-green-hover : Theme.accent-green-btn) :
+                    root.variant == ButtonVariant.danger       ? (touch.has-hover ? Theme.accent-red-hover : Theme.accent-red) :
+                    root.variant == ButtonVariant.ghost-danger ? (touch.has-hover ? Theme.soft-red : transparent) :
+                    root.variant == ButtonVariant.ghost        ? (touch.has-hover ? Theme.bg-hover : transparent) :
+                    (touch.has-hover ? Theme.bg-subtle-btn-hover : Theme.bg-subtle-btn);
+        opacity: root.loading ? 0.72 : (touch.pressed && root.interactive ? 0.82 : 1.0);
+
+        animate background { duration: Theme.anim-fast; }
+        animate border-color { duration: Theme.anim-fast; }
+    }
+
+    HorizontalLayout {
+        padding-left: root.label == "" ? (root.compact ? 5px : 7px) : (root.compact ? 8px : 12px);
+        padding-right: root.label == "" ? (root.compact ? 5px : 7px) : (root.compact ? 8px : 12px);
+        spacing: root.has-icon && root.label != "" ? 5px : 0px;
+        alignment: center;
+
+        if root.has-icon : BgiIcon {
+            name: root.icon-name;
+            size: root.icon-size;
+            tint: root.fg-color;
+            y: (parent.height - self.height) / 2;
+        }
+
+        if root.label != "" : Text {
+            text: root.loading ? (root.label + "...") : root.label;
+            font-size: root.compact ? Theme.font-body : Theme.font-ui;
+            font-weight: root.is-neutral ? 500 : 600;
+            color: root.fg-color;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+
+    focus-scope := FocusScope {
+        enabled: root.focusable && root.interactive;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == Key.Space {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    // Never call focus() in clicked to avoid stealing focus from LineEdit/TextEdit.
+    touch := TouchArea {
+        enabled: root.interactive;
+        mouse-cursor: root.interactive ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+}
+
+export component BgiBadge inherits Rectangle {
+    in property <string> label;
+    in property <color> text-color: Theme.text-sky;
+    in property <color> bg-color: Theme.soft-sky;
+    in property <bool> bordered: false;
+
+    horizontal-stretch: 0;
+    height: 20px;
+    border-radius: 10px;
+    border-width: root.bordered ? 1px : 0px;
+    border-color: Theme.border-subtle;
+    background: root.bg-color;
+
+    HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 7px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: Theme.font-caption;
+            font-weight: 600;
+            color: root.text-color;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component BgiCard inherits Rectangle {
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in property <bool> alt: false;
+    in property <bool> flat: false;
+
+    background: transparent;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: Theme.radius-card;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        background: root.alt ? Theme.bg-card-alt : Theme.bg-card;
+        drop-shadow-blur: (Theme.dark || root.flat) ? 0px : 8px;
+        drop-shadow-offset-y: (Theme.dark || root.flat) ? 0px : 2px;
+        drop-shadow-color: Theme.card-shadow;
+    }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        if root.title != "" : VerticalLayout {
+            spacing: 2px;
+            Text {
+                text: root.title;
+                font-size: Theme.font-title;
+                font-weight: 600;
+                color: Theme.text-primary;
+            }
+            if root.subtitle != "" : Text {
+                text: root.subtitle;
+                font-size: Theme.font-body;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+        }
+
+        @children
+    }
+}
+
+export component BgiCollapsibleCard inherits Rectangle {
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in-out property <bool> expanded: false;
+    in property <bool> alt: false;
+
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    background: root.alt ? Theme.bg-card-alt : Theme.bg-card;
+    drop-shadow-blur: Theme.dark ? 0px : 8px;
+    drop-shadow-offset-y: Theme.dark ? 0px : 2px;
+    drop-shadow-color: Theme.card-shadow;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: root.expanded ? 10px : 0px;
+        alignment: start;
+
+        Rectangle {
+            border-radius: Theme.radius-block;
+            background: header-touch.has-hover ? Theme.bg-hover : transparent;
+            border-width: header-focus.has-focus ? 1.5px : 0px;
+            border-color: Theme.accent-sky;
+            height: Math.max(28px, header-layout.preferred-height);
+            accessible-role: button;
+            accessible-label: root.title;
+            accessible-expandable: true;
+            accessible-expanded: root.expanded;
+
+            header-focus := FocusScope {
+                key-pressed(ev) => {
+                    if ev.text == Key.Return || ev.text == Key.Space {
+                        root.expanded = !root.expanded;
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+
+            header-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.expanded = !root.expanded; }
+            }
+
+            header-layout := HorizontalLayout {
+                padding-left: 2px;
+                padding-right: 4px;
+                padding-top: 4px;
+                padding-bottom: 6px;
+                spacing: 8px;
+
+                BgiIcon {
+                    name: root.expanded ? IconName.chevron-down : IconName.chevron-right;
+                    size: 14px;
+                    tint: Theme.text-secondary;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    alignment: center;
+                    Text {
+                        text: root.title;
+                        font-size: Theme.font-title;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+                    if root.subtitle != "" : Text {
+                        text: root.subtitle;
+                        font-size: Theme.font-body;
+                        color: Theme.text-muted;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            clip: true;
+            height: root.expanded ? content.preferred-height : 0px;
+            content := VerticalLayout {
+                width: 100%;
+                spacing: 8px;
+                visible: root.expanded;
+                @children
+            }
+        }
+    }
+}
+
+component BgiSwitchTrack inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+
+    width: 34px;
+    height: 18px;
+    border-radius: 9px;
+    border-width: root.enabled ? 0px : 1px;
+    border-color: Theme.border-disabled;
+    background: !root.enabled ? Theme.bg-input-disabled : (root.checked ? Theme.accent-blue : Theme.border-strong);
+    animate background { duration: Theme.anim-fast; }
+
+    Rectangle {
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: root.enabled ? Theme.text-on-accent : Theme.text-disabled;
+        border-width: root.enabled ? (Theme.dark ? 0px : 1px) : 0px;
+        border-color: Theme.border-switch-thumb;
+        x: root.checked ? 19px : 3px;
+        y: 3px;
+        animate x { duration: Theme.anim-fast; }
+    }
+}
+
+export component BgiSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <string> a11y-label: "开关";
+    accessible-role: switch;
+    accessible-label: root.a11y-label;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    in property <bool> enabled: true;
+    in property <bool> interactive: true;
+    in property <bool> focusable: true;
+    out property <bool> hovered: sw-touch.has-hover;
+    callback toggled(bool);
+
+    width: 34px;
+    height: 18px;
+    border-radius: 9px;
+    border-width: sw-focus.has-focus ? 1.5px : 0px;
+    border-color: Theme.accent-sky;
+    background: transparent;
+
+    BgiSwitchTrack {
+        checked: root.checked;
+        enabled: root.enabled;
+    }
+
+    sw-focus := FocusScope {
+        enabled: root.enabled && root.interactive && root.focusable;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space || event.text == " " {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    sw-touch := TouchArea {
+        enabled: root.enabled && root.interactive;
+        mouse-cursor: (root.enabled && root.interactive) ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+export component BgiToggleRow inherits Rectangle {
+    in property <string> title;
+    accessible-role: switch;
+    accessible-label: root.title;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    in property <string> description: "";
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    in property <bool> focusable: true;
+    callback toggled(bool);
+
+    min-height: root.description == "" ? 32px : 46px;
+    background: transparent;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: Theme.radius-block;
+        background: !root.enabled ? Theme.bg-input-disabled : (touch.has-hover ? Theme.bg-row-hover : transparent);
+        animate background { duration: Theme.anim-fast; }
+        border-width: row-focus.has-focus ? 1.5px : (!root.enabled ? 1px : 0px);
+        border-color: row-focus.has-focus ? Theme.accent-sky : Theme.border-disabled;
+    }
+
+    row-focus := FocusScope {
+        enabled: root.enabled && root.focusable;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space || event.text == " " {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 0px;
+        padding-right: 0px;
+        padding-top: 5px;
+        padding-bottom: 5px;
+        spacing: 12px;
+        alignment: space-between;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.title;
+                font-size: Theme.font-ui;
+                font-weight: 500;
+                color: root.enabled ? Theme.text-primary : Theme.text-disabled;
+            }
+            if root.description != "" : Text {
+                text: root.description;
+                font-size: Theme.font-caption;
+                color: root.enabled ? Theme.text-secondary : Theme.text-disabled;
+                wrap: word-wrap;
+            }
+        }
+
+        BgiSwitchTrack {
+            checked: root.checked;
+            enabled: root.enabled;
+            y: (parent.height - self.height) / 2;
+        }
+    }
+}
+
+export component BgiInputRow inherits Rectangle {
+    in property <string> label;
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <length> label-width: 140px;
+    in property <length> input-width: 0px;
+    in property <bool> enabled: true;
+    callback edited(string);
+    callback accepted(string);
+
+    height: 30px;
+    background: transparent;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: transparent;
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: stretch;
+
+            Text {
+                text: root.label;
+                width: root.label-width;
+                font-size: Theme.font-ui;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if root.enabled : Rectangle {
+                horizontal-stretch: root.input-width > 0px ? 0 : 1;
+                min-width: root.input-width > 0px ? root.input-width : 0px;
+                max-width: root.input-width > 0px ? root.input-width : 10000px;
+                height: 30px;
+                border-radius: Theme.radius-block;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                background: Theme.bg-input;
+                clip: true;
+
+                LineEdit {
+                    x: -1px;
+                    y: -1px;
+                    width: parent.width + 2px;
+                    height: parent.height + 2px;
+                    text <=> root.text;
+                    placeholder-text: root.placeholder;
+                    font-size: Theme.font-ui;
+                    edited(val) => { root.edited(val); }
+                    accepted(val) => { root.accepted(val); }
+                }
+            }
+
+            if !root.enabled : Rectangle {
+                horizontal-stretch: root.input-width > 0px ? 0 : 1;
+                min-width: root.input-width > 0px ? root.input-width : 0px;
+                max-width: root.input-width > 0px ? root.input-width : 10000px;
+                height: 30px;
+                border-radius: Theme.radius-block;
+                border-width: 1px;
+                border-color: Theme.border-disabled;
+                background: Theme.bg-input-disabled;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Text {
+                        text: root.text != "" ? root.text : root.placeholder;
+                        font-size: Theme.font-ui;
+                        color: Theme.text-disabled;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component BgiComboBox inherits Rectangle {
+    in property <[string]> model;
+    in-out property <int> current-index <=> cb.current-index;
+    in-out property <string> current-value <=> cb.current-value;
+    in property <bool> enabled: true;
+    callback selected(string);
+
+    border-radius: Theme.radius-block;
+    border-width: 1px;
+    border-color: root.enabled ? Theme.border-strong : Theme.border-disabled;
+    background: root.enabled ? Theme.bg-input : Theme.bg-input-disabled;
+    min-height: 30px;
+    preferred-height: 30px;
+    clip: true;
+
+    cb := ComboBox {
+        x: -1px;
+        y: -1px;
+        width: parent.width + 2px;
+        height: parent.height + 2px;
+        model: root.model;
+        enabled: root.enabled;
+        selected(val) => { root.selected(val); }
+    }
+}
+
+export component BgiTextAreaRow inherits VerticalLayout {
+    in property <string> label;
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <length> area-height: 88px;
+    in property <string> error-text: "";
+    callback edited(string);
+
+    spacing: 4px;
+
+    if root.label != "" : Text {
+        text: root.label;
+        font-size: Theme.font-ui;
+        font-weight: 500;
+        color: Theme.text-secondary;
+    }
+
+    Rectangle {
+        height: root.area-height;
+        border-radius: Theme.radius-block;
+        border-width: 1px;
+        border-color: root.error-text != "" ? Theme.accent-red : Theme.border-strong;
+        background: Theme.bg-input;
+        clip: true;
+
+        TextEdit {
+            width: 100%;
+            height: 100%;
+            text <=> root.text;
+            font-size: Theme.font-body;
+            edited(val) => { root.edited(val); }
+        }
+
+        if root.text == "" && root.placeholder != "" : Text {
+            x: 10px;
+            y: 8px;
+            width: parent.width - 20px;
+            text: root.placeholder;
+            font-size: Theme.font-body;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+    }
+
+    if root.error-text != "" : Text {
+        text: root.error-text;
+        font-size: Theme.font-caption;
+        color: Theme.text-red;
+        wrap: word-wrap;
+    }
+}
+
+export component BgiProgressBar inherits Rectangle {
+    in property <float> ratio: -1.0;
+    in property <color> bar-color: Theme.accent-blue;
+    in property <length> bar-height: 6px;
+
+    pure function clamp01(v: float) -> float {
+        return Math.max(0.0, Math.min(1.0, v));
+    }
+
+    height: root.bar-height;
+    border-radius: root.bar-height / 2;
+    background: Theme.border-subtle;
+    clip: true;
+
+    Rectangle {
+        height: 100%;
+        border-radius: root.bar-height / 2;
+        background: root.bar-color;
+        x: (root.visible && root.ratio < 0.0) ? (parent.width * 1.35 * Math.mod(animation-tick() / 1600ms, 1.0) - parent.width * 0.35) : 0px;
+        width: root.ratio < 0.0 ? parent.width * 0.35 : parent.width * root.clamp01(root.ratio);
+        animate width { duration: Theme.anim-base; }
+    }
+}
+
+export component BgiEmptyState inherits Rectangle {
+    in property <string> title: "暂无数据";
+    in property <string> description: "";
+    in property <IconName> icon-name: IconName.folder;
+    in property <string> action-label: "";
+    callback action-clicked();
+
+    min-height: 120px;
+    border-radius: Theme.radius-card;
+    border-width: 0px;
+    background: transparent;
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 8px;
+        alignment: center;
+
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 40px;
+                height: 40px;
+                border-radius: 20px;
+                background: Theme.bg-card;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                BgiIcon {
+                    name: root.icon-name;
+                    size: 18px;
+                    tint: Theme.text-muted;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+        }
+
+        Text {
+            text: root.title;
+            font-size: Theme.font-ui;
+            font-weight: 600;
+            color: Theme.text-primary;
+            horizontal-alignment: center;
+        }
+
+        if root.description != "" : Text {
+            text: root.description;
+            font-size: Theme.font-body;
+            color: Theme.text-secondary;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+
+        if root.action-label != "" : HorizontalLayout {
+            alignment: center;
+            BgiButton {
+                label: root.action-label;
+                variant: ButtonVariant.primary;
+                compact: true;
+                clicked => { root.action-clicked(); }
+            }
+        }
+    }
+}
+
+export component BgiModal inherits Rectangle {
+    in property <length> dialog-max-width: 480px;
+    in property <length> card-height: 0px;
+    in property <string> title: "";
+    in property <string> a11y-label: "";
+    in property <float> vertical-align-factor: 0.5;
+    callback dismissed();
+
+    width: 100%;
+    height: 100%;
+    background: Theme.modal-backdrop;
+
+    TouchArea {
+        clicked => { root.dismissed(); }
+    }
+
+    Rectangle {
+        accessible-role: groupbox;
+        accessible-label: root.a11y-label != "" ? root.a11y-label : root.title;
+        width: Math.min(parent.width - 48px, root.dialog-max-width);
+        height: root.card-height > 0px ? root.card-height : modal-card.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: Math.max(40px, (parent.height - self.height) * root.vertical-align-factor);
+        border-radius: Theme.radius-card;
+        background: Theme.bg-card;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: Theme.modal-shadow;
+
+        // Absorb clicks inside the dialog card
+        TouchArea {}
+
+        modal-card := BgiCard {
+            width: 100%;
+            height: root.card-height > 0px ? parent.height : self.preferred-height;
+            flat: true;
+            title: root.title;
+            @children
+        }
+    }
+}
+
+export component ConfirmDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> title: "";
+    in property <string> message: "";
+    in property <string> confirm-label: "确认";
+    in property <string> cancel-label: "取消";
+    in property <bool> danger: true;
+    callback accept();
+    callback cancel();
+
+    visible: root.open;
+    width: 100%;
+    height: 100%;
+
+    if root.open : BgiModal {
+        dialog-max-width: 420px;
+        a11y-label: root.title;
+        dismissed => { root.cancel(); }
+
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+
+        Rectangle {
+            width: 32px;
+            height: 32px;
+            border-radius: 16px;
+            background: root.danger ? Theme.soft-red : Theme.soft-amber;
+            y: 2px;
+            BgiIcon {
+                name: IconName.alert;
+                size: 16px;
+                tint: root.danger ? Theme.text-red : Theme.text-amber;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 4px;
+            Text {
+                text: root.title;
+                font-size: Theme.font-title;
+                font-weight: 600;
+                color: Theme.text-primary;
+                wrap: word-wrap;
+            }
+            Text {
+                text: root.message;
+                font-size: Theme.font-body;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        BgiButton {
+            label: root.cancel-label;
+            variant: ButtonVariant.subtle;
+            compact: true;
+            init => { self.focus-button(); }
+            clicked => { root.cancel(); }
+        }
+        BgiButton {
+            label: root.confirm-label;
+            variant: root.danger ? ButtonVariant.danger : ButtonVariant.primary;
+            compact: true;
+            clicked => { root.accept(); }
+        }
+    }
+    }
+}
+
+export component BgiSubTabBar inherits Rectangle {
+    height: 34px;
+    border-radius: Theme.radius-block;
+    background: Theme.bg-seg-track;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+    horizontal-stretch: 0;
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 2px;
+        alignment: start;
+        @children
+    }
+}
+
+export component BgiSubTab inherits Rectangle {
+    in property <string> label;
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-checked: root.active;
+    in property <bool> active;
+    in property <bool> focusable: true;
+    callback clicked();
+
+    height: 26px;
+    background: transparent;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: Theme.radius-sm;
+        background: root.active ? Theme.bg-seg-thumb : (touch.has-hover ? Theme.bg-chrome-pill-hover : transparent);
+        border-width: tab-focus.has-focus ? 1.5px : (root.active ? 1px : 0px);
+        border-color: tab-focus.has-focus ? Theme.accent-sky : Theme.border-seg-thumb;
+        drop-shadow-blur: root.active ? 4px : 0px;
+        drop-shadow-offset-y: root.active ? 1px : 0px;
+        drop-shadow-color: Theme.shadow-seg-thumb;
+
+        animate background { duration: Theme.anim-fast; }
+        animate border-color { duration: Theme.anim-fast; }
+    }
+
+    tab-focus := FocusScope {
+        enabled: root.focusable;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: Theme.font-body;
+            font-weight: root.active ? 600 : 500;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component BgiLegendItem inherits HorizontalLayout {
+    in property <IconName> icon;
+    in property <string> label;
+    spacing: 4px;
+    alignment: center;
+    BgiIcon {
+        name: root.icon;
+        size: 11px;
+        tint: Theme.text-muted;
+        y: (parent.height - self.height) / 2;
+    }
+    Text {
+        text: root.label;
+        font-size: Theme.font-caption;
+        color: Theme.text-muted;
+        vertical-alignment: center;
+    }
+}
+
+export component BgiStatBox inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <color> value-color: Theme.text-primary;
+    in property <color> accent-color: transparent;
+
+    border-radius: Theme.radius-block;
+    background: Theme.bg-card-alt;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    clip: true;
+
+    if root.accent-color != transparent : Rectangle {
+        x: 4px;
+        y: 8px;
+        width: 3px;
+        height: max(8px, parent.height - 16px);
+        border-radius: 1.5px;
+        background: root.accent-color;
+    }
+
+    VerticalLayout {
+        padding-left: root.accent-color != transparent ? 13px : 10px;
+        padding-right: 10px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 3px;
+        Text {
+            text: root.label;
+            font-size: Theme.font-caption;
+            color: Theme.text-secondary;
+        }
+        Text {
+            text: root.value;
+            font-size: Theme.font-title;
+            font-weight: 700;
+            color: root.value-color;
+            overflow: elide;
+        }
+    }
+}
+
+export component BgiDragHandle inherits Rectangle {
+    in property <bool> row-active: false;
+    in property <bool> focusable: true;
+    in property <string> a11y-label: "拖动或按上下键排序";
+    accessible-role: button;
+    accessible-label: root.a11y-label;
+    callback move-up();
+    callback move-down();
+
+    width: 16px;
+    height: 24px;
+    border-radius: Theme.radius-sm;
+    border-width: drag-focus.has-focus ? 1.5px : 0px;
+    border-color: Theme.accent-sky;
+    opacity: (root.row-active || drag-focus.has-focus) ? 0.95 : 0.65;
+    animate opacity { duration: Theme.anim-fast; }
+
+    drag-focus := FocusScope {
+        enabled: root.focusable;
+        key-pressed(ev) => {
+            if ev.text == Key.UpArrow {
+                root.move-up();
+                return accept;
+            }
+            if ev.text == Key.DownArrow {
+                root.move-down();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Rectangle { x: 4px; y: 5px;  width: 2.5px; height: 2.5px; border-radius: 1.25px; background: Theme.text-muted; }
+    Rectangle { x: 9px; y: 5px;  width: 2.5px; height: 2.5px; border-radius: 1.25px; background: Theme.text-muted; }
+    Rectangle { x: 4px; y: 11px; width: 2.5px; height: 2.5px; border-radius: 1.25px; background: Theme.text-muted; }
+    Rectangle { x: 9px; y: 11px; width: 2.5px; height: 2.5px; border-radius: 1.25px; background: Theme.text-muted; }
+    Rectangle { x: 4px; y: 17px; width: 2.5px; height: 2.5px; border-radius: 1.25px; background: Theme.text-muted; }
+    Rectangle { x: 9px; y: 17px; width: 2.5px; height: 2.5px; border-radius: 1.25px; background: Theme.text-muted; }
+
+    @children
+}
+
+export component BgiSearchInput inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder: "搜索...";
+    callback edited(string);
+    callback cleared();
+
+    height: 30px;
+    border-radius: Theme.radius-block;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: 4px;
+        LineEdit {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            height: 30px;
+            text <=> root.text;
+            placeholder-text: root.placeholder;
+            edited(v) => { root.edited(v); }
+        }
+        Rectangle {
+            width: 26px;
+            height: 30px;
+            background: transparent;
+            if root.text != "" : BgiButton {
+                width: 26px;
+                variant: ButtonVariant.ghost;
+                compact: true;
+                has-icon: true;
+                icon-name: IconName.close;
+                icon-size: 12px;
+                tooltip: "清空搜索词";
+                y: (parent.height - self.height) / 2;
+                clicked => {
+                    root.text = "";
+                    root.cleared();
+                }
+            }
+        }
+    }
+}
+
+export component BgiDropIndicator inherits Rectangle {
+    in property <bool> top-edge: true;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    Rectangle {
+        x: 6px;
+        y: root.top-edge ? 0px : parent.height - 2px;
+        width: parent.width - 12px;
+        height: 2px;
+        border-radius: 1px;
+        background: Theme.accent-blue;
+    }
+}

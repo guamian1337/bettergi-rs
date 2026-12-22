@@ -1,0 +1,289 @@
+import { Theme, LogItem, ButtonVariant, IconName } from "../theme.slint";
+import { BgiButton, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiStatBox, BgiEmptyState } from "../components.slint";
+import { HomeStore, TasksStore, PathingStore } from "../stores.slint";
+
+export component HomePage inherits Flickable {
+    content-width: self.width;
+    content-height: home-col.preferred-height;
+    in property <bool> capturer-active;
+    in property <bool> capturer-starting: false;
+    in property <bool> task-busy: false;
+    in property <bool> triggers-active;
+    in property <bool> raw-input-active;
+    in property <string> status-summary;
+    in property <string> selected-window-label;
+    in property <string> active-task-label;
+    in property <string> capture-fps-text;
+    in property <string> emergency-stop-hotkey: "";
+
+    callback toggle-capturer();
+    callback emergency-stop();
+    callback open-logs-tab();
+    callback open-pathing-tab();
+    callback open-groups-tab();
+    callback open-scripts-tab();
+    callback open-repo-tab();
+    callback open-hotkeys-tab();
+
+    home-col := VerticalLayout {
+        width: parent.width;
+        padding: 14px;
+        spacing: 12px;
+        alignment: start;
+
+        // Top KPI row (4-col wide, 2x2 narrow)
+        if root.width >= 840px : HorizontalLayout {
+            spacing: 10px;
+            BgiStatBox {
+                horizontal-stretch: 1;
+                label: "当前状态";
+                value: root.task-busy ? "运行中" : (root.capturer-active ? "监听中" : root.status-summary);
+                value-color: root.task-busy ? Theme.text-sky : (root.capturer-active ? Theme.text-green : Theme.text-secondary);
+                accent-color: root.task-busy ? Theme.accent-sky : (root.capturer-active ? Theme.accent-green : transparent);
+            }
+            BgiStatBox {
+                horizontal-stretch: 1;
+                label: "目标窗口";
+                value: root.selected-window-label;
+                accent-color: transparent;
+            }
+            BgiStatBox {
+                horizontal-stretch: 1;
+                label: "当前任务";
+                value: root.task-busy && (root.active-task-label == "" || root.active-task-label == "空闲") ? "执行中" : root.active-task-label;
+                value-color: root.task-busy ? Theme.text-sky : Theme.text-secondary;
+                accent-color: root.task-busy ? Theme.accent-sky : transparent;
+            }
+            BgiStatBox {
+                horizontal-stretch: 1;
+                label: "画面帧率";
+                value: root.capture-fps-text;
+                accent-color: transparent;
+            }
+        }
+        if root.width < 840px : VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                BgiStatBox {
+                    horizontal-stretch: 1;
+                    label: "当前状态";
+                    value: root.task-busy ? "运行中" : (root.capturer-active ? "监听中" : root.status-summary);
+                    value-color: root.task-busy ? Theme.text-sky : (root.capturer-active ? Theme.text-green : Theme.text-secondary);
+                    accent-color: root.task-busy ? Theme.accent-sky : (root.capturer-active ? Theme.accent-green : transparent);
+                }
+                BgiStatBox {
+                    horizontal-stretch: 1;
+                    label: "目标窗口";
+                    value: root.selected-window-label;
+                    accent-color: transparent;
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                BgiStatBox {
+                    horizontal-stretch: 1;
+                    label: "当前任务";
+                    value: root.task-busy && (root.active-task-label == "" || root.active-task-label == "空闲") ? "执行中" : root.active-task-label;
+                    value-color: root.task-busy ? Theme.text-sky : Theme.text-secondary;
+                    accent-color: root.task-busy ? Theme.accent-sky : transparent;
+                }
+                BgiStatBox {
+                    horizontal-stretch: 1;
+                    label: "画面帧率";
+                    value: root.capture-fps-text;
+                    accent-color: transparent;
+                }
+            }
+        }
+
+        // Main control card (顶栏已常驻「开始监听/停止监听」，左侧栏已含各页面入口，此处仅保留高频启动与急停)
+        BgiCard {
+            accessible-role: groupbox;
+            accessible-label: "快捷启动";
+            title: "快捷启动";
+            subtitle: root.task-busy
+                ? "任务运行中，如需切换请先点击上方急停按钮或停止监听。"
+                : (root.selected-window-label == "" || root.selected-window-label == "未选择窗口"
+                    ? "尚未检测到游戏窗口，可点击下方「启动原神」或右上角刷新窗口后再启动任务。"
+                    : (root.capturer-active ? "监听已开启（实时辅助生效中），可在此一键启动常用任务。" : "点右上角「开始监听」开启实时辅助，或在此一键启动常用任务。"));
+
+            if !root.capturer-active : HorizontalLayout {
+                spacing: 8px;
+                BgiButton {
+                    label: "启动原神";
+                    variant: ButtonVariant.subtle;
+                    has-icon: true;
+                    icon-name: IconName.zap;
+                    clicked => { HomeStore.launch-genshin(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            if root.width >= 760px : HorizontalLayout {
+                spacing: 8px;
+                BgiButton { label: "启动一条龙"; variant: ButtonVariant.primary; enabled: !root.task-busy; clicked => { TasksStore.start-one-dragon(); } }
+                BgiButton { label: "启动采集寻路"; variant: ButtonVariant.subtle; enabled: !root.task-busy; clicked => { PathingStore.start-pathing(); } }
+                BgiButton { label: "启动自动秘境"; variant: ButtonVariant.subtle; enabled: !root.task-busy; clicked => { TasksStore.start-auto-domain(); } }
+                BgiButton { label: "启动自动战斗"; variant: ButtonVariant.subtle; enabled: !root.task-busy; clicked => { TasksStore.start-auto-fight(); } }
+                Rectangle { horizontal-stretch: 1; }
+                if HomeStore.path-count == 0 && HomeStore.group-count == 0 : BgiButton {
+                    label: "去资源仓库下载路线";
+                    variant: ButtonVariant.soft-blue;
+                    compact: true;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.open-repo-tab(); }
+                }
+            }
+            if root.width < 760px : VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    BgiButton { label: "启动一条龙"; variant: ButtonVariant.primary; enabled: !root.task-busy; clicked => { TasksStore.start-one-dragon(); } }
+                    BgiButton { label: "启动采集寻路"; variant: ButtonVariant.subtle; enabled: !root.task-busy; clicked => { PathingStore.start-pathing(); } }
+                    BgiButton { label: "启动自动秘境"; variant: ButtonVariant.subtle; enabled: !root.task-busy; clicked => { TasksStore.start-auto-domain(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    BgiButton { label: "启动自动战斗"; variant: ButtonVariant.subtle; enabled: !root.task-busy; clicked => { TasksStore.start-auto-fight(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    if HomeStore.path-count == 0 && HomeStore.group-count == 0 : BgiButton {
+                        label: "去资源仓库下载路线";
+                        variant: ButtonVariant.soft-blue;
+                        compact: true;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.open-repo-tab(); }
+                    }
+                }
+            }
+        }
+
+        // Low-frequency Genshin Start Config card (collapsed by default)
+        BgiCollapsibleCard {
+            title: "原神联动启动与自动进入游戏";
+            subtitle: (HomeStore.linked-start-enabled ? "已开启联动启动" : "未开启联动启动") + " · 开始监听时若未检测到游戏窗口，可自动拉起原神并自动点击开门、适龄提示与空月祝福。";
+            expanded: false;
+
+            BgiToggleRow {
+                title: "联动启动原神";
+                description: "未找到游戏窗口时自动按下方路径启动原神";
+                checked <=> HomeStore.linked-start-enabled;
+                toggled(_) => { HomeStore.save-genshin-start-config(); }
+            }
+            BgiToggleRow {
+                title: "自动进入游戏（自动开门）";
+                description: "自动识别登录开门界面、适龄提示和月卡领取，进入大世界后自动停止";
+                checked <=> HomeStore.auto-enter-game-enabled;
+                toggled(_) => { HomeStore.save-genshin-start-config(); }
+            }
+            BgiToggleRow {
+                title: "启动前自动关闭原神 HDR（高动态范围显示）";
+                description: "自动关闭游戏 HDR 高动态范围显示，防止画面过曝导致识别失败";
+                checked <=> HomeStore.auto-disable-hdr;
+                toggled(_) => { HomeStore.save-genshin-start-config(); }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                BgiInputRow {
+                    horizontal-stretch: 1;
+                    label: "原神程序路径";
+                    text <=> HomeStore.genshin-install-path;
+                    placeholder: "留空则自动探测 YuanShen.exe / GenshinImpact.exe";
+                    edited(_) => { HomeStore.save-genshin-start-config(); }
+                    accepted(_) => { HomeStore.save-genshin-start-config(); }
+                }
+                BgiButton {
+                    label: "自动探测";
+                    compact: true;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { HomeStore.detect-genshin-path(); }
+                }
+                BgiButton {
+                    label: "浏览...";
+                    compact: true;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { HomeStore.browse-genshin-path(); }
+                }
+            }
+
+            BgiInputRow {
+                label: "启动参数";
+                text <=> HomeStore.genshin-start-args;
+                placeholder: "如 -popupwindow -screen-width 1920 -screen-height 1080";
+                edited(_) => { HomeStore.save-genshin-start-config(); }
+                accepted(_) => { HomeStore.save-genshin-start-config(); }
+            }
+        }
+
+        // Recent logs card
+        BgiCard {
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "最近运行日志";
+                    font-size: Theme.font-title;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                BgiButton {
+                    label: "打开完整日志";
+                    variant: ButtonVariant.subtle;
+                    compact: true;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.open-logs-tab(); }
+                }
+            }
+
+            Rectangle {
+                accessible-role: groupbox;
+                accessible-label: "最近运行日志";
+                border-radius: Theme.radius-block;
+                background: Theme.bg-input;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                min-height: HomeStore.recent-logs.length == 0 ? 56px : 120px;
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 3px;
+                    for item in HomeStore.recent-logs : HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: item.timestamp;
+                            font-family: "Consolas";
+                            font-size: Theme.font-caption;
+                            color: Theme.text-muted;
+                            width: 68px;
+                        }
+                        Text {
+                            text: item.level;
+                            font-family: "Consolas";
+                            font-size: Theme.font-caption;
+                            font-weight: 600;
+                            width: 44px;
+                            color: item.level-rank >= 3 ? Theme.text-red :
+                                   item.level-rank == 2 ? Theme.text-amber :
+                                   item.level-rank == 1 ? Theme.text-sky : Theme.text-muted;
+                        }
+                        Text {
+                            text: item.message;
+                            font-size: Theme.font-body;
+                            color: item.level-rank >= 3 ? Theme.text-red : Theme.text-primary;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    if HomeStore.recent-logs.length == 0 : BgiEmptyState {
+                        icon-name: IconName.zap;
+                        title: "暂无日志记录";
+                        description: "启动监听或运行任务后，最新运行日志会显示在这里。";
+                    }
+                }
+            }
+        }
+    }
+}

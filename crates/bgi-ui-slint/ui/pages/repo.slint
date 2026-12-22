@@ -1,0 +1,386 @@
+import { Theme, ButtonVariant, IconName } from "../theme.slint";
+import { RepoStore } from "../stores.slint";
+import { BgiButton, BgiCard, BgiCollapsibleCard, BgiSubTab, BgiSubTabBar, BgiBadge, BgiToggleRow, BgiEmptyState, BgiSearchInput, BgiComboBox } from "../components.slint";
+import { LineEdit, ListView } from "std-widgets.slint";
+
+export component RepoPage inherits VerticalLayout {
+    in property <[string]> target-group-options;
+    in-out property <string> target-group-name;
+
+    callback open-uri-modal();
+    callback open-category-tab(string);
+    callback open-groups-tab(string);
+
+    padding: 14px;
+    spacing: 10px;
+
+    BgiCard {
+        accessible-role: groupbox;
+        accessible-label: "资源仓库状态与操作";
+        HorizontalLayout {
+            spacing: 8px;
+            BgiBadge {
+                label: RepoStore.repo-ready ? (RepoStore.repo-time != "" ? ("已就绪 · " + RepoStore.repo-time) : "已就绪") : "尚未下载";
+                text-color: RepoStore.repo-ready ? Theme.text-green : Theme.text-amber;
+                bg-color: RepoStore.repo-ready ? Theme.soft-green : Theme.soft-amber;
+                y: (parent.height - self.height) / 2;
+            }
+            BgiBadge {
+                label: "已订阅 " + RepoStore.repo-subscribed-count;
+                y: (parent.height - self.height) / 2;
+            }
+            if RepoStore.repo-progress-text != "" : Text {
+                text: RepoStore.repo-progress-text;
+                font-size: Theme.font-body;
+                color: Theme.text-sky;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            if RepoStore.repo-progress-text == "" : Rectangle { horizontal-stretch: 1; }
+            if root.width >= 880px : Text { text: "目标合集"; font-size: Theme.font-body; color: Theme.text-secondary; vertical-alignment: center; }
+            if root.width >= 880px && root.target-group-options.length > 0 : BgiComboBox {
+                min-width: 112px;
+                max-width: 170px;
+                height: 28px;
+                model: root.target-group-options;
+                current-value <=> root.target-group-name;
+            }
+            if root.width >= 880px && root.target-group-options.length == 0 : LineEdit {
+                min-width: 112px;
+                max-width: 160px;
+                height: 28px;
+                text <=> root.target-group-name;
+                placeholder-text: "默认合集";
+            }
+            if root.width >= 880px : BgiButton {
+                label: root.target-group-name != "" ? "去运行" : "管理合集";
+                variant: ButtonVariant.soft-blue;
+                compact: true;
+                clicked => { root.open-groups-tab(root.target-group-name); }
+            }
+            BgiButton {
+                label: RepoStore.repo-updating ? "更新中" : "更新资源列表";
+                variant: (RepoStore.repo-ready && RepoStore.repo-updatable-count == 0) ? ButtonVariant.primary : ButtonVariant.subtle;
+                enabled: !RepoStore.repo-updating;
+                loading: RepoStore.repo-updating;
+                has-icon: true;
+                icon-name: IconName.refresh;
+                compact: true;
+                clicked => { RepoStore.update-repo(); }
+            }
+            BgiButton {
+                label: "更新已订阅 (" + RepoStore.repo-updatable-count + ")";
+                variant: ButtonVariant.success;
+                enabled: !RepoStore.repo-updating && RepoStore.repo-updatable-count > 0;
+                compact: true;
+                clicked => { RepoStore.update-all-subscribed(); }
+            }
+        }
+        if root.width < 880px : HorizontalLayout {
+            spacing: 8px;
+            Text { text: "目标合集"; font-size: Theme.font-body; color: Theme.text-secondary; vertical-alignment: center; }
+            if root.target-group-options.length > 0 : BgiComboBox {
+                min-width: 120px;
+                horizontal-stretch: 1;
+                height: 28px;
+                model: root.target-group-options;
+                current-value <=> root.target-group-name;
+            }
+            if root.target-group-options.length == 0 : LineEdit {
+                min-width: 120px;
+                horizontal-stretch: 1;
+                height: 28px;
+                text <=> root.target-group-name;
+                placeholder-text: "默认合集";
+            }
+            BgiButton {
+                label: root.target-group-name != "" ? "去运行" : "管理合集";
+                variant: ButtonVariant.soft-blue;
+                compact: true;
+                y: (parent.height - self.height) / 2;
+                clicked => { root.open-groups-tab(root.target-group-name); }
+            }
+        }
+    }
+
+    BgiCollapsibleCard {
+        title: "下载线路、导入与缓存设置";
+        subtitle: "线路: " + (RepoStore.repo-channel-idx == 0 ? "国内加速" : (RepoStore.repo-channel-idx == 1 ? "GitHub" : (RepoStore.repo-channel-idx == 2 ? "Gitee" : "自定义")))
+                  + (RepoStore.repo-delete-local-on-unsub ? " · 取消订阅将删除磁盘文件" : "");
+        expanded: false;
+
+        HorizontalLayout {
+            spacing: 10px;
+            Text { text: "下载线路"; width: 58px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+            BgiSubTabBar {
+                y: (parent.height - self.height) / 2;
+                for label[idx] in ["国内加速", "GitHub", "Gitee", "自定义"] : BgiSubTab {
+                    label: label;
+                    active: RepoStore.repo-channel-idx == idx;
+                    clicked => { RepoStore.repo-channel-idx = idx; RepoStore.save-repo-config(); }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            BgiButton { label: "导入分享链接"; compact: true; clicked => { root.open-uri-modal(); } }
+            BgiButton { label: "导入 ZIP"; compact: true; clicked => { RepoStore.browse-import-zip(); } }
+            BgiButton { label: "打开目录"; compact: true; has-icon: true; icon-name: IconName.folder; clicked => { RepoStore.open-repos-dir(); } }
+            Rectangle { horizontal-stretch: 1; }
+            BgiButton { label: "重置资源列表"; variant: ButtonVariant.ghost-danger; compact: true; has-icon: true; icon-name: IconName.trash; clicked => { RepoStore.reset-repo(); } }
+        }
+
+        BgiToggleRow {
+            title: "取消订阅时同步删除本地文件";
+            description: root.width >= 820px ? "开启后取消订阅将直接删除磁盘中的路线/脚本文件（重置资源列表不会删除已订阅文件）" : "开启后将删除磁盘文件";
+            checked <=> RepoStore.repo-delete-local-on-unsub;
+            toggled(v) => { RepoStore.repo-delete-local-toggled(v); }
+        }
+
+        if RepoStore.repo-channel-idx == 3 : HorizontalLayout {
+            spacing: 8px;
+            Text { text: "仓库地址"; width: 58px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+            LineEdit {
+                horizontal-stretch: 1;
+                height: 30px;
+                text <=> RepoStore.repo-custom-url;
+                placeholder-text: "自定义仓库 Git/ZIP 地址";
+                edited(_) => { RepoStore.save-repo-config(); }
+                accepted(_) => { RepoStore.save-repo-config(); }
+            }
+        }
+    }
+
+    // Category tabs (row 1) + Folder & Search (row 2) so narrow windows never squeeze
+    VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 8px;
+            BgiSubTabBar {
+                for label[idx] in ["全部", "地图追踪", "自动化脚本", "战斗策略", "七圣召唤"] : BgiSubTab {
+                    label: label;
+                    active: RepoStore.repo-category-filter == idx;
+                    clicked => {
+                        RepoStore.repo-category-filter = idx;
+                        RepoStore.repo-group-idx = 0;
+                        RepoStore.repo-folder-idx = 0;
+                        RepoStore.repo-filter-changed();
+                    }
+                }
+            }
+            if root.width >= 820px : BgiSubTabBar {
+                for item in [{ label: "已订阅", id: 5 }, { label: "未订阅", id: 7 }, { label: "可更新", id: 6 }] : BgiSubTab {
+                    label: item.label;
+                    active: RepoStore.repo-category-filter == item.id;
+                    clicked => {
+                        RepoStore.repo-category-filter = item.id;
+                        RepoStore.repo-group-idx = 0;
+                        RepoStore.repo-folder-idx = 0;
+                        RepoStore.repo-filter-changed();
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if root.width >= 820px && RepoStore.repo-count-text != "" : BgiBadge {
+                label: RepoStore.repo-count-text;
+                text-color: Theme.text-secondary;
+                bg-color: Theme.bg-card-alt;
+                y: (parent.height - self.height) / 2;
+            }
+        }
+        if root.width < 820px : HorizontalLayout {
+            spacing: 8px;
+            BgiSubTabBar {
+                for item in [{ label: "已订阅", id: 5 }, { label: "未订阅", id: 7 }, { label: "可更新", id: 6 }] : BgiSubTab {
+                    label: item.label;
+                    active: RepoStore.repo-category-filter == item.id;
+                    clicked => {
+                        RepoStore.repo-category-filter = item.id;
+                        RepoStore.repo-group-idx = 0;
+                        RepoStore.repo-folder-idx = 0;
+                        RepoStore.repo-filter-changed();
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if RepoStore.repo-count-text != "" : BgiBadge {
+                label: RepoStore.repo-count-text;
+                text-color: Theme.text-secondary;
+                bg-color: Theme.bg-card-alt;
+                y: (parent.height - self.height) / 2;
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            if RepoStore.repo-group-options.length > 2 : BgiComboBox {
+                horizontal-stretch: 1;
+                min-width: 100px;
+                max-width: 160px;
+                height: 30px;
+                model: RepoStore.repo-group-options;
+                current-index <=> RepoStore.repo-group-idx;
+                selected(_) => {
+                    RepoStore.repo-folder-idx = 0;
+                    RepoStore.repo-filter-changed();
+                }
+            }
+            BgiComboBox {
+                horizontal-stretch: 1;
+                min-width: 120px;
+                max-width: 230px;
+                height: 30px;
+                model: RepoStore.repo-folder-options;
+                current-index <=> RepoStore.repo-folder-idx;
+                selected(_) => { RepoStore.repo-filter-changed(); }
+            }
+            BgiSearchInput {
+                horizontal-stretch: 1;
+                min-width: 100px;
+                text <=> RepoStore.repo-search-text;
+                placeholder: "搜索名称、作者、目录或描述（支持空格多词）...";
+                edited(_) => { RepoStore.repo-filter-changed(); }
+                cleared => { RepoStore.repo-filter-changed(); }
+            }
+            if RepoStore.repo-search-text != "" || RepoStore.repo-category-filter != 0 || RepoStore.repo-group-idx != 0 || RepoStore.repo-folder-idx != 0 : BgiButton {
+                label: "清空筛选";
+                variant: ButtonVariant.ghost;
+                compact: true;
+                y: (parent.height - self.height) / 2;
+                clicked => {
+                    RepoStore.repo-category-filter = 0;
+                    RepoStore.repo-group-idx = 0;
+                    RepoStore.repo-folder-idx = 0;
+                    RepoStore.repo-search-text = "";
+                    RepoStore.repo-filter-changed();
+                }
+            }
+        }
+    }
+
+    // Virtualized ListView (fixed 88px row height)
+    if RepoStore.repo-entries.length > 0 : ListView {
+        vertical-stretch: 1;
+        for item in RepoStore.repo-entries : Rectangle {
+            height: 88px;
+            background: transparent;
+
+            Rectangle {
+                accessible-role: groupbox;
+                accessible-label: item.name + (item.category != "" ? ("，" + item.category) : "") + (item.subscribed ? "，已订阅" : "，未订阅") + (item.has-update ? "，有更新" : "");
+                x: 0px;
+                y: 0px;
+                width: parent.width - 6px;
+                height: 82px;
+                border-radius: Theme.radius-block;
+                background: repo-row-touch.has-hover ? Theme.bg-hover : Theme.bg-card;
+                border-width: 1px;
+                border-color: item.has-update ? Theme.accent-amber : Theme.border-subtle;
+                clip: true;
+
+                repo-row-touch := TouchArea {}
+
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 10px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        spacing: 3px;
+                        alignment: center;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: item.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 0; }
+                            if RepoStore.repo-category-filter == 0 || RepoStore.repo-category-filter == 5 || RepoStore.repo-category-filter == 6 || RepoStore.repo-category-filter == 7 : BgiBadge { label: item.category; y: (parent.height - self.height) / 2; }
+                            if item.version != "" : BgiBadge { label: item.version; text-color: Theme.text-secondary; bg-color: Theme.bg-card-alt; y: (parent.height - self.height) / 2; }
+                            if item.has-update : BgiBadge { label: "有更新"; text-color: Theme.text-amber; bg-color: Theme.soft-amber; y: (parent.height - self.height) / 2; }
+                            if item.subscribed : BgiBadge { label: "已订阅"; text-color: Theme.text-green; bg-color: Theme.soft-green; y: (parent.height - self.height) / 2; }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        if item.description != "" : Text {
+                            text: item.description;
+                            font-size: Theme.font-body;
+                            color: Theme.text-secondary;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+                        if item.author != "" || item.parent-folder != "" : Text {
+                            text: item.parent-folder != "" ? item.parent-folder : ("作者: " + item.author);
+                            font-size: Theme.font-caption;
+                            color: Theme.text-muted;
+                            overflow: elide;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 6px;
+                        if !item.subscribed && (item.category == "自动化脚本" || item.category == "地图追踪") : BgiButton {
+                            label: "订阅并加入";
+                            variant: ButtonVariant.soft-blue;
+                            enabled: !item.pending;
+                            loading: item.pending;
+                            compact: true;
+                            tooltip: "订阅并直接加入当前目标合集";
+                            y: (parent.height - self.height) / 2;
+                            clicked => { RepoStore.subscribe-entry-to-group(item.rel-path, root.target-group-name); }
+                        }
+                        if !item.subscribed : BgiButton {
+                            label: "订阅";
+                            variant: ButtonVariant.subtle;
+                            enabled: !item.pending;
+                            loading: item.pending;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { RepoStore.subscribe-entry(item.rel-path); }
+                        }
+                        if item.subscribed && !item.pending : BgiButton {
+                            label: "去查看";
+                            variant: ButtonVariant.soft-blue;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.open-category-tab(item.category); }
+                        }
+                        if item.subscribed : BgiButton {
+                            label: "取消订阅";
+                            variant: ButtonVariant.subtle;
+                            enabled: !item.pending;
+                            loading: item.pending;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { RepoStore.unsubscribe-entry(item.rel-path); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if RepoStore.repo-entries.length == 0 : BgiEmptyState {
+        vertical-stretch: 1;
+        title: RepoStore.repo-ready ? (RepoStore.repo-alt-match-count > 0 ? "当前分类无匹配，其他分类有 " + RepoStore.repo-alt-match-count + " 项" : "没有符合筛选条件的资源") : "尚未拉取资源列表";
+        description: RepoStore.repo-ready ? (RepoStore.repo-alt-match-count > 0 ? "点击下方按钮切换至「全部」并清除目录筛选，查看所有匹配结果。" : "尝试清空搜索关键字或切换分类与目录筛选。") : "点击下方按钮从在线仓库获取地图路线、战斗策略与脚本。";
+        icon-name: RepoStore.repo-ready ? IconName.search : IconName.refresh;
+        action-label: RepoStore.repo-ready ? (RepoStore.repo-alt-match-count > 0 ? "切换至全部分类" : "清空筛选") : "更新资源列表";
+        action-clicked => {
+            if RepoStore.repo-ready {
+                if RepoStore.repo-alt-match-count > 0 {
+                    RepoStore.repo-category-filter = 0;
+                    RepoStore.repo-group-idx = 0;
+                    RepoStore.repo-folder-idx = 0;
+                } else {
+                    RepoStore.repo-category-filter = 0;
+                    RepoStore.repo-group-idx = 0;
+                    RepoStore.repo-folder-idx = 0;
+                    RepoStore.repo-search-text = "";
+                }
+                RepoStore.repo-filter-changed();
+            } else {
+                RepoStore.update-repo();
+            }
+        }
+    }
+}

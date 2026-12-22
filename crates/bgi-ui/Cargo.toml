@@ -4,11 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+live-preview = ["bgi-ui-slint/live-preview"]
+
 [dependencies]
 bgi-control = { path = "../bgi-control" }
+bgi-ui-slint = { path = "../bgi-ui-slint" }
 serde_json.workspace = true
 slint.workspace = true
 tokio = { workspace = true, features = ["sync"] }
-
-[build-dependencies]
-slint-build.workspace = true
+tracing.workspace = true

@@ -1,0 +1,527 @@
+import { Theme, IconName } from "../theme.slint";
+import { CaptureStore, LogsStore } from "../stores.slint";
+import { BgiButton, ButtonVariant, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiSubTab, BgiSubTabBar, BgiBadge, BgiEmptyState, BgiSearchInput } from "../components.slint";
+import { ListView, LineEdit } from "std-widgets.slint";
+
+export component CapturePage inherits VerticalLayout {
+    in-out property <int> sub-tab: 0; // 0=实时预览, 1=CV调试
+    in property <bool> has-preview;
+
+    callback capture-single-frame();
+
+    padding: 14px;
+    spacing: 10px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        BgiSubTabBar {
+            for label[idx] in ["实时抓图与预览", "画面识别调试"] : BgiSubTab {
+                label: label;
+                active: root.sub-tab == idx;
+                clicked => { root.sub-tab = idx; }
+            }
+        }
+        Text {
+            text: CaptureStore.capture-stats-text;
+            font-size: Theme.font-body;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+    }
+
+    if root.sub-tab == 0 : VerticalLayout {
+        spacing: 10px;
+        vertical-stretch: 1;
+
+        BgiCard {
+            accessible-role: groupbox;
+            accessible-label: "抓图模式与控制";
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: "抓图模式"; width: 68px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+                BgiSubTabBar {
+                    y: (parent.height - self.height) / 2;
+                    for label[idx] in ["兼容模式", "推荐（系统抓帧）", "备用合成"] : BgiSubTab {
+                        label: label;
+                        active: CaptureStore.capture-mode-idx == idx;
+                        clicked => { CaptureStore.capture-mode-idx = idx; CaptureStore.set-capture-mode(idx); }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                if root.has-preview || CaptureStore.preview-enabled : BgiButton {
+                    label: CaptureStore.preview-enabled ? "关闭预览" : "开启预览";
+                    variant: CaptureStore.preview-enabled ? ButtonVariant.danger : ButtonVariant.primary;
+                    compact: true;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { CaptureStore.set-preview-enabled(!CaptureStore.preview-enabled); }
+                }
+                BgiButton { label: "单帧抓图"; variant: ButtonVariant.subtle; compact: true; y: (parent.height - self.height) / 2; clicked => { root.capture-single-frame(); } }
+                BgiInputRow { label: "预览帧率"; label-width: 58px; input-width: 72px; text <=> CaptureStore.preview-fps; edited(_) => { CaptureStore.set-preview-fps(); } accepted(_) => { CaptureStore.set-preview-fps(); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            BgiCollapsibleCard {
+                alt: true;
+                title: "高级调试：帧录制与压测";
+                subtitle: "仅用于开发者排查抓图问题，普通玩家无需修改。";
+                expanded: false;
+                BgiToggleRow {
+                    title: "无渲染压测抓帧";
+                    checked <=> CaptureStore.capture-no-render;
+                    toggled(v) => { CaptureStore.set-capture-no-render(v); }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        height: 30px;
+                        text <=> CaptureStore.record-dir-draft;
+                        placeholder-text: "帧录制/回放目录路径...";
+                    }
+                    BgiButton {
+                        label: CaptureStore.frame-recording ? "停止录制" : "录制帧";
+                        variant: CaptureStore.frame-recording ? ButtonVariant.danger : ButtonVariant.subtle;
+                        compact: true;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { CaptureStore.toggle-frame-recording(); }
+                    }
+                    BgiButton {
+                        label: CaptureStore.frame-replaying ? "停止回放" : "回放帧";
+                        variant: CaptureStore.frame-replaying ? ButtonVariant.danger : ButtonVariant.subtle;
+                        compact: true;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { CaptureStore.toggle-frame-replaying(); }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: Theme.radius-card;
+            background: Theme.bg-input;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            clip: true;
+
+            if root.has-preview : Image {
+                width: 100%;
+                height: 100%;
+                source: CaptureStore.preview-image;
+                image-fit: contain;
+            }
+            if !root.has-preview : BgiEmptyState {
+                width: 100%;
+                height: 100%;
+                icon-name: IconName.play;
+                title: "暂无画面预览";
+                description: "点击下方按钮开启实时画面预览，或在上方执行单帧抓图。";
+                action-label: "开启预览";
+                action-clicked => { CaptureStore.set-preview-enabled(!CaptureStore.preview-enabled); }
+            }
+        }
+    }
+
+    if root.sub-tab == 1 : Flickable {
+        vertical-stretch: 1;
+        content-width: self.width;
+        content-height: cv-debug-col.preferred-height;
+        cv-debug-col := VerticalLayout {
+            width: parent.width;
+            spacing: 12px;
+            alignment: start;
+            BgiCard {
+                accessible-role: groupbox;
+                accessible-label: "画面识别单步测试";
+                title: "画面识别单步测试";
+                subtitle: "针对当前游戏画面即时执行小地图定位、大地图定位、全屏文字与业务识别测试。";
+                HorizontalLayout {
+                    spacing: 8px;
+                    BgiButton { horizontal-stretch: 1; label: "小地图定位"; variant: ButtonVariant.subtle; compact: true; clicked => { CaptureStore.probe-minimap(); } }
+                    BgiButton { horizontal-stretch: 1; label: "大地图识别"; variant: ButtonVariant.subtle; compact: true; clicked => { CaptureStore.probe-bigmap(); } }
+                    BgiButton { horizontal-stretch: 1; label: "全屏文字识别"; variant: ButtonVariant.subtle; compact: true; clicked => { CaptureStore.probe-ocr(); } }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    BgiButton { horizontal-stretch: 1; label: "奖励结算卡片"; variant: ButtonVariant.subtle; compact: true; clicked => { CaptureStore.probe-reward-cards(); } }
+                    BgiButton { horizontal-stretch: 1; label: "探索派遣状态"; variant: ButtonVariant.subtle; compact: true; clicked => { CaptureStore.probe-expedition(); } }
+                    BgiButton { horizontal-stretch: 1; label: "采矿目标检测"; variant: ButtonVariant.subtle; compact: true; clicked => { CaptureStore.probe-mining(); } }
+                }
+            }
+
+            BgiCard {
+                accessible-role: groupbox;
+                accessible-label: "最近一次画面识别结果";
+                title: "最近一次画面识别结果";
+                Text {
+                    text: CaptureStore.cv-debug-summary != "" ? CaptureStore.cv-debug-summary : "尚未执行探测。";
+                    font-size: Theme.font-ui;
+                    color: Theme.text-primary;
+                    wrap: word-wrap;
+                }
+                if CaptureStore.cv-ocr-text != "" : Rectangle {
+                    height: Math.min(180px, Math.max(48px, ocr-content.preferred-height));
+                    border-radius: Theme.radius-block;
+                    background: Theme.bg-input;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    clip: true;
+                    Flickable {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.width;
+                        content-height: ocr-content.preferred-height;
+                        ocr-content := VerticalLayout {
+                            width: parent.width;
+                            padding: 10px;
+                            Text {
+                                text: CaptureStore.cv-ocr-text;
+                                font-size: Theme.font-body;
+                                color: Theme.text-sky;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component InputPage inherits Flickable {
+    in property <bool> raw-input-active;
+    in property <string> raw-input-error;
+    in property <string> last-raw-key;
+    in property <bool> any-hotkey-capturing: false;
+
+    content-width: self.width;
+    content-height: input-col.preferred-height;
+
+    input-col := VerticalLayout {
+        width: parent.width;
+        padding: 14px;
+        spacing: 12px;
+        alignment: start;
+
+        BgiCard {
+            accessible-role: groupbox;
+            accessible-label: "全局快捷键设置";
+            title: "全局快捷键设置";
+            HorizontalLayout {
+                spacing: 8px;
+                BgiBadge {
+                    label: root.raw-input-active ? "键盘监听正常" : "键盘监听未启动";
+                    text-color: root.raw-input-active ? Theme.text-green : Theme.text-red;
+                    bg-color: root.raw-input-active ? Theme.soft-green : Theme.soft-red;
+                    y: (parent.height - self.height) / 2;
+                }
+                if root.last-raw-key != "" : BgiBadge { label: "最近按键: " + root.last-raw-key; y: (parent.height - self.height) / 2; }
+                Rectangle { horizontal-stretch: 1; }
+                BgiButton {
+                    label: "全部恢复默认";
+                    variant: ButtonVariant.subtle;
+                    compact: true;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { CaptureStore.reset-all-hotkeys(); }
+                }
+            }
+            if !root.raw-input-active : Text {
+                text: "点击顶栏「开始监听」后，全局热键与急停键才会生效。";
+                font-size: Theme.font-body;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+            if root.raw-input-error != "" : Text {
+                text: root.raw-input-error;
+                font-size: Theme.font-body;
+                color: Theme.text-red;
+                wrap: word-wrap;
+            }
+
+            for hk in CaptureStore.hotkeys : Rectangle {
+                border-radius: Theme.radius-block;
+                background: Theme.bg-card-alt;
+                border-width: 1px;
+                border-color: hk.capturing ? Theme.accent-amber : (hk.conflict-with != "" ? Theme.accent-red : Theme.border-subtle);
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: hk.label; font-size: Theme.font-ui; font-weight: 500; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
+                        BgiBadge {
+                            label: hk.capturing ? "请按下新的组合键..." : hk.combo;
+                            max-width: 160px;
+                            text-color: hk.capturing ? Theme.text-amber : (hk.conflict-with != "" ? Theme.text-red : Theme.text-sky);
+                            bg-color: hk.capturing ? Theme.soft-amber : (hk.conflict-with != "" ? Theme.soft-red : Theme.soft-sky);
+                            y: (parent.height - self.height) / 2;
+                        }
+                        BgiButton {
+                            label: hk.capturing ? "取消" : "修改热键";
+                            variant: hk.capturing ? ButtonVariant.danger : ButtonVariant.subtle;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => {
+                                if hk.capturing { CaptureStore.cancel-hotkey-capture(); } else { CaptureStore.begin-hotkey-capture(hk.action-id); }
+                            }
+                        }
+                        BgiButton {
+                            label: "重置";
+                            variant: ButtonVariant.ghost;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { CaptureStore.reset-hotkey(hk.action-id); }
+                        }
+                        BgiButton {
+                            label: "清空";
+                            variant: ButtonVariant.ghost-danger;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { CaptureStore.clear-hotkey(hk.action-id); }
+                        }
+                    }
+                    if hk.conflict-with != "" : Text {
+                        text: "冲突提示：与「" + hk.conflict-with + "」绑定相同组合键";
+                        font-size: Theme.font-caption;
+                        color: Theme.text-red;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        BgiCollapsibleCard {
+            title: "高级调试：模拟按键测试与按键记录";
+            subtitle: "排查快捷键冲突或模拟按键失效时展开使用。";
+            expanded: false;
+            HorizontalLayout {
+                spacing: 8px;
+                BgiButton { label: "发送 F 键"; variant: ButtonVariant.subtle; compact: true; clicked => { CaptureStore.test-input-key(70); } }
+                BgiButton { label: "发送空格键"; variant: ButtonVariant.subtle; compact: true; clicked => { CaptureStore.test-input-key(32); } }
+                BgiButton { label: "发送 Esc 键"; variant: ButtonVariant.subtle; compact: true; clicked => { CaptureStore.test-input-key(27); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            for k in CaptureStore.raw-key-history : Text {
+                text: "• " + k;
+                font-size: Theme.font-body;
+                color: Theme.text-secondary;
+            }
+        }
+    }
+}
+
+export component LogsPage inherits VerticalLayout {
+    in-out property <int> selected-log-seq: -1;
+    in-out property <string> selected-log-detail: "";
+    in-out property <bool> auto-scroll: true;
+    private property <int> selected-log-idx: -1;
+
+    callback export-diagnostic-bundle();
+
+    padding: 14px;
+    spacing: 10px;
+
+    VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 8px;
+            BgiSubTabBar {
+                y: (parent.height - self.height) / 2;
+                for label[idx] in ["全部", "常规", "警告", "仅错误"] : BgiSubTab {
+                    label: label;
+                    active: LogsStore.log-min-level-idx == idx;
+                    clicked => { LogsStore.log-min-level-idx = idx; LogsStore.log-filter-changed(); }
+                }
+            }
+            BgiSearchInput {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text <=> LogsStore.log-filter-text;
+                placeholder: "搜索日志内容或功能名（支持空格多词）...";
+                edited(_) => { LogsStore.log-filter-changed(); }
+                cleared => { LogsStore.log-filter-changed(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            BgiButton {
+                label: root.auto-scroll ? "自动滚动到底部: 开" : "自动滚动到底部: 关";
+                variant: root.auto-scroll ? ButtonVariant.soft-blue : ButtonVariant.subtle;
+                compact: true;
+                y: (parent.height - self.height) / 2;
+                clicked => { root.auto-scroll = !root.auto-scroll; }
+            }
+            BgiButton { label: "清空显示"; variant: ButtonVariant.ghost-danger; compact: true; y: (parent.height - self.height) / 2; clicked => {
+                root.selected-log-idx = -1;
+                root.selected-log-seq = -1;
+                root.selected-log-detail = "";
+                LogsStore.clear-logs();
+            } }
+            Rectangle { horizontal-stretch: 1; }
+            BgiButton { label: "打开日志目录"; variant: ButtonVariant.subtle; compact: true; y: (parent.height - self.height) / 2; clicked => { LogsStore.open-log-dir(); } }
+            BgiButton { label: "导出诊断包"; variant: ButtonVariant.subtle; compact: true; y: (parent.height - self.height) / 2; clicked => { root.export-diagnostic-bundle(); } }
+        }
+    }
+
+    Rectangle {
+        vertical-stretch: 1;
+        border-radius: Theme.radius-card;
+        background: Theme.bg-input;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        clip: true;
+
+        if LogsStore.filtered-logs.length > 0 : log-list := ListView {
+            width: 100%;
+            height: 100%;
+            property <int> tracked-selected-idx: root.selected-log-idx;
+            changed tracked-selected-idx => {
+                if self.tracked-selected-idx >= 0 {
+                    if self.tracked-selected-idx * 24px < -self.content-y {
+                        self.content-y = -(self.tracked-selected-idx * 24px);
+                    } else if (self.tracked-selected-idx + 1) * 24px > -self.content-y + self.visible-height {
+                        self.content-y = -((self.tracked-selected-idx + 1) * 24px - self.visible-height);
+                    }
+                }
+            }
+            changed content-height => {
+                if root.auto-scroll && self.content-height > self.visible-height {
+                    self.content-y = -(self.content-height - self.visible-height);
+                }
+            }
+            for item[idx] in LogsStore.filtered-logs : Rectangle {
+                height: 24px;
+                background: root.selected-log-seq == item.seq ? Theme.soft-blue : (row-touch.has-hover ? Theme.bg-row-hover : transparent);
+                border-width: row-focus.has-focus ? 1.5px : 0px;
+                border-color: Theme.accent-sky;
+                accessible-role: button;
+                accessible-label: item.timestamp + " [" + item.level + "] " + item.target + ": " + item.message;
+                row-focus := FocusScope {
+                    key-pressed(ev) => {
+                        if ev.text == Key.Return || ev.text == Key.Space || ev.text == " " {
+                            root.selected-log-idx = idx;
+                            root.selected-log-seq = item.seq;
+                            root.selected-log-detail = item.timestamp + " [" + item.level + "] [" + item.target + "] " + item.message;
+                            return accept;
+                        }
+                        if ev.text == Key.DownArrow && LogsStore.filtered-logs.length > 0 {
+                            root.selected-log-idx = Math.min(LogsStore.filtered-logs.length - 1, (root.selected-log-idx >= 0 ? root.selected-log-idx : idx) + 1);
+                            root.selected-log-seq = LogsStore.filtered-logs[root.selected-log-idx].seq;
+                            root.selected-log-detail = LogsStore.filtered-logs[root.selected-log-idx].timestamp + " [" + LogsStore.filtered-logs[root.selected-log-idx].level + "] [" + LogsStore.filtered-logs[root.selected-log-idx].target + "] " + LogsStore.filtered-logs[root.selected-log-idx].message;
+                            return accept;
+                        }
+                        if ev.text == Key.UpArrow && LogsStore.filtered-logs.length > 0 {
+                            root.selected-log-idx = Math.max(0, (root.selected-log-idx >= 0 ? root.selected-log-idx : idx) - 1);
+                            root.selected-log-seq = LogsStore.filtered-logs[root.selected-log-idx].seq;
+                            root.selected-log-detail = LogsStore.filtered-logs[root.selected-log-idx].timestamp + " [" + LogsStore.filtered-logs[root.selected-log-idx].level + "] [" + LogsStore.filtered-logs[root.selected-log-idx].target + "] " + LogsStore.filtered-logs[root.selected-log-idx].message;
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
+                row-touch := TouchArea {
+                    clicked => {
+                        root.selected-log-idx = idx;
+                        root.selected-log-seq = item.seq;
+                        root.selected-log-detail = item.timestamp + " [" + item.level + "] [" + item.target + "] " + item.message;
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 6px;
+                    Text {
+                        text: item.timestamp;
+                        font-family: "Consolas";
+                        font-size: Theme.font-caption;
+                        color: Theme.text-muted;
+                        width: 78px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: item.level;
+                        font-family: "Consolas";
+                        font-size: Theme.font-caption;
+                        font-weight: 700;
+                        width: 42px;
+                        vertical-alignment: center;
+                        color: item.level-rank >= 3 ? Theme.text-red :
+                               item.level-rank == 2 ? Theme.text-amber :
+                               item.level-rank == 1 ? Theme.text-sky : Theme.text-muted;
+                    }
+                    Text {
+                        text: "[" + item.target + "] " + item.message;
+                        font-size: Theme.font-body;
+                        color: Theme.text-primary;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+        }
+
+        if LogsStore.filtered-logs.length == 0 : BgiEmptyState {
+            width: 100%;
+            height: 100%;
+            title: "没有符合条件的日志条目";
+            description: "尝试调整日志等级或清空过滤关键字。";
+            icon-name: IconName.search;
+            action-label: "重置筛选";
+            action-clicked => {
+                LogsStore.log-min-level-idx = 1;
+                LogsStore.log-filter-text = "";
+                root.selected-log-idx = -1;
+                root.selected-log-seq = -1;
+                root.selected-log-detail = "";
+                LogsStore.log-filter-changed();
+            }
+        }
+    }
+
+    if root.selected-log-detail != "" : Rectangle {
+        border-radius: Theme.radius-block;
+        background: Theme.bg-card;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        HorizontalLayout {
+            padding: 10px;
+            spacing: 8px;
+            Flickable {
+                horizontal-stretch: 1;
+                height: 88px;
+                content-width: self.width;
+                content-height: log-detail-col.preferred-height;
+                log-detail-col := VerticalLayout {
+                    width: parent.width;
+                    Text {
+                        text: root.selected-log-detail;
+                        font-family: "Consolas";
+                        font-size: Theme.font-body;
+                        color: Theme.text-primary;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            BgiButton {
+                label: "收起";
+                variant: ButtonVariant.ghost;
+                compact: true;
+                y: 0px;
+                clicked => {
+                    root.selected-log-idx = -1;
+                    root.selected-log-seq = -1;
+                    root.selected-log-detail = "";
+                }
+            }
+        }
+    }
+}

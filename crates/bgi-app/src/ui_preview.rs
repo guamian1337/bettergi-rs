@@ -216,6 +216,8 @@ fn sample_snapshot() -> UiSnapshot {
         updating: false,
         progress_text: String::new(),
         updatable_count: 2,
+        entries_rev: 1,
+        sub_rev: 1,
         subscribed_paths: vec![
             "pathing/璃月/渌华池/202璃月-渌华池3.json".to_string(),
             "js/AutoClaimMail".to_string(),
@@ -532,7 +534,7 @@ fn render_all_pages_offscreen() {
 
 /// 分辨率 / DPI 矩阵：同一组页面在不同窗口尺寸与缩放下的表现。
 ///
-/// 覆盖：画中画 420×290、最小窗 860×620、默认 1120×740、1440×900、
+/// 覆盖：画中画 360×260、最小窗 860×620、默认 1120×740、1440×900、
 /// 以及 1080p@150% / 1440p@200%（points 相同、像素不同）。
 #[test]
 #[ignore = "renders UI across a resolution/DPR matrix"]
@@ -542,7 +544,7 @@ fn render_resolution_matrix_offscreen() {
     let snap = sample_snapshot();
 
     let viewports = [
-        Viewport::new(420, 290, 1.0),   // 画中画
+        Viewport::new(360, 260, 1.0),   // 画中画（与 ui_host.rs PIP_WIDTH/PIP_HEIGHT_WITH_PREVIEW 一致）
         Viewport::new(860, 620, 1.0),   // 最小窗
         Viewport::new(1120, 740, 1.0),  // 默认窗
         Viewport::new(1440, 900, 1.0),  // 大窗

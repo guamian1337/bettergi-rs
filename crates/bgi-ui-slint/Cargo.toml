@@ -1,0 +1,14 @@
+[package]
+name = "bgi-ui-slint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+live-preview = ["slint/live-preview"]
+
+[dependencies]
+slint.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true

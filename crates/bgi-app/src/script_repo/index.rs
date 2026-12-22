@@ -410,137 +410,205 @@ pub fn clear_has_update_for_paths(repo_dir: &Path, paths: &[String]) {
     }
 }
 
-fn build_entry_summary(
-    obj: &serde_json::Map<String, Value>,
-    rel_path: String,
-    category: &str,
-    parent_folder: String,
-    is_dir: bool,
-    subscribed: &[String],
-) -> RepoEntrySummary {
-    let name = obj
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let version = obj
-        .get("version")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let author = obj
-        .get("author")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            obj.get("authors")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|a| a.get("name"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-        })
-        .unwrap_or_default();
-    let description = obj
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let tags = obj
-        .get("tags")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let last_updated = obj
-        .get("lastUpdated")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let has_update = is_truthy(obj.get("hasUpdate"));
-    let sub = is_path_subscribed(&rel_path, subscribed);
+fn compute_sub_rev(subscribed_paths: &[String], updatable_count: usize) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    subscribed_paths.len().hash(&mut h);
+    updatable_count.hash(&mut h);
+    let mut xor = 0u64;
+    let mut sum = 0u64;
+    for p in subscribed_paths {
+        let mut ph = DefaultHasher::new();
+        p.hash(&mut ph);
+        let v = ph.finish();
+        xor ^= v;
+        sum = sum.wrapping_add(v);
+    }
+    xor.hash(&mut h);
+    sum.hash(&mut h);
+    h.finish() | 1
+}
 
-    RepoEntrySummary {
-        rel_path,
-        category: category.to_string(),
-        parent_folder,
-        name,
-        is_dir,
-        version,
-        author,
-        description,
-        tags,
-        last_updated,
-        has_update,
-        subscribed: sub,
+#[derive(serde::Deserialize)]
+struct RawAuthor {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RawRepoNode {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "type")]
+    node_type: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    authors: Vec<RawAuthor>,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default, rename = "lastUpdated")]
+    last_updated: String,
+    #[serde(default, rename = "hasUpdate")]
+    has_update: Option<Value>,
+    #[serde(default)]
+    children: Vec<RawRepoNode>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawRepoRoot {
+    #[serde(default)]
+    time: String,
+    #[serde(default)]
+    indexes: Vec<RawRepoNode>,
+}
+
+struct SubscribedIndex {
+    exact: std::collections::HashSet<String>,
+    prefixes: Vec<String>,
+}
+
+impl SubscribedIndex {
+    fn new(subscribed: &[String]) -> Self {
+        let mut exact = std::collections::HashSet::with_capacity(subscribed.len());
+        let mut prefixes = Vec::with_capacity(subscribed.len());
+        for s in subscribed {
+            let norm = normalize_repo_rel_path(s);
+            if !norm.is_empty() {
+                prefixes.push(format!("{norm}/"));
+                exact.insert(norm);
+            }
+        }
+        Self { exact, prefixes }
+    }
+
+    fn contains(&self, rel_path: &str) -> bool {
+        if self.exact.is_empty() {
+            return false;
+        }
+        let target = normalize_repo_rel_path(rel_path);
+        if self.exact.contains(&target) {
+            return true;
+        }
+        self.prefixes.iter().any(|p| target.starts_with(p.as_str()))
     }
 }
 
-fn collect_category_entries(
-    nodes: &[Value],
+fn collect_typed_category_entries(
+    nodes: Vec<RawRepoNode>,
     category: &str,
     sub_prefix: &str,
-    subscribed: &[String],
+    sub_idx: &SubscribedIndex,
     out: &mut Vec<RepoEntrySummary>,
 ) {
     for node in nodes {
-        let Some(obj) = node.as_object() else {
-            continue;
-        };
-        let Some(name) = obj.get("name").and_then(Value::as_str) else {
-            continue;
-        };
+        let name = node.name.trim().to_string();
         if name.is_empty() {
             continue;
         }
-        let node_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
         let rel_path = if sub_prefix.is_empty() {
             format!("{category}/{name}")
         } else {
             format!("{category}/{sub_prefix}/{name}")
         };
-
+        let is_dir = node.node_type == "directory";
         if category == "js" {
-            // `js` 下一级目录即为独立 JS 脚本项目
-            if node_type == "directory" {
-                out.push(build_entry_summary(
-                    obj,
+            if is_dir {
+                let author = if !node.author.is_empty() {
+                    node.author
+                } else {
+                    node.authors
+                        .into_iter()
+                        .next()
+                        .map(|a| a.name)
+                        .unwrap_or_default()
+                };
+                let has_update = is_truthy(node.has_update.as_ref());
+                let subscribed = sub_idx.contains(&rel_path);
+                out.push(RepoEntrySummary {
                     rel_path,
-                    category,
-                    sub_prefix.to_string(),
-                    true,
+                    category: category.to_string(),
+                    parent_folder: sub_prefix.to_string(),
+                    name,
+                    is_dir: true,
+                    version: node.version,
+                    author,
+                    description: node.description.trim().to_string(),
+                    tags: node.tags,
+                    last_updated: node.last_updated,
+                    has_update,
                     subscribed,
-                ));
+                });
             }
             continue;
         }
-
-        if node_type == "directory" {
+        if is_dir {
             let next_prefix = if sub_prefix.is_empty() {
-                name.to_string()
+                name
             } else {
                 format!("{sub_prefix}/{name}")
             };
-            if let Some(Value::Array(children)) = obj.get("children") {
-                collect_category_entries(children, category, &next_prefix, subscribed, out);
-            }
+            collect_typed_category_entries(node.children, category, &next_prefix, sub_idx, out);
         } else {
-            out.push(build_entry_summary(
-                obj,
+            let author = if !node.author.is_empty() {
+                node.author
+            } else {
+                node.authors
+                    .into_iter()
+                    .next()
+                    .map(|a| a.name)
+                    .unwrap_or_default()
+            };
+            let has_update = is_truthy(node.has_update.as_ref());
+            let subscribed = sub_idx.contains(&rel_path);
+            out.push(RepoEntrySummary {
                 rel_path,
-                category,
-                sub_prefix.to_string(),
-                false,
+                category: category.to_string(),
+                parent_folder: sub_prefix.to_string(),
+                name,
+                is_dir: false,
+                version: node.version,
+                author,
+                description: node.description.trim().to_string(),
+                tags: node.tags,
+                last_updated: node.last_updated,
+                has_update,
                 subscribed,
-            ));
+            });
         }
     }
+}
+
+fn compute_entries_rev(
+    repo_ready: bool,
+    repo_folder_name: &str,
+    repo_time: &str,
+    entries: &[RepoEntrySummary],
+) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    repo_ready.hash(&mut h);
+    repo_folder_name.hash(&mut h);
+    repo_time.hash(&mut h);
+    entries.len().hash(&mut h);
+    for e in entries {
+        e.rel_path.hash(&mut h);
+        e.category.hash(&mut h);
+        e.parent_folder.hash(&mut h);
+        e.name.hash(&mut h);
+        e.is_dir.hash(&mut h);
+        e.version.hash(&mut h);
+        e.author.hash(&mut h);
+        e.description.hash(&mut h);
+        e.tags.hash(&mut h);
+        e.last_updated.hash(&mut h);
+        e.has_update.hash(&mut h);
+    }
+    h.finish() | 1
 }
 
 pub fn build_repo_catalog_snapshot(
@@ -557,6 +625,8 @@ pub fn build_repo_catalog_snapshot(
         .unwrap_or(super::CENTER_REPO_FOLDER)
         .to_string();
     let subscribed_paths = read_subscribed_paths(user_dir, &repo_folder_name);
+    let empty_entries_rev = compute_entries_rev(false, &repo_folder_name, "", &[]);
+    let empty_sub_rev = compute_sub_rev(&subscribed_paths, 0);
 
     let Some(json_path) = load_effective_repo_json_path(&repo_dir) else {
         return RepoCatalogSnapshot {
@@ -568,6 +638,8 @@ pub fn build_repo_catalog_snapshot(
             entries: Vec::new(),
             subscribed_paths,
             updatable_count: 0,
+            entries_rev: empty_entries_rev,
+            sub_rev: empty_sub_rev,
         };
     };
 
@@ -581,10 +653,12 @@ pub fn build_repo_catalog_snapshot(
             entries: Vec::new(),
             subscribed_paths,
             updatable_count: 0,
+            entries_rev: empty_entries_rev,
+            sub_rev: empty_sub_rev,
         };
     };
 
-    let Ok(root) = serde_json::from_str::<Value>(&text) else {
+    let Ok(root) = serde_json::from_str::<RawRepoRoot>(&text) else {
         return RepoCatalogSnapshot {
             repo_ready: false,
             repo_folder_name,
@@ -594,29 +668,19 @@ pub fn build_repo_catalog_snapshot(
             entries: Vec::new(),
             subscribed_paths,
             updatable_count: 0,
+            entries_rev: empty_entries_rev,
+            sub_rev: empty_sub_rev,
         };
     };
 
-    let repo_time = root
-        .get("time")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-
-    let mut entries = Vec::new();
-    if let Some(Value::Array(indexes)) = root.get("indexes") {
-        for top in indexes {
-            let Some(obj) = top.as_object() else { continue };
-            let Some(cat) = obj.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            if !matches!(cat, "pathing" | "js" | "combat" | "tcg") {
-                continue;
-            }
-            if let Some(Value::Array(children)) = obj.get("children") {
-                collect_category_entries(children, cat, "", &subscribed_paths, &mut entries);
-            }
+    let repo_time = root.time;
+    let sub_idx = SubscribedIndex::new(&subscribed_paths);
+    let mut entries = Vec::with_capacity(6000);
+    for top in root.indexes {
+        if !matches!(top.name.as_str(), "pathing" | "js" | "combat" | "tcg") {
+            continue;
         }
+        collect_typed_category_entries(top.children, &top.name, "", &sub_idx, &mut entries);
     }
 
     let updatable_count = entries
@@ -624,6 +688,8 @@ pub fn build_repo_catalog_snapshot(
         .filter(|e| e.subscribed && e.has_update)
         .count();
 
+    let entries_rev = compute_entries_rev(true, &repo_folder_name, &repo_time, &entries);
+    let sub_rev = compute_sub_rev(&subscribed_paths, updatable_count);
     RepoCatalogSnapshot {
         repo_ready: true,
         repo_folder_name,
@@ -633,6 +699,8 @@ pub fn build_repo_catalog_snapshot(
         entries,
         subscribed_paths,
         updatable_count,
+        entries_rev,
+        sub_rev,
     }
 }
 
