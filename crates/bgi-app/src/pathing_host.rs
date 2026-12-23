@@ -65,8 +65,6 @@ pub(crate) fn live_gemini_delay_scales() -> (f32, f32) {
 
 static LIVE_FRAME_HUB: std::sync::OnceLock<Mutex<Option<Arc<bgi_capture::LatestFrameHub>>>> =
     std::sync::OnceLock::new();
-/// 最近一次通过 `mouse_move_rel` 转动视角的时间戳，用于过滤视角尚未渲染生效前的旧 Hub 帧。
-static LAST_CAMERA_MOVE_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub(crate) fn set_live_frame_hub(hub: Arc<bgi_capture::LatestFrameHub>) {
     let slot = LIVE_FRAME_HUB.get_or_init(|| Mutex::new(None));
@@ -542,10 +540,6 @@ impl PathingHost for CorePathingHost {
                 let covers_minimap = view.covers(minimap_rect)
                     && motion_rect.is_none_or(|m| view.covers(m));
                 if covers_minimap && view.seq > self.last_minimap_hub_seq {
-                    // Post-turn frame cooldown (120ms/75ms) belongs only to
-                    // `capture_camera_orientation` for in-place `wait_until_rotated_to`.
-                    // Applying it here made every micro-steer in `move_to` drop the next
-                    // Hub frame and blindly walk forward for 150-225ms.
                     self.last_minimap_hub_seq = view.seq;
                     let mut guard = self.cv_ocr.lock().unwrap();
                     return guard.locate_minimap_step_view(&view, prev_pos, true);
@@ -580,60 +574,6 @@ impl PathingHost for CorePathingHost {
             frame.height,
             frame.format.is_bgr24(),
             prev_pos,
-        )
-    }
-
-    fn capture_camera_orientation(&mut self) -> Result<Option<(f32, f32)>, String> {
-        if let Some(hub) = self.latest_frame_hub.as_ref() {
-            let last_cam_move = *LAST_CAMERA_MOVE_AT.lock().unwrap();
-            let waiting_post_turn = last_cam_move
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(120));
-            if let Some(view) = hub.load_view() {
-                let minimap_rect =
-                    crate::cv_service::minimap_roi_rect(view.full_width, view.full_height);
-                if view.covers(minimap_rect) {
-                    let pre_turn_frame = waiting_post_turn
-                        && last_cam_move.is_some_and(|t| {
-                            view.captured_at < t + Duration::from_millis(75)
-                        });
-                    if pre_turn_frame
-                        || (waiting_post_turn && view.seq <= self.last_minimap_hub_seq)
-                    {
-                        return Ok(None);
-                    }
-                    if view.seq > self.last_minimap_hub_seq {
-                        self.last_minimap_hub_seq = view.seq;
-                        let mut guard = self.cv_ocr.lock().unwrap();
-                        return guard.orient_minimap_step_view(&view);
-                    }
-                }
-            }
-            if waiting_post_turn {
-                return Ok(None);
-            }
-        }
-        if let Some((w, h)) = bgi_input::window_client_size(self.hwnd)
-            && w > 0
-            && h > 0
-        {
-            let minimap_rect = crate::cv_service::minimap_roi_rect(w, h);
-            let Some(view) = self.capture_raw_rois(&[minimap_rect])? else {
-                return Ok(None);
-            };
-            if view.covers(minimap_rect) {
-                let mut guard = self.cv_ocr.lock().unwrap();
-                return guard.orient_minimap_step_view(&view);
-            }
-        }
-        let Some(frame) = self.capture_raw_frame()? else {
-            return Ok(None);
-        };
-        let mut guard = self.cv_ocr.lock().unwrap();
-        guard.orient_minimap_step(
-            frame.data.as_slice(),
-            frame.width,
-            frame.height,
-            frame.format.is_bgr24(),
         )
     }
 
@@ -890,9 +830,6 @@ impl PathingHost for CorePathingHost {
 
     fn mouse_move_rel(&mut self, dx: i32, dy: i32) {
         bgi_input::mouse_move_rel(dx, dy);
-        if dx != 0 || dy != 0 {
-            *LAST_CAMERA_MOVE_AT.lock().unwrap() = Some(Instant::now());
-        }
     }
 
     fn mouse_move_client(&mut self, x: i32, y: i32) {

@@ -190,12 +190,6 @@ pub trait PathingHost {
         &mut self,
         prev_pos: Option<(f32, f32)>,
     ) -> Result<Option<MinimapObservation>, String>;
-    /// 原地转头专用轻量采样：仅提取小地图视角朝向 `(angle_deg, confidence)`，跳过 SIFT/模板定位与运动状态识别。
-    fn capture_camera_orientation(&mut self) -> Result<Option<(f32, f32)>, String> {
-        Ok(self
-            .capture_minimap(None)?
-            .map(|obs| (obs.camera_angle, obs.camera_confidence)))
-    }
     fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String>;
     /// 无副作用探测大地图（例如按 M 前判断大地图是否已打开）；未命中时不落盘失败截图。
     fn probe_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {

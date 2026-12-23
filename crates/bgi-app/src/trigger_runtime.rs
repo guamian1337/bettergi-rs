@@ -315,7 +315,7 @@ impl TriggerRuntime {
         if bgi_input::key_tap_checked_if(
             context.hwnd,
             self.auto_pick_vk,
-            20,
+            40,
             context.frame_size,
             || {
                 let valid_now = active_task_id == Some(context.task_id)

@@ -41,12 +41,6 @@ impl<H: PathingHost> PathingHost for FaultHost<H> {
         self.inner.capture_minimap(prev)
     }
 
-    fn capture_camera_orientation(&mut self) -> Result<Option<(f32, f32)>, String> {
-        self.injector.check(FaultBoundary::Capture)?;
-        self.injector.check(FaultBoundary::Minimap)?;
-        self.inner.capture_camera_orientation()
-    }
-
     fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
         self.injector.check(FaultBoundary::Capture)?;
         self.injector.check(FaultBoundary::BigMap)?;
