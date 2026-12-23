@@ -79,7 +79,7 @@ impl PathExecutor {
     ) -> Result<(), String> {
         let wp = &item.waypoint;
         let idx1 = item.index + 1;
-        let initial = Self::locate_minimap_retry(host, Some((wp.x as f32, wp.y as f32)), 6)?
+        let initial = Self::locate_minimap_retry(host, None, 6)?
             .ok_or_else(|| format!("[{idx1}/{total}] 小地图初始定位失败"))?;
 
         let init_dist = distance_2d(initial.game_x as f64, initial.game_y as f64, wp.x, wp.y);
@@ -428,6 +428,9 @@ impl PathExecutor {
         // 途中调查提示出现时 auto-pick 触发器会自动拾取（C# 同款表现）。
         let arrive_close = 1.0;
         let mut arrived_climb_steps = 0usize;
+        let mut best_dist = f64::INFINITY;
+        let mut prev_dist: Option<f64> = None;
+        let mut worse_steps = 0usize;
         loop {
             if host.is_cancelled() {
                 return Err("已取消".to_string());
@@ -442,6 +445,17 @@ impl PathExecutor {
                 continue;
             };
             let dist = distance_2d(obs.game_x as f64, obs.game_y as f64, target_x, target_y);
+            if dist < best_dist {
+                best_dist = dist;
+            }
+            if let Some(prev) = prev_dist {
+                if dist > prev + 0.05 {
+                    worse_steps += 1;
+                } else {
+                    worse_steps = 0;
+                }
+            }
+            prev_dist = Some(dist);
             if dist < arrive_close {
                 if climb_mode && arrived_climb_steps < 5 {
                     arrived_climb_steps += 1;
@@ -454,11 +468,17 @@ impl PathExecutor {
                     break;
                 }
             }
-            let target_angle =
-                target_orientation_deg(obs.game_x as f64, obs.game_y as f64, target_x, target_y);
-            // C# WaitUntilRotatedTo 失败会先清异常界面再试一次，最终不报错；
-            // 对齐为：旋转失败不阻断精确接近，继续小碎步。
-            let _ = Self::wait_until_rotated_to(host, target_angle, 2.0, 12);
+            if !climb_mode && dist < 1.8 && (worse_steps >= 2 || dist > best_dist + 0.6) {
+                host.on_log(LogLevel::Debug, "已到达路径点".to_string());
+                break;
+            }
+            if dist > 1.2 {
+                let target_angle =
+                    target_orientation_deg(obs.game_x as f64, obs.game_y as f64, target_x, target_y);
+                // C# WaitUntilRotatedTo 失败会先清异常界面再试一次，最终不报错；
+                // 对齐为：旋转失败不阻断精确接近，继续小碎步。
+                let _ = Self::wait_until_rotated_to(host, target_angle, 4.0, 12);
+            }
             // 小碎步接近（C#: KeyDown 60ms → KeyUp，间隙按用户调参为 0）；
             // 爬墙速度远低于奔跑，60ms 每步仅 ~0.15u，climb 目标改长按 400ms（~1u/步）。
             host.key_down(VK_W);

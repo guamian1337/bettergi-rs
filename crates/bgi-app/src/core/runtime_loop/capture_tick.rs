@@ -189,6 +189,32 @@ pub(super) fn handle_capture_tick(
     } else {
         *next_capture_at + preview_interval
     };
+    if !trigger_runtime.is_replaying() {
+        let minimized = snapshot.selected_window.as_ref().is_some_and(|win| {
+            win.hwnd != 0
+                && unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::IsIconic(
+                        windows::Win32::Foundation::HWND(win.hwnd as *mut std::ffi::c_void),
+                    )
+                    .as_bool()
+                }
+        });
+        if minimized {
+            if !pace.window_minimized {
+                pace.window_minimized = true;
+                core.emit_log(
+                    LogLevel::Warn,
+                    "Capture",
+                    "目标窗口已最小化，暂停抓图等待恢复",
+                );
+            }
+            *next_capture_at = now + Duration::from_millis(300);
+            return;
+        } else if pace.window_minimized {
+            pace.reset();
+            core.emit_log(LogLevel::Info, "Capture", "目标窗口已恢复，继续抓图");
+        }
+    }
     let in_gameplay = matches!(last_ui, UiCategory::Gameplay | UiCategory::Domain);
     let game_fg = is_game_foreground(snapshot);
     let alt_pressed = snapshot.config.quick_teleport

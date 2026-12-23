@@ -336,7 +336,7 @@ impl CvOcrServices {
                 .locate(minimap_bgr, hint, 2)
                 .map_err(|e| e.to_string())?
         };
-        if self.active_map.is_teyvat() && located.is_none() && hint.is_some() && prev_override.is_some() {
+        if self.active_map.is_teyvat() && located.is_none() && hint.is_some() {
             self.log_pub.emit(
                 LogLevel::Debug,
                 "CV",
@@ -397,6 +397,17 @@ impl CvOcrServices {
         height: u32,
         is_bgr24: bool,
     ) -> Result<Option<(bgi_pathing::BigMapProjection, usize)>, String> {
+        self.locate_bigmap_step_with_save(bytes, width, height, is_bgr24, true)
+    }
+
+    pub(crate) fn locate_bigmap_step_with_save(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        save_on_fail: bool,
+    ) -> Result<Option<(bgi_pathing::BigMapProjection, usize)>, String> {
         let started = Instant::now();
         let full_bgr =
             frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
@@ -412,26 +423,31 @@ impl CvOcrServices {
                 let span_x = m.game_tl_x - m.game_br_x;
                 let span_y = m.game_tl_y - m.game_br_y;
                 if m.inliers < 12 {
-                    self.record_failed_capture(
-                        "bigmap_low_inliers",
-                        &format!(
-                            "[大地图 SIFT] 内点数偏低 center=({:.1},{:.1}) tl=({:.1},{:.1}) br=({:.1},{:.1}) span=({span_x:.0},{span_y:.0}) kps={} good={} inliers={} src={width}x{height} ({elapsed_ms:.1}ms)",
-                            m.game_center_x,
-                            m.game_center_y,
-                            m.game_tl_x,
-                            m.game_tl_y,
-                            m.game_br_x,
-                            m.game_br_y,
-                            m.query_kps,
-                            m.good_matches,
-                            m.inliers,
-                        ),
-                        bytes,
-                        width,
-                        height,
-                        is_bgr24,
-                        true,
+                    let msg = format!(
+                        "[大地图 SIFT] 内点数偏低 center=({:.1},{:.1}) tl=({:.1},{:.1}) br=({:.1},{:.1}) span=({span_x:.0},{span_y:.0}) kps={} good={} inliers={} src={width}x{height} ({elapsed_ms:.1}ms)",
+                        m.game_center_x,
+                        m.game_center_y,
+                        m.game_tl_x,
+                        m.game_tl_y,
+                        m.game_br_x,
+                        m.game_br_y,
+                        m.query_kps,
+                        m.good_matches,
+                        m.inliers,
                     );
+                    if save_on_fail {
+                        self.record_failed_capture(
+                            "bigmap_low_inliers",
+                            &msg,
+                            bytes,
+                            width,
+                            height,
+                            is_bgr24,
+                            true,
+                        );
+                    } else {
+                        self.log_pub.emit(LogLevel::Debug, "CV", msg);
+                    }
                 } else {
                     self.log_pub.emit(
                         LogLevel::Info,
@@ -453,15 +469,23 @@ impl CvOcrServices {
                 Ok(Some(to_projection(m)))
             }
             Err(err) => {
-                self.record_failed_capture(
-                    "bigmap_sift_fail",
-                    &format!("[大地图 SIFT 匹配失败] ({elapsed_ms:.1}ms) {err}"),
-                    bytes,
-                    width,
-                    height,
-                    is_bgr24,
-                    true,
-                );
+                if save_on_fail {
+                    self.record_failed_capture(
+                        "bigmap_sift_fail",
+                        &format!("[大地图 SIFT 匹配失败] ({elapsed_ms:.1}ms) {err}"),
+                        bytes,
+                        width,
+                        height,
+                        is_bgr24,
+                        true,
+                    );
+                } else {
+                    self.log_pub.emit(
+                        LogLevel::Debug,
+                        "CV",
+                        format!("[大地图 SIFT 探测未命中] ({elapsed_ms:.1}ms) {err}"),
+                    );
+                }
                 Ok(None)
             }
         }

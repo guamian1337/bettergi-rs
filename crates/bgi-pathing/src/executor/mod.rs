@@ -191,6 +191,10 @@ pub trait PathingHost {
         prev_pos: Option<(f32, f32)>,
     ) -> Result<Option<MinimapObservation>, String>;
     fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String>;
+    /// 无副作用探测大地图（例如按 M 前判断大地图是否已打开）；未命中时不落盘失败截图。
+    fn probe_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+        self.capture_bigmap()
+    }
     fn capture_ocr_roi(
         &mut self,
         norm_x0: f32,

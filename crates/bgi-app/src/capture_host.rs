@@ -10,6 +10,7 @@ pub(crate) struct CapturePaceState {
     window_start: Instant,
     window_frames: u64,
     pub(crate) last_stats_publish: Instant,
+    pub(crate) window_minimized: bool,
 }
 
 impl CapturePaceState {
@@ -19,6 +20,7 @@ impl CapturePaceState {
             window_start: now,
             window_frames: 0,
             last_stats_publish: now,
+            window_minimized: false,
         }
     }
 
@@ -27,6 +29,7 @@ impl CapturePaceState {
         self.window_start = now;
         self.window_frames = 0;
         self.last_stats_publish = now;
+        self.window_minimized = false;
     }
 }
 

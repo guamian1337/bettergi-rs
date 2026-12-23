@@ -354,7 +354,12 @@ impl GeminiTpTask {
                 return Err("已取消".to_string());
             }
             host.ensure_focus()?;
-            if let Some(bm) = host.capture_bigmap()?
+            let bm_opt = if attempt == 0 {
+                host.probe_bigmap()?
+            } else {
+                host.capture_bigmap()?
+            };
+            if let Some(bm) = bm_opt
                 && bm.inliers >= 12
             {
                 return Ok(bm);

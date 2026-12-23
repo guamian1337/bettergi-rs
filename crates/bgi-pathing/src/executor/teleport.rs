@@ -482,7 +482,12 @@ impl TpTask {
                 return Err("已取消".to_string());
             }
             host.ensure_focus()?;
-            match host.capture_bigmap() {
+            let bm_res = if attempt == 0 {
+                host.probe_bigmap()
+            } else {
+                host.capture_bigmap()
+            };
+            match bm_res {
                 Ok(Some(bm)) if bm.inliers >= 12 => {
                     let cx = (bm.projection.game_tl_x + bm.projection.game_br_x) * 0.5;
                     let cy = (bm.projection.game_tl_y + bm.projection.game_br_y) * 0.5;

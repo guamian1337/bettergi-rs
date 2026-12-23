@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use crate::{PixelFormat, PooledBuffer};
 
 /// Axis-aligned rectangle in full client frame pixel coordinates.
@@ -60,6 +62,7 @@ pub struct RoiPatch {
 pub struct FrameView {
     pub seq: u64,
     pub frame_ts: i64,
+    pub captured_at: Instant,
     pub full_width: u32,
     pub full_height: u32,
     pub format: PixelFormat,
@@ -95,6 +98,7 @@ impl FrameView {
         Self {
             seq,
             frame_ts,
+            captured_at: Instant::now(),
             full_width: width,
             full_height: height,
             format,
@@ -115,6 +119,7 @@ impl FrameView {
         Self {
             seq,
             frame_ts,
+            captured_at: Instant::now(),
             full_width,
             full_height,
             format,
