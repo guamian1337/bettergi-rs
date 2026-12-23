@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) async fn run_cv_probe<F>(
     snapshot: &UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     dbg_seq: &mut u64,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
@@ -17,9 +17,8 @@ where
 {
     ensure_task_inactive(snapshot)?;
     let captured = {
-        let mut cap_guard = capturer.lock().unwrap();
-        let res = capture_raw_frame(snapshot, &mut cap_guard, pool, core);
-        release_idle_capturer(snapshot, &mut cap_guard, core);
+        let res = capture_raw_frame(snapshot, capturer, pool, core);
+        release_idle_capturer(snapshot, capturer, core);
         res
     };
     let Some(frame) = captured? else {
@@ -86,7 +85,7 @@ pub(super) fn weapon_probe_result(
 
 pub(super) async fn run_weapon_probe(
     snapshot: &UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     dbg_seq: &mut u64,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
@@ -98,9 +97,8 @@ pub(super) async fn run_weapon_probe(
     let mut attempts = 0;
     let (seq, state) = loop {
         let captured = {
-            let mut cap_guard = capturer.lock().unwrap();
-            let result = capture_raw_frame(snapshot, &mut cap_guard, pool, core);
-            release_idle_capturer(snapshot, &mut cap_guard, core);
+            let result = capture_raw_frame(snapshot, capturer, pool, core);
+            release_idle_capturer(snapshot, capturer, core);
             result?
         };
         let Some(frame) = captured else {
@@ -174,7 +172,7 @@ pub(super) fn talent_probe_result(
 
 pub(super) async fn run_talent_probe(
     snapshot: &UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     dbg_seq: &mut u64,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
@@ -186,9 +184,8 @@ pub(super) async fn run_talent_probe(
     let mut attempts = 0;
     let (seq, state) = loop {
         let captured = {
-            let mut cap_guard = capturer.lock().unwrap();
-            let result = capture_raw_frame(snapshot, &mut cap_guard, pool, core);
-            release_idle_capturer(snapshot, &mut cap_guard, core);
+            let result = capture_raw_frame(snapshot, capturer, pool, core);
+            release_idle_capturer(snapshot, capturer, core);
             result?
         };
         let Some(frame) = captured else {
@@ -260,7 +257,7 @@ pub(super) fn character_attribute_probe_result(
 
 pub(super) async fn run_character_attribute_probe(
     snapshot: &UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     dbg_seq: &mut u64,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
@@ -272,9 +269,8 @@ pub(super) async fn run_character_attribute_probe(
     let mut attempts = 0;
     let (seq, state) = loop {
         let captured = {
-            let mut cap_guard = capturer.lock().unwrap();
-            let result = capture_raw_frame(snapshot, &mut cap_guard, pool, core);
-            release_idle_capturer(snapshot, &mut cap_guard, core);
+            let result = capture_raw_frame(snapshot, capturer, pool, core);
+            release_idle_capturer(snapshot, capturer, core);
             result?
         };
         let Some(frame) = captured else {
@@ -351,7 +347,7 @@ pub(super) fn reward_result_probe_result(
 
 pub(super) async fn run_reward_result_probe(
     snapshot: &UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     dbg_seq: &mut u64,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
@@ -363,9 +359,8 @@ pub(super) async fn run_reward_result_probe(
     let mut attempts = 0;
     let (seq, state) = loop {
         let captured = {
-            let mut cap_guard = capturer.lock().unwrap();
-            let result = capture_raw_frame(snapshot, &mut cap_guard, pool, core);
-            release_idle_capturer(snapshot, &mut cap_guard, core);
+            let result = capture_raw_frame(snapshot, capturer, pool, core);
+            release_idle_capturer(snapshot, capturer, core);
             result?
         };
         let Some(frame) = captured else {
@@ -434,7 +429,7 @@ pub(super) fn expedition_probe_result(
 
 pub(super) async fn run_expedition_probe(
     snapshot: &UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     dbg_seq: &mut u64,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
@@ -446,9 +441,8 @@ pub(super) async fn run_expedition_probe(
     let mut attempts = 0;
     let (seq, state) = loop {
         let captured = {
-            let mut cap_guard = capturer.lock().unwrap();
-            let result = capture_raw_frame(snapshot, &mut cap_guard, pool, core);
-            release_idle_capturer(snapshot, &mut cap_guard, core);
+            let result = capture_raw_frame(snapshot, capturer, pool, core);
+            release_idle_capturer(snapshot, capturer, core);
             result?
         };
         let Some(frame) = captured else {
@@ -540,7 +534,7 @@ pub(super) fn mining_probe_result(
 
 pub(super) async fn run_mining_probe(
     snapshot: &UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     dbg_seq: &mut u64,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
@@ -552,9 +546,8 @@ pub(super) async fn run_mining_probe(
     let mut attempts = 0;
     let (seq, state) = loop {
         let captured = {
-            let mut cap_guard = capturer.lock().unwrap();
-            let result = capture_raw_frame(snapshot, &mut cap_guard, pool, core);
-            release_idle_capturer(snapshot, &mut cap_guard, core);
+            let result = capture_raw_frame(snapshot, capturer, pool, core);
+            release_idle_capturer(snapshot, capturer, core);
             result?
         };
         let Some(frame) = captured else {

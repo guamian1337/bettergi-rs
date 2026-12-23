@@ -577,6 +577,8 @@ impl TriggerRuntime {
                 format: frame.format,
                 data: self.pool.checkout_copy(full_bytes),
                 reused: false,
+                frame_ts: frame.frame_ts,
+                captured_at: frame.captured_at,
             };
             recorder
                 .record_frame(seq, SystemTime::now(), &recorded)

@@ -7,11 +7,13 @@ pub mod replay;
 pub mod wgc;
 pub mod windows_enum;
 
-pub use bgi_control::FramePreview;
-use bgi_control::CaptureMode;
-use thiserror::Error;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
+use bgi_control::CaptureMode;
+pub use bgi_control::FramePreview;
+use thiserror::Error;
 use tokio::sync::watch;
 
 pub use bitblt::BitBltCapturer;
@@ -56,11 +58,14 @@ pub struct SharedFrame {
     pub data: PooledBuffer,
 }
 
-/// Combined `ArcSwap` (latest-frame sharing) + `tokio::sync::watch` (async wakeup) hub.
+/// Combined `ArcSwap` (latest-frame sharing) + `tokio::sync::watch` (async wakeup)
+/// + `Condvar` (blocking causal-freshness wait for sync task threads) hub.
 pub struct LatestFrameHub {
     latest: ArcSwapOption<SharedFrame>,
     latest_view: ArcSwapOption<FrameView>,
     seq_tx: watch::Sender<u64>,
+    notify_seq: Mutex<u64>,
+    notify_cv: Condvar,
 }
 
 impl LatestFrameHub {
@@ -70,31 +75,120 @@ impl LatestFrameHub {
             latest: ArcSwapOption::empty(),
             latest_view: ArcSwapOption::empty(),
             seq_tx,
+            notify_seq: Mutex::new(0),
+            notify_cv: Condvar::new(),
         }
     }
 
     pub fn publish(&self, frame: SharedFrame) {
         let seq = frame.seq;
-        self.latest.store(Some(std::sync::Arc::new(frame)));
+        self.latest.store(Some(Arc::new(frame)));
         self.seq_tx.send_replace(seq);
+        if let Ok(mut guard) = self.notify_seq.lock() {
+            *guard = (*guard).max(seq);
+            self.notify_cv.notify_all();
+        }
     }
 
-    pub fn load(&self) -> Option<std::sync::Arc<SharedFrame>> {
+    pub fn load(&self) -> Option<Arc<SharedFrame>> {
         self.latest.load_full()
     }
 
-    pub fn publish_arc_view(&self, view: std::sync::Arc<FrameView>) {
+    pub fn publish_arc_view(&self, view: Arc<FrameView>) {
         let seq = view.seq;
         self.latest_view.store(Some(view));
         self.seq_tx.send_replace(seq);
+        if let Ok(mut guard) = self.notify_seq.lock() {
+            *guard = (*guard).max(seq);
+            self.notify_cv.notify_all();
+        }
     }
 
     pub fn publish_view(&self, view: FrameView) {
-        self.publish_arc_view(std::sync::Arc::new(view));
+        self.publish_arc_view(Arc::new(view));
     }
 
-    pub fn load_view(&self) -> Option<std::sync::Arc<FrameView>> {
+    /// Raw latest `FrameView` snapshot. Prefer `load_passive` (for passive observers)
+    /// or `load_after_action` / `wait_after_action` (for action-observe loops).
+    pub fn load_view(&self) -> Option<Arc<FrameView>> {
         self.latest_view.load_full()
+    }
+
+    /// Passive observer read: returns the latest frame only if `view.seq > min_seq_exclusive`.
+    /// Must NOT be used to verify the visual effect of a preceding mouse/keyboard action.
+    pub fn load_passive(&self, min_seq_exclusive: u64) -> Option<Arc<FrameView>> {
+        let view = self.latest_view.load_full()?;
+        (view.seq > min_seq_exclusive).then_some(view)
+    }
+
+    /// Action-observe read: returns the latest frame only if both `view.seq > min_seq_exclusive`
+    /// and its true arrival timestamp satisfies `view.captured_at >= action_at + settle`.
+    pub fn load_after_action(
+        &self,
+        min_seq_exclusive: u64,
+        action_at: Instant,
+        settle: Duration,
+    ) -> Option<Arc<FrameView>> {
+        let view = self.latest_view.load_full()?;
+        let fresh_after = action_at + settle;
+        (view.seq > min_seq_exclusive && view.captured_at >= fresh_after).then_some(view)
+    }
+
+    /// Blocks until a frame with `seq > min_seq_exclusive` arrives (or `timeout` elapses).
+    pub fn wait_next_after(
+        &self,
+        min_seq_exclusive: u64,
+        timeout: Duration,
+    ) -> Option<Arc<FrameView>> {
+        if let Some(view) = self.load_passive(min_seq_exclusive) {
+            return Some(view);
+        }
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.notify_seq.lock().ok()?;
+        loop {
+            if let Some(view) = self.load_passive(min_seq_exclusive) {
+                return Some(view);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (g, _) = self
+                .notify_cv
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .ok()?;
+            guard = g;
+        }
+    }
+
+    /// Blocks until a frame with `seq > min_seq_exclusive` AND
+    /// `captured_at >= action_at + settle` is published (or `timeout` elapses).
+    pub fn wait_after_action(
+        &self,
+        min_seq_exclusive: u64,
+        action_at: Instant,
+        settle: Duration,
+        timeout: Duration,
+    ) -> Option<Arc<FrameView>> {
+        if let Some(view) = self.load_after_action(min_seq_exclusive, action_at, settle) {
+            return Some(view);
+        }
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.notify_seq.lock().ok()?;
+        loop {
+            if let Some(view) = self.load_after_action(min_seq_exclusive, action_at, settle) {
+                return Some(view);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (g, _) = self
+                .notify_cv
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .ok()?;
+            guard = g;
+        }
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -136,6 +230,10 @@ pub struct CapturedFrame {
     pub data: PooledBuffer,
     /// True if this buffer reuses the previous cached frame without a fresh GPU copy.
     pub reused: bool,
+    /// OS frame timestamp in 100ns ticks (`Direct3D11CaptureFrame::SystemRelativeTime`), or 0.
+    pub frame_ts: i64,
+    /// Monotonic instant when the frame arrived from DWM (WGC `FrameArrived`) or completed copy.
+    pub captured_at: Instant,
 }
 
 #[derive(Debug, Error)]
@@ -190,6 +288,24 @@ impl CapturerBackend {
         }
     }
 
+    pub fn wait_arrival_after(
+        &mut self,
+        action_at: Instant,
+        settle: Duration,
+        timeout: Duration,
+    ) -> Result<bool, CaptureError> {
+        match self {
+            Self::Wgc(wgc) => wgc.wait_arrival_after(action_at, settle, timeout),
+            Self::BitBlt(_) | Self::DwmShared(_) => {
+                let elapsed = action_at.elapsed();
+                if elapsed < settle {
+                    std::thread::sleep(settle - elapsed);
+                }
+                Ok(true)
+            }
+        }
+    }
+
     pub fn needs_reopen_for_interval(&self, min_update_interval_ms: u32) -> bool {
         match self {
             Self::Wgc(wgc) => wgc.needs_reopen_for_interval(min_update_interval_ms),
@@ -223,16 +339,21 @@ impl CapturerBackend {
                     format: PixelFormat::Bgra32,
                     data,
                     reused: false,
+                    frame_ts: 0,
+                    captured_at: Instant::now(),
                 })
             }
             Self::Wgc(c) => {
-                let (width, height, data, reused) = c.capture_bgr_ex(pool, bypass_soft_throttle)?;
+                let (width, height, data, reused, frame_ts, captured_at) =
+                    c.capture_bgr_ex_meta(pool, bypass_soft_throttle)?;
                 Ok(CapturedFrame {
                     width,
                     height,
                     format: PixelFormat::Bgr24,
                     data,
                     reused,
+                    frame_ts,
+                    captured_at,
                 })
             }
             Self::DwmShared(d) => {
@@ -243,7 +364,53 @@ impl CapturerBackend {
                     format: PixelFormat::Bgr24,
                     data,
                     reused: false,
+                    frame_ts: 0,
+                    captured_at: Instant::now(),
                 })
+            }
+        }
+    }
+
+    /// Zero-double-copy full-frame capture returning `Arc<FrameView>` directly.
+    /// On WGC, maps staging memory straight into a `PooledBuffer` (1 CPU memcpy) and
+    /// reuses cached frames via `Arc::clone` (0 memcpy).
+    pub fn capture_stream_view(
+        &mut self,
+        pool: &FrameBufferPool,
+        bypass_soft_throttle: bool,
+        next_seq: u64,
+    ) -> Result<(Arc<FrameView>, bool), CaptureError> {
+        match self {
+            Self::Wgc(c) => c.capture_bgr_view_meta(pool, bypass_soft_throttle, next_seq),
+            Self::BitBlt(c) => {
+                let (width, height, data) = c.capture(pool)?;
+                Ok((
+                    Arc::new(FrameView::from_full_frame_at(
+                        next_seq,
+                        0,
+                        Instant::now(),
+                        width,
+                        height,
+                        PixelFormat::Bgra32,
+                        data,
+                    )),
+                    false,
+                ))
+            }
+            Self::DwmShared(d) => {
+                let (width, height, data) = d.capture_bgr(pool)?;
+                Ok((
+                    Arc::new(FrameView::from_full_frame_at(
+                        next_seq,
+                        0,
+                        Instant::now(),
+                        width,
+                        height,
+                        PixelFormat::Bgr24,
+                        data,
+                    )),
+                    false,
+                ))
             }
         }
     }
@@ -258,13 +425,16 @@ impl CapturerBackend {
     ) -> Result<CapturedFrame, CaptureError> {
         match self {
             Self::Wgc(c) => {
-                let (rw, rh, data) = c.capture_bgr_roi(pool, x, y, width, height)?;
+                let (rw, rh, data, frame_ts, captured_at) =
+                    c.capture_bgr_roi_meta(pool, x, y, width, height)?;
                 Ok(CapturedFrame {
                     width: rw,
                     height: rh,
                     format: PixelFormat::Bgr24,
                     data,
                     reused: false,
+                    frame_ts,
+                    captured_at,
                 })
             }
             Self::DwmShared(d) => {
@@ -275,6 +445,8 @@ impl CapturerBackend {
                     format: PixelFormat::Bgr24,
                     data,
                     reused: false,
+                    frame_ts: 0,
+                    captured_at: Instant::now(),
                 })
             }
             Self::BitBlt(c) => {
@@ -285,6 +457,8 @@ impl CapturerBackend {
                     format: PixelFormat::Bgra32,
                     data,
                     reused: false,
+                    frame_ts: 0,
+                    captured_at: Instant::now(),
                 })
             }
         }
@@ -496,8 +670,70 @@ mod tests {
             format: PixelFormat::Bgr24,
             data: buf,
             reused: false,
+            frame_ts: 0,
+            captured_at: Instant::now(),
         };
         let preview = frame_to_preview(3, &frame, 2, 2, 0.5);
         assert_eq!(&preview.rgba[0..4], &[30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn hub_causal_freshness_rejects_pre_action_and_wakes_on_post_action() {
+        let hub = Arc::new(LatestFrameHub::new());
+        let pool = FrameBufferPool::new(1);
+        let t0 = Instant::now();
+
+        // Pre-action frame published with seq=1
+        hub.publish_view(FrameView::from_full_frame_at(
+            1,
+            100,
+            t0,
+            2,
+            2,
+            PixelFormat::Bgr24,
+            pool.checkout_copy(&[0; 12]),
+        ));
+        assert!(hub.load_passive(0).is_some());
+        assert!(hub.load_passive(1).is_none());
+
+        // Action happens at t0 + 5ms, settle 40ms -> need frame >= t0 + 45ms.
+        let action_at = t0 + Duration::from_millis(5);
+        let settle = Duration::from_millis(40);
+        assert!(hub.load_after_action(0, action_at, settle).is_none());
+
+        // Frame seq=2 arrived before settle (at t0 + 15ms) -> MUST still be rejected.
+        hub.publish_view(FrameView::from_full_frame_at(
+            2,
+            200,
+            t0 + Duration::from_millis(15),
+            2,
+            2,
+            PixelFormat::Bgr24,
+            pool.checkout_copy(&[1; 12]),
+        ));
+        assert!(hub.load_passive(1).is_some());
+        assert!(hub.load_after_action(1, action_at, settle).is_none());
+
+        // Wait on background thread for fresh frame seq=3 (arrived at action_at + settle + 5ms).
+        let hub_bg = Arc::clone(&hub);
+        let pool_bg = FrameBufferPool::new(1);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            hub_bg.publish_view(FrameView::from_full_frame_at(
+                3,
+                300,
+                action_at + settle + Duration::from_millis(5),
+                2,
+                2,
+                PixelFormat::Bgr24,
+                pool_bg.checkout_copy(&[2; 12]),
+            ));
+        });
+        let fresh = hub
+            .wait_after_action(2, action_at, settle, Duration::from_millis(200))
+            .expect("expected fresh post-action frame");
+        assert_eq!(fresh.seq, 3);
+        assert_eq!(fresh.frame_ts, 300);
+        handle.join().unwrap();
     }
 }

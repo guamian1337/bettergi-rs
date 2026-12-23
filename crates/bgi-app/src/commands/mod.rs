@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::capture_host::{
-    ActiveCapturer, CapturePaceState, capture_once, capture_raw_frame, close_capturer,
+    CapturePaceState, CaptureService, capture_once, capture_raw_frame, close_capturer,
     release_idle_capturer,
 };
 use crate::combat_vision::CombatVisionState;
@@ -254,7 +254,7 @@ pub(crate) fn sync_standalone_auto_pick(
 
 pub(crate) fn spawn_host_task<F>(
     snapshot: &mut UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
@@ -290,6 +290,7 @@ where
         latest_frame_hub: crate::pathing_host::live_frame_hub(),
         last_loading_hub_seq: 0,
         last_minimap_hub_seq: 0,
+        last_camera_move_at: None,
         last_motion_hub_seq: 0,
         cv_ocr: cv_ocr.clone(),
         events_tx: pathing_tx.clone(),
@@ -346,7 +347,7 @@ pub(crate) fn handle_raw_signal(
     sig: RawInputSignal,
     snapshot: &mut UiSnapshot,
     raw_hub: &Option<RawInputHub>,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
@@ -419,8 +420,7 @@ pub(crate) fn handle_raw_signal(
                     if snapshot.selected_window.is_some() {
                         snapshot.preview_enabled = !snapshot.preview_enabled;
                         if !snapshot.preview_enabled {
-                            let mut cap_guard = capturer.lock().unwrap();
-                            release_idle_capturer(snapshot, &mut cap_guard, core);
+                            release_idle_capturer(snapshot, capturer, core);
                         }
                         if !snapshot.task_state.is_task_active() {
                             snapshot.task_state = if snapshot.preview_enabled {

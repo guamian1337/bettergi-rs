@@ -1,10 +1,8 @@
 use std::collections::{BTreeSet, VecDeque};
-use std::io::Write;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use bgi_control::ScriptRepoConfig;
+use git2::{ObjectType, Repository, TreeWalkMode, TreeWalkResult};
 use regex::Regex;
 use serde_json::Value;
 
@@ -12,10 +10,8 @@ use super::index::{
     add_subscribed_paths, cleanup_subscribed_paths, clear_has_update_for_paths,
     normalize_repo_rel_path, path_mapper_target_dir, read_subscribed_paths, write_subscribed_paths,
 };
-use super::updater::{run_hidden_cmd, update_center_repo};
+use super::updater::update_center_repo;
 use super::{active_repo_dir, is_git_repo_mode};
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RepoObjKind {
@@ -24,83 +20,98 @@ enum RepoObjKind {
     Missing,
 }
 
-fn git_object_kind(repo_dir: &Path, git_spec: &str) -> RepoObjKind {
-    let Ok(out) = run_hidden_cmd(
-        "git",
-        &["-c", "safe.directory=*", "cat-file", "-t", git_spec],
-        Some(repo_dir),
-    ) else {
-        return RepoObjKind::Missing;
-    };
-    if !out.status.success() {
-        return RepoObjKind::Missing;
-    }
-    match String::from_utf8_lossy(&out.stdout).trim() {
-        "blob" => RepoObjKind::Blob,
-        "tree" => RepoObjKind::Tree,
+fn open_git_repo(repo_dir: &Path) -> Result<Repository, String> {
+    Repository::open(repo_dir)
+        .map_err(|e| format!("打开本地 Git 仓库失败 ({}): {e}", repo_dir.display()))
+}
+
+fn git_object_kind(repo: &Repository, git_spec: &str) -> RepoObjKind {
+    match repo.revparse_single(git_spec).ok().and_then(|o| o.kind()) {
+        Some(ObjectType::Blob) => RepoObjKind::Blob,
+        Some(ObjectType::Tree) => RepoObjKind::Tree,
         _ => RepoObjKind::Missing,
     }
 }
 
-fn git_read_blob(repo_dir: &Path, git_spec: &str) -> Option<Vec<u8>> {
-    let out = run_hidden_cmd(
-        "git",
-        &["-c", "safe.directory=*", "show", git_spec],
-        Some(repo_dir),
-    )
-    .ok()?;
-    if out.status.success() {
-        Some(out.stdout)
-    } else {
-        None
-    }
+fn git_read_blob(repo: &Repository, git_spec: &str) -> Option<Vec<u8>> {
+    let obj = repo.revparse_single(git_spec).ok()?;
+    let blob = obj.peel_to_blob().ok()?;
+    Some(blob.content().to_vec())
 }
 
-fn git_extract_tree(repo_dir: &Path, git_spec: &str, dest_dir: &Path) -> Result<(), String> {
+fn is_safe_rel_component(raw: &str) -> bool {
+    !raw.is_empty() && raw != "." && raw != ".." && !raw.contains(['/', '\\', '\0'])
+}
+
+/// 通过内置 `git2`（libgit2）直接遍历 tree 并以 UTF-8 路径落盘，
+/// 彻底摆脱 `tar.exe` 和 Windows CP936/GBK 代码页乱码问题。
+fn git_extract_tree(repo: &Repository, git_spec: &str, dest_dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dest_dir)
         .map_err(|e| format!("创建目标目录失败 ({}): {e}", dest_dir.display()))?;
-    let archive_out = run_hidden_cmd(
-        "git",
-        &["-c", "safe.directory=*", "archive", "--format=tar", git_spec],
-        Some(repo_dir),
-    )?;
-    if !archive_out.status.success() {
-        return Err(format!(
-            "git archive {git_spec} 失败: {}",
-            String::from_utf8_lossy(&archive_out.stderr).trim()
-        ));
-    }
+    let tree = repo
+        .revparse_single(git_spec)
+        .map_err(|e| format!("定位 Git 目录对象失败 ({git_spec}): {e}"))?
+        .peel_to_tree()
+        .map_err(|e| format!("解析 Git tree 失败 ({git_spec}): {e}"))?;
 
-    let tar_bin = if Path::new(r"C:\Windows\System32\tar.exe").is_file() {
-        r"C:\Windows\System32\tar.exe"
-    } else {
-        "tar"
-    };
-    let mut child = Command::new(tar_bin)
-        .args(["-xf", "-", "-C"])
-        .arg(dest_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("启动 tar 解包失败: {e}"))?;
+    let mut walk_err: Option<String> = None;
+    let res = tree.walk(TreeWalkMode::PreOrder, |root, entry| {
+        let name = match std::str::from_utf8(entry.name_bytes()) {
+            Ok(s) => s,
+            Err(e) => {
+                walk_err = Some(format!("非 UTF-8 文件名 ({root}): {e}"));
+                return TreeWalkResult::Abort;
+            }
+        };
+        if !is_safe_rel_component(name) {
+            walk_err = Some(format!("检测到不安全的路径片段: {root}{name}"));
+            return TreeWalkResult::Abort;
+        }
+        let mut target = dest_dir.to_path_buf();
+        for seg in root.split('/').filter(|s| !s.is_empty()) {
+            if !is_safe_rel_component(seg) {
+                walk_err = Some(format!("检测到不安全的目录片段: {seg}"));
+                return TreeWalkResult::Abort;
+            }
+            target.push(seg);
+        }
+        target.push(name);
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&archive_out.stdout)
-            .map_err(|e| format!("写入 tar 数据流失败: {e}"))?;
+        match entry.kind() {
+            Some(ObjectType::Tree) => {
+                if let Err(e) = std::fs::create_dir_all(&target) {
+                    walk_err = Some(format!("创建目录失败 ({}): {e}", target.display()));
+                    return TreeWalkResult::Abort;
+                }
+            }
+            Some(ObjectType::Blob) => {
+                if let Some(parent) = target.parent()
+                    && let Err(e) = std::fs::create_dir_all(parent)
+                {
+                    walk_err = Some(format!("创建父目录失败 ({}): {e}", parent.display()));
+                    return TreeWalkResult::Abort;
+                }
+                let blob = match repo.find_blob(entry.id()) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        walk_err = Some(format!("读取 Git blob 失败 ({root}{name}): {e}"));
+                        return TreeWalkResult::Abort;
+                    }
+                };
+                if let Err(e) = std::fs::write(&target, blob.content()) {
+                    walk_err = Some(format!("写入文件失败 ({}): {e}", target.display()));
+                    return TreeWalkResult::Abort;
+                }
+            }
+            _ => {}
+        }
+        TreeWalkResult::Ok
+    });
+
+    if let Some(err) = walk_err {
+        return Err(err);
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("等待 tar 解包失败: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "tar 解包失败: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(())
+    res.map_err(|e| format!("遍历 Git tree 失败 ({git_spec}): {e}"))
 }
 
 fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
@@ -133,20 +144,21 @@ fn file_repo_content_root(repo_dir: &Path) -> PathBuf {
 
 fn checkout_repo_rel_path(
     repo_dir: &Path,
+    git_repo: Option<&Repository>,
     repo_rel_under_repo: &str,
     dest_path: &Path,
     from_root_tree: bool,
 ) -> Result<bool, String> {
     let rel = normalize_repo_rel_path(repo_rel_under_repo);
-    if is_git_repo_mode(repo_dir) {
+    if let Some(repo) = git_repo {
         let git_spec = if from_root_tree {
             format!("HEAD:{rel}")
         } else {
             format!("HEAD:repo/{rel}")
         };
-        match git_object_kind(repo_dir, &git_spec) {
+        match git_object_kind(repo, &git_spec) {
             RepoObjKind::Blob => {
-                let bytes = git_read_blob(repo_dir, &git_spec)
+                let bytes = git_read_blob(repo, &git_spec)
                     .ok_or_else(|| format!("读取 Git 文件失败: {git_spec}"))?;
                 if let Some(parent) = dest_path.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -155,7 +167,7 @@ fn checkout_repo_rel_path(
                 Ok(true)
             }
             RepoObjKind::Tree => {
-                git_extract_tree(repo_dir, &git_spec, dest_path)?;
+                git_extract_tree(repo, &git_spec, dest_path)?;
                 Ok(true)
             }
             RepoObjKind::Missing => Ok(false),
@@ -182,10 +194,14 @@ fn checkout_repo_rel_path(
     }
 }
 
-fn read_manifest_saved_files(repo_dir: &Path, script_path: &str) -> Vec<String> {
-    let manifest_text = if is_git_repo_mode(repo_dir) {
+fn read_manifest_saved_files(
+    repo_dir: &Path,
+    git_repo: Option<&Repository>,
+    script_path: &str,
+) -> Vec<String> {
+    let manifest_text = if let Some(repo) = git_repo {
         let spec = format!("HEAD:repo/{script_path}/manifest.json");
-        git_read_blob(repo_dir, &spec).and_then(|b| String::from_utf8(b).ok())
+        git_read_blob(repo, &spec).and_then(|b| String::from_utf8(b).ok())
     } else {
         let p = file_repo_content_root(repo_dir)
             .join(script_path)
@@ -213,10 +229,11 @@ fn read_manifest_saved_files(repo_dir: &Path, script_path: &str) -> Vec<String> 
 fn backup_saved_files(
     user_dir: &Path,
     repo_dir: &Path,
+    git_repo: Option<&Repository>,
     script_path: &str,
     dest_script_dir: &Path,
 ) -> Option<PathBuf> {
-    let saved_files = read_manifest_saved_files(repo_dir, script_path);
+    let saved_files = read_manifest_saved_files(repo_dir, git_repo, script_path);
     if saved_files.is_empty() || !dest_script_dir.is_dir() {
         return None;
     }
@@ -260,6 +277,17 @@ fn restore_saved_files(backup_dir: &Path, dest_script_dir: &Path) {
 
 /// 对齐 C# `ResolveScriptDependencies`：扫描 JS 文件中的 `packages/...` 引用并从仓库补齐。
 pub fn resolve_js_dependencies(repo_dir: &Path, dest_script_dir: &Path) {
+    let git_repo = is_git_repo_mode(repo_dir)
+        .then(|| open_git_repo(repo_dir).ok())
+        .flatten();
+    resolve_js_dependencies_inner(repo_dir, git_repo.as_ref(), dest_script_dir);
+}
+
+fn resolve_js_dependencies_inner(
+    repo_dir: &Path,
+    git_repo: Option<&Repository>,
+    dest_script_dir: &Path,
+) {
     let target_packages = dest_script_dir.join("packages");
     if target_packages.exists() {
         let _ = std::fs::remove_dir_all(&target_packages);
@@ -276,7 +304,11 @@ pub fn resolve_js_dependencies(repo_dir: &Path, dest_script_dir: &Path) {
             let p = entry.path();
             if p.is_dir() {
                 collect_js(&p, q);
-            } else if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("js")) {
+            } else if p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("js"))
+            {
                 q.push_back(p);
             }
         }
@@ -306,7 +338,8 @@ pub fn resolve_js_dependencies(repo_dir: &Path, dest_script_dir: &Path) {
             let lower = orig.to_ascii_lowercase();
             if let Some(idx) = lower.find("packages/") {
                 pkg_rel = Some(orig[idx..].replace('\\', "/"));
-            } else if orig.starts_with('.') && file_path.starts_with(&target_packages)
+            } else if orig.starts_with('.')
+                && file_path.starts_with(&target_packages)
                 && let Ok(rel_to_base) = file_path.strip_prefix(dest_script_dir)
                 && let Some(parent_rel) = rel_to_base.parent()
             {
@@ -334,20 +367,26 @@ pub fn resolve_js_dependencies(repo_dir: &Path, dest_script_dir: &Path) {
             };
             let dest_pkg = dest_script_dir.join(&pkg);
             if dest_pkg.exists() {
-                if dest_pkg.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("js")) {
+                if dest_pkg
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("js"))
+                {
                     queue.push_back(dest_pkg);
                 }
                 continue;
             }
-            let downloaded = checkout_repo_rel_path(repo_dir, &pkg, &dest_pkg, true).unwrap_or(false)
-                || (!pkg.to_ascii_lowercase().ends_with(".js")
-                    && checkout_repo_rel_path(
-                        repo_dir,
-                        &format!("{pkg}.js"),
-                        &dest_script_dir.join(format!("{pkg}.js")),
-                        true,
-                    )
-                    .unwrap_or(false));
+            let downloaded =
+                checkout_repo_rel_path(repo_dir, git_repo, &pkg, &dest_pkg, true).unwrap_or(false)
+                    || (!pkg.to_ascii_lowercase().ends_with(".js")
+                        && checkout_repo_rel_path(
+                            repo_dir,
+                            git_repo,
+                            &format!("{pkg}.js"),
+                            &dest_script_dir.join(format!("{pkg}.js")),
+                            true,
+                        )
+                        .unwrap_or(false));
             if downloaded {
                 let candidate_js = if dest_pkg.is_file() {
                     dest_pkg
@@ -362,7 +401,11 @@ pub fn resolve_js_dependencies(repo_dir: &Path, dest_script_dir: &Path) {
     }
 }
 
-fn expand_top_level_paths(paths: &[String], repo_dir: &Path) -> Vec<String> {
+fn expand_top_level_paths(
+    paths: &[String],
+    repo_dir: &Path,
+    git_repo: Option<&Repository>,
+) -> Vec<String> {
     let mut out = Vec::new();
     for raw in paths {
         let p = normalize_repo_rel_path(raw);
@@ -372,17 +415,16 @@ fn expand_top_level_paths(paths: &[String], repo_dir: &Path) -> Vec<String> {
             }
             continue;
         }
-        if is_git_repo_mode(repo_dir) {
+        if let Some(repo) = git_repo {
             let spec = format!("HEAD:repo/{p}");
-            if let Ok(ls_out) = run_hidden_cmd(
-                "git",
-                &["-c", "safe.directory=*", "ls-tree", "--name-only", "-d", &spec],
-                Some(repo_dir),
-            ) && ls_out.status.success()
+            if let Ok(obj) = repo.revparse_single(&spec)
+                && let Ok(tree) = obj.peel_to_tree()
             {
-                for line in String::from_utf8_lossy(&ls_out.stdout).lines() {
-                    let name = line.trim();
-                    if !name.is_empty() {
+                for entry in tree.iter() {
+                    if entry.kind() == Some(ObjectType::Tree)
+                        && let Ok(name) = std::str::from_utf8(entry.name_bytes())
+                        && !name.is_empty()
+                    {
                         out.push(format!("{p}/{name}"));
                     }
                 }
@@ -403,10 +445,10 @@ fn expand_top_level_paths(paths: &[String], repo_dir: &Path) -> Vec<String> {
     out
 }
 
-fn path_exists_in_repo(repo_dir: &Path, rel_path: &str) -> bool {
-    if is_git_repo_mode(repo_dir) {
+fn path_exists_in_repo(repo_dir: &Path, git_repo: Option<&Repository>, rel_path: &str) -> bool {
+    if let Some(repo) = git_repo {
         let spec = format!("HEAD:repo/{rel_path}");
-        git_object_kind(repo_dir, &spec) != RepoObjKind::Missing
+        git_object_kind(repo, &spec) != RepoObjKind::Missing
     } else {
         let full = file_repo_content_root(repo_dir).join(rel_path);
         full.exists()
@@ -418,12 +460,17 @@ pub fn checkout_paths_to_user(
     repo_dir: &Path,
     paths: &[String],
 ) -> Result<(usize, usize), String> {
-    let expanded = expand_top_level_paths(paths, repo_dir);
+    let git_repo = if is_git_repo_mode(repo_dir) {
+        Some(open_git_repo(repo_dir)?)
+    } else {
+        None
+    };
+    let expanded = expand_top_level_paths(paths, repo_dir, git_repo.as_ref());
     let mut ok_count = 0usize;
     let mut fail_count = 0usize;
 
     for path in expanded {
-        if !path_exists_in_repo(repo_dir, &path) {
+        if !path_exists_in_repo(repo_dir, git_repo.as_ref(), &path) {
             fail_count += 1;
             continue;
         }
@@ -436,7 +483,7 @@ pub fn checkout_paths_to_user(
         let dest_path = base_user_dir.join(rest);
 
         let backup = if category.eq_ignore_ascii_case("js") {
-            backup_saved_files(user_dir, repo_dir, &path, &dest_path)
+            backup_saved_files(user_dir, repo_dir, git_repo.as_ref(), &path, &dest_path)
         } else {
             None
         };
@@ -447,13 +494,13 @@ pub fn checkout_paths_to_user(
             let _ = std::fs::remove_file(&dest_path);
         }
 
-        match checkout_repo_rel_path(repo_dir, &path, &dest_path, false) {
+        match checkout_repo_rel_path(repo_dir, git_repo.as_ref(), &path, &dest_path, false) {
             Ok(true) => {
                 if let Some(bdir) = backup {
                     restore_saved_files(&bdir, &dest_path);
                 }
                 if category.eq_ignore_ascii_case("js") && dest_path.is_dir() {
-                    resolve_js_dependencies(repo_dir, &dest_path);
+                    resolve_js_dependencies_inner(repo_dir, git_repo.as_ref(), &dest_path);
                 }
                 ok_count += 1;
             }
@@ -562,10 +609,16 @@ pub fn update_all_subscribed(
     if subscribed.is_empty() {
         return Ok((0, 0));
     }
-    let valid: Vec<String> = expand_top_level_paths(&subscribed, &repo_dir)
+    let git_repo = if is_git_repo_mode(&repo_dir) {
+        Some(open_git_repo(&repo_dir)?)
+    } else {
+        None
+    };
+    let valid: Vec<String> = expand_top_level_paths(&subscribed, &repo_dir, git_repo.as_ref())
         .into_iter()
-        .filter(|p| path_exists_in_repo(&repo_dir, p))
+        .filter(|p| path_exists_in_repo(&repo_dir, git_repo.as_ref(), p))
         .collect();
+    drop(git_repo);
     let (ok, fail) = checkout_paths_to_user(user_dir, &repo_dir, &valid)?;
     clear_has_update_for_paths(&repo_dir, &valid);
     let _ = cleanup_subscribed_paths(user_dir, &repo_dir, &repo_folder_name);

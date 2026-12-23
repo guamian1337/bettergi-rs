@@ -7,7 +7,7 @@ pub(super) async fn advance_group_step(
     group_runner: &mut GroupRunner,
     snapshot: &mut UiSnapshot,
     raw_hub: &Option<bgi_input::RawInputHub>,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     frame_seq: &mut u64,
     dbg_seq: &mut u64,
@@ -43,11 +43,18 @@ pub(super) async fn advance_group_step(
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let script_id = *next_task_id;
                 *next_task_id += 1;
+                let lease = capturer.acquire_lease(crate::capture_service::LeaseDemand::script_task());
                 *active_script = Some(ActiveScript {
                     id: script_id,
                     cancel: cancel.clone(),
+                    _capture_lease: Some(lease),
                 });
-                snapshot.active_script_name = Some(format!("键鼠: {name}"));
+                let task_label = format!("键鼠: {name}");
+                snapshot.active_script_name = Some(task_label.clone());
+                snapshot.task_state = TaskState::Script {
+                    task_id: script_id,
+                    task_name: task_label,
+                };
                 trigger_runtime.set_task_mode(true);
                 core.emit_log(
                     LogLevel::Info,
@@ -109,8 +116,14 @@ pub(super) async fn advance_group_step(
                 *active_script = Some(ActiveScript {
                     id: script_id,
                     cancel: cancel.clone(),
+                    _capture_lease: None,
                 });
-                snapshot.active_script_name = Some(format!("Shell: {command}"));
+                let task_label = format!("Shell: {command}");
+                snapshot.active_script_name = Some(task_label.clone());
+                snapshot.task_state = TaskState::Script {
+                    task_id: script_id,
+                    task_name: task_label,
+                };
                 core.emit_log(
                     LogLevel::Info,
                     "Shell",
@@ -235,16 +248,23 @@ pub(super) async fn advance_group_step(
                 );
                 let script_id = *next_task_id;
                 *next_task_id += 1;
+                let lease = capturer.acquire_lease(crate::capture_service::LeaseDemand::script_task());
                 *active_script = Some(ActiveScript {
                     id: script_id,
                     cancel: cancel.clone(),
+                    _capture_lease: Some(lease),
                 });
                 let script_label = project_dir
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("JS")
                     .to_string();
-                snapshot.active_script_name = Some(format!("JS: {script_label}"));
+                let task_label = format!("JS: {script_label}");
+                snapshot.active_script_name = Some(task_label.clone());
+                snapshot.task_state = TaskState::Script {
+                    task_id: script_id,
+                    task_name: task_label,
+                };
                 trigger_runtime.set_task_mode(true);
                 match crate::commands::load_auto_pick_config(&snapshot.config.assets_dir) {
                     Ok(config) => trigger_runtime.set_auto_pick_config(Some(config)),

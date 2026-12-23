@@ -23,7 +23,7 @@ impl CoreHostKernel {
             if cancel.load(Ordering::Acquire) {
                 return Err(HostError::Cancelled);
             }
-            match name.as_str() {
+            let res: Result<HostValue, HostError> = match name.as_str() {
                 "sleep" => {
                     let ms = Self::arg_u64(args.as_slice(), 0)?;
                     let started = tokio::time::Instant::now();
@@ -677,7 +677,18 @@ impl CoreHostKernel {
                     }))
                 }
                 _ => Err(HostError::Unimplemented(method_owned)),
+            };
+            // 无论 JS 是否 try/catch 吞掉异常，宿主层失败（非取消）均保留原始原因到日志。
+            if let Err(ref err) = res
+                && !matches!(err, HostError::Cancelled)
+            {
+                log_pub.emit(
+                    LogLevel::Warn,
+                    "ScriptHost",
+                    format!("宿主调用 {name} 失败: {err}"),
+                );
             }
+            res
         })
     }
 }

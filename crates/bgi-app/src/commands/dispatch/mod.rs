@@ -9,7 +9,7 @@ use super::*;
 pub(super) struct DispatchCtx<'a> {
     pub snapshot: &'a mut UiSnapshot,
     pub raw_hub: &'a Option<RawInputHub>,
-    pub capturer: &'a Arc<Mutex<ActiveCapturer>>,
+    pub capturer: &'a CaptureService,
     pub pool: &'a Arc<FrameBufferPool>,
     pub frame_seq: &'a mut u64,
     pub dbg_seq: &'a mut u64,
@@ -27,7 +27,7 @@ pub(crate) async fn handle_command(
     cmd: CoreCommand,
     snapshot: &mut UiSnapshot,
     raw_hub: &Option<RawInputHub>,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     frame_seq: &mut u64,
     dbg_seq: &mut u64,

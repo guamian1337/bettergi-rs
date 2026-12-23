@@ -303,7 +303,7 @@ pub(super) fn run_auto_wood(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start_auto_wood_task(
     snapshot: &mut UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
@@ -335,6 +335,7 @@ pub(super) fn start_auto_wood_task(
         latest_frame_hub: crate::pathing_host::live_frame_hub(),
         last_loading_hub_seq: 0,
         last_minimap_hub_seq: 0,
+        last_camera_move_at: None,
         last_motion_hub_seq: 0,
         cv_ocr: cv_ocr.clone(),
         events_tx: pathing_tx.clone(),
@@ -394,7 +395,7 @@ pub(super) fn start_auto_wood_task(
 
 pub(super) fn start_fishing_task(
     snapshot: &mut UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
@@ -506,7 +507,7 @@ pub(super) fn start_fishing_task(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start_mining_task(
     snapshot: &mut UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
@@ -610,7 +611,7 @@ pub(super) const AUTO_FIGHT_TASK_NAME: &str = "自动战斗";
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start_auto_fight_task(
     snapshot: &mut UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
@@ -643,6 +644,7 @@ pub(super) fn start_auto_fight_task(
         latest_frame_hub: crate::pathing_host::live_frame_hub(),
         last_loading_hub_seq: 0,
         last_minimap_hub_seq: 0,
+        last_camera_move_at: None,
         last_motion_hub_seq: 0,
         cv_ocr: cv_ocr.clone(),
         events_tx: pathing_tx.clone(),

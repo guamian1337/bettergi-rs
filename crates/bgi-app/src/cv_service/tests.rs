@@ -56,11 +56,7 @@ fn reward_count_ocr_rejects_low_confidence_and_preserves_structural_corrections(
 #[test]
 fn weapon_name_catalog_resets_with_assets() {
     let (_, _, core) = create_control_bus(UiSnapshot::default());
-    let mut services = CvOcrServices::new(
-        PathBuf::from("."),
-        core.log_publisher(),
-        bgi_cv::teyvat_minimap::FineGrayMode::Resident,
-    );
+    let mut services = CvOcrServices::new(PathBuf::from("."), core.log_publisher());
     services.weapon_name_catalog = Some(
         WeaponNameCatalog::from_csv("item_name,item_class_id\n西风剑,weapon:sword\n").unwrap(),
     );
@@ -71,11 +67,7 @@ fn weapon_name_catalog_resets_with_assets() {
 #[test]
 fn fishing_matcher_is_lazy_builtin_and_resets_with_assets() {
     let (_, _, core) = create_control_bus(UiSnapshot::default());
-    let mut services = CvOcrServices::new(
-        PathBuf::from("."),
-        core.log_publisher(),
-        bgi_cv::teyvat_minimap::FineGrayMode::Resident,
-    );
+    let mut services = CvOcrServices::new(PathBuf::from("."), core.log_publisher());
     assert!(services.fishing_matcher.is_none());
 
     services.ensure_fishing_matcher().unwrap();
@@ -88,11 +80,7 @@ fn fishing_matcher_is_lazy_builtin_and_resets_with_assets() {
 #[test]
 fn expedition_matcher_is_lazy_builtin_and_never_invents_completion() {
     let (_, _, core) = create_control_bus(UiSnapshot::default());
-    let mut services = CvOcrServices::new(
-        PathBuf::from("."),
-        core.log_publisher(),
-        bgi_cv::teyvat_minimap::FineGrayMode::Resident,
-    );
+    let mut services = CvOcrServices::new(PathBuf::from("."), core.log_publisher());
     assert!(services.expedition_matcher.is_none());
 
     let blank = vec![0_u8; 1920 * 1080 * 3].into_boxed_slice();

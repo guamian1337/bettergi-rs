@@ -23,12 +23,24 @@ impl CoreHostKernel {
     }
 
     pub(super) fn minimap(&self) -> Result<bgi_pathing::MinimapObservation, HostError> {
+        self.minimap_on_map(None, None)
+    }
+
+    pub(super) fn minimap_on_map(
+        &self,
+        map_name: Option<&str>,
+        match_method: Option<&str>,
+    ) -> Result<bgi_pathing::MinimapObservation, HostError> {
         let runtime = self.runtime()?;
         let frame = runtime.capture_frame(&self.cancel)?;
-        runtime
-            .cv_ocr
-            .lock()
-            .unwrap()
+        let mut guard = runtime.cv_ocr.lock().unwrap();
+        if let Some(name) = map_name.map(str::trim).filter(|s| !s.is_empty()) {
+            guard.set_active_map(name);
+        }
+        if let Some(method) = match_method.map(str::trim).filter(|s| !s.is_empty()) {
+            guard.set_minimap_match_method(Some(method.to_string()));
+        }
+        guard
             .locate_minimap_step(
                 frame.data.as_slice(),
                 frame.width,
@@ -64,6 +76,9 @@ impl CoreHostKernel {
         name: String,
         task: PathingTaskFile,
     ) -> Result<HostValue, HostError> {
+        let _lease = runtime
+            .capturer
+            .acquire_lease(crate::capture_service::LeaseDemand::pathing_task());
         let mut host = runtime.pathing_host(task_id, cancel);
         let result = PathExecutor::run(&mut host, &name, &task);
         bgi_input::release_all_keys();
@@ -86,7 +101,7 @@ impl CoreHostKernel {
         );
         let button = runtime.find_template(
             source,
-            "GameTask/Common/Element/Assets/1920x1080/btn_white_confirm.png",
+            "Templates/btn_white_confirm.png",
             Some(roi),
         )?;
         if button.exists {
@@ -105,8 +120,8 @@ impl CoreHostKernel {
         bgi_input::focus_window(runtime.hwnd);
         let mut opened_by_job = false;
         let mut source = runtime.capture_mat(&cancel)?;
-        let choose_path = "GameTask/Common/Element/Assets/1920x1080/party_btn_choose_view.png";
-        let delete_path = "GameTask/Common/Element/Assets/1920x1080/party_btn_delete.png";
+        let choose_path = "Templates/party_btn_choose_view.png";
+        let delete_path = "Templates/party_btn_delete.png";
         let mut scale = asset_scale(&source);
         let mut choose =
             runtime.find_template(&source, choose_path, Some(party_choose_roi(&source, scale)))?;
@@ -282,7 +297,7 @@ impl CoreHostKernel {
             let roi = Rect::new(0, 0, source.cols() / 4, source.rows() / 4);
             let paimon = runtime.find_template(
                 &source,
-                "GameTask/Common/Element/Assets/1920x1080/paimon_menu.png",
+                "Templates/paimon_menu.png",
                 Some(roi),
             )?;
             if paimon.exists {
@@ -294,9 +309,9 @@ impl CoreHostKernel {
     }
 
     pub(super) fn relogin(runtime: Arc<ScriptHostRuntime>, cancel: Arc<AtomicBool>) -> Result<(), HostError> {
-        const MENU: &str = "GameTask/AutoWood/Assets/1920x1080/menu_bag.png";
-        const CONFIRM: &str = "GameTask/AutoWood/Assets/1920x1080/confirm.png";
-        const ENTER: &str = "GameTask/AutoWood/Assets/1920x1080/exit_welcome.png";
+        const MENU: &str = "Templates/menu_bag.png";
+        const CONFIRM: &str = "Templates/confirm.png";
+        const ENTER: &str = "Templates/exit_welcome.png";
         bgi_input::focus_window(runtime.hwnd);
         for _ in 0..10 {
             bgi_input::key_tap(0x1B, 35);
@@ -383,7 +398,7 @@ impl CoreHostKernel {
             let source = runtime.capture_mat(cancel)?;
             let button = runtime.find_template(
                 &source,
-                "GameTask/Common/Element/Assets/1920x1080/btn_black_confirm.png",
+                "Templates/btn_black_confirm.png",
                 None,
             )?;
             if !button.exists {
@@ -399,9 +414,9 @@ impl CoreHostKernel {
         runtime: Arc<ScriptHostRuntime>,
         cancel: Arc<AtomicBool>,
     ) -> Result<(), HostError> {
-        const CLOSE: &str = "GameTask/Common/Element/Assets/1920x1080/wonderland_close.png";
-        const BACK: &str = "GameTask/Common/Element/Assets/1920x1080/btn_back_teyvat.png";
-        const BLACK: &str = "GameTask/Common/Element/Assets/1920x1080/btn_black_confirm.png";
+        const CLOSE: &str = "Templates/wonderland_close.png";
+        const BACK: &str = "Templates/btn_back_teyvat.png";
+        const BLACK: &str = "Templates/btn_black_confirm.png";
         bgi_input::focus_window(runtime.hwnd);
         for _ in 0..10 {
             bgi_input::key_tap(0x75, 35); // F6
@@ -455,19 +470,21 @@ impl CoreHostKernel {
         cancel: Arc<AtomicBool>,
     ) -> Result<(), HostError> {
         let frame = runtime.capture_frame(&cancel)?;
-        let position = runtime
-            .cv_ocr
-            .lock()
-            .unwrap()
-            .locate_minimap_step(
-                frame.data.as_slice(),
-                frame.width,
-                frame.height,
-                frame.format.is_bgr24(),
-                None,
-            )
-            .map_err(|e| HostError::Runtime("minimap".into(), e))?
-            .ok_or_else(|| HostError::Runtime("minimap".into(), "无法确定当前位置".into()))?;
+        let position = {
+            let mut guard = runtime.cv_ocr.lock().unwrap();
+            // tp.json 中的七天神像仅在 Teyvat 坐标系下，显式切回以防上一条子地图路线留在 TheChasm 等。
+            guard.set_active_map("Teyvat");
+            guard
+                .locate_minimap_step(
+                    frame.data.as_slice(),
+                    frame.width,
+                    frame.height,
+                    frame.format.is_bgr24(),
+                    None,
+                )
+                .map_err(|e| HostError::Runtime("minimap".into(), e))?
+                .ok_or_else(|| HostError::Runtime("minimap".into(), "无法确定当前位置".into()))?
+        };
         let path = runtime.resolve_asset("GameTask/AutoTrackPath/Assets/tp.json");
         let text = std::fs::read_to_string(&path)
             .map_err(|e| HostError::Io(format!("{}: {e}", path.display())))?;
@@ -503,8 +520,8 @@ impl CoreHostKernel {
         // 背包等系统页打开时左上角派蒙按钮消失 → 判非主界面 → 按 ESC 关闭。
         // 旧实现复用 classify_ui_step 的灰度判定会在背包页误命中而不按 ESC，
         // 导致脚本随后 keyPress("B") 反而把背包关掉。
-        const PAIMON: &str = "GameTask/Common/Element/Assets/1920x1080/paimon_menu.png";
-        const EXIT_DOOR: &str = "GameTask/Common/Element/Assets/1920x1080/btn_exit_door.png";
+        const PAIMON: &str = "Templates/paimon_menu.png";
+        const EXIT_DOOR: &str = "Templates/btn_exit_door.png";
         let paimon_ready = runtime.template(PAIMON).is_ok();
         let door = runtime.template(EXIT_DOOR).ok();
         if paimon_ready {
@@ -739,5 +756,38 @@ impl CoreHostKernel {
             "genshin.clickMapPoint".into(),
             format!("拖拽多次仍未将 ({target_x:.1}, {target_y:.1}) 移入大地图可视区"),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    #[test]
+    fn genshin_ops_templates_exist_in_assets_dir() {
+        let assets_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let required = [
+            "Templates/btn_white_confirm.png",
+            "Templates/party_btn_choose_view.png",
+            "Templates/party_btn_delete.png",
+            "Templates/paimon_menu.png",
+            "Templates/menu_bag.png",
+            "Templates/confirm.png",
+            "Templates/exit_welcome.png",
+            "Templates/btn_black_confirm.png",
+            "Templates/wonderland_close.png",
+            "Templates/btn_back_teyvat.png",
+            "Templates/btn_exit_door.png",
+        ];
+        let missing: Vec<&str> = required
+            .iter()
+            .copied()
+            .filter(|rel| !assets_dir.join(rel).is_file())
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "script_host/genshin_ops 缺失模板文件: {missing:?} (assets_dir={})",
+            assets_dir.display()
+        );
     }
 }

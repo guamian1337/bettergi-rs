@@ -16,7 +16,7 @@ pub(super) struct LoopCtx<'a> {
     pub group_task_id: &'a mut Option<u64>,
     pub pool: &'a Arc<FrameBufferPool>,
     pub trigger_runtime: &'a mut TriggerRuntime,
-    pub capturer: &'a Arc<Mutex<ActiveCapturer>>,
+    pub capturer: &'a CaptureService,
     pub pathing_tx: &'a mpsc::UnboundedSender<PathingEvent>,
     pub script_tx: &'a mpsc::UnboundedSender<ScriptFinished>,
     pub active_script: &'a mut Option<ActiveScript>,
@@ -49,6 +49,7 @@ pub(super) struct LoopCtx<'a> {
     pub pending_vision: &'a mut Option<PendingVision>,
     pub last_preview_sent: &'a mut tokio::time::Instant,
     pub force_trigger_eval: &'a mut bool,
+    pub last_trigger_enqueue: &'a mut std::time::Instant,
     pub latest_frame_hub: &'a Arc<bgi_capture::LatestFrameHub>,
     pub auto_pick_matcher_cache: &'a Arc<Mutex<Option<bgi_cv::auto_pick_templates::AutoPickPromptMatcher>>>,
     pub core: &'a CoreEndpoint,
@@ -81,7 +82,6 @@ pub(super) async fn run_core_loop(
     let cv_ocr = Arc::new(Mutex::new(CvOcrServices::new(
         PathBuf::from(&snapshot.config.assets_dir),
         core.log_publisher(),
-        bgi_cv::teyvat_minimap::FineGrayMode::parse(&snapshot.config.map_gray_mode),
     )));
     cv_ocr.lock().unwrap().set_ocr_backend(
         bgi_infer::paddle_ocr::OcrBackend::from_config_str(&snapshot.config.ocr_backend),
@@ -244,7 +244,16 @@ pub(super) async fn run_core_loop(
     trigger_runtime.set_auto_fishing_trigger(snapshot.config.auto_fishing_trigger);
     trigger_runtime.set_combat_cd_enabled(snapshot.config.skill_cd.enabled);
     crate::commands::sync_standalone_auto_pick(&snapshot, &mut trigger_runtime, &core);
-    let capturer: Arc<Mutex<ActiveCapturer>> = Arc::new(Mutex::new(None));
+    let latest_frame_hub = Arc::new(bgi_capture::LatestFrameHub::new());
+    crate::pathing_host::set_live_frame_hub(latest_frame_hub.clone());
+    let log_pub = core.log_publisher();
+    let capturer = CaptureService::with_logger(
+        pool.clone(),
+        latest_frame_hub.clone(),
+        Some(Arc::new(move |level, message| {
+            log_pub.emit(level, "Capture", message);
+        })),
+    );
     let (pathing_tx, mut pathing_rx) = mpsc::unbounded_channel::<PathingEvent>();
     let (script_tx, mut script_rx) = mpsc::unbounded_channel::<ScriptFinished>();
     let mut active_script: Option<ActiveScript> = None;
@@ -284,8 +293,7 @@ pub(super) async fn run_core_loop(
     let mut pending_vision: Option<PendingVision> = None;
     let mut last_preview_sent = tokio::time::Instant::now() - Duration::from_secs(1);
     let mut force_trigger_eval = false;
-    let latest_frame_hub = Arc::new(bgi_capture::LatestFrameHub::new());
-    crate::pathing_host::set_live_frame_hub(latest_frame_hub.clone());
+    let mut last_trigger_enqueue = std::time::Instant::now() - Duration::from_secs(1);
     let mut frame_arrived_rx: Option<tokio::sync::watch::Receiver<u64>> = None;
     let mut last_event_capture = tokio::time::Instant::now() - Duration::from_secs(1);
     let auto_pick_matcher_cache = cv_ocr.lock().unwrap().auto_pick_matcher_cache();
@@ -348,9 +356,7 @@ pub(super) async fn run_core_loop(
             snapshot.trigger_leases = trigger_leases;
             snapshot.frame_recording = frame_recording;
             snapshot.frame_replaying = frame_replaying;
-            if let Ok(mut cap_guard) = capturer.try_lock() {
-                crate::capture_host::sync_capturer_interval(&snapshot, &mut cap_guard, &core);
-            }
+            crate::capture_host::sync_capturer_interval(&snapshot, &capturer, &core);
             core.publish_snapshot(Arc::new(snapshot.clone()));
         }
         let capture_needed = snapshot.preview_enabled
@@ -362,7 +368,7 @@ pub(super) async fn run_core_loop(
         );
         let triggers_running = (snapshot.triggers_active || snapshot.config.skill_cd.enabled)
             && (snapshot.capturer_active || snapshot.task_state.is_task_active());
-        let preview_interval = if triggers_running || trigger_runtime.is_replaying() {
+        let trigger_interval = if triggers_running || trigger_runtime.is_replaying() {
             if snapshot.preview_enabled {
                 preview_period.min(Duration::from_millis(50))
             } else {
@@ -370,6 +376,17 @@ pub(super) async fn run_core_loop(
             }
         } else {
             preview_period
+        };
+        // 仅当有消费者显式订阅 Hub 推帧时才拉升主循环到租约间隔（如 16ms）；
+        // 寻路/小地图/运动状态默认走 WGC 非破坏性 peek 按需拉取，主循环维持触发器节拍（20Hz）。
+        let lease_summary = capturer.lease_summary();
+        let capture_interval = if lease_summary.publish_to_hub
+            && let Some(lease_ms) = lease_summary.min_interval_ms
+            && !trigger_runtime.is_replaying()
+        {
+            Duration::from_millis(lease_ms.max(1) as u64).min(trigger_interval)
+        } else {
+            trigger_interval
         };
 
         let event_mode_wanted =
@@ -381,9 +398,7 @@ pub(super) async fn run_core_loop(
                 latest_frame_hub.clear();
             }
         } else if frame_arrived_rx.is_none() {
-            if let Ok(cap_guard) = capturer.try_lock() {
-                frame_arrived_rx = crate::capture_host::subscribe_wgc_frame_arrived(&cap_guard);
-            }
+            frame_arrived_rx = crate::capture_host::subscribe_wgc_frame_arrived(&capturer);
         }
         let use_event_select = event_mode_wanted && frame_arrived_rx.is_some();
 
@@ -562,9 +577,7 @@ pub(super) async fn run_core_loop(
                 } else if was_capturing && !snapshot.capturer_active {
                     game_loading.stop();
                 }
-                if let Ok(mut cap_guard) = capturer.try_lock() {
-                    crate::capture_host::sync_capturer_interval(&snapshot, &mut cap_guard, &core);
-                }
+                crate::capture_host::sync_capturer_interval(&snapshot, &capturer, &core);
                 if let Err(ref err) = result {
                     core.emit_log(LogLevel::Warn, "Core", format!("指令执行失败: {err}"));
                 }
@@ -593,9 +606,9 @@ pub(super) async fn run_core_loop(
             }, if use_event_select => {
                 match res {
                     Ok(()) => {
-                        // Allow ~6ms jitter margin so 60Hz frames (e.g. 3 x 16.67ms = 50ms)
-                        // arriving at 49.x ms aren't dropped to the next frame (15-16.6 FPS).
-                        let event_gate = preview_interval
+                        // Allow ~6ms jitter margin so 60Hz frames (16.67ms) aren't dropped
+                        // when capture_interval=16ms, and 20Hz frames (50ms) aren't dropped either.
+                        let event_gate = capture_interval
                             .saturating_sub(Duration::from_millis(6))
                             .max(Duration::from_millis(1));
                         if force_trigger_eval || last_event_capture.elapsed() >= event_gate {
@@ -669,6 +682,7 @@ pub(super) async fn run_core_loop(
                 pending_vision: &mut pending_vision,
                 last_preview_sent: &mut last_preview_sent,
                 force_trigger_eval: &mut force_trigger_eval,
+                last_trigger_enqueue: &mut last_trigger_enqueue,
                 latest_frame_hub: &latest_frame_hub,
                 auto_pick_matcher_cache: &auto_pick_matcher_cache,
                 core: &core,
@@ -694,7 +708,8 @@ pub(super) async fn run_core_loop(
                 SelectAction::CaptureTick => {
                     capture_tick::handle_capture_tick(
                         preview_period,
-                        preview_interval,
+                        capture_interval,
+                        trigger_interval,
                         triggers_running,
                         &mut ctx,
                     );
@@ -712,9 +727,7 @@ pub(super) async fn run_core_loop(
     if let Err(err) = trigger_runtime.stop_recording() {
         core.emit_log(LogLevel::Warn, "Replay", format!("保存帧录制失败: {err}"));
     }
-    if let Ok(mut guard) = capturer.lock() {
-        *guard = None;
-    }
+    capturer.shutdown();
     drop(raw_hub);
     bgi_input::release_all_keys();
 }

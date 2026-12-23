@@ -64,6 +64,16 @@ pub fn global_mask_board() -> std::sync::Arc<bgi_mask::MaskDrawingBoard> {
         .clone()
 }
 
+/// 仅在显式设置 `BGI_COMBAT_DEBUG_MASK=1` 时绘制战斗识别调试框，
+/// 避免地图追踪途中执行 `combat_script` 弹出调试框并触发 1080p 软件遮罩重绘。
+fn combat_debug_mask_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("BGI_COMBAT_DEBUG_MASK")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 /// 清理战斗识别相关的全部遮罩组（`combat.layout` / `combat.team` / `combat.active`）。
 pub(crate) fn clear_combat_vision_masks() {
     global_mask_board().clear_prefix(bgi_mask::MaskKind::Recognition, "combat.");
@@ -99,7 +109,7 @@ impl CombatVisionState {
             active_context: AvatarActiveCheckContext::default(),
             last_team: None,
             enable_e_skill_classify,
-            mask: Some(global_mask_board()),
+            mask: combat_debug_mask_enabled().then(global_mask_board),
             failure_dumps: FailureDumpState::default(),
         }
     }

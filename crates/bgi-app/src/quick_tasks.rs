@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
 
-use crate::capture_host::ActiveCapturer;
+use crate::capture_host::{CaptureService, CaptureTarget};
 use crate::cv_service::CvOcrServices;
 
 fn scale_pt(x_1080: f64, y_1080: f64, w: u32, h: u32) -> (i32, i32) {
@@ -60,32 +60,15 @@ fn sleep_cancel(ms: u64, cancel: &AtomicBool) -> Result<(), String> {
 fn capture_one(
     hwnd: isize,
     mode: CaptureMode,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
 ) -> Result<CapturedFrame, String> {
+    let target = CaptureTarget::task(hwnd, mode);
     for _ in 0..25 {
-        let mut guard = capturer.lock().unwrap();
-        let reopen = match &*guard {
-            Some((h, m, _)) => *h != hwnd || *m != mode,
-            None => true,
-        };
-        if reopen {
-            *guard = None;
-            let backend = bgi_capture::CapturerBackend::open(hwnd, mode, 16)
-                .map_err(|e| format!("打开抓图失败: {e}"))?;
-            *guard = Some((hwnd, mode, backend));
-        }
-        let backend = &mut guard.as_mut().unwrap().2;
-        match backend.capture(pool) {
-            Ok(f) => return Ok(f),
-            Err(bgi_capture::CaptureError::FrameNotReady) => {
-                drop(guard);
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => {
-                *guard = None;
-                return Err(format!("抓图失败: {e}"));
-            }
+        match capturer.capture_full(target, pool, false) {
+            Ok(Some(f)) => return Ok(f),
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => return Err(format!("抓图失败: {e}")),
         }
     }
     Err("等待画面就绪超时".to_string())
@@ -111,7 +94,7 @@ fn ocr_hits_roi(
 fn find_and_click_ocr(
     hwnd: isize,
     mode: CaptureMode,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv: &Arc<Mutex<CvOcrServices>>,
     roi: [f32; 4],
@@ -167,7 +150,7 @@ pub(crate) fn run_turn_around_macro(hwnd: isize, mouse_dx: i32) -> Result<(), St
 pub(crate) fn run_quick_buy(
     hwnd: isize,
     mode: CaptureMode,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv: &Arc<Mutex<CvOcrServices>>,
     cancel: &AtomicBool,
@@ -229,7 +212,7 @@ pub(crate) fn run_quick_buy(
 pub(crate) fn run_quick_forge(
     hwnd: isize,
     mode: CaptureMode,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv: &Arc<Mutex<CvOcrServices>>,
     cancel: &AtomicBool,
@@ -266,7 +249,7 @@ pub(crate) fn run_quick_forge(
 pub(crate) fn run_quick_serenitea_pot(
     hwnd: isize,
     mode: CaptureMode,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv: &Arc<Mutex<CvOcrServices>>,
     cancel: &AtomicBool,
@@ -346,7 +329,7 @@ pub(crate) fn run_quick_serenitea_pot(
 pub(crate) fn run_artifact_salvage_execute(
     hwnd: isize,
     mode: CaptureMode,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv: &Arc<Mutex<CvOcrServices>>,
     cancel: &AtomicBool,

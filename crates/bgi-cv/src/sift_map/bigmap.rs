@@ -7,6 +7,7 @@ use opencv::prelude::{DescriptorMatcherTrait, DescriptorMatcherTraitConst, KeyPo
 
 use crate::CvError;
 use super::coord::{BIGMAP_256_SCALE_TO_2048, TeyvatCoordTransform};
+use super::minimap::rootsift_f32_inplace;
 use super::{
     fit_translation_scale_ransac, infer_teyvat_coord_transform, load_descriptors_png_u8,
     load_keypoint_points_bin,
@@ -34,6 +35,7 @@ impl BigMapSiftMatcher {
         let mut matcher = FlannBasedMatcher::create()?;
         let mut train_desc_f32 = Mat::default();
         train_desc_u8.convert_to(&mut train_desc_f32, core::CV_32FC1, 1.0, 0.0)?;
+        rootsift_f32_inplace(&mut train_desc_f32)?;
         let mut train_vec = Vector::<Mat>::new();
         train_vec.push(train_desc_f32);
         matcher.add(&train_vec)?;
@@ -149,6 +151,7 @@ impl BigMapSiftMatcher {
                 "大地图未提取到 SIFT 特征点 (src={frame_width}x{frame_height}, resized={res_w}x{res_h})"
             )));
         }
+        rootsift_f32_inplace(&mut query_desc)?;
 
         let mut knn_matches = Vector::<Vector<DMatch>>::new();
         self.matcher

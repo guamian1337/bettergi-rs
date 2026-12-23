@@ -114,8 +114,7 @@ pub struct CoreConfig {
     pub auto_cook_stop_on_recover: bool,
     #[serde(default = "default_auto_cook_timeout")]
     pub auto_cook_timeout_ms: u64,
-    /// 小地图精匹配灰度图缓存模式："lazy"=按需解码+LRU(3)（默认，省 ~430MB），
-    /// "resident"=全量常驻（原版行为）。可用环境变量 BGI_MAP_GRAY_MODE 临时覆盖。
+    /// 已弃用，保留字段仅用于平滑兼容旧配置文件反序列化（内部已统一为 0.5x 稀疏瓦片）。
     #[serde(default = "default_map_gray_mode")]
     pub map_gray_mode: String,
     /// 界面渲染模式："auto"=本地 GPU (`winit-skia`) / RDP 远程会话 CPU (`winit-skia-software`)（默认），
@@ -261,7 +260,7 @@ fn default_auto_cook_timeout() -> u64 {
 }
 
 fn default_map_gray_mode() -> String {
-    "lazy".to_string()
+    "sparse".to_string()
 }
 
 fn default_ui_render_mode() -> String {
@@ -328,7 +327,7 @@ impl Default for CoreConfig {
             auto_cook_interval_ms: default_auto_cook_interval(),
             auto_cook_stop_on_recover: true,
             auto_cook_timeout_ms: default_auto_cook_timeout(),
-            map_gray_mode: "lazy".to_string(),
+            map_gray_mode: default_map_gray_mode(),
             ui_render_mode: "auto".to_string(),
             wgc_readback_mode: "auto".to_string(),
             capture_delivery_mode: default_capture_delivery_mode(),

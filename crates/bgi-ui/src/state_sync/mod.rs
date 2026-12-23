@@ -460,7 +460,8 @@ pub(super) fn format_task_label_inner(ts: &TaskState) -> String {
         | TaskState::SalvagePreview { task_name, .. }
         | TaskState::Fishing { task_name, .. }
         | TaskState::Mining { task_name, .. }
-        | TaskState::Fighting { task_name, .. } => task_name.clone(),
+        | TaskState::Fighting { task_name, .. }
+        | TaskState::Script { task_name, .. } => task_name.clone(),
         TaskState::Error(e) => format!("错误: {e}"),
     }
 }

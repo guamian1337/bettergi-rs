@@ -141,7 +141,7 @@ pub(super) fn run_one_key_expedition(host: &mut CorePathingHost) -> TaskReport {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start_one_key_expedition_task(
     snapshot: &mut UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
@@ -173,6 +173,7 @@ pub(super) fn start_one_key_expedition_task(
         latest_frame_hub: crate::pathing_host::live_frame_hub(),
         last_loading_hub_seq: 0,
         last_minimap_hub_seq: 0,
+        last_camera_move_at: None,
         last_motion_hub_seq: 0,
         cv_ocr: cv_ocr.clone(),
         events_tx: pathing_tx.clone(),
@@ -322,7 +323,7 @@ pub(super) fn run_open_current_chest(
 
 pub(super) fn start_open_current_chest_task(
     snapshot: &mut UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
@@ -353,6 +354,7 @@ pub(super) fn start_open_current_chest_task(
         latest_frame_hub: crate::pathing_host::live_frame_hub(),
         last_loading_hub_seq: 0,
         last_minimap_hub_seq: 0,
+        last_camera_move_at: None,
         last_motion_hub_seq: 0,
         cv_ocr: cv_ocr.clone(),
         events_tx: pathing_tx.clone(),

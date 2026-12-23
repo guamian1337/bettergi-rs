@@ -78,6 +78,8 @@ impl FrameRecord {
             format: self.format,
             data,
             reused: false,
+            frame_ts: 0,
+            captured_at: std::time::Instant::now(),
         }
     }
 }

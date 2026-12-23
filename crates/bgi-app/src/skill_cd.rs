@@ -686,7 +686,6 @@ fn render_overlay(
 mod tests {
     use super::*;
     use bgi_control::{SkillCdConfig, create_control_bus};
-    use bgi_cv::teyvat_minimap::FineGrayMode;
 
     #[test]
     fn custom_cd_rules_parse_overrides_and_bare_names() {
@@ -761,7 +760,7 @@ mod tests {
             return;
         }
         let (_, _, core) = create_control_bus(bgi_control::UiSnapshot::default());
-        let mut cv = CvOcrServices::new(assets, core.log_publisher(), FineGrayMode::LazyLru);
+        let mut cv = CvOcrServices::new(assets, core.log_publisher());
         // 模拟带青绿色底纹、41x18 的白色冷却数字 "12.5"
         let mut crop = Mat::new_rows_cols_with_default(
             18,

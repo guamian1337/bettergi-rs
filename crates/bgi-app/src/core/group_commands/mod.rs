@@ -87,7 +87,7 @@ pub(super) fn group_command_action(cmd: &CoreCommand) -> Option<String> {
 pub(super) struct GroupCommandCtx<'a> {
     pub(super) snapshot: &'a mut UiSnapshot,
     pub(super) raw_hub: &'a Option<RawInputHub>,
-    pub(super) capturer: &'a Arc<Mutex<ActiveCapturer>>,
+    pub(super) capturer: &'a CaptureService,
     pub(super) pool: &'a Arc<FrameBufferPool>,
     pub(super) frame_seq: &'a mut u64,
     pub(super) dbg_seq: &'a mut u64,
@@ -116,7 +116,7 @@ pub(super) async fn handle_group_command(
     cmd: &CoreCommand,
     snapshot: &mut UiSnapshot,
     raw_hub: &Option<RawInputHub>,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     frame_seq: &mut u64,
     dbg_seq: &mut u64,

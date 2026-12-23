@@ -41,6 +41,12 @@ impl<H: PathingHost> PathingHost for FaultHost<H> {
         self.inner.capture_minimap(prev)
     }
 
+    fn capture_minimap_for_turn(&mut self) -> Result<Option<MinimapObservation>, String> {
+        self.injector.check(FaultBoundary::Capture)?;
+        self.injector.check(FaultBoundary::Minimap)?;
+        self.inner.capture_minimap_for_turn()
+    }
+
     fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
         self.injector.check(FaultBoundary::Capture)?;
         self.injector.check(FaultBoundary::BigMap)?;

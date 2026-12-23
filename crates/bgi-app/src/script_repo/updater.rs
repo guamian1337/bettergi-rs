@@ -1,6 +1,8 @@
-use std::os::windows::process::CommandExt;
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+use git2::{Direction, FetchOptions, ProxyOptions, RemoteCallbacks, Repository};
 
 use super::index::{add_update_markers, calculate_repo_overlap_ratio, load_effective_repo_json_path};
 use super::{
@@ -8,52 +10,47 @@ use super::{
     get_repo_folder_name, is_git_repo_mode, remove_folder_mapping, save_folder_mapping,
 };
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-pub(crate) fn run_hidden_cmd(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<std::process::Output, String> {
-    let mut cmd = Command::new(program);
-    cmd.args(args).creation_flags(CREATE_NO_WINDOW);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
+fn build_fetch_options(depth: Option<i32>) -> FetchOptions<'static> {
+    let proxy = ProxyOptions::new();
+    let mut fo = FetchOptions::new();
+    fo.proxy_options(proxy);
+    fo.remote_callbacks(RemoteCallbacks::new());
+    fo.download_tags(git2::AutotagOption::None);
+    if let Some(d) = depth {
+        fo.depth(d);
     }
-    cmd.output()
-        .map_err(|e| format!("启动 {program} 失败: {e}"))
+    fo
 }
 
-fn git_cmd(repo_dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    let mut full_args = vec![
-        "-c",
-        "http.proxy=",
-        "-c",
-        "https.proxy=",
-        "-c",
-        "core.longpaths=true",
-        "-c",
-        "safe.directory=*",
-    ];
-    full_args.extend_from_slice(args);
-    run_hidden_cmd("git", &full_args, Some(repo_dir))
-}
-
-fn git_available() -> bool {
-    run_hidden_cmd("git", &["--version"], None)
-        .is_ok_and(|o| o.status.success())
-}
-
-fn extract_zip_with_tar(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+fn extract_zip_utf8(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dest_dir)
         .map_err(|e| format!("创建解压目录失败 ({}): {e}", dest_dir.display()))?;
-    let zip_str = zip_path.to_string_lossy().into_owned();
-    let dest_str = dest_dir.to_string_lossy().into_owned();
-    let tar_bin = if Path::new(r"C:\Windows\System32\tar.exe").is_file() {
-        r"C:\Windows\System32\tar.exe"
-    } else {
-        "tar"
-    };
-    let out = run_hidden_cmd(tar_bin, &["-xf", &zip_str, "-C", &dest_str], None)?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("解压压缩包失败: {}", stderr.trim()));
+    let file =
+        File::open(zip_path).map_err(|e| format!("打开压缩包失败 ({}): {e}", zip_path.display()))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("解析压缩包失败: {e}"))?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("读取压缩包条目 #{i} 失败: {e}"))?;
+        let Some(rel_path) = entry.enclosed_name() else {
+            continue;
+        };
+        let out_path = dest_dir.join(rel_path);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path)
+                .map_err(|e| format!("创建解压子目录失败 ({}): {e}", out_path.display()))?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建解压父目录失败 ({}): {e}", parent.display()))?;
+            }
+            let mut out_file = File::create(&out_path)
+                .map_err(|e| format!("创建解压文件失败 ({}): {e}", out_path.display()))?;
+            io::copy(&mut entry, &mut out_file)
+                .map_err(|e| format!("写入解压文件失败 ({}): {e}", out_path.display()))?;
+        }
     }
     Ok(())
 }
@@ -95,6 +92,15 @@ fn find_file_recursive(root: &Path, file_name: &str) -> Option<PathBuf> {
     None
 }
 
+fn fetch_branch_shallow(repo: &Repository, branch: &str) -> Result<git2::Oid, git2::Error> {
+    let mut remote = repo.find_remote("origin")?;
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    let mut fo = build_fetch_options(Some(1));
+    remote.fetch(&[refspec.as_str()], Some(&mut fo), None)?;
+    let remote_ref_name = format!("refs/remotes/origin/{branch}");
+    repo.refname_to_id(&remote_ref_name)
+}
+
 fn shallow_clone_repo_json_only(repo_url: &str, repo_dir: &Path) -> Result<(), String> {
     if repo_dir.exists() {
         let _ = std::fs::remove_dir_all(repo_dir);
@@ -102,69 +108,61 @@ fn shallow_clone_repo_json_only(repo_url: &str, repo_dir: &Path) -> Result<(), S
     std::fs::create_dir_all(repo_dir)
         .map_err(|e| format!("创建仓库目录失败 ({}): {e}", repo_dir.display()))?;
 
-    let init_out = git_cmd(repo_dir, &["init"])?;
-    if !init_out.status.success() {
-        return Err(format!(
-            "git init 失败: {}",
-            String::from_utf8_lossy(&init_out.stderr).trim()
-        ));
-    }
-
-    let _ = git_cmd(repo_dir, &["remote", "remove", "origin"]);
-    let add_out = git_cmd(repo_dir, &["remote", "add", "origin", repo_url])?;
-    if !add_out.status.success() {
-        return Err(format!(
-            "git remote add 失败: {}",
-            String::from_utf8_lossy(&add_out.stderr).trim()
-        ));
-    }
+    let repo = Repository::init(repo_dir).map_err(|e| format!("初始化内置 Git 仓库失败: {e}"))?;
+    let _ = repo.remote_delete("origin");
+    repo.remote("origin", repo_url)
+        .map_err(|e| format!("添加远程仓库失败: {e}"))?;
 
     // 优先拉取 release 分支（C# 默认），若不存在则回退 main
-    let mut branch = "release";
-    let fetch_rel = git_cmd(
-        repo_dir,
-        &[
-            "fetch",
-            "--depth=1",
-            "--no-tags",
-            "origin",
-            "+refs/heads/release:refs/remotes/origin/release",
-        ],
-    )?;
-    if !fetch_rel.status.success() {
-        branch = "main";
-        let fetch_main = git_cmd(
-            repo_dir,
-            &[
-                "fetch",
-                "--depth=1",
-                "--no-tags",
-                "origin",
-                "+refs/heads/main:refs/remotes/origin/main",
-            ],
-        )?;
-        if !fetch_main.status.success() {
-            return Err(format!(
-                "拉取仓库失败: {}",
-                String::from_utf8_lossy(&fetch_rel.stderr).trim()
-            ));
-        }
-    }
+    let (branch, oid) = match fetch_branch_shallow(&repo, "release") {
+        Ok(oid) => ("release", oid),
+        Err(rel_err) => match fetch_branch_shallow(&repo, "main") {
+            Ok(oid) => ("main", oid),
+            Err(main_err) => {
+                return Err(format!(
+                    "拉取仓库失败: release=({rel_err}); main=({main_err})"
+                ));
+            }
+        },
+    };
 
-    let remote_ref = format!("refs/remotes/origin/{branch}");
     let head_ref = format!("refs/heads/{branch}");
-    let _ = git_cmd(repo_dir, &["update-ref", &head_ref, &remote_ref]);
-    let _ = git_cmd(repo_dir, &["symbolic-ref", "HEAD", &head_ref]);
+    repo.reference(&head_ref, oid, true, "shallow fetch")
+        .map_err(|e| format!("更新本地分支引用失败: {e}"))?;
+    repo.set_head(&head_ref)
+        .map_err(|e| format!("设置 HEAD 失败: {e}"))?;
 
     // 仅检出 repo.json 到磁盘，不把几千个未订阅脚本铺到工作区
-    let show_out = git_cmd(repo_dir, &["show", "HEAD:repo.json"])?;
-    if show_out.status.success() && !show_out.stdout.is_empty() {
-        std::fs::write(repo_dir.join("repo.json"), &show_out.stdout)
-            .map_err(|e| format!("写入 repo.json 失败: {e}"))?;
-    } else {
-        return Err("远程仓库中未找到 repo.json".to_string());
+    let obj = repo
+        .revparse_single("HEAD:repo.json")
+        .map_err(|_| "远程仓库中未找到 repo.json".to_string())?;
+    let blob = obj
+        .peel_to_blob()
+        .map_err(|e| format!("读取 repo.json 对象失败: {e}"))?;
+    let bytes = blob.content();
+    if bytes.is_empty() {
+        return Err("远程仓库中的 repo.json 为空".to_string());
     }
+    std::fs::write(repo_dir.join("repo.json"), bytes)
+        .map_err(|e| format!("写入 repo.json 失败: {e}"))?;
     Ok(())
+}
+
+fn query_remote_head_sha(repo: &Repository) -> Result<Option<String>, String> {
+    let mut remote = repo
+        .find_remote("origin")
+        .map_err(|e| format!("读取 origin 远端失败: {e}"))?;
+    let proxy = ProxyOptions::new();
+    let conn = remote
+        .connect_auth(Direction::Fetch, None, Some(proxy))
+        .map_err(|e| format!("连接远程仓库失败: {e}"))?;
+    let list = conn.list().map_err(|e| format!("读取远程分支列表失败: {e}"))?;
+    let sha = list
+        .iter()
+        .find(|h| h.name() == "refs/heads/release")
+        .or_else(|| list.iter().find(|h| h.name() == "refs/heads/main"))
+        .map(|h| h.oid().to_string());
+    Ok(sha)
 }
 
 fn refresh_repo_updated_json(repo_dir: &Path, old_repo_json: Option<&str>) {
@@ -191,7 +189,8 @@ fn refresh_repo_updated_json(repo_dir: &Path, old_repo_json: Option<&str>) {
     let _ = std::fs::write(updated_json_path, final_content);
 }
 
-/// 同步/更新中央脚本仓库（对齐 C# `UpdateCenterRepoByGitCore`），返回 `(仓库目录, 是否有新内容)`。
+/// 同步/更新中央脚本仓库（内置 `git2` / libgit2，零 `git.exe` / `tar.exe` 依赖）。
+/// 返回 `(仓库目录, 是否有新内容)`。
 pub fn update_center_repo(repos_dir: &Path, repo_url: &str) -> Result<(PathBuf, bool), String> {
     let url = repo_url.trim();
     if url.is_empty() {
@@ -200,14 +199,9 @@ pub fn update_center_repo(repos_dir: &Path, repo_url: &str) -> Result<(PathBuf, 
     std::fs::create_dir_all(repos_dir)
         .map_err(|e| format!("创建 Repos 目录失败 ({}): {e}", repos_dir.display()))?;
 
-    // 如果 URL 指向 .zip 或本地没有 git，直接走 HTTP ZIP 下载导入
-    if url.to_ascii_lowercase().ends_with(".zip") || !git_available() {
-        let zip_url = if url.to_ascii_lowercase().ends_with(".zip") {
-            url.to_string()
-        } else {
-            format!("{}/archive/refs/heads/release.zip", url.trim_end_matches('/'))
-        };
-        let bytes = crate::http_client::http_get_bytes(&zip_url, 60_000)?;
+    // 如果 URL 指向 .zip，直接走 HTTP ZIP 下载并用纯 Rust zip crate 按 UTF-8 解压
+    if url.to_ascii_lowercase().ends_with(".zip") {
+        let bytes = crate::http_client::http_get_bytes(url, 60_000)?;
         let temp_dir = repos_dir.join("Temp");
         std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
         let zip_path = temp_dir.join("repo_download.zip");
@@ -227,10 +221,15 @@ pub fn update_center_repo(repos_dir: &Path, repo_url: &str) -> Result<(PathBuf, 
         return Ok((repo_dir, true));
     }
 
-    // 检查 origin URL 是否发生变化
-    let origin_out = git_cmd(&repo_dir, &["remote", "get-url", "origin"])?;
-    let current_origin = String::from_utf8_lossy(&origin_out.stdout).trim().to_string();
+    let repo = Repository::open(&repo_dir)
+        .map_err(|e| format!("打开本地仓库失败 ({}): {e}", repo_dir.display()))?;
+    let current_origin = repo
+        .find_remote("origin")
+        .ok()
+        .and_then(|r| r.url().ok().map(ToOwned::to_owned))
+        .unwrap_or_default();
     if current_origin != url {
+        drop(repo);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -263,21 +262,14 @@ pub fn update_center_repo(repos_dir: &Path, repo_url: &str) -> Result<(PathBuf, 
     }
 
     // 比对远程分支 SHA 与本地 HEAD SHA
-    let local_sha = git_cmd(&repo_dir, &["rev-parse", "HEAD"])
+    let local_sha = repo
+        .head()
         .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .and_then(|h| h.target())
+        .map(|oid| oid.to_string())
         .unwrap_or_default();
-
-    let ls_out = git_cmd(&repo_dir, &["ls-remote", "origin", "refs/heads/release", "refs/heads/main"])?;
-    let ls_text = String::from_utf8_lossy(&ls_out.stdout);
-    let remote_sha = ls_text
-        .lines()
-        .find(|l| l.contains("refs/heads/release"))
-        .or_else(|| ls_text.lines().find(|l| l.contains("refs/heads/main")))
-        .and_then(|l| l.split_whitespace().next())
-        .unwrap_or("")
-        .to_string();
+    let remote_sha = query_remote_head_sha(&repo)?.unwrap_or_default();
+    drop(repo);
 
     if !remote_sha.is_empty() && remote_sha == local_sha && find_repo_json(&repo_dir).is_some() {
         return Ok((repo_dir, false));
@@ -302,7 +294,7 @@ pub fn update_center_repo(repos_dir: &Path, repo_url: &str) -> Result<(PathBuf, 
     Ok((repo_dir, true))
 }
 
-/// 导入本地 `.zip` 脚本仓库压缩包（对齐 C# `ImportLocalRepoZipCore`）。
+/// 导入本地 `.zip` 脚本仓库压缩包（纯 Rust `zip` crate，原生 UTF-8 中文文件名）。
 pub fn import_local_repo_zip(repos_dir: &Path, zip_path: &Path) -> Result<PathBuf, String> {
     if !zip_path.is_file() {
         return Err(format!("找不到压缩包: {}", zip_path.display()));
@@ -314,7 +306,7 @@ pub fn import_local_repo_zip(repos_dir: &Path, zip_path: &Path) -> Result<PathBu
     }
 
     let result = (|| -> Result<PathBuf, String> {
-        extract_zip_with_tar(zip_path, &unzip_dir)?;
+        extract_zip_utf8(zip_path, &unzip_dir)?;
         let repo_json_path = find_file_recursive(&unzip_dir, "repo.json")
             .ok_or_else(|| "压缩包内未找到 repo.json，不是有效的脚本仓库包".to_string())?;
         let extracted_repo_dir = repo_json_path

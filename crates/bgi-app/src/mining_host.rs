@@ -12,14 +12,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bgi_capture::{CapturedFrame, CapturerBackend, FrameBufferPool};
+use bgi_capture::{CapturedFrame, FrameBufferPool};
 use bgi_control::{CaptureMode, LogLevel, TaskOutcome, TaskReport};
 use bgi_task::{
     AimCommand, AimController, AimParams, MiningObservation, PauseController, PauseLease,
 };
 use tokio::sync::mpsc;
 
-use crate::capture_host::ActiveCapturer;
+use crate::capture_host::{CaptureService, CaptureTarget};
 use crate::cv_service::CvOcrServices;
 use crate::pathing_host::PathingEvent;
 
@@ -319,7 +319,7 @@ pub(crate) struct MiningIoAdapter<'a> {
     pub hwnd: isize,
     pub mode: CaptureMode,
     pub cancel: &'a AtomicBool,
-    pub capturer: &'a Mutex<ActiveCapturer>,
+    pub capturer: &'a CaptureService,
     pub pool: &'a FrameBufferPool,
     pub cv_ocr: &'a Mutex<CvOcrServices>,
     pub pauses: &'a PauseController,
@@ -334,7 +334,7 @@ impl<'a> MiningIoAdapter<'a> {
         hwnd: isize,
         mode: CaptureMode,
         cancel: &'a AtomicBool,
-        capturer: &'a Mutex<ActiveCapturer>,
+        capturer: &'a CaptureService,
         pool: &'a FrameBufferPool,
         cv_ocr: &'a Mutex<CvOcrServices>,
         pauses: &'a PauseController,
@@ -378,26 +378,8 @@ impl<'a> MiningIoAdapter<'a> {
     }
 
     fn capture(&self) -> Result<Option<CapturedFrame>, String> {
-        let mut guard = self.capturer.lock().unwrap();
-        let need_reopen = match &*guard {
-            Some((hwnd, mode, _)) => *hwnd != self.hwnd || *mode != self.mode,
-            None => true,
-        };
-        if need_reopen {
-            *guard = None;
-            let backend = CapturerBackend::open(self.hwnd, self.mode, 16)
-                .map_err(|error| format!("打开抓图会话失败: {error}"))?;
-            *guard = Some((self.hwnd, self.mode, backend));
-        }
-        let (_, _, backend) = guard.as_mut().unwrap();
-        match backend.capture(self.pool) {
-            Ok(frame) => Ok(Some(frame)),
-            Err(bgi_capture::CaptureError::FrameNotReady) => Ok(None),
-            Err(error) => {
-                *guard = None;
-                Err(error.to_string())
-            }
-        }
+        let target = CaptureTarget::task(self.hwnd, self.mode);
+        self.capturer.capture_full_default_pool(target, false)
     }
 }
 
@@ -507,7 +489,7 @@ pub(crate) struct MiningHost {
     pub hwnd: isize,
     pub mode: CaptureMode,
     pub cancel: Arc<AtomicBool>,
-    pub capturer: Arc<Mutex<ActiveCapturer>>,
+    pub capturer: CaptureService,
     pub pool: Arc<FrameBufferPool>,
     pub cv_ocr: Arc<Mutex<CvOcrServices>>,
     pub events_tx: mpsc::UnboundedSender<PathingEvent>,
@@ -523,7 +505,7 @@ impl MiningHost {
             self.hwnd,
             self.mode,
             self.cancel.as_ref(),
-            self.capturer.as_ref(),
+            &self.capturer,
             self.pool.as_ref(),
             self.cv_ocr.as_ref(),
             &self.pauses,

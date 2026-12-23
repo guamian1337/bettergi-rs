@@ -32,10 +32,6 @@ pub(super) fn wire_settings(
                 if restore != cur_cfg.restore_focus_on_lost {
                     st.send_cmd_silent("设置失焦恢复", CoreCommand::SetRestoreFocusOnLost(restore));
                 }
-                let gray_mode = map_gray_mode_from_idx(w.global::<SettingsStore>().get_map_gray_mode_idx());
-                if gray_mode != cur_cfg.map_gray_mode {
-                    st.send_cmd_silent("设置灰度缓存模式", CoreCommand::SetMapGrayMode(gray_mode.to_string()));
-                }
                 let render_mode = ui_render_mode_from_idx(w.global::<SettingsStore>().get_ui_render_mode_idx());
                 let cur_render_mode = cur_cfg.ui_render_mode.trim().to_ascii_lowercase();
                 if render_mode != cur_render_mode {
@@ -172,10 +168,6 @@ pub(super) fn wire_settings(
 
 }
 
-fn map_gray_mode_from_idx(idx: i32) -> &'static str {
-    if idx == 1 { "resident" } else { "lazy" }
-}
-
 fn ui_render_mode_from_idx(idx: i32) -> &'static str {
     match idx {
         1 => "gpu",
@@ -219,15 +211,12 @@ fn delay_scales_changed(op_scale: f32, cur_op: f32, recog_scale: f32, cur_recog:
 #[cfg(test)]
 mod tests {
     use super::{
-        delay_scales_changed, gemini_delay_scale_from_idx, map_gray_mode_from_idx,
-        ocr_backend_from_idx, teleport_mode_from_idx, ui_render_mode_from_idx,
-        wgc_readback_mode_from_idx,
+        delay_scales_changed, gemini_delay_scale_from_idx, ocr_backend_from_idx,
+        teleport_mode_from_idx, ui_render_mode_from_idx, wgc_readback_mode_from_idx,
     };
 
     #[test]
     fn settings_mode_selectors_map_indices_and_fallbacks() {
-        assert_eq!(map_gray_mode_from_idx(1), "resident");
-        assert_eq!(map_gray_mode_from_idx(0), "lazy");
         assert_eq!(ui_render_mode_from_idx(1), "gpu");
         assert_eq!(ui_render_mode_from_idx(2), "cpu");
         assert_eq!(ui_render_mode_from_idx(99), "auto");

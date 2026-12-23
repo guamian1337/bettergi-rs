@@ -190,6 +190,11 @@ pub trait PathingHost {
         &mut self,
         prev_pos: Option<(f32, f32)>,
     ) -> Result<Option<MinimapObservation>, String>;
+    /// 原地转向后抓图：跳过转头动作前或尚未生效期间采集的旧 Hub 帧，
+    /// 避免在游戏响应输入前重复发送转向输入。默认回退到 `capture_minimap(None)`。
+    fn capture_minimap_for_turn(&mut self) -> Result<Option<MinimapObservation>, String> {
+        self.capture_minimap(None)
+    }
     fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String>;
     /// 无副作用探测大地图（例如按 M 前判断大地图是否已打开）；未命中时不落盘失败截图。
     fn probe_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
@@ -371,7 +376,8 @@ impl<H: PathingHost + ?Sized> Drop for KeyReleaseGuard<'_, H> {
     fn drop(&mut self) {
         self.host.release_all_keys();
         self.host.set_map_match_method(None);
-        self.host.set_active_map("Teyvat");
+        // 不在退出时强行切回 Teyvat：下一条路线启动时会按自身的 map_name 切换，
+        // 避免子地图路线结束瞬间触发 1.4s 提瓦特模板重载，并干扰紧随其后的 JS 终点校验。
     }
 }
 

@@ -12,7 +12,7 @@ pub(super) async fn process_raw_signal(sig: RawInputSignal, ctx: &mut LoopCtx<'_
     let group_task_id: &mut Option<u64> = ctx.group_task_id;
     let pool: &Arc<FrameBufferPool> = ctx.pool;
     let trigger_runtime: &mut TriggerRuntime = ctx.trigger_runtime;
-    let capturer: &Arc<Mutex<ActiveCapturer>> = ctx.capturer;
+    let capturer: &CaptureService = ctx.capturer;
     let pathing_tx: &mpsc::UnboundedSender<PathingEvent> = ctx.pathing_tx;
     let script_tx: &mpsc::UnboundedSender<ScriptFinished> = ctx.script_tx;
     let active_script: &mut Option<ActiveScript> = ctx.active_script;
@@ -45,6 +45,7 @@ pub(super) async fn process_raw_signal(sig: RawInputSignal, ctx: &mut LoopCtx<'_
     let pending_vision: &mut Option<PendingVision> = ctx.pending_vision;
     let last_preview_sent: &mut tokio::time::Instant = ctx.last_preview_sent;
     let force_trigger_eval: &mut bool = ctx.force_trigger_eval;
+    let last_trigger_enqueue: &mut std::time::Instant = ctx.last_trigger_enqueue;
     let latest_frame_hub: &Arc<bgi_capture::LatestFrameHub> = ctx.latest_frame_hub;
     let auto_pick_matcher_cache: &Arc<Mutex<Option<bgi_cv::auto_pick_templates::AutoPickPromptMatcher>>> = ctx.auto_pick_matcher_cache;
     let core: &CoreEndpoint = ctx.core;
@@ -82,6 +83,7 @@ pub(super) async fn process_raw_signal(sig: RawInputSignal, ctx: &mut LoopCtx<'_
             snapshot.script_group_progress = None;
         }
         snapshot.active_script_name = None;
+        clear_script_task_state(snapshot);
         for id in crate::html_mask_host::get_window_ids() {
             crate::html_mask_host::close_window(&id);
         }
@@ -134,7 +136,8 @@ pub(super) async fn process_raw_signal(sig: RawInputSignal, ctx: &mut LoopCtx<'_
 #[allow(unused_variables)]
 pub(super) fn handle_capture_tick(
     preview_period: Duration,
-    preview_interval: Duration,
+    capture_interval: Duration,
+    trigger_interval: Duration,
     triggers_running: bool,
     ctx: &mut LoopCtx<'_>,
 ) {
@@ -146,7 +149,7 @@ pub(super) fn handle_capture_tick(
     let group_task_id: &mut Option<u64> = ctx.group_task_id;
     let pool: &Arc<FrameBufferPool> = ctx.pool;
     let trigger_runtime: &mut TriggerRuntime = ctx.trigger_runtime;
-    let capturer: &Arc<Mutex<ActiveCapturer>> = ctx.capturer;
+    let capturer: &CaptureService = ctx.capturer;
     let pathing_tx: &mpsc::UnboundedSender<PathingEvent> = ctx.pathing_tx;
     let script_tx: &mpsc::UnboundedSender<ScriptFinished> = ctx.script_tx;
     let active_script: &mut Option<ActiveScript> = ctx.active_script;
@@ -179,15 +182,16 @@ pub(super) fn handle_capture_tick(
     let pending_vision: &mut Option<PendingVision> = ctx.pending_vision;
     let last_preview_sent: &mut tokio::time::Instant = ctx.last_preview_sent;
     let force_trigger_eval: &mut bool = ctx.force_trigger_eval;
+    let last_trigger_enqueue: &mut std::time::Instant = ctx.last_trigger_enqueue;
     let latest_frame_hub: &Arc<bgi_capture::LatestFrameHub> = ctx.latest_frame_hub;
     let auto_pick_matcher_cache: &Arc<Mutex<Option<bgi_cv::auto_pick_templates::AutoPickPromptMatcher>>> = ctx.auto_pick_matcher_cache;
     let core: &CoreEndpoint = ctx.core;
     let capture_started = std::time::Instant::now();
     let now = tokio::time::Instant::now();
-    *next_capture_at = if now.duration_since(*next_capture_at) > preview_interval.saturating_mul(2) {
-        now + preview_interval
+    *next_capture_at = if now.duration_since(*next_capture_at) > capture_interval.saturating_mul(2) {
+        now + capture_interval
     } else {
-        *next_capture_at + preview_interval
+        *next_capture_at + capture_interval
     };
     if !trigger_runtime.is_replaying() {
         let minimized = snapshot.selected_window.as_ref().is_some_and(|win| {
@@ -220,6 +224,7 @@ pub(super) fn handle_capture_tick(
     let alt_pressed = snapshot.config.quick_teleport
         && snapshot.config.quick_teleport_require_alt
         && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x12) < 0 };
+    let lease_summary = capturer.lease_summary();
     let demand = super::frame_demand::FrameDemand::compute(super::frame_demand::FrameDemandInput {
         snapshot,
         last_ui: *last_ui,
@@ -238,57 +243,78 @@ pub(super) fn handle_capture_tick(
             in_gameplay,
             game_fg,
         ),
-        active_script: active_script.is_some(),
         active_pathing: active_pathing.is_some(),
+        lease_publish_hub: lease_summary.publish_to_hub,
     });
+    let trigger_gate = trigger_interval
+        .saturating_sub(Duration::from_millis(6))
+        .max(Duration::from_millis(1));
+    let trigger_due = (snapshot.triggers_active || snapshot.config.skill_cd.enabled)
+        && (snapshot.capturer_active || snapshot.task_state.is_task_active())
+        && (*force_trigger_eval || last_trigger_enqueue.elapsed() >= trigger_gate);
+    let preview_due = snapshot.preview_enabled
+        && !snapshot.config.capture_only_no_render
+        && core.is_preview_consumer_active()
+        && last_preview_sent.elapsed()
+            >= Duration::from_millis(((preview_period.as_millis() as u64) * 4 / 5).max(1));
+    let should_publish_hub_base =
+        latest_frame_hub.has_subscribers() || lease_summary.publish_to_hub;
     let captured = if trigger_runtime.is_replaying() {
         trigger_runtime.next_frame().map(|opt| {
             opt.map(|(seq, frame)| {
                 let reused = frame.reused;
-                let view = bgi_capture::FrameView::from_full_frame(
+                let view = Arc::new(bgi_capture::FrameView::from_full_frame_at(
                     seq,
-                    0,
+                    frame.frame_ts,
+                    frame.captured_at,
                     frame.width,
                     frame.height,
                     frame.format,
                     frame.data,
-                );
+                ));
                 (seq, view, reused)
             })
         })
-    } else if let Ok(mut cap_guard) = capturer.try_lock() {
-        let rois = if !demand.need_full_frame
-            && let Some((w, h)) = snapshot
-                .selected_window
-                .as_ref()
-                .and_then(|win| bgi_input::window_client_size(win.hwnd))
+    } else {
+        // 非录制、非预览到期、非触发器到期的 60Hz 高速帧：
+        // 只回读导航所需的小地图 + 运动状态 ROI（~2.5% 像素量），杜绝 60Hz 全屏 CS 打包白烧 GPU。
+        let only_nav_this_tick = !trigger_runtime.is_recording()
+            && !trigger_due
+            && !preview_due
+            && !lease_summary.full_frame
+            && demand.need_minimap_and_motion;
+        let rois = if let Some((w, h)) = snapshot
+            .selected_window
+            .as_ref()
+            .and_then(|win| bgi_input::window_client_size(win.hwnd))
             && w > 0
             && h > 0
         {
-            demand.capture_rois(w, h)
+            if only_nav_this_tick {
+                demand.nav_only_rois(w, h)
+            } else if !demand.need_full_frame && !lease_summary.full_frame {
+                demand.capture_rois(w, h)
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         };
         capture_frame_view(
             snapshot,
-            &mut cap_guard,
+            capturer,
             pool,
             frame_seq,
             pace,
             core,
             (!rois.is_empty()).then_some(rois.as_slice()),
+            should_publish_hub_base,
         )
-    } else {
-        Ok(None)
     };
     match captured {
         Ok(Some((seq, view, reused))) => {
             pipeline.observe(PipelineStage::Capture, capture_started.elapsed());
-            let view = Arc::new(view);
-            let should_publish_hub = !reused
-                && (latest_frame_hub.has_subscribers()
-                    || active_pathing.is_some()
-                    || snapshot.task_state.is_task_active());
+            let should_publish_hub = !reused && should_publish_hub_base;
             if !reused
                 && snapshot.preview_enabled
                 && !snapshot.config.capture_only_no_render
@@ -334,13 +360,10 @@ pub(super) fn handle_capture_tick(
                     );
                 }
             }
-            if should_publish_hub {
+            if should_publish_hub && trigger_runtime.is_replaying() {
                 latest_frame_hub.publish_arc_view(Arc::clone(&view));
             }
-            let should_enqueue_trigger = (snapshot.triggers_active
-                || snapshot.config.skill_cd.enabled)
-                && (!reused || *force_trigger_eval)
-                && (snapshot.capturer_active || snapshot.task_state.is_task_active());
+            let should_enqueue_trigger = trigger_due && (!reused || *force_trigger_eval);
             if should_enqueue_trigger {
                 let enqueued_at = std::time::Instant::now();
                 let deadline = enqueued_at + scheduler.interval();
@@ -352,6 +375,7 @@ pub(super) fn handle_capture_tick(
                     );
                 } else {
                     *force_trigger_eval = false;
+                    *last_trigger_enqueue = enqueued_at;
                     let task_id = active_pathing.as_ref().map(|task| task.id).or_else(|| {
                         (snapshot.capturer_active && snapshot.config.pathing_auto_pick)
                             .then_some(
@@ -369,8 +393,8 @@ pub(super) fn handle_capture_tick(
             snapshot.capturer_active = false;
             if trigger_runtime.is_replaying() {
                 trigger_runtime.clear_replay();
-            } else if let Ok(mut cap_guard) = capturer.try_lock() {
-                *cap_guard = None;
+            } else {
+                let _ = capturer.close();
             }
             if matches!(snapshot.task_state, TaskState::Previewing) {
                 snapshot.task_state = TaskState::Idle;

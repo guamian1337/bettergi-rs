@@ -8,7 +8,7 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $VendorDir = Join-Path $RepoRoot "vendor"
 $OrtVendorDir = Join-Path $VendorDir "ort"
-$OpenCvVendorDir = Join-Path $VendorDir "opencv"
+$OpenCvVendorDir = Join-Path $VendorDir "opencv51\opencv"
 
 New-Item -ItemType Directory -Force -Path $OrtVendorDir | Out-Null
 
@@ -39,25 +39,16 @@ foreach ($profile in @("debug", "release")) {
         Get-ChildItem $OrtVendorDir -Filter "*.dll" | ForEach-Object {
             Copy-Item $_.FullName (Join-Path $targetOut $_.Name) -Force
         }
-        $cvBin = Join-Path $OpenCvVendorDir "build\x64\vc16\bin\opencv_world4110.dll"
+        $cvBin = Join-Path $OpenCvVendorDir "build\x64\vc16\bin\opencv_world510.dll"
         if (Test-Path $cvBin) {
-            Copy-Item $cvBin (Join-Path $targetOut "opencv_world4110.dll") -Force
+            Copy-Item $cvBin (Join-Path $targetOut "opencv_world510.dll") -Force
         }
     }
 }
 
-# 2. Optional OpenCV 4.11.0 official prebuilt SDK setup for Phase 2 (`opencv411` feature)
+# 2. Check OpenCV 5.1.0 SDK layout under vendor\opencv51\opencv
 if ($DownloadOpenCv) {
-    $cvArchive = Join-Path $VendorDir "opencv-4.11.0-windows.exe"
-    $cvUrl = "https://github.com/opencv/opencv/releases/download/4.11.0/opencv-4.11.0-windows.exe"
-    if (!(Test-Path $cvArchive)) {
-        Write-Host "[INFO] Downloading OpenCV 4.11.0 SDK from $cvUrl ..."
-        Invoke-WebRequest -Uri $cvUrl -OutFile $cvArchive
-    }
-    if (!(Test-Path (Join-Path $OpenCvVendorDir "build\x64\vc16\lib\opencv_world4110.lib"))) {
-        Write-Host "[INFO] Extracting OpenCV 4.11.0 SDK to $VendorDir ..."
-        & $cvArchive -o"$VendorDir" -y | Out-Null
-    }
+    Write-Warning "Auto-download for OpenCV 4.11.0 has been removed. Place OpenCV 5.1.0 SDK under $OpenCvVendorDir."
 }
 
 # 3. Generate .cargo/config.toml if libclang or opencv is present
@@ -78,7 +69,7 @@ $ucrtDir = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Direc
     Sort-Object Name -Descending |
     Select-Object -First 1 -ExpandProperty FullName
 
-if ((Test-Path $cvInclude) -and (Test-Path (Join-Path $cvLib "opencv_world4110.lib"))) {
+if ((Test-Path $cvInclude) -and (Test-Path (Join-Path $cvLib "opencv_world510.lib"))) {
     $incList = @($cvInclude)
     if ($ucrtDir) {
         $incList += (Join-Path $ucrtDir "ucrt")
@@ -88,10 +79,10 @@ if ((Test-Path $cvInclude) -and (Test-Path (Join-Path $cvLib "opencv_world4110.l
     $incJoined = ($incList -join ",").Replace('\', '\\')
     $lines += "OPENCV_INCLUDE_PATHS = `"$incJoined`""
     $lines += "OPENCV_LINK_PATHS = `"$($cvLib.Replace('\', '\\'))`""
-    $lines += 'OPENCV_LINK_LIBS = "opencv_world4110"'
-    Write-Host "[OK] OpenCV 4.11 SDK detected and written to .cargo/config.toml"
+    $lines += 'OPENCV_LINK_LIBS = "opencv_world510"'
+    Write-Host "[OK] OpenCV 5.1.0 SDK detected and written to .cargo/config.toml"
 } else {
-    Write-Host "[INFO] OpenCV 4.11 SDK not installed yet. Run with -DownloadOpenCv when ready for Phase 2."
+    Write-Host "[WARN] OpenCV 5.1.0 SDK not found at $OpenCvVendorDir"
 }
 
 $lines -join "`r`n" | Set-Content -Path $cargoCfg -Encoding UTF8

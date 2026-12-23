@@ -37,26 +37,53 @@ impl PathExecutor {
         max_tries: usize,
     ) -> Result<(), String> {
         let dpi = host.dpi_scale();
+        let started = Instant::now();
         let mut last_diff = None;
-        for _ in 0..max_tries {
+        let mut total_dx: i32 = 0;
+        let mut tries = 0usize;
+        let mut misses = 0usize;
+        let max_misses = max_tries.saturating_mul(4).max(16);
+        while tries < max_tries {
             if host.is_cancelled() {
                 return Err("已取消".to_string());
             }
-            let Some(obs) = host.capture_minimap(None)? else {
-                host.sleep_ms(50);
+            let Some(obs) = host.capture_minimap_for_turn()? else {
+                misses += 1;
+                if misses > max_misses {
+                    break;
+                }
+                host.sleep_ms(16);
                 continue;
             };
+            misses = 0;
+            tries += 1;
             let diff = signed_angle_diff_deg(obs.camera_angle, target_angle);
             last_diff = Some(diff);
             if diff.abs() < max_diff {
+                host.on_log(
+                    LogLevel::Debug,
+                    format!(
+                        "[转头完成] tries={tries}/{max_tries} cam={:.1}° target={target_angle:.1}° diff={diff:+.1}° total_dx={total_dx} dpi={dpi:.2} 耗时={}ms",
+                        obs.camera_angle,
+                        started.elapsed().as_millis()
+                    ),
+                );
                 return Ok(());
             }
             let dx = turn_mouse_dx(diff, dpi);
             if dx != 0 {
+                total_dx = total_dx.saturating_add(dx);
                 host.mouse_move_rel(dx, 0);
             }
             host.sleep_ms(50);
         }
+        host.on_log(
+            LogLevel::Debug,
+            format!(
+                "[转头超时] tries={tries}/{max_tries} target={target_angle:.1}° last_diff={last_diff:?} total_dx={total_dx} dpi={dpi:.2} 耗时={}ms",
+                started.elapsed().as_millis()
+            ),
+        );
         Err(match last_diff {
             Some(diff) => format!("转向失败: 目标 {target_angle:.1}°，最后偏差 {diff:.1}°"),
             None => "转向失败: 未能获取小地图朝向".to_string(),

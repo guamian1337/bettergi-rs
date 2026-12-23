@@ -431,9 +431,6 @@ pub(super) fn hydrate_config_drafts(w: &AppWindow, cfg: &CoreConfig, prev: Optio
             w.global::<SettingsStore>().set_restore_focus_on_lost(cfg.restore_focus_on_lost);
         }
     );
-    sync_field!(prev, |p: &CoreConfig| p.map_gray_mode != cfg.map_gray_mode, {
-        w.global::<SettingsStore>().set_map_gray_mode_idx(if cfg.map_gray_mode == "resident" { 1 } else { 0 });
-    });
     sync_field!(prev, |p: &CoreConfig| p.ui_render_mode != cfg.ui_render_mode, {
         w.global::<SettingsStore>().set_ui_render_mode_idx(ui_render_mode_to_idx(&cfg.ui_render_mode));
     });

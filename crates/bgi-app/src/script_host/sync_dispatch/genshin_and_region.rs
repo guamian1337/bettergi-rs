@@ -11,8 +11,15 @@ impl CoreHostKernel {
         args: &[HostValue],
     ) -> Result<HostValue, HostError> {
         match name {
-            "genshin.getPositionFromMap" | "genshin.getPositionFromMapWithMatchingMethod" => {
-                let position = self.minimap()?;
+            "genshin.getPositionFromMap" => {
+                let map_name = args.first().and_then(Value::as_str);
+                let position = self.minimap_on_map(map_name, None)?;
+                Ok(json!({"x": position.game_x, "y": position.game_y}))
+            }
+            "genshin.getPositionFromMapWithMatchingMethod" => {
+                let map_name = args.first().and_then(Value::as_str);
+                let match_method = args.get(1).and_then(Value::as_str);
+                let position = self.minimap_on_map(map_name, match_method)?;
                 Ok(json!({"x": position.game_x, "y": position.game_y}))
             }
             "genshin.getCameraOrientation" => Ok(json!(self.minimap()?.camera_angle)),

@@ -1,10 +1,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bgi_capture::{CapturedFrame, CapturerBackend, FrameBufferPool, frame_to_preview};
-use bgi_control::{CaptureMode, CoreEndpoint, LogLevel, UiSnapshot};
+use bgi_capture::{CapturedFrame, FrameBufferPool, frame_to_preview};
+use bgi_control::{CoreEndpoint, UiSnapshot};
 
-pub(crate) type ActiveCapturer = Option<(isize, CaptureMode, CapturerBackend)>;
+pub(crate) use crate::capture_service::{ActionSettle, CaptureService, CaptureTarget};
+
+/// 兼容旧命名的别名：现已升级为单一所有权 `CaptureService`（内部无 `Mutex<CapturerBackend>`）。
+pub(crate) type ActiveCapturer = CaptureService;
 
 pub(crate) struct CapturePaceState {
     window_start: Instant,
@@ -33,17 +36,25 @@ impl CapturePaceState {
     }
 }
 
-pub(crate) fn close_capturer(capturer: &mut ActiveCapturer, core: &CoreEndpoint) {
-    if let Some((_, _, backend)) = capturer.take()
-        && let Some(diag) = backend.diagnostics()
-    {
-        core.emit_log(LogLevel::Info, "Capture", format!("会话关闭: {diag}"));
-    }
+pub(crate) fn target_for_snapshot(snapshot: &UiSnapshot) -> Result<CaptureTarget, String> {
+    let Some(win) = &snapshot.selected_window else {
+        return Err("尚未选择目标窗口".to_string());
+    };
+    Ok(CaptureTarget {
+        hwnd: win.hwnd,
+        mode: snapshot.config.capture_mode,
+        interval_ms: desired_wgc_interval_ms(snapshot),
+        readback_mode: bgi_capture::WgcReadbackMode::parse(&snapshot.config.wgc_readback_mode),
+    })
+}
+
+pub(crate) fn close_capturer(capturer: &CaptureService, _core: &CoreEndpoint) {
+    let _ = capturer.close();
 }
 
 pub(crate) fn release_idle_capturer(
     snapshot: &UiSnapshot,
-    capturer: &mut ActiveCapturer,
+    capturer: &CaptureService,
     core: &CoreEndpoint,
 ) {
     if !snapshot.preview_enabled
@@ -69,53 +80,11 @@ pub(crate) fn desired_wgc_interval_ms(snapshot: &UiSnapshot) -> u32 {
 
 pub(crate) fn sync_capturer_interval(
     snapshot: &UiSnapshot,
-    capturer: &mut ActiveCapturer,
-    core: &CoreEndpoint,
+    capturer: &CaptureService,
+    _core: &CoreEndpoint,
 ) {
-    let interval_ms = desired_wgc_interval_ms(snapshot);
-    let reopen = capturer
-        .as_ref()
-        .is_some_and(|(_, _, backend)| backend.needs_reopen_for_interval(interval_ms));
-    if reopen {
-        close_capturer(capturer, core);
-    } else if let Some((_, _, backend)) = capturer.as_ref() {
-        backend.set_min_update_interval_ms(interval_ms);
-        backend.set_wgc_readback_mode(bgi_capture::WgcReadbackMode::parse(
-            &snapshot.config.wgc_readback_mode,
-        ));
-    }
-}
-
-fn ensure_capturer<'a>(
-    snapshot: &UiSnapshot,
-    capturer: &'a mut ActiveCapturer,
-    core: &CoreEndpoint,
-) -> Result<&'a mut CapturerBackend, String> {
-    let Some(win) = &snapshot.selected_window else {
-        return Err("尚未选择目标窗口".to_string());
-    };
-    let mode = snapshot.config.capture_mode;
-
-    let need_reopen = match capturer {
-        Some((h, m, _)) => *h != win.hwnd || *m != mode,
-        None => true,
-    };
-
-    if need_reopen {
-        close_capturer(capturer, core);
-        let interval_ms = desired_wgc_interval_ms(snapshot);
-        let backend =
-            CapturerBackend::open(win.hwnd, mode, interval_ms).map_err(|e| e.to_string())?;
-        backend.set_wgc_readback_mode(bgi_capture::WgcReadbackMode::parse(
-            &snapshot.config.wgc_readback_mode,
-        ));
-        if let Some(diag) = backend.diagnostics() {
-            core.emit_log(LogLevel::Info, "Capture", format!("会话启动: {diag}"));
-        }
-        *capturer = Some((win.hwnd, mode, backend));
-    }
-
-    Ok(&mut capturer.as_mut().unwrap().2)
+    let target = target_for_snapshot(snapshot).ok();
+    let _ = capturer.sync_config(target);
 }
 
 pub(crate) fn is_event_delivery_mode(snapshot: &UiSnapshot) -> bool {
@@ -124,29 +93,20 @@ pub(crate) fn is_event_delivery_mode(snapshot: &UiSnapshot) -> bool {
 }
 
 pub(crate) fn subscribe_wgc_frame_arrived(
-    capturer: &ActiveCapturer,
+    capturer: &CaptureService,
 ) -> Option<tokio::sync::watch::Receiver<u64>> {
-    capturer
-        .as_ref()
-        .and_then(|(_, _, backend)| backend.subscribe_frame_arrived())
+    capturer.subscribe_wgc_frame_arrived()
 }
 
 pub(crate) fn capture_raw_frame(
     snapshot: &UiSnapshot,
-    capturer: &mut ActiveCapturer,
-    pool: &FrameBufferPool,
-    core: &CoreEndpoint,
+    capturer: &CaptureService,
+    pool: &Arc<FrameBufferPool>,
+    _core: &CoreEndpoint,
 ) -> Result<Option<CapturedFrame>, String> {
-    let bypass = snapshot.task_state.is_task_active();
-    let backend = ensure_capturer(snapshot, capturer, core)?;
-    match backend.capture_ex(pool, bypass) {
-        Ok(res) => Ok(Some(res)),
-        Err(bgi_capture::CaptureError::FrameNotReady) => Ok(None),
-        Err(e) => {
-            close_capturer(capturer, core);
-            Err(e.to_string())
-        }
-    }
+    let target = target_for_snapshot(snapshot)?;
+    let bypass = snapshot.task_state.is_task_active() || capturer.lease_summary().active_count > 0;
+    capturer.capture_full(target, pool, bypass)
 }
 
 fn record_capture_stats(
@@ -171,8 +131,8 @@ fn record_capture_stats(
 
 pub(crate) fn capture_frame(
     snapshot: &mut UiSnapshot,
-    capturer: &mut ActiveCapturer,
-    pool: &FrameBufferPool,
+    capturer: &CaptureService,
+    pool: &Arc<FrameBufferPool>,
     frame_seq: &mut u64,
     pace: &mut CapturePaceState,
     core: &CoreEndpoint,
@@ -191,55 +151,27 @@ pub(crate) fn capture_frame(
 
 pub(crate) fn capture_frame_view(
     snapshot: &mut UiSnapshot,
-    capturer: &mut ActiveCapturer,
-    pool: &FrameBufferPool,
+    capturer: &CaptureService,
+    pool: &Arc<FrameBufferPool>,
     frame_seq: &mut u64,
     pace: &mut CapturePaceState,
-    core: &CoreEndpoint,
+    _core: &CoreEndpoint,
     rois: Option<&[bgi_capture::RoiRect]>,
-) -> Result<Option<(u64, bgi_capture::FrameView, bool)>, String> {
+    publish_to_hub: bool,
+) -> Result<Option<(u64, Arc<bgi_capture::FrameView>, bool)>, String> {
     let started = Instant::now();
-    if let Some(list) = rois.filter(|r| !r.is_empty()) {
-        let backend = ensure_capturer(snapshot, capturer, core)?;
-        let mut view = match backend.capture_rois(pool, list) {
-            Ok(v) => v,
-            Err(bgi_capture::CaptureError::FrameNotReady) => return Ok(None),
-            Err(e) => {
-                close_capturer(capturer, core);
-                return Err(e.to_string());
-            }
-        };
-        let capture_ms = started.elapsed().as_secs_f32() * 1000.0;
-        record_capture_stats(snapshot, pace, view.full_width, view.full_height, capture_ms);
-        *frame_seq += 1;
-        view.seq = *frame_seq;
-        return Ok(Some((*frame_seq, view, false)));
-    }
-    let bypass = snapshot.task_state.is_task_active();
-    let backend = ensure_capturer(snapshot, capturer, core)?;
-    let frame = match backend.capture_ex(pool, bypass) {
-        Ok(f) => f,
-        Err(bgi_capture::CaptureError::FrameNotReady) => return Ok(None),
-        Err(e) => {
-            close_capturer(capturer, core);
-            return Err(e.to_string());
-        }
+    let target = target_for_snapshot(snapshot)?;
+    let bypass = snapshot.task_state.is_task_active() || capturer.lease_summary().active_count > 0;
+    let Some((seq, view, reused)) =
+        capturer.capture_stream_view(target, pool, bypass, rois, publish_to_hub)?
+    else {
+        return Ok(None);
     };
-    let reused = frame.reused;
     if !reused {
         let capture_ms = started.elapsed().as_secs_f32() * 1000.0;
-        record_capture_stats(snapshot, pace, frame.width, frame.height, capture_ms);
-        *frame_seq += 1;
+        record_capture_stats(snapshot, pace, view.full_width, view.full_height, capture_ms);
+        *frame_seq = (*frame_seq).max(seq);
     }
-    let seq = *frame_seq;
-    let view = bgi_capture::FrameView::from_full_frame(
-        seq,
-        0,
-        frame.width,
-        frame.height,
-        frame.format,
-        frame.data,
-    );
     Ok(Some((seq, view, reused)))
 }
 
@@ -284,7 +216,8 @@ pub(crate) fn full_frame_view_to_preview(
     for dy in 0..dst_h {
         let sy = ((dy as u64) * (src_h as u64) / (dst_h as u64)).min((src_h - 1) as u64) as usize;
         let src_row = &pixels[sy * src_stride..(sy + 1) * src_stride];
-        let dst_row = &mut rgba[(dy as usize) * (dst_w as usize) * 4..(dy as usize + 1) * (dst_w as usize) * 4];
+        let dst_row =
+            &mut rgba[(dy as usize) * (dst_w as usize) * 4..(dy as usize + 1) * (dst_w as usize) * 4];
         for (dx, &sx) in sx_lut.iter().enumerate() {
             let di = dx * 4;
             dst_row[di] = src_row[sx + 2];
@@ -306,8 +239,8 @@ pub(crate) fn full_frame_view_to_preview(
 
 pub(crate) fn capture_once(
     snapshot: &mut UiSnapshot,
-    capturer: &mut ActiveCapturer,
-    pool: &FrameBufferPool,
+    capturer: &CaptureService,
+    pool: &Arc<FrameBufferPool>,
     frame_seq: &mut u64,
     pace: &mut CapturePaceState,
     core: &CoreEndpoint,

@@ -23,9 +23,7 @@ fn parses_bettergi_import_uri_and_json_array() {
     let paths = parse_subscription_uri(r#"["pathing/矿物/水晶块"]"#).unwrap();
     assert_eq!(paths, vec!["pathing/矿物/水晶块"]);
 
-    // Base64 of `["js/AutoWood","pathing/矿物"]` -> WyJqcy9BdXRvV29vZCIsInBhdGhpbmcv55+L54mpIl0=
     let uri = "bettergi://script?import=WyJqcy9BdXRvV29vZCIsInBhdGhpbmcv55%2BL54mpIl0%3D";
-    // Test URL-encoded JSON inside Base64:
     let raw_json = r#"["js/AutoWood","combat/01.txt"]"#;
     let b64 = "WyJqcy9BdXRvV29vZCIsImNvbWJhdC8wMS50eHQiXQ==";
     let uri2 = format!("bettergi://script?import={b64}");
@@ -135,7 +133,6 @@ fn checkout_preserves_js_saved_files_and_resolves_packages() {
     .unwrap();
     std::fs::write(pkg_src.join("helper.js"), "export function helper() {}").unwrap();
 
-    // 预置用户存档文件
     let dest_js = user_dir.join("JsScript/MyTool");
     std::fs::create_dir_all(&dest_js).unwrap();
     std::fs::write(dest_js.join("user_data.json"), r#"{"count":42}"#).unwrap();
@@ -227,6 +224,103 @@ fn parses_repo_json_with_explicit_null_fields() {
     assert_eq!(snap.entries.len(), 2);
     assert!(snap.entries.iter().any(|e| e.rel_path == "js/食材加工极速版"));
     assert!(snap.entries.iter().any(|e| e.rel_path == "combat/0命火神净土副本.txt"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git2_checkout_and_zip_import_preserve_utf8_chinese_filenames() {
+    use std::io::Write;
+
+    let root = temp_dir("utf8_git2_zip");
+    let repos_dir = root.join("Repos");
+    let repo_dir = repos_dir.join("bettergi-scripts-list");
+    let user_dir = root.join("User");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(&user_dir).unwrap();
+
+    // 1. Built-in git2 commit + tree checkout with Chinese paths
+    {
+        let repo = git2::Repository::init(&repo_dir).unwrap();
+        let mut tb_digits = repo.treebuilder(None).unwrap();
+        let digit_blob = repo.blob(b"digit0").unwrap();
+        tb_digits.insert("0.png", digit_blob, 0o100644).unwrap();
+        let digits_oid = tb_digits.write().unwrap();
+
+        let mut tb_assets = repo.treebuilder(None).unwrap();
+        let wheel_blob = repo.blob(b"wheel_png").unwrap();
+        tb_assets.insert("拾取滚轮.png", wheel_blob, 0o100644).unwrap();
+        tb_assets
+            .insert("分解数量数字", digits_oid, 0o040000)
+            .unwrap();
+        let assets_oid = tb_assets.write().unwrap();
+
+        let mut tb_script = repo.treebuilder(None).unwrap();
+        let main_blob = repo.blob(b"console.log('ok');").unwrap();
+        tb_script.insert("main.js", main_blob, 0o100644).unwrap();
+        tb_script.insert("assets", assets_oid, 0o040000).unwrap();
+        let script_oid = tb_script.write().unwrap();
+
+        let mut tb_js = repo.treebuilder(None).unwrap();
+        tb_js
+            .insert("AAA-Artifacts-Bulk-Supply", script_oid, 0o040000)
+            .unwrap();
+        let js_oid = tb_js.write().unwrap();
+
+        let mut tb_repo = repo.treebuilder(None).unwrap();
+        tb_repo.insert("js", js_oid, 0o040000).unwrap();
+        let repo_sub_oid = tb_repo.write().unwrap();
+
+        let mut tb_root = repo.treebuilder(None).unwrap();
+        let repo_json_blob = repo
+            .blob(br#"{"time":"2026","indexes":[{"name":"js","type":"directory","children":[{"name":"AAA-Artifacts-Bulk-Supply","type":"directory"}]}]}"#)
+            .unwrap();
+        tb_root.insert("repo.json", repo_json_blob, 0o100644).unwrap();
+        tb_root.insert("repo", repo_sub_oid, 0o040000).unwrap();
+        let root_tree_oid = tb_root.write().unwrap();
+        let root_tree = repo.find_tree(root_tree_oid).unwrap();
+        let sig = git2::Signature::now("test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "utf8 test", &root_tree, &[])
+            .unwrap();
+        std::fs::write(repo_dir.join("repo.json"), b"{}").unwrap();
+    }
+
+    let cfg = ScriptRepoConfig::default();
+    let (ok, fail) = subscribe_and_checkout(
+        &repos_dir,
+        &user_dir,
+        &cfg,
+        &["js/AAA-Artifacts-Bulk-Supply".to_string()],
+    )
+    .unwrap();
+    assert_eq!((ok, fail), (1, 0));
+
+    let wheel_path = user_dir.join("JsScript/AAA-Artifacts-Bulk-Supply/assets/拾取滚轮.png");
+    let digit_path = user_dir.join("JsScript/AAA-Artifacts-Bulk-Supply/assets/分解数量数字/0.png");
+    assert_eq!(std::fs::read(&wheel_path).unwrap(), b"wheel_png");
+    assert_eq!(std::fs::read(&digit_path).unwrap(), b"digit0");
+
+    // 2. Pure-Rust zip fallback import with Chinese paths
+    let zip_path = root.join("sample.zip");
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.start_file("pkg/repo.json", opts).unwrap();
+        writer
+            .write_all(br#"{"time":"2026","indexes":[]}"#)
+            .unwrap();
+        writer
+            .start_file("pkg/repo/js/测试脚本/assets/拾取滚轮.png", opts)
+            .unwrap();
+        writer.write_all(b"zip_wheel").unwrap();
+        writer.finish().unwrap();
+    }
+    let imported = super::updater::import_local_repo_zip(&repos_dir, &zip_path).unwrap();
+    assert_eq!(
+        std::fs::read(imported.join("repo/js/测试脚本/assets/拾取滚轮.png")).unwrap(),
+        b"zip_wheel"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

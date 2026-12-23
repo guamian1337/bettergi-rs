@@ -13,7 +13,7 @@ use bgi_input::{RawInputHub, RawInputSignal};
 use tokio::sync::mpsc;
 
 use crate::capture_host::{
-    ActiveCapturer, CapturePaceState, capture_frame, capture_frame_view,
+    CapturePaceState, CaptureService, capture_frame, capture_frame_view,
     full_frame_view_to_preview, release_idle_capturer,
 };
 use crate::commands::{handle_command, handle_raw_signal, stop_and_join_active_pathing};
@@ -38,6 +38,17 @@ use runtime_loop::run_core_loop;
 struct ActiveScript {
     id: u64,
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    _capture_lease: Option<crate::capture_service::CaptureLease>,
+}
+
+fn clear_script_task_state(snapshot: &mut UiSnapshot) {
+    if matches!(snapshot.task_state, TaskState::Script { .. }) {
+        snapshot.task_state = if snapshot.preview_enabled {
+            TaskState::Previewing
+        } else {
+            TaskState::Idle
+        };
+    }
 }
 
 struct ScriptFinished {

@@ -27,7 +27,7 @@ use bgi_cv::reward_cards::{
 };
 use bgi_cv::reward_templates::RewardTemplateMatcher;
 use bgi_cv::sift_map::{BigMapSiftMatcher, MiniMapSiftLocalizer, SceneMapKind, SubMapSiftMatcher};
-use bgi_cv::teyvat_minimap::{FineGrayMode, LayerLoadScope, TeyvatMiniMapLocalizer};
+use bgi_cv::teyvat_minimap::{LayerLoadScope, TeyvatMiniMapLocalizer};
 use bgi_cv::ui_templates::{
     MotionStatus as CvMotionStatus, ScreenProbe, UiScreenMatcher, UiScreenProbes, UiTemplateMatcher,
 };
@@ -129,7 +129,6 @@ pub(crate) struct CvOcrServices {
     combat_matcher: Option<CombatTemplateMatcher>,
     ocr: Option<PaddleOcrEngine>,
     ocr_backend: bgi_infer::paddle_ocr::OcrBackend,
-    map_gray_mode: FineGrayMode,
     map_assets_gen: u64,
     last_minimap_pos: Option<(f32, f32)>,
     consecutive_minimap_template_misses: u32,
@@ -147,11 +146,7 @@ impl CvOcrServices {
         self.log_pub.clone()
     }
 
-    pub(crate) fn new(
-        assets_dir: PathBuf,
-        log_pub: LogPublisher,
-        map_gray_mode: FineGrayMode,
-    ) -> Self {
+    pub(crate) fn new(assets_dir: PathBuf, log_pub: LogPublisher) -> Self {
         let assets = AssetCatalog::load(&assets_dir, "zh-CN")
             .or_else(|_| AssetCatalog::embedded_fallback(&assets_dir))
             .unwrap_or_else(|_| {
@@ -195,7 +190,6 @@ impl CvOcrServices {
             cooking_page: false,
             cooking_confirm: None,
             cooking_recover: None,
-            map_gray_mode,
             log_pub,
             last_failed_save: None,
             auto_wood_report: None,
@@ -259,25 +253,8 @@ impl CvOcrServices {
         crate::logging::save_failed_image(tag, width, height, is_bgr24, bytes).map(Some)
     }
 
-    pub(crate) fn effective_map_gray_mode(&self) -> FineGrayMode {
-        // 环境变量 BGI_MAP_GRAY_MODE 优先于 core_config.json 的 map_gray_mode。
-        match std::env::var("BGI_MAP_GRAY_MODE") {
-            Ok(v) if !v.is_empty() => FineGrayMode::parse(&v),
-            _ => self.map_gray_mode,
-        }
-    }
-
-    pub(crate) fn set_map_gray_mode(&mut self, mode: FineGrayMode) {
-        let prev_effective = self.effective_map_gray_mode();
-        self.map_gray_mode = mode;
-        if prev_effective != self.effective_map_gray_mode() {
-            self.minimap = None;
-            self.map_assets_gen = self.map_assets_gen.wrapping_add(1);
-        }
-    }
-
     /// 返回当前活动地图的预热参数；若对应引擎已常驻则返回 `None`。
-    pub(crate) fn map_prewarm_plan(&self) -> Option<(SceneMapKind, bool, PathBuf, FineGrayMode, u64)> {
+    pub(crate) fn map_prewarm_plan(&self) -> Option<(SceneMapKind, bool, PathBuf, u64)> {
         let kind = self.active_map;
         if !kind.is_teyvat() {
             if self.submap_matchers.contains_key(&kind) {
@@ -287,7 +264,6 @@ impl CvOcrServices {
                 kind,
                 false,
                 self.submap_dir(kind),
-                self.effective_map_gray_mode(),
                 self.map_assets_gen,
             ));
         }
@@ -303,7 +279,6 @@ impl CvOcrServices {
             kind,
             use_sift,
             self.teyvat_map_dir(),
-            self.effective_map_gray_mode(),
             self.map_assets_gen,
         ))
     }
@@ -330,22 +305,18 @@ impl CvOcrServices {
         if self.minimap.is_none() {
             let teyvat_dir = self.teyvat_map_dir();
             let started = Instant::now();
-            let mode = self.effective_map_gray_mode();
-            let mut localizer = TeyvatMiniMapLocalizer::new_with_mode(
-                &teyvat_dir,
-                LayerLoadScope::AllLayers,
-                mode,
-            )
-            .map_err(|e| e.to_string())?;
+            let mut localizer =
+                TeyvatMiniMapLocalizer::new(&teyvat_dir, LayerLoadScope::AllLayers)
+                    .map_err(|e| e.to_string())?;
             localizer.ensure_loaded().map_err(|e| e.to_string())?;
             self.log_pub.emit(
                 LogLevel::Info,
                 "CV",
                 format!(
-                    "[小地图] 已加载全量地表与分层模板 ({} 层, {:.0}ms, 精匹配模式: {})",
+                    "[小地图] 已加载全量地表与分层模板 ({} 层, {:.0}ms, 0.5x 稀疏瓦片={:.1} MiB)",
                     localizer.loaded_layer_count(),
                     started.elapsed().as_secs_f32() * 1000.0,
-                    mode.as_str(),
+                    localizer.sparse_arena_bytes() as f64 / (1024.0 * 1024.0),
                 ),
             );
             self.minimap = Some(localizer);

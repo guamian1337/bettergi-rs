@@ -70,6 +70,45 @@ void main_cs(uint3 dt : SV_DispatchThreadID)
 }
 "#;
 
+/// 2D fast-path Compute Shader for widths divisible by 4 (e.g. 1920, 1280, 2560, 3840).
+/// Eliminates integer division/modulo per thread and keeps 4-pixel reads on the same row.
+const PACK_BGR24_2D_CS_SRC: &str = r#"
+cbuffer cb : register(b0) { uint4 params; } // x=crop_x, y=crop_y, z=groups_per_row, w=out_h
+Texture2D<float4> src : register(t0);
+RWStructuredBuffer<uint> outBuf : register(u0);
+
+[numthreads(8, 8, 1)]
+void main_cs_2d(uint3 dt : SV_DispatchThreadID)
+{
+    if (dt.x >= params.z || dt.y >= params.w) return;
+    uint sx = params.x + dt.x * 4;
+    int sy = (int)(params.y + dt.y);
+
+    float4 p0 = src.Load(int3(sx + 0, sy, 0));
+    float4 p1 = src.Load(int3(sx + 1, sy, 0));
+    float4 p2 = src.Load(int3(sx + 2, sy, 0));
+    float4 p3 = src.Load(int3(sx + 3, sy, 0));
+
+    uint b0 = (uint)(saturate(p0.z) * 255.0f + 0.5f);
+    uint g0 = (uint)(saturate(p0.y) * 255.0f + 0.5f);
+    uint r0 = (uint)(saturate(p0.x) * 255.0f + 0.5f);
+    uint b1 = (uint)(saturate(p1.z) * 255.0f + 0.5f);
+    uint g1 = (uint)(saturate(p1.y) * 255.0f + 0.5f);
+    uint r1 = (uint)(saturate(p1.x) * 255.0f + 0.5f);
+    uint b2 = (uint)(saturate(p2.z) * 255.0f + 0.5f);
+    uint g2 = (uint)(saturate(p2.y) * 255.0f + 0.5f);
+    uint r2 = (uint)(saturate(p2.x) * 255.0f + 0.5f);
+    uint b3 = (uint)(saturate(p3.z) * 255.0f + 0.5f);
+    uint g3 = (uint)(saturate(p3.y) * 255.0f + 0.5f);
+    uint r3 = (uint)(saturate(p3.x) * 255.0f + 0.5f);
+
+    uint o = (dt.y * params.z + dt.x) * 3;
+    outBuf[o + 0] = b0 | (g0 << 8) | (r0 << 16) | (b1 << 24);
+    outBuf[o + 1] = g1 | (r1 << 8) | (b2 << 16) | (g2 << 24);
+    outBuf[o + 2] = r2 | (b3 << 8) | (g3 << 16) | (r3 << 24);
+}
+"#;
+
 /// Compute Shader packing up to 4 ROI rectangles contiguously into one `RWStructuredBuffer<uint>`.
 /// Each ROI starts on a 4-pixel / 12-byte boundary so dword packing stays aligned and branch-simple.
 const PACK_MULTI_ROI_BGR24_CS_SRC: &str = r#"
@@ -156,6 +195,7 @@ pub(crate) struct Bgr24Crop {
 
 pub(crate) struct GpuBgr24Packer {
     cs: Option<(ID3D11ComputeShader, ID3D11Buffer)>,
+    cs_2d: Option<(ID3D11ComputeShader, ID3D11Buffer)>,
     multi_cs: Option<(ID3D11ComputeShader, ID3D11Buffer)>,
     pack_gpu: Option<ID3D11Buffer>,
     pack_uav: Option<ID3D11UnorderedAccessView>,
@@ -169,9 +209,11 @@ pub(crate) struct GpuBgr24Packer {
 impl GpuBgr24Packer {
     pub fn new(device: &ID3D11Device) -> Self {
         let cs = compile_pack_cs(device).ok();
+        let cs_2d = compile_pack_2d_cs(device).ok();
         let multi_cs = compile_multi_pack_cs(device).ok();
         Self {
             cs,
+            cs_2d,
             multi_cs,
             pack_gpu: None,
             pack_uav: None,
@@ -260,31 +302,74 @@ impl GpuBgr24Packer {
             }
             let srv = srv.ok_or_else(|| CaptureError::Api("BGR24 SRV 为空".into()))?;
 
-            let params: [u32; 4] = [crop_x, crop_y, out_w, total_pixels];
+            let use_2d = (out_w & 3) == 0 && self.cs_2d.is_some();
+            let (active_cs, active_cb, params, gx, gy) = if use_2d {
+                let (c2, cb2) = self.cs_2d.as_ref().unwrap();
+                let groups_per_row = out_w / 4;
+                (
+                    c2.clone(),
+                    cb2.clone(),
+                    [crop_x, crop_y, groups_per_row, out_h],
+                    groups_per_row.div_ceil(8),
+                    out_h.div_ceil(8),
+                )
+            } else {
+                (
+                    cs,
+                    cb,
+                    [crop_x, crop_y, out_w, total_pixels],
+                    total_pixels.div_ceil(4).div_ceil(64),
+                    1,
+                )
+            };
             let mut cb_map = D3D11_MAPPED_SUBRESOURCE::default();
             unsafe {
                 context
-                    .Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut cb_map))
+                    .Map(&active_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut cb_map))
                     .map_err(|e| CaptureError::Api(format!("Map BGR24 cb 失败: {e}")))?;
                 copy_nonoverlapping(params.as_ptr() as *const u8, cb_map.pData as *mut u8, 16);
-                context.Unmap(&cb, 0);
+                context.Unmap(&active_cb, 0);
             }
 
             let pixel_groups = total_pixels.div_ceil(4);
-            let thread_groups = pixel_groups.div_ceil(64);
             let gpu_buf = self.pack_gpu.as_ref().unwrap();
             let uav = self.pack_uav.as_ref().unwrap();
             let staging_buf = self.pack_staging[slot_idx].as_ref().unwrap();
 
             unsafe {
-                context.CSSetShader(&cs, None);
+                context.CSSetShader(&active_cs, None);
                 context.CSSetShaderResources(0, Some(&[Some(srv)]));
                 context.CSSetUnorderedAccessViews(0, 1, Some(&Some(uav.clone()) as *const _), None);
-                context.CSSetConstantBuffers(0, Some(&[Some(cb)]));
-                context.Dispatch(thread_groups, 1, 1);
+                context.CSSetConstantBuffers(0, Some(&[Some(active_cb)]));
+                context.Dispatch(gx, gy, 1);
                 context.CSSetShaderResources(0, Some(&[None]));
                 context.CSSetUnorderedAccessViews(0, 1, Some(&None as *const _), None);
-                context.CopyResource(staging_buf, gpu_buf);
+                let copy_bytes = (pixel_groups * 12)
+                    .div_ceil(256)
+                    .saturating_mul(256)
+                    .min(self.pack_bytes);
+                if copy_bytes >= self.pack_bytes {
+                    context.CopyResource(staging_buf, gpu_buf);
+                } else {
+                    let copy_box = D3D11_BOX {
+                        left: 0,
+                        top: 0,
+                        front: 0,
+                        right: copy_bytes,
+                        bottom: 1,
+                        back: 1,
+                    };
+                    context.CopySubresourceRegion(
+                        staging_buf,
+                        0,
+                        0,
+                        0,
+                        0,
+                        gpu_buf,
+                        0,
+                        Some(&copy_box),
+                    );
+                }
                 // Ensure GPU commands reading WGC/DWM shared texture are submitted before closing frame.
                 context.Flush();
             }
@@ -517,7 +602,32 @@ impl GpuBgr24Packer {
                 context.Dispatch(thread_groups, 1, 1);
                 context.CSSetShaderResources(0, Some(&[None]));
                 context.CSSetUnorderedAccessViews(0, 1, Some(&None as *const _), None);
-                context.CopyResource(staging_buf, gpu_buf);
+                let copy_bytes = total_bytes
+                    .div_ceil(256)
+                    .saturating_mul(256)
+                    .min(self.pack_bytes);
+                if copy_bytes >= self.pack_bytes {
+                    context.CopyResource(staging_buf, gpu_buf);
+                } else {
+                    let copy_box = D3D11_BOX {
+                        left: 0,
+                        top: 0,
+                        front: 0,
+                        right: copy_bytes,
+                        bottom: 1,
+                        back: 1,
+                    };
+                    context.CopySubresourceRegion(
+                        staging_buf,
+                        0,
+                        0,
+                        0,
+                        0,
+                        gpu_buf,
+                        0,
+                        Some(&copy_box),
+                    );
+                }
                 context.Flush();
             }
             return Ok((true, patches, total_bytes));
@@ -623,9 +733,11 @@ impl GpuBgr24Packer {
         bytes: u32,
         slot_idx: usize,
     ) -> Result<(), CaptureError> {
+        // Grow-only capacity: avoids tearing down/recreating GPU & staging buffers when
+        // switching between nav-only (2 ROIs) and trigger (3-4 ROIs) captures.
         let need_recreate = self.pack_gpu.is_none()
             || self.pack_uav.is_none()
-            || self.pack_bytes != bytes;
+            || self.pack_bytes < bytes;
         if need_recreate {
             self.pack_uav = None;
             self.pack_gpu = None;
@@ -751,6 +863,65 @@ fn compile_pack_cs(
         device
             .CreateBuffer(&cb_desc, None, Some(&mut cb))
             .map_err(|e| CaptureError::Api(format!("CreateBuffer(BGR24 cb) 失败: {e}")))?;
+    }
+    Ok((cs.unwrap(), cb.unwrap()))
+}
+
+static PACK_2D_CS_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn compiled_pack_2d_cs_bytecode() -> Result<&'static [u8], CaptureError> {
+    if let Some(cached) = PACK_2D_CS_BYTECODE.get() {
+        return Ok(cached.as_slice());
+    }
+    let mut blob: Option<ID3DBlob> = None;
+    unsafe {
+        D3DCompile(
+            PACK_BGR24_2D_CS_SRC.as_ptr() as *const _,
+            PACK_BGR24_2D_CS_SRC.len(),
+            None,
+            None,
+            None,
+            s!("main_cs_2d"),
+            s!("cs_5_0"),
+            0,
+            0,
+            &mut blob,
+            None,
+        )
+        .map_err(|e| CaptureError::Api(format!("D3DCompile(BGR24 2D CS) 失败: {e}")))?;
+    }
+    let blob = blob.ok_or_else(|| CaptureError::Api("D3DCompile(BGR24 2D CS) 返回空".into()))?;
+    let compiled = unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
+            .to_vec()
+    };
+    Ok(PACK_2D_CS_BYTECODE.get_or_init(|| compiled).as_slice())
+}
+
+fn compile_pack_2d_cs(
+    device: &ID3D11Device,
+) -> Result<(ID3D11ComputeShader, ID3D11Buffer), CaptureError> {
+    let bytes = compiled_pack_2d_cs_bytecode()?;
+    let mut cs: Option<ID3D11ComputeShader> = None;
+    unsafe {
+        device
+            .CreateComputeShader(bytes, None, Some(&mut cs))
+            .map_err(|e| CaptureError::Api(format!("CreateComputeShader(BGR24 2D) 失败: {e}")))?;
+    }
+
+    let cb_desc = D3D11_BUFFER_DESC {
+        ByteWidth: 16,
+        Usage: D3D11_USAGE_DYNAMIC,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    };
+    let mut cb: Option<ID3D11Buffer> = None;
+    unsafe {
+        device
+            .CreateBuffer(&cb_desc, None, Some(&mut cb))
+            .map_err(|e| CaptureError::Api(format!("CreateBuffer(BGR24 2D cb) 失败: {e}")))?;
     }
     Ok((cs.unwrap(), cb.unwrap()))
 }
@@ -1016,5 +1187,55 @@ mod tests {
         }
         assert!(got, "slot 1 non-blocking readback should complete promptly");
         assert_eq!(out_bgr_1, expected);
+
+        // Exercise 2D fast-path shader (width divisible by 4) + grow-only buffer reuse (shrink keeps pack_bytes).
+        let used_cs_2d = packer
+            .stage_cropped_bgr24(
+                &dev,
+                &ctx,
+                &tex,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                Bgr24Crop {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                },
+            )
+            .unwrap();
+        assert!(used_cs_2d);
+        let bytes_after_4x4 = packer.pack_bytes;
+        let mut out_2d = Vec::new();
+        packer
+            .map_staged_bgr24(&ctx, used_cs_2d, 4, 4, &mut out_2d)
+            .unwrap();
+        let expected_4x4: Vec<u8> = pixels
+            .chunks_exact(4)
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .collect();
+        assert_eq!(out_2d, expected_4x4);
+
+        // Smaller crop afterwards must NOT shrink or reallocate pack buffers.
+        let used_small = packer
+            .stage_cropped_bgr24(
+                &dev,
+                &ctx,
+                &tex,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                Bgr24Crop {
+                    x: 1,
+                    y: 1,
+                    width: 3,
+                    height: 2,
+                },
+            )
+            .unwrap();
+        assert!(used_small);
+        assert_eq!(packer.pack_bytes, bytes_after_4x4);
+        let mut out_small = Vec::new();
+        packer
+            .map_staged_bgr24(&ctx, used_small, 3, 2, &mut out_small)
+            .unwrap();
+        assert_eq!(out_small, expected);
     }
 }

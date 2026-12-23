@@ -9,7 +9,7 @@ pub(super) async fn try_handle(
 ) -> Result<Option<CoreCommand>, String> {
     let snapshot: &mut UiSnapshot = ctx.snapshot;
     let raw_hub: &Option<RawInputHub> = ctx.raw_hub;
-    let capturer: &Arc<Mutex<ActiveCapturer>> = ctx.capturer;
+    let capturer: &CaptureService = ctx.capturer;
     let pool: &Arc<FrameBufferPool> = ctx.pool;
     let frame_seq: &mut u64 = ctx.frame_seq;
     let dbg_seq: &mut u64 = ctx.dbg_seq;
@@ -190,6 +190,7 @@ pub(super) async fn try_handle(
                 latest_frame_hub: crate::pathing_host::live_frame_hub(),
                 last_loading_hub_seq: 0,
                 last_minimap_hub_seq: 0,
+                last_camera_move_at: None,
                 last_motion_hub_seq: 0,
                 cv_ocr: cv_ocr.clone(),
                 events_tx: pathing_tx.clone(),
@@ -281,6 +282,7 @@ pub(super) async fn try_handle(
                 latest_frame_hub: crate::pathing_host::live_frame_hub(),
                 last_loading_hub_seq: 0,
                 last_minimap_hub_seq: 0,
+                last_camera_move_at: None,
                 last_motion_hub_seq: 0,
                 cv_ocr: cv_ocr.clone(),
                 events_tx: pathing_tx.clone(),
@@ -486,8 +488,7 @@ pub(super) async fn try_handle(
             stop_and_join_active_pathing(snapshot, active_pathing, core, "已请求停止当前任务")
                 .await?;
             trigger_runtime.set_task_mode(false);
-            let mut cap_guard = capturer.lock().unwrap();
-            release_idle_capturer(snapshot, &mut cap_guard, core);
+            release_idle_capturer(snapshot, capturer, core);
             Ok(())
         }
         CoreCommand::EmergencyStop => {
@@ -501,10 +502,7 @@ pub(super) async fn try_handle(
             )
             .await?;
             trigger_runtime.set_task_mode(false);
-            {
-                let mut cap_guard = capturer.lock().unwrap();
-                close_capturer(&mut cap_guard, core);
-            }
+            close_capturer(capturer, core);
             tokio::task::spawn_blocking(bgi_input::release_all_keys)
                 .await
                 .map_err(|e| e.to_string())?;

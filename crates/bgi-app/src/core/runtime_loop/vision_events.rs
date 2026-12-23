@@ -17,7 +17,7 @@ pub(super) fn handle_auto_pick_result(result: AutoPickJoinResult, ctx: &mut Loop
     let group_task_id: &mut Option<u64> = ctx.group_task_id;
     let pool: &Arc<FrameBufferPool> = ctx.pool;
     let trigger_runtime: &mut TriggerRuntime = ctx.trigger_runtime;
-    let capturer: &Arc<Mutex<ActiveCapturer>> = ctx.capturer;
+    let capturer: &CaptureService = ctx.capturer;
     let pathing_tx: &mpsc::UnboundedSender<PathingEvent> = ctx.pathing_tx;
     let script_tx: &mpsc::UnboundedSender<ScriptFinished> = ctx.script_tx;
     let active_script: &mut Option<ActiveScript> = ctx.active_script;
@@ -137,7 +137,7 @@ pub(super) async fn handle_vision_result(
     let group_task_id: &mut Option<u64> = ctx.group_task_id;
     let pool: &Arc<FrameBufferPool> = ctx.pool;
     let trigger_runtime: &mut TriggerRuntime = ctx.trigger_runtime;
-    let capturer: &Arc<Mutex<ActiveCapturer>> = ctx.capturer;
+    let capturer: &CaptureService = ctx.capturer;
     let pathing_tx: &mpsc::UnboundedSender<PathingEvent> = ctx.pathing_tx;
     let script_tx: &mpsc::UnboundedSender<ScriptFinished> = ctx.script_tx;
     let active_script: &mut Option<ActiveScript> = ctx.active_script;

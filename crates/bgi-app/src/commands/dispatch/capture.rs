@@ -51,10 +51,7 @@ pub(super) async fn try_handle(
         }
         CoreCommand::SelectWindow { hwnd } => {
             ensure_task_inactive(snapshot)?;
-            {
-                let mut cap_guard = capturer.lock().unwrap();
-                close_capturer(&mut cap_guard, core);
-            }
+            close_capturer(capturer, core);
             snapshot.selected_window = hwnd.and_then(|id| {
                 snapshot
                     .available_windows
@@ -138,18 +135,14 @@ pub(super) async fn try_handle(
                 );
             } else {
                 snapshot.capturer_active = false;
-                let mut cap_guard = capturer.lock().unwrap();
-                release_idle_capturer(snapshot, &mut cap_guard, core);
+                release_idle_capturer(snapshot, capturer, core);
                 core.emit_log(LogLevel::Info, "Capture", "截图器已停止");
             }
             Ok(())
         }
         CoreCommand::SetCaptureMode(mode) => {
             ensure_task_inactive(snapshot)?;
-            {
-                let mut cap_guard = capturer.lock().unwrap();
-                close_capturer(&mut cap_guard, core);
-            }
+            close_capturer(capturer, core);
             snapshot.config.capture_mode = mode;
             core.emit_log(
                 LogLevel::Info,
@@ -164,8 +157,7 @@ pub(super) async fn try_handle(
             }
             snapshot.preview_enabled = enabled;
             if !enabled {
-                let mut cap_guard = capturer.lock().unwrap();
-                release_idle_capturer(snapshot, &mut cap_guard, core);
+                release_idle_capturer(snapshot, capturer, core);
             }
             if !snapshot.task_state.is_task_active() {
                 snapshot.task_state = if enabled {
@@ -192,15 +184,13 @@ pub(super) async fn try_handle(
         }
         CoreCommand::SetPreviewFps(fps) => {
             snapshot.config.preview_fps = fps.clamp(1, 60);
-            let mut cap_guard = capturer.lock().unwrap();
-            crate::capture_host::sync_capturer_interval(snapshot, &mut cap_guard, core);
+            crate::capture_host::sync_capturer_interval(snapshot, capturer, core);
             Ok(())
         }
         CoreCommand::CaptureSingleFrame => {
             ensure_task_inactive(snapshot)?;
-            let mut cap_guard = capturer.lock().unwrap();
-            let res = capture_once(snapshot, &mut cap_guard, pool, frame_seq, pace, core);
-            release_idle_capturer(snapshot, &mut cap_guard, core);
+            let res = capture_once(snapshot, capturer, pool, frame_seq, pace, core);
+            release_idle_capturer(snapshot, capturer, core);
             res
         }
         CoreCommand::StartFrameRecording(path) => {

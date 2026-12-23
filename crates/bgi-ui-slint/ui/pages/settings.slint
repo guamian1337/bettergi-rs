@@ -393,37 +393,34 @@ export component SettingsPage inherits VerticalLayout {
                         spacing: 10px;
                         PresetCard {
                             title: "日常推荐";
-                            subtitle: "自动渲染 · 自动抓屏 · 高精度识别 · 省内存";
-                            active: SettingsStore.ui-render-mode-idx == 0 && SettingsStore.wgc-readback-mode-idx == 0 && SettingsStore.ocr-backend-idx == 0 && SettingsStore.map-gray-mode-idx == 0;
+                            subtitle: "自动渲染 · 自动抓屏 · 高精度识别";
+                            active: SettingsStore.ui-render-mode-idx == 0 && SettingsStore.wgc-readback-mode-idx == 0 && SettingsStore.ocr-backend-idx == 0;
                             clicked => {
                                 SettingsStore.ui-render-mode-idx = 0;
                                 SettingsStore.wgc-readback-mode-idx = 0;
                                 SettingsStore.ocr-backend-idx = 0;
-                                SettingsStore.map-gray-mode-idx = 0;
                                 SettingsStore.save-general-settings();
                             }
                         }
                         PresetCard {
                             title: "多开 / 远程桌面";
-                            subtitle: "纯 CPU · 低延迟同步 · 轻量识别 · 省内存";
-                            active: SettingsStore.ui-render-mode-idx == 2 && SettingsStore.wgc-readback-mode-idx == 1 && SettingsStore.ocr-backend-idx == 1 && SettingsStore.map-gray-mode-idx == 0;
+                            subtitle: "纯 CPU · 低延迟同步 · 轻量识别";
+                            active: SettingsStore.ui-render-mode-idx == 2 && SettingsStore.wgc-readback-mode-idx == 1 && SettingsStore.ocr-backend-idx == 1;
                             clicked => {
                                 SettingsStore.ui-render-mode-idx = 2;
                                 SettingsStore.wgc-readback-mode-idx = 1;
                                 SettingsStore.ocr-backend-idx = 1;
-                                SettingsStore.map-gray-mode-idx = 0;
                                 SettingsStore.save-general-settings();
                             }
                         }
                         PresetCard {
                             title: "本地高性能";
-                            subtitle: "显卡加速 · 双缓冲高帧 · 高精度识别 · 全量常驻";
-                            active: SettingsStore.ui-render-mode-idx == 1 && SettingsStore.wgc-readback-mode-idx == 2 && SettingsStore.ocr-backend-idx == 0 && SettingsStore.map-gray-mode-idx == 1;
+                            subtitle: "显卡加速 · 双缓冲高帧 · 高精度识别";
+                            active: SettingsStore.ui-render-mode-idx == 1 && SettingsStore.wgc-readback-mode-idx == 2 && SettingsStore.ocr-backend-idx == 0;
                             clicked => {
                                 SettingsStore.ui-render-mode-idx = 1;
                                 SettingsStore.wgc-readback-mode-idx = 2;
                                 SettingsStore.ocr-backend-idx = 0;
-                                SettingsStore.map-gray-mode-idx = 1;
                                 SettingsStore.save-general-settings();
                             }
                         }
@@ -480,22 +477,6 @@ export component SettingsPage inherits VerticalLayout {
                                 label: label;
                                 active: SettingsStore.ocr-backend-idx == idx;
                                 clicked => { SettingsStore.ocr-backend-idx = idx; SettingsStore.save-general-settings(); }
-                            }
-                        }
-                    }
-
-                    SettingSegmentRow {
-                        title: "小地图内存策略";
-                        badge-label: "即时生效";
-                        description: SettingsStore.map-gray-mode-idx == 0
-                            ? "按需加载当前区域灰度图，约节省 430 MB 内存（推荐）"
-                            : "全提瓦特常驻内存，跨国零加载等待，需额外 ~430 MB 内存";
-                        BgiSubTabBar {
-                            y: (parent.height - self.height) / 2;
-                            for label[idx] in ["省内存模式", "全量常驻"] : BgiSubTab {
-                                label: label;
-                                active: SettingsStore.map-gray-mode-idx == idx;
-                                clicked => { SettingsStore.map-gray-mode-idx = idx; SettingsStore.save-general-settings(); }
                             }
                         }
                     }

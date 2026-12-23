@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bgi_capture::{CapturedFrame, CapturerBackend, FrameBufferPool};
+use bgi_capture::{CapturedFrame, FrameBufferPool};
 use bgi_control::{CaptureMode, LogLevel, TaskOutcome, TaskReport};
 use bgi_task::{
     FishingAction, FishingConfig, FishingController, FishingObservation, PauseController,
@@ -10,7 +10,7 @@ use bgi_task::{
 };
 use tokio::sync::mpsc;
 
-use crate::capture_host::ActiveCapturer;
+use crate::capture_host::{CaptureService, CaptureTarget};
 use crate::cv_service::CvOcrServices;
 use crate::pathing_host::PathingEvent;
 
@@ -24,7 +24,7 @@ pub(crate) struct FishingHost {
     pub hwnd: isize,
     pub mode: CaptureMode,
     pub cancel: Arc<AtomicBool>,
-    pub capturer: Arc<Mutex<ActiveCapturer>>,
+    pub capturer: CaptureService,
     pub pool: Arc<FrameBufferPool>,
     pub cv_ocr: Arc<Mutex<CvOcrServices>>,
     pub events_tx: mpsc::UnboundedSender<PathingEvent>,
@@ -376,31 +376,8 @@ impl FishingHost {
     }
 
     fn capture_raw_frame(&self) -> Result<Option<CapturedFrame>, String> {
-        let captured = (|| {
-            let mut guard = self
-                .capturer
-                .lock()
-                .map_err(|_| "抓图会话锁已中毒".to_string())?;
-            let need_reopen = match &*guard {
-                Some((hwnd, mode, _)) => *hwnd != self.hwnd || *mode != self.mode,
-                None => true,
-            };
-            if need_reopen {
-                *guard = None;
-                let backend = CapturerBackend::open(self.hwnd, self.mode, 16)
-                    .map_err(|e| format!("打开抓图会话失败: {e}"))?;
-                *guard = Some((self.hwnd, self.mode, backend));
-            }
-            let (_, _, backend) = guard.as_mut().unwrap();
-            match backend.capture(&self.pool) {
-                Ok(frame) => Ok(Some(frame)),
-                Err(bgi_capture::CaptureError::FrameNotReady) => Ok(None),
-                Err(error) => {
-                    *guard = None;
-                    Err(error.to_string())
-                }
-            }
-        })();
+        let target = CaptureTarget::task(self.hwnd, self.mode);
+        let captured = self.capturer.capture_full(target, &self.pool, false);
         match captured {
             Ok(frame) => Ok(frame),
             Err(error) => {
@@ -724,12 +701,14 @@ mod tests {
                     hwnd: 1,
                     mode: CaptureMode::default(),
                     cancel: Arc::new(AtomicBool::new(false)),
-                    capturer: Arc::new(Mutex::new(None)),
+                    capturer: CaptureService::new(
+                        pool.clone(),
+                        Arc::new(bgi_capture::LatestFrameHub::new()),
+                    ),
                     pool: pool.clone(),
                     cv_ocr: Arc::new(Mutex::new(CvOcrServices::new(
                         std::path::PathBuf::from("."),
                         core.log_publisher(),
-                        bgi_cv::teyvat_minimap::FineGrayMode::LazyLru,
                     ))),
                     events_tx,
                     pauses: PauseController::default(),
@@ -761,6 +740,8 @@ mod tests {
                         format: PixelFormat::Bgr24,
                         data: pool.checkout(1),
                         reused: false,
+                        frame_ts: 0,
+                        captured_at: Instant::now(),
                     }))
                 },
                 |host, _frame| {
@@ -871,7 +852,11 @@ mod tests {
     #[test]
     fn cancelled_dry_run_never_opens_a_capture_session() {
         let cancel = Arc::new(AtomicBool::new(true));
-        let capturer = Arc::new(Mutex::new(None));
+        let pool = Arc::new(FrameBufferPool::new(1));
+        let capturer = CaptureService::new(
+            pool.clone(),
+            Arc::new(bgi_capture::LatestFrameHub::new()),
+        );
         let (_, _, core) = create_control_bus(UiSnapshot::default());
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
         let mut host = FishingHost {
@@ -880,11 +865,10 @@ mod tests {
             mode: CaptureMode::default(),
             cancel,
             capturer: capturer.clone(),
-            pool: Arc::new(FrameBufferPool::new(1)),
+            pool,
             cv_ocr: Arc::new(Mutex::new(CvOcrServices::new(
                 std::path::PathBuf::from("."),
                 core.log_publisher(),
-                bgi_cv::teyvat_minimap::FineGrayMode::LazyLru,
             ))),
             events_tx,
             pauses: PauseController::default(),
@@ -894,7 +878,7 @@ mod tests {
             host.run_fishing_attempt(true, FishingConfig::default()),
             Err("自动钓鱼已取消".into())
         );
-        assert!(capturer.lock().unwrap().is_none());
+        assert!(!capturer.is_open());
     }
 
     #[test]

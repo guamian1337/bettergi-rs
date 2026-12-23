@@ -242,19 +242,12 @@ pub(super) async fn try_handle(
         }
         CoreCommand::SetMapGrayMode(mode) => {
             ensure_task_inactive(snapshot)?;
-            let normalized = mode.trim().to_ascii_lowercase();
-            if normalized != "lazy" && normalized != "resident" {
-                return Err(format!(
-                    "无效的小地图灰度缓存模式: {mode}（仅支持 lazy 或 resident）"
-                ));
-            }
-            snapshot.config.map_gray_mode = normalized.clone();
-            let parsed = bgi_cv::teyvat_minimap::FineGrayMode::parse(&normalized);
-            cv_ocr.lock().unwrap().set_map_gray_mode(parsed);
+            let _ = mode;
+            snapshot.config.map_gray_mode = "sparse".to_string();
             core.emit_log(
                 LogLevel::Info,
                 "Config",
-                format!("小地图灰度缓存模式已设为: {normalized}（已同步，下次运行路径时按新模式加载）"),
+                "小地图灰度图已统一为 0.5x 稀疏 LZ4 瓦片模式，旧模式设置已忽略".to_string(),
             );
             Ok(())
         }

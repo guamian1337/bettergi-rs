@@ -213,7 +213,7 @@ pub(super) fn run_artifact_salvage_preview(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start_artifact_salvage_preview_task(
     snapshot: &mut UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
@@ -242,6 +242,7 @@ pub(super) fn start_artifact_salvage_preview_task(
         latest_frame_hub: None,
         last_loading_hub_seq: 0,
         last_minimap_hub_seq: 0,
+        last_camera_move_at: None,
         last_motion_hub_seq: 0,
         cv_ocr: cv_ocr.clone(),
         events_tx: pathing_tx.clone(),

@@ -42,8 +42,8 @@ pub(super) struct FrameDemandInput<'a> {
     pub last_talk_seen_within_8s: bool,
     pub alt_pressed: bool,
     pub skill_cd_team_sync: bool,
-    pub active_script: bool,
     pub active_pathing: bool,
+    pub lease_publish_hub: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -119,16 +119,31 @@ impl FrameDemand {
             || auto_skip_full
             || quick_tp_full
             || snapshot.config.map_mask.enabled
-            || input.skill_cd_team_sync
-            || input.active_script;
+            || input.skill_cd_team_sync;
 
         Self {
             need_full_frame,
             want_ui_classify_soon,
-            need_minimap_and_motion: input.active_pathing || snapshot.task_state.is_task_active(),
+            need_minimap_and_motion: input.active_pathing
+                || input.lease_publish_hub
+                || snapshot.task_state.is_task_active(),
             need_e_cooldown: snapshot.config.skill_cd.enabled,
             need_auto_pick: snapshot.triggers_active && snapshot.config.pathing_auto_pick,
         }
+    }
+
+    /// 仅用于 60Hz 导航快拍帧的最小 ROI 集合（小地图 + 运动状态），
+    /// 像素量仅为 1080p 全屏的 ~2.5%，避免把 `auto_skip` / `preview` 全屏需求带进 60Hz 节拍。
+    pub(super) fn nav_only_rois(&self, w: u32, h: u32) -> Vec<RoiRect> {
+        if !self.need_minimap_and_motion || w == 0 || h == 0 {
+            return Vec::new();
+        }
+        let mut rois = Vec::with_capacity(2);
+        rois.push(crate::cv_service::minimap_roi_rect(w, h));
+        if let Some(m) = crate::cv_service::motion_status_roi_rect(w, h) {
+            rois.push(m);
+        }
+        rois
     }
 
     /// Returns strictly <= 4 merged ROIs for partial capture when `!self.need_full_frame`.

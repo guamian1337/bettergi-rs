@@ -1,9 +1,7 @@
 use std::collections::VecDeque;
 
-#[cfg(feature = "opencv411")]
 use opencv::core::{self, Mat, MatTraitConst, MatTraitConstManual, MatTraitManual, Rect, Scalar};
 
-#[cfg(feature = "opencv411")]
 use crate::CvError;
 
 /// Fixed tile edge length (in pixels) for [`SparseTileGrayMap`].
@@ -228,7 +226,6 @@ pub fn lz4_decompress_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, 
     Ok(dst)
 }
 
-#[cfg(feature = "opencv411")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TileEntry {
     offset: u32,
@@ -236,7 +233,6 @@ struct TileEntry {
     raw_len: u32,
 }
 
-#[cfg(feature = "opencv411")]
 impl TileEntry {
     const EMPTY: Self = Self {
         offset: 0,
@@ -253,7 +249,6 @@ impl TileEntry {
 /// LRU cache of decompressed `256x256` grayscale tiles keyed by `(layer_idx, tile_idx)`.
 pub struct TileCache {
     entries: VecDeque<((usize, usize), Vec<u8>)>,
-    #[cfg_attr(not(feature = "opencv411"), allow(dead_code))]
     cap: usize,
 }
 
@@ -284,7 +279,6 @@ impl TileCache {
         self.entries.is_empty()
     }
 
-    #[cfg(feature = "opencv411")]
     fn get_or_decompress(
         &mut self,
         layer_idx: usize,
@@ -310,7 +304,6 @@ impl TileCache {
 }
 
 /// Sparse 2D `256x256` tile-compressed `CV_8UC1` grayscale map stored in a packed LZ4 arena.
-#[cfg(feature = "opencv411")]
 pub struct SparseTileGrayMap {
     pub width: i32,
     pub height: i32,
@@ -321,7 +314,6 @@ pub struct SparseTileGrayMap {
     tiles: Vec<TileEntry>,
 }
 
-#[cfg(feature = "opencv411")]
 impl SparseTileGrayMap {
     /// Splits a `CV_8UC1` `Mat` into `256x256` tiles, omitting uniform `fill_byte` tiles
     /// and LZ4-compressing non-empty tiles into a single contiguous arena.
@@ -560,7 +552,6 @@ mod tests {
         roundtrip(&random);
     }
 
-    #[cfg(feature = "opencv411")]
     #[test]
     fn sparse_tile_extract_roi_bit_exact_and_compacts_empty_tiles() {
         // Non-multiple-of-256 dimensions (700 x 600) with sparse non-empty islands.

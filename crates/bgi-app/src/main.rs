@@ -1,4 +1,5 @@
 mod capture_host;
+mod capture_service;
 mod combat_vision;
 mod commands;
 mod config_store;
@@ -389,7 +390,8 @@ pub(crate) fn format_task_status_suffix(task_state: &bgi_control::TaskState) -> 
         | TaskState::SalvagePreview { task_name, .. }
         | TaskState::Fishing { task_name, .. }
         | TaskState::Mining { task_name, .. }
-        | TaskState::Fighting { task_name, .. } => Some(task_name.clone()),
+        | TaskState::Fighting { task_name, .. }
+        | TaskState::Script { task_name, .. } => Some(task_name.clone()),
         TaskState::Idle | TaskState::Previewing | TaskState::Error(_) => None,
     }
 }

@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) fn start_basic_pathing_task(
     snapshot: &mut UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
@@ -55,6 +55,7 @@ pub(super) fn start_basic_pathing_task(
         latest_frame_hub: crate::pathing_host::live_frame_hub(),
         last_loading_hub_seq: 0,
         last_minimap_hub_seq: 0,
+        last_camera_move_at: None,
         last_motion_hub_seq: 0,
         cv_ocr: cv_ocr.clone(),
         events_tx: pathing_tx.clone(),
@@ -286,7 +287,7 @@ pub(super) fn run_auto_cook(host: &mut CorePathingHost, task_config: AutoCookTas
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start_auto_cook_task(
     snapshot: &mut UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
@@ -317,6 +318,7 @@ pub(super) fn start_auto_cook_task(
         latest_frame_hub: crate::pathing_host::live_frame_hub(),
         last_loading_hub_seq: 0,
         last_minimap_hub_seq: 0,
+        last_camera_move_at: None,
         last_motion_hub_seq: 0,
         cv_ocr: cv_ocr.clone(),
         events_tx: pathing_tx.clone(),
@@ -529,7 +531,7 @@ pub(super) fn run_reward_claim(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start_reward_claim_task(
     snapshot: &mut UiSnapshot,
-    capturer: &Arc<Mutex<ActiveCapturer>>,
+    capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     cv_ocr: &Arc<Mutex<CvOcrServices>>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
@@ -561,6 +563,7 @@ pub(super) fn start_reward_claim_task(
         latest_frame_hub: crate::pathing_host::live_frame_hub(),
         last_loading_hub_seq: 0,
         last_minimap_hub_seq: 0,
+        last_camera_move_at: None,
         last_motion_hub_seq: 0,
         cv_ocr: cv_ocr.clone(),
         events_tx: pathing_tx.clone(),

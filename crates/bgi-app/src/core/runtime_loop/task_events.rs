@@ -12,7 +12,7 @@ pub(super) async fn handle_script_finished(finished: ScriptFinished, ctx: &mut L
     let group_task_id: &mut Option<u64> = ctx.group_task_id;
     let pool: &Arc<FrameBufferPool> = ctx.pool;
     let trigger_runtime: &mut TriggerRuntime = ctx.trigger_runtime;
-    let capturer: &Arc<Mutex<ActiveCapturer>> = ctx.capturer;
+    let capturer: &CaptureService = ctx.capturer;
     let pathing_tx: &mpsc::UnboundedSender<PathingEvent> = ctx.pathing_tx;
     let script_tx: &mpsc::UnboundedSender<ScriptFinished> = ctx.script_tx;
     let active_script: &mut Option<ActiveScript> = ctx.active_script;
@@ -52,6 +52,7 @@ pub(super) async fn handle_script_finished(finished: ScriptFinished, ctx: &mut L
     }
     *active_script = None;
     snapshot.active_script_name = None;
+    clear_script_task_state(snapshot);
     trigger_runtime.set_task_mode(false);
     let success = matches!(&finished.result, Ok(outcome) if outcome.completed && outcome.error.is_none());
     crate::overlay_features::clear_script_recognition_masks();
@@ -102,7 +103,7 @@ pub(super) async fn handle_pathing_event(pev: PathingEvent, ctx: &mut LoopCtx<'_
     let group_task_id: &mut Option<u64> = ctx.group_task_id;
     let pool: &Arc<FrameBufferPool> = ctx.pool;
     let trigger_runtime: &mut TriggerRuntime = ctx.trigger_runtime;
-    let capturer: &Arc<Mutex<ActiveCapturer>> = ctx.capturer;
+    let capturer: &CaptureService = ctx.capturer;
     let pathing_tx: &mpsc::UnboundedSender<PathingEvent> = ctx.pathing_tx;
     let script_tx: &mpsc::UnboundedSender<ScriptFinished> = ctx.script_tx;
     let active_script: &mut Option<ActiveScript> = ctx.active_script;
@@ -195,11 +196,8 @@ pub(super) async fn handle_pathing_event(pev: PathingEvent, ctx: &mut LoopCtx<'_
                 }
             }
             trigger_runtime.set_task_mode(false);
-            {
-                let mut cap_guard = capturer.lock().unwrap();
-                release_idle_capturer(&snapshot, &mut cap_guard, &core);
-                crate::capture_host::sync_capturer_interval(&snapshot, &mut cap_guard, &core);
-            }
+            release_idle_capturer(&snapshot, capturer, &core);
+            crate::capture_host::sync_capturer_interval(&snapshot, capturer, &core);
             core.publish_snapshot(Arc::new(snapshot.clone()));
         }
         PathingEvent::Finished { task_id, result } => {
@@ -250,11 +248,8 @@ pub(super) async fn handle_pathing_event(pev: PathingEvent, ctx: &mut LoopCtx<'_
                 }
             }
             trigger_runtime.set_task_mode(false);
-            {
-                let mut cap_guard = capturer.lock().unwrap();
-                release_idle_capturer(&snapshot, &mut cap_guard, &core);
-                crate::capture_host::sync_capturer_interval(&snapshot, &mut cap_guard, &core);
-            }
+            release_idle_capturer(&snapshot, capturer, &core);
+            crate::capture_host::sync_capturer_interval(&snapshot, capturer, &core);
             // 配置组：写执行记录并推进下一项。失败或非组任务则结束组。
             if is_group_task {
                 if !group_success || stopping {

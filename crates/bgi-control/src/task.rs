@@ -91,6 +91,10 @@ pub enum TaskState {
         task_id: u64,
         task_name: String,
     },
+    Script {
+        task_id: u64,
+        task_name: String,
+    },
     Stopping {
         task_id: u64,
         task_name: String,
@@ -114,6 +118,7 @@ impl TaskState {
                 | Self::Fishing { .. }
                 | Self::Mining { .. }
                 | Self::Fighting { .. }
+                | Self::Script { .. }
                 | Self::Stopping { .. }
         )
     }

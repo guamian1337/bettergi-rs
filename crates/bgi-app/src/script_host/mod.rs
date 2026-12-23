@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bgi_capture::{CaptureError, CapturedFrame, CapturerBackend, FrameBufferPool};
+use bgi_capture::{CapturedFrame, FrameBufferPool};
 use bgi_control::{CaptureMode, LogLevel, LogPublisher, NotificationConfig};
 use bgi_cv::matchers::{frame_to_bgr_mat, match_template_subpix};
 use bgi_pathing::{PathExecutor, PathingTaskFile, TpTask};
@@ -25,7 +25,7 @@ use opencv::{imgcodecs, imgproc};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::capture_host::ActiveCapturer;
+use crate::capture_host::{CaptureService, CaptureTarget};
 use crate::combat_vision::CombatVisionState;
 use crate::cv_service::CvOcrServices;
 use crate::mining_host::MiningActionLimits;
@@ -55,7 +55,7 @@ pub(crate) struct ScriptHostRuntime {
     /// 失焦时是否自动激活游戏窗口（false = 软暂停等待切回）。
     pub restore_focus_on_lost: bool,
     pub mode: CaptureMode,
-    pub capturer: Arc<Mutex<ActiveCapturer>>,
+    pub capturer: CaptureService,
     pub pool: Arc<FrameBufferPool>,
     pub cv_ocr: Arc<Mutex<CvOcrServices>>,
     pub assets_dir: PathBuf,
@@ -115,26 +115,10 @@ impl Default for GameMetrics {
 
 impl ScriptHostRuntime {
     fn capture_once(&self) -> Result<Option<CapturedFrame>, HostError> {
-        let mut guard = self.capturer.lock().unwrap();
-        let reopen = match &*guard {
-            Some((hwnd, mode, _)) => *hwnd != self.hwnd || *mode != self.mode,
-            None => true,
-        };
-        if reopen {
-            *guard = None;
-            let backend = CapturerBackend::open(self.hwnd, self.mode, 16)
-                .map_err(|e| HostError::Runtime("capture".into(), e.to_string()))?;
-            *guard = Some((self.hwnd, self.mode, backend));
-        }
-        let backend = &mut guard.as_mut().unwrap().2;
-        match backend.capture(&self.pool) {
-            Ok(frame) => Ok(Some(frame)),
-            Err(CaptureError::FrameNotReady) => Ok(None),
-            Err(error) => {
-                *guard = None;
-                Err(HostError::Runtime("capture".into(), error.to_string()))
-            }
-        }
+        let target = CaptureTarget::task(self.hwnd, self.mode);
+        self.capturer
+            .capture_full(target, &self.pool, false)
+            .map_err(|e| HostError::Runtime("capture".into(), e))
     }
 
     pub(crate) fn capture_frame(&self, cancel: &AtomicBool) -> Result<CapturedFrame, HostError> {
@@ -271,6 +255,7 @@ impl ScriptHostRuntime {
             latest_frame_hub: crate::pathing_host::live_frame_hub(),
             last_loading_hub_seq: 0,
             last_minimap_hub_seq: 0,
+            last_camera_move_at: None,
             last_motion_hub_seq: 0,
             cv_ocr: self.cv_ocr.clone(),
             events_tx: self.pathing_tx.clone(),
@@ -369,7 +354,7 @@ impl CoreHostKernel {
         process_name: String,
         restore_focus_on_lost: bool,
         mode: CaptureMode,
-        capturer: Arc<Mutex<ActiveCapturer>>,
+        capturer: CaptureService,
         pool: Arc<FrameBufferPool>,
         cv_ocr: Arc<Mutex<CvOcrServices>>,
         assets_dir: PathBuf,

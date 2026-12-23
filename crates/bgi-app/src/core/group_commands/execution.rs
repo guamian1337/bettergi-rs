@@ -212,6 +212,7 @@ pub(super) async fn handle_execution(
                 snapshot.script_group_progress = None;
             }
             snapshot.active_script_name = None;
+            clear_script_task_state(snapshot);
             trigger_runtime.set_task_mode(false);
             crate::overlay_features::clear_script_recognition_masks();
             crate::overlay_features::js_mask_clear_all();
@@ -228,6 +229,7 @@ pub(super) async fn handle_execution(
                 snapshot.script_group_progress = None;
             }
             snapshot.active_script_name = None;
+            clear_script_task_state(snapshot);
             crate::overlay_features::clear_script_recognition_masks();
             crate::overlay_features::js_mask_clear_all();
             crate::combat_vision::clear_combat_vision_masks();
@@ -257,6 +259,7 @@ pub(super) async fn handle_execution(
                 active.cancel.store(true, std::sync::atomic::Ordering::Release);
             }
             snapshot.active_script_name = None;
+            clear_script_task_state(snapshot);
             group_runner.stop();
             trigger_runtime.set_task_mode(false);
             crate::overlay_features::clear_script_recognition_masks();

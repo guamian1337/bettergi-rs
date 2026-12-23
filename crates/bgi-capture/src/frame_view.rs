@@ -79,6 +79,18 @@ impl FrameView {
         format: PixelFormat,
         data: PooledBuffer,
     ) -> Self {
+        Self::from_full_frame_at(seq, frame_ts, Instant::now(), width, height, format, data)
+    }
+
+    pub fn from_full_frame_at(
+        seq: u64,
+        frame_ts: i64,
+        captured_at: Instant,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        data: PooledBuffer,
+    ) -> Self {
         let bpp = bytes_per_pixel(format);
         let stride = (width as usize).saturating_mul(bpp);
         let patches = if width > 0 && height > 0 {
@@ -98,7 +110,7 @@ impl FrameView {
         Self {
             seq,
             frame_ts,
-            captured_at: Instant::now(),
+            captured_at,
             full_width: width,
             full_height: height,
             format,
@@ -116,10 +128,33 @@ impl FrameView {
         patches: Vec<RoiPatch>,
         data: PooledBuffer,
     ) -> Self {
+        Self::from_patches_at(
+            seq,
+            frame_ts,
+            Instant::now(),
+            full_width,
+            full_height,
+            format,
+            patches,
+            data,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_patches_at(
+        seq: u64,
+        frame_ts: i64,
+        captured_at: Instant,
+        full_width: u32,
+        full_height: u32,
+        format: PixelFormat,
+        patches: Vec<RoiPatch>,
+        data: PooledBuffer,
+    ) -> Self {
         Self {
             seq,
             frame_ts,
-            captured_at: Instant::now(),
+            captured_at,
             full_width,
             full_height,
             format,
