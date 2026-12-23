@@ -1,14 +1,11 @@
 ﻿use std::fs;
 use std::path::{Path, PathBuf};
 
-use opencv::geometry::{RANSAC, find_homography};
 use opencv::core::{self, DMatch, KeyPoint, Mat, MatTraitConst, Point2f, Size, Vector};
 use opencv::features2d::{BFMatcher, Feature2DTrait, SIFT};
 use opencv::imgcodecs::{IMREAD_GRAYSCALE, imread};
 use opencv::imgproc::{self, INTER_AREA, INTER_CUBIC, INTER_NEAREST};
-use opencv::prelude::{
-    DescriptorMatcherTrait, DescriptorMatcherTraitConst, KeyPointTraitConst, MatTraitConstManual,
-};
+use opencv::prelude::{DescriptorMatcherTrait, DescriptorMatcherTraitConst, KeyPointTraitConst};
 
 use crate::CvError;
 use crate::orientation::MiniMapPreprocessor;
@@ -16,7 +13,7 @@ use crate::teyvat_minimap::MiniMapMatchOutput;
 use super::bigmap::BigMapRectMatch;
 use super::coord::{SceneMapKind, SubMapSpec, TeyvatCoordTransform};
 use super::minimap::{MiniMapSiftLayer, solve_minimap_sift_homography};
-use super::{load_descriptors_png_u8, load_keypoint_points_bin};
+use super::{fit_translation_scale_ransac, load_descriptors_png_u8, load_keypoint_points_bin};
 
 /// 非提瓦特子地图统一 SIFT 定位器（同时支持大地图与小地图，覆盖渊下宫/层岩/旧日之海/远古圣山/空之神殿/霜月）。
 ///
@@ -286,15 +283,17 @@ impl SubMapSiftMatcher {
                 flann.knn_match_def(&query_desc, &mut knn_matches, 2)?;
             }
             let train_pts = &self.layers[layer_idx].train_pts;
-            let mut src_pts = Vector::<Point2f>::new();
-            let mut dst_pts = Vector::<Point2f>::new();
+            let mut src_pts: Vec<(f64, f64)> = Vec::new();
+            let mut dst_pts: Vec<(f64, f64)> = Vec::new();
             for pair in knn_matches.iter() {
                 if pair.len() == 2 {
                     let m0 = pair.get(0)?;
                     let m1 = pair.get(1)?;
                     if m0.distance < 0.75 * m1.distance {
-                        src_pts.push(query_kps.get(m0.query_idx as usize)?.pt());
-                        dst_pts.push(train_pts[m0.train_idx as usize]);
+                        let qp = query_kps.get(m0.query_idx as usize)?.pt();
+                        let tp = train_pts[m0.train_idx as usize];
+                        src_pts.push((qp.x as f64, qp.y as f64));
+                        dst_pts.push((tp.x as f64, tp.y as f64));
                     }
                 }
             }
@@ -303,32 +302,22 @@ impl SubMapSiftMatcher {
                 last_err = Some(format!("有效 SIFT 匹配点不足 ({good_count} < 7)"));
                 continue;
             }
-            let mut mask = Mat::default();
-            let h_mat = find_homography(&src_pts, &dst_pts, RANSAC, 3.0, &mut mask, 2000, 0.995)?;
-            if h_mat.empty() {
-                last_err = Some("RANSAC 单应矩阵计算失败".to_string());
+            let Some(fit) = fit_translation_scale_ransac(&src_pts, &dst_pts, 3.0) else {
+                last_err = Some("RANSAC 平移缩放拟合失败".to_string());
                 continue;
-            }
-            let inliers = mask
-                .data_bytes()
-                .map(|b| b.iter().filter(|&&v| v != 0).count())
-                .unwrap_or(0);
+            };
+            let inliers = fit.inliers;
             if inliers < 4 {
                 last_err = Some(format!("RANSAC 内点数过少 ({inliers} < 4)"));
                 continue;
             }
 
-            let mut pts_in = Vector::<Point2f>::new();
-            pts_in.push(Point2f::new(0.0, 0.0));
-            pts_in.push(Point2f::new(res_w as f32 / 2.0, res_h as f32 / 2.0));
-            pts_in.push(Point2f::new(res_w as f32, res_h as f32));
-            let mut pts_out = Vector::<Point2f>::new();
-            core::perspective_transform(&pts_in, &mut pts_out, &h_mat)?;
-
-            let (game_tl_x, game_tl_y) = self.coord.image_to_game(pts_out.get(0)?.x, pts_out.get(0)?.y);
-            let (game_center_x, game_center_y) =
-                self.coord.image_to_game(pts_out.get(1)?.x, pts_out.get(1)?.y);
-            let (game_br_x, game_br_y) = self.coord.image_to_game(pts_out.get(2)?.x, pts_out.get(2)?.y);
+            let p_tl = fit.map_point(0.0, 0.0);
+            let p_center = fit.map_point(res_w as f64 * 0.5, res_h as f64 * 0.5);
+            let p_br = fit.map_point(res_w as f64, res_h as f64);
+            let (game_tl_x, game_tl_y) = self.coord.image_to_game(p_tl.x, p_tl.y);
+            let (game_center_x, game_center_y) = self.coord.image_to_game(p_center.x, p_center.y);
+            let (game_br_x, game_br_y) = self.coord.image_to_game(p_br.x, p_br.y);
             if !game_center_x.is_finite()
                 || !game_center_y.is_finite()
                 || !game_tl_x.is_finite()

@@ -143,7 +143,20 @@ impl CvOcrServices {
         if rows.is_empty() {
             return None;
         }
-        let mut row_texts: Vec<String> = Vec::with_capacity(rows.len());
+        // 未配置自定义关键词时，直接按 First/Last 点击，无需对所有选项行空跑 OCR。
+        if custom_keywords.is_empty() {
+            return match option_mode {
+                bgi_control::AutoSkipOptionMode::Disabled => None,
+                bgi_control::AutoSkipOptionMode::First => rows
+                    .first()
+                    .map(|r| (r.click_x, r.click_y, "第一项".to_string(), Vec::new())),
+                bgi_control::AutoSkipOptionMode::Last => rows
+                    .last()
+                    .map(|r| (r.click_x, r.click_y, "最后一项".to_string(), Vec::new())),
+            };
+        }
+
+        let mut row_texts: Vec<String> = Vec::with_capacity(rows.len().min(5));
         for row in rows.iter().take(5) {
             let roi = opencv::core::Rect::new(row.ocr_x, row.ocr_y, row.ocr_w, row.ocr_h);
             let text = opencv::core::Mat::roi(frame, roi)
@@ -152,6 +165,24 @@ impl CvOcrServices {
                 .and_then(|sub_owned| self.ocr_rec_only_mat(&sub_owned).ok())
                 .map(|ocr_res| ocr_res.text.trim().to_string())
                 .unwrap_or_default();
+            if let Some(matched) = custom_keywords
+                .iter()
+                .find(|kw| text.contains(kw.as_str()))
+            {
+                let mut non_empty_texts: Vec<String> = row_texts
+                    .into_iter()
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                if !text.is_empty() {
+                    non_empty_texts.push(text);
+                }
+                return Some((
+                    row.click_x,
+                    row.click_y,
+                    format!("自定义「{matched}」"),
+                    non_empty_texts,
+                ));
+            }
             row_texts.push(text);
         }
         let non_empty_texts: Vec<String> = row_texts
@@ -160,22 +191,6 @@ impl CvOcrServices {
             .cloned()
             .collect();
 
-        if !custom_keywords.is_empty() {
-            for (idx, row) in rows.iter().enumerate() {
-                if let Some(text) = row_texts.get(idx)
-                    && let Some(matched) = custom_keywords
-                        .iter()
-                        .find(|kw| text.contains(kw.as_str()))
-                {
-                    return Some((
-                        row.click_x,
-                        row.click_y,
-                        format!("自定义「{matched}」"),
-                        non_empty_texts,
-                    ));
-                }
-            }
-        }
         match option_mode {
             bgi_control::AutoSkipOptionMode::Disabled => None,
             bgi_control::AutoSkipOptionMode::First => rows.first().map(|r| {
@@ -241,7 +256,14 @@ impl CvOcrServices {
             .ensure_quick_teleport_matcher()?
             .detect(frame)
             .map_err(|e| e.to_string())?;
-        if probe.in_big_map && probe.teleport_button.is_none() && probe.has_map_close {
+        // 仅当右侧已展开详情面板（遮住了右上角关闭按钮）、非地区列表且模板未命中候选/按钮时才兜底 OCR，
+        // 避免正常浏览/拖动大地图时每帧空跑完整 Det+Rec OCR。
+        if probe.in_big_map
+            && probe.teleport_button.is_none()
+            && !probe.has_map_close
+            && !probe.has_map_choose
+            && probe.top_candidate.is_none()
+        {
             let cw = frame.cols();
             let ch = frame.rows();
             let scale = (cw as f64 / 1920.0).min(ch as f64 / 1080.0);

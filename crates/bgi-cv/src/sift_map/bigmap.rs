@@ -1,14 +1,16 @@
 use std::path::Path;
 
-use opencv::geometry::{RANSAC, find_homography};
 use opencv::core::{self, DMatch, KeyPoint, Mat, MatTraitConst, Point2f, Size, Vector};
 use opencv::features2d::{Feature2DTrait, FlannBasedMatcher, SIFT};
 use opencv::imgproc::{self, INTER_AREA};
-use opencv::prelude::{DescriptorMatcherTrait, DescriptorMatcherTraitConst, KeyPointTraitConst, MatTraitConstManual};
+use opencv::prelude::{DescriptorMatcherTrait, DescriptorMatcherTraitConst, KeyPointTraitConst};
 
 use crate::CvError;
 use super::coord::{BIGMAP_256_SCALE_TO_2048, TeyvatCoordTransform};
-use super::{infer_teyvat_coord_transform, load_descriptors_png_u8, load_keypoint_points_bin};
+use super::{
+    fit_translation_scale_ransac, infer_teyvat_coord_transform, load_descriptors_png_u8,
+    load_keypoint_points_bin,
+};
 
 pub struct BigMapSiftMatcher {
     sift: opencv::core::Ptr<SIFT>,
@@ -152,15 +154,17 @@ impl BigMapSiftMatcher {
         self.matcher
             .knn_match_def(&query_desc, &mut knn_matches, 2)?;
 
-        let mut src_pts = Vector::<Point2f>::new();
-        let mut dst_pts = Vector::<Point2f>::new();
+        let mut src_pts: Vec<(f64, f64)> = Vec::new();
+        let mut dst_pts: Vec<(f64, f64)> = Vec::new();
         for pair in knn_matches {
             if pair.len() == 2 {
                 let m0 = pair.get(0)?;
                 let m1 = pair.get(1)?;
                 if m0.distance < 0.75 * m1.distance {
-                    src_pts.push(query_kps.get(m0.query_idx as usize)?.pt());
-                    dst_pts.push(self.train_pts[m0.train_idx as usize]);
+                    let qp = query_kps.get(m0.query_idx as usize)?.pt();
+                    let tp = self.train_pts[m0.train_idx as usize];
+                    src_pts.push((qp.x as f64, qp.y as f64));
+                    dst_pts.push((tp.x as f64, tp.y as f64));
                 }
             }
         }
@@ -172,30 +176,17 @@ impl BigMapSiftMatcher {
             )));
         }
 
-        let mut mask = Mat::default();
-        let h_mat = find_homography(&src_pts, &dst_pts, RANSAC, 3.0, &mut mask, 2000, 0.995)?;
-        if h_mat.empty() {
+        let Some(fit) = fit_translation_scale_ransac(&src_pts, &dst_pts, 3.0) else {
             return Err(CvError::MatchFailed(format!(
-                "RANSAC 单应矩阵计算失败 (good={good_count}, query_kps={kp_count}, src={frame_width}x{frame_height})"
+                "RANSAC 平移缩放拟合失败 (good={good_count}, query_kps={kp_count}, src={frame_width}x{frame_height})"
             )));
-        }
-
-        let mut inliers = 0usize;
-        if let Ok(mask_bytes) = mask.data_bytes() {
-            inliers = mask_bytes.iter().filter(|&&b| b != 0).count();
-        }
+        };
+        let inliers = fit.inliers;
         if inliers < 4 {
             return Err(CvError::MatchFailed(format!(
                 "RANSAC 内点数过少 ({inliers} < 4, good={good_count}, query_kps={kp_count}, src={frame_width}x{frame_height})"
             )));
         }
-
-        let mut pts_in = Vector::<Point2f>::new();
-        pts_in.push(Point2f::new(0.0, 0.0));
-        pts_in.push(Point2f::new(res_w as f32 / 2.0, res_h as f32 / 2.0));
-        pts_in.push(Point2f::new(res_w as f32, res_h as f32));
-        let mut pts_out = Vector::<Point2f>::new();
-        core::perspective_transform(&pts_in, &mut pts_out, &h_mat)?;
 
         let to_game = |p256: Point2f| -> (f32, f32) {
             self.coord.image_to_game(
@@ -203,9 +194,10 @@ impl BigMapSiftMatcher {
                 p256.y * BIGMAP_256_SCALE_TO_2048,
             )
         };
-        let (game_tl_x, game_tl_y) = to_game(pts_out.get(0)?);
-        let (game_center_x, game_center_y) = to_game(pts_out.get(1)?);
-        let (game_br_x, game_br_y) = to_game(pts_out.get(2)?);
+        let (game_tl_x, game_tl_y) = to_game(fit.map_point(0.0, 0.0));
+        let (game_center_x, game_center_y) =
+            to_game(fit.map_point(res_w as f64 * 0.5, res_h as f64 * 0.5));
+        let (game_br_x, game_br_y) = to_game(fit.map_point(res_w as f64, res_h as f64));
 
         if !game_center_x.is_finite()
             || !game_center_y.is_finite()

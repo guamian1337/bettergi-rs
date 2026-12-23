@@ -94,3 +94,191 @@ pub(self) fn infer_teyvat_coord_transform(map_dir: &Path, train_pts: &[Point2f])
     };
     TeyvatCoordTransform::for_up_rows(up_rows)
 }
+
+/// 3-DOF 平移 + 等比缩放模型：`x' = scale * x + tx, y' = scale * y + ty`（无旋转、无透视畸变）。
+#[derive(Debug, Clone, Copy)]
+pub(self) struct TranslationScaleFit {
+    pub scale: f64,
+    pub tx: f64,
+    pub ty: f64,
+    pub inliers: usize,
+}
+
+impl TranslationScaleFit {
+    #[inline]
+    pub(self) fn map_point(self, x: f64, y: f64) -> Point2f {
+        Point2f::new((self.scale * x + self.tx) as f32, (self.scale * y + self.ty) as f32)
+    }
+}
+
+/// 对大地图/子地图 SIFT 匹配点拟合纯平移 + 等比缩放变换（RANSAC + 内点最小二乘精修）。
+///
+/// 相比 8 自由度 `find_homography`，3 自由度模型在内点偏少或分布集中在半边屏幕时
+/// 不会引入透视梯形畸变，保证视口角点 `(tl + br) / 2` 与屏幕中心投影严格一致。
+pub(self) fn fit_translation_scale_ransac(
+    src: &[(f64, f64)],
+    dst: &[(f64, f64)],
+    reproj_thresh: f64,
+) -> Option<TranslationScaleFit> {
+    let n = src.len();
+    if n < 2 || n != dst.len() || !reproj_thresh.is_finite() || reproj_thresh <= 0.0 {
+        return None;
+    }
+    let thresh_sq = reproj_thresh * reproj_thresh;
+
+    let mut best_inliers = 0usize;
+    let mut best_err_sum = f64::INFINITY;
+    let mut best_model: Option<(f64, f64, f64)> = None;
+
+    let mut evaluate_pair = |i: usize, j: usize, best_inliers: &mut usize, best_err_sum: &mut f64, best_model: &mut Option<(f64, f64, f64)>| {
+        let (sx0, sy0) = src[i];
+        let (sx1, sy1) = src[j];
+        let dsx = sx1 - sx0;
+        let dsy = sy1 - sy0;
+        let denom = dsx * dsx + dsy * dsy;
+        if denom < 16.0 {
+            return;
+        }
+        let (dx0, dy0) = dst[i];
+        let (dx1, dy1) = dst[j];
+        let ddx = dx1 - dx0;
+        let ddy = dy1 - dy0;
+        let scale = (dsx * ddx + dsy * ddy) / denom;
+        if !scale.is_finite() || !(0.01..=100.0).contains(&scale) {
+            return;
+        }
+        let tx = dx0 - scale * sx0;
+        let ty = dy0 - scale * sy0;
+        // 拒绝方向/旋转不一致的样本对
+        let ex1 = scale * sx1 + tx - dx1;
+        let ey1 = scale * sy1 + ty - dy1;
+        if ex1 * ex1 + ey1 * ey1 > thresh_sq {
+            return;
+        }
+
+        let mut inliers = 0usize;
+        let mut err_sum = 0.0f64;
+        for k in 0..n {
+            let ex = scale * src[k].0 + tx - dst[k].0;
+            let ey = scale * src[k].1 + ty - dst[k].1;
+            let e2 = ex * ex + ey * ey;
+            if e2 <= thresh_sq {
+                inliers += 1;
+                err_sum += e2;
+            }
+        }
+        if inliers > *best_inliers || (inliers == *best_inliers && err_sum < *best_err_sum) {
+            *best_inliers = inliers;
+            *best_err_sum = err_sum;
+            *best_model = Some((scale, tx, ty));
+        }
+    };
+
+    if n <= 45 {
+        for i in 0..n {
+            for j in (i + 1)..n {
+                evaluate_pair(i, j, &mut best_inliers, &mut best_err_sum, &mut best_model);
+            }
+        }
+    } else {
+        // 确定性 xorshift64 采样，避免非确定性抖动且无额外依赖
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15 ^ (n as u64);
+        let max_iters = 1000usize;
+        for iter in 0..max_iters {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let i = (rng as usize) % n;
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let mut j = (rng as usize) % (n - 1);
+            if j >= i {
+                j += 1;
+            }
+            evaluate_pair(i, j, &mut best_inliers, &mut best_err_sum, &mut best_model);
+            if iter >= 200 && best_inliers * 100 >= n * 85 {
+                break;
+            }
+        }
+    }
+
+    let (mut scale, mut tx, mut ty) = best_model?;
+    if best_inliers < 4 {
+        return Some(TranslationScaleFit {
+            scale,
+            tx,
+            ty,
+            inliers: best_inliers,
+        });
+    }
+
+    // 两轮内点闭式最小二乘精修
+    let mut final_inliers = best_inliers;
+    for _ in 0..2 {
+        let mut cnt = 0usize;
+        let mut sum_sx = 0.0;
+        let mut sum_sy = 0.0;
+        let mut sum_dx = 0.0;
+        let mut sum_dy = 0.0;
+        for k in 0..n {
+            let ex = scale * src[k].0 + tx - dst[k].0;
+            let ey = scale * src[k].1 + ty - dst[k].1;
+            if ex * ex + ey * ey <= thresh_sq {
+                cnt += 1;
+                sum_sx += src[k].0;
+                sum_sy += src[k].1;
+                sum_dx += dst[k].0;
+                sum_dy += dst[k].1;
+            }
+        }
+        if cnt < 2 {
+            break;
+        }
+        let inv = 1.0 / (cnt as f64);
+        let mean_sx = sum_sx * inv;
+        let mean_sy = sum_sy * inv;
+        let mean_dx = sum_dx * inv;
+        let mean_dy = sum_dy * inv;
+
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for k in 0..n {
+            let ex = scale * src[k].0 + tx - dst[k].0;
+            let ey = scale * src[k].1 + ty - dst[k].1;
+            if ex * ex + ey * ey <= thresh_sq {
+                let csx = src[k].0 - mean_sx;
+                let csy = src[k].1 - mean_sy;
+                let cdx = dst[k].0 - mean_dx;
+                let cdy = dst[k].1 - mean_dy;
+                num += csx * cdx + csy * cdy;
+                den += csx * csx + csy * csy;
+            }
+        }
+        if den < 1e-6 {
+            break;
+        }
+        let new_scale = num / den;
+        if !new_scale.is_finite() || !(0.01..=100.0).contains(&new_scale) {
+            break;
+        }
+        scale = new_scale;
+        tx = mean_dx - scale * mean_sx;
+        ty = mean_dy - scale * mean_sy;
+
+        final_inliers = (0..n)
+            .filter(|&k| {
+                let ex = scale * src[k].0 + tx - dst[k].0;
+                let ey = scale * src[k].1 + ty - dst[k].1;
+                ex * ex + ey * ey <= thresh_sq
+            })
+            .count();
+    }
+
+    Some(TranslationScaleFit {
+        scale,
+        tx,
+        ty,
+        inliers: final_inliers,
+    })
+}

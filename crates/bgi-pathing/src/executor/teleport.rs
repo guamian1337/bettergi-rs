@@ -352,24 +352,58 @@ impl TpTask {
             return Err(format!("拖拽超过上限仍未接近传送点 ({tp_x:.1}, {tp_y:.1})"));
         };
 
-        if Self::confirm_teleport_panel(host)? {
+        let first_outcome = Self::confirm_teleport_panel(host)?;
+        if first_outcome == ConfirmPanelOutcome::Confirmed {
             return Ok(());
         }
 
-        // First click missed the teleport button — retry click once, then slight zoom-in + click.
+        // First click missed the teleport button — close accidental pin popup if present,
+        // then retry click once and fallback to slight zoom-in + re-locate + click.
         let w = bigmap.projection.frame_width;
         let h = bigmap.projection.frame_height;
-        host.on_log(
-            LogLevel::Warn,
-            format!(
-                "TpTask: 首次点击 ({:.0}, {:.0}) 未识别到传送确认按钮，重试点击一次",
-                click_x, click_y
-            ),
-        );
-        host.mouse_left_click_client(click_x.round() as i32, (click_y - 6.0).round() as i32);
+        let mut retry_x = click_x;
+        let mut retry_y = click_y - 6.0;
+        if first_outcome == ConfirmPanelOutcome::AddPinPopup {
+            host.on_log(
+                LogLevel::Warn,
+                format!(
+                    "TpTask: 首次点击 ({:.0}, {:.0}) 误触空地弹出标记面板，关闭面板后重新定位点击",
+                    click_x, click_y
+                ),
+            );
+            host.key_tap(VK_ESCAPE, 40);
+            host.sleep_ms(260);
+            let recovered_bm = match host.capture_bigmap()? {
+                Some(bm) if bm.inliers >= 12 => Some(bm),
+                _ => Self::ensure_bigmap_open(host, tp_x, tp_y).ok(),
+            };
+            if let Some(bm) = recovered_bm
+                && let Some((rx, ry)) = project_bigmap_click(&bm.projection, tp_x, tp_y)
+            {
+                retry_x = rx;
+                retry_y = ry;
+            }
+        } else {
+            host.on_log(
+                LogLevel::Warn,
+                format!(
+                    "TpTask: 首次点击 ({:.0}, {:.0}) 未识别到传送确认按钮，重试点击一次",
+                    click_x, click_y
+                ),
+            );
+        }
+        host.mouse_left_click_client(retry_x.round() as i32, retry_y.round() as i32);
         host.sleep_ms(450);
-        if Self::confirm_teleport_panel(host)? {
+        let second_outcome = Self::confirm_teleport_panel(host)?;
+        if second_outcome == ConfirmPanelOutcome::Confirmed {
             return Ok(());
+        }
+        if second_outcome == ConfirmPanelOutcome::AddPinPopup {
+            host.key_tap(VK_ESCAPE, 40);
+            host.sleep_ms(260);
+            if !matches!(host.capture_bigmap()?, Some(bm) if bm.inliers >= 12) {
+                let _ = Self::ensure_bigmap_open(host, tp_x, tp_y);
+            }
         }
 
         host.on_log(
@@ -382,7 +416,7 @@ impl TpTask {
         {
             host.mouse_left_click_client(rx.round() as i32, ry.round() as i32);
             host.sleep_ms(450);
-            if Self::confirm_teleport_panel(host)? {
+            if Self::confirm_teleport_panel(host)? == ConfirmPanelOutcome::Confirmed {
                 return Ok(());
             }
         }
@@ -635,7 +669,9 @@ impl TpTask {
             .to_ascii_lowercase()
     }
 
-    fn confirm_teleport_panel<H: PathingHost + ?Sized>(host: &mut H) -> Result<bool, String> {
+    fn confirm_teleport_panel<H: PathingHost + ?Sized>(
+        host: &mut H,
+    ) -> Result<ConfirmPanelOutcome, String> {
         let mut clicked_candidates: Vec<(String, i32, i32)> = Vec::new();
         let mut last_hits: Vec<String> = Vec::new();
 
@@ -679,7 +715,24 @@ impl TpTask {
                 );
                 host.mouse_left_click_client(tp_btn.center_x, tp_btn.center_y);
                 host.sleep_ms(200);
-                return Ok(true);
+                return Ok(ConfirmPanelOutcome::Confirmed);
+            }
+
+            let is_add_pin_popup = hits.iter().any(|h| {
+                let norm = Self::normalize_teleport_ocr(&h.text);
+                norm.contains("总标记")
+                    || norm.contains("添加标记")
+                    || norm.contains("自定义标记")
+                    || norm.contains("totalpins")
+            });
+            if is_add_pin_popup {
+                host.on_log(
+                    LogLevel::Warn,
+                    format!(
+                        "TpTask: 检测到自定义标记面板（非传送按钮），跳过剩余重试 OCR: {last_hits:?}"
+                    ),
+                );
+                return Ok(ConfirmPanelOutcome::AddPinPopup);
             }
 
             if attempt < 4
@@ -721,6 +774,13 @@ impl TpTask {
             LogLevel::Warn,
             format!("TpTask: 未识别到「传送」确认按钮，末次 OCR 命中: {last_hits:?}"),
         );
-        Ok(false)
+        Ok(ConfirmPanelOutcome::NotFound)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmPanelOutcome {
+    Confirmed,
+    AddPinPopup,
+    NotFound,
 }
