@@ -63,6 +63,18 @@ fn build_rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Optio
     pb.finish()
 }
 
+/// 可复用的软件渲染像素缓冲（避免每帧重新分配 1080p `Pixmap`）。
+#[derive(Default)]
+pub struct ReusablePixmap {
+    inner: Option<Pixmap>,
+}
+
+impl ReusablePixmap {
+    pub fn new() -> Self {
+        Self { inner: None }
+    }
+}
+
 /// 软件矢量遮罩渲染器。
 pub struct SoftwareMaskRenderer {
     font: FontArc,
@@ -288,6 +300,46 @@ impl SoftwareMaskRenderer {
                 }
             }
         }
+    }
+
+    /// 渲染为 Win32 `UpdateLayeredWindow` 所需的 premultiplied BGRA8 缓冲，
+    /// 复用 `cache` 内的 `Pixmap`（仅尺寸变化时重新分配）。
+    pub fn render_premultiplied_bgra_cached(
+        &self,
+        snap: &MaskSnapshot,
+        size: PxSize,
+        cache: &mut ReusablePixmap,
+        dst: &mut [u8],
+    ) -> Result<(), MaskError> {
+        let w = size.w.max(1);
+        let h = size.h.max(1);
+        let need_new = cache
+            .inner
+            .as_ref()
+            .is_none_or(|p| p.width() != w || p.height() != h);
+        if need_new {
+            let p = Pixmap::new(w, h)
+                .ok_or_else(|| MaskError::Render(format!("allocate pixmap {w}x{h} failed")))?;
+            cache.inner = Some(p);
+        }
+        let pixmap = cache.inner.as_mut().expect("just initialized");
+        self.render_into_pixmap(snap, pixmap);
+        let src = pixmap.data();
+        if dst.len() < src.len() {
+            return Err(MaskError::Render(format!(
+                "dst buffer too small: {} < {}",
+                dst.len(),
+                src.len()
+            )));
+        }
+        for (s, d) in src.chunks_exact(4).zip(dst[..src.len()].chunks_exact_mut(4)) {
+            let a = s[3];
+            d[0] = s[2].min(a); // B
+            d[1] = s[1].min(a); // G
+            d[2] = s[0].min(a); // R
+            d[3] = a; // A
+        }
+        Ok(())
     }
 
     /// 渲染为 Win32 `UpdateLayeredWindow` 所需的 premultiplied BGRA8 缓冲。

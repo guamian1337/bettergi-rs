@@ -752,17 +752,14 @@ impl WgcCapturer {
         let deadline = Instant::now() + FRAME_WAIT_TIMEOUT;
         let need_wait = self.cached_w == 0;
         let Some((frame, frame_gen)) = self.take_produced_frame(need_wait, deadline)? else {
-            if self.cached_w > 0 {
-                return self.checkout_cached_multi_roi(pool, rois);
-            }
+            // Never fall back to `self.cached_bgr` here: `capture_bgr_rois` does not refresh
+            // `cached_bgr`, so slicing it serves a permanently frozen full-frame snapshot
+            // disguised with a fresh `seq`/`captured_at` by callers.
             return Err(CaptureError::FrameNotReady);
         };
 
         if frame_gen != self.current_gen {
             let _ = frame.Close();
-            if self.cached_w > 0 {
-                return self.checkout_cached_multi_roi(pool, rois);
-            }
             return Err(CaptureError::FrameNotReady);
         }
 
@@ -972,57 +969,6 @@ impl WgcCapturer {
                 .copy_from_slice(&self.cached_bgr[s_off..s_off + row_bytes]);
         }
         (rw, rh, out)
-    }
-
-    fn checkout_cached_multi_roi(
-        &self,
-        pool: &FrameBufferPool,
-        rois: &[RoiRect],
-    ) -> Result<FrameView, CaptureError> {
-        let mut patches = Vec::with_capacity(rois.len());
-        let mut total_bytes = 0usize;
-        for roi in rois {
-            if let Some(clamped) = roi.clamp_to(self.cached_w, self.cached_h) {
-                let total_pixels = clamped.width.saturating_mul(clamped.height).max(1);
-                let aligned_patch_bytes = (total_pixels.div_ceil(4) as usize).saturating_mul(12);
-                patches.push(RoiPatch {
-                    rect: clamped,
-                    offset: total_bytes,
-                    stride: (clamped.width as usize).saturating_mul(3),
-                });
-                total_bytes = total_bytes
-                    .checked_add(aligned_patch_bytes)
-                    .ok_or_else(|| CaptureError::Api("Cached Multi-ROI 缓冲区大小溢出".into()))?;
-            }
-        }
-        if patches.is_empty() {
-            return Err(CaptureError::Api("所有 ROI 均超出窗口范围或为空".into()));
-        }
-
-        let src_stride = (self.cached_w as usize) * 3;
-        let mut out = pool.checkout(total_bytes);
-        let dst = out.as_mut_slice();
-        for patch in &patches {
-            let r = patch.rect;
-            let row_bytes = patch.stride;
-            for row in 0..(r.height as usize) {
-                let s_off = ((r.y as usize) + row) * src_stride + (r.x as usize) * 3;
-                let d_off = patch.offset + row * row_bytes;
-                dst[d_off..d_off + row_bytes]
-                    .copy_from_slice(&self.cached_bgr[s_off..s_off + row_bytes]);
-            }
-        }
-
-        let seq = self.shared.telemetry.copied_frames.load(Ordering::Relaxed);
-        Ok(FrameView::from_patches(
-            seq,
-            self.last_ts,
-            self.cached_w,
-            self.cached_h,
-            PixelFormat::Bgr24,
-            patches,
-            out,
-        ))
     }
 
     fn dispatch_on_wgc_thread<F>(&self, f: F) -> Result<(), CaptureError>

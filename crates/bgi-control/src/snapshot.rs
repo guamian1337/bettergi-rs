@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::config::{CharacterProfileSnapshot, CoreConfig, DomainCatalogEntry};
@@ -243,9 +245,9 @@ pub struct RepoCatalogSnapshot {
     pub updating: bool,
     pub progress_text: String,
     #[serde(default)]
-    pub entries: Vec<RepoEntrySummary>,
+    pub entries: Arc<Vec<RepoEntrySummary>>,
     #[serde(default)]
-    pub subscribed_paths: Vec<String>,
+    pub subscribed_paths: Arc<Vec<String>>,
     pub updatable_count: usize,
     #[serde(default)]
     pub entries_rev: u64,

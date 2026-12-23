@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use bgi_mask::software::SoftwareMaskRenderer;
+use bgi_mask::software::{ReusablePixmap, SoftwareMaskRenderer};
 use bgi_mask::{GameWindowState, MaskDrawingBoard, MaskWindowState, PxSize, RectPxI32};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, ClientToScreen,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
-    HGDIOBJ, ReleaseDC, SelectObject, ValidateRect,
+    HDC, HGDIOBJ, ReleaseDC, SelectObject, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -42,12 +42,106 @@ pub enum MaskOverlayMode {
     UpdateLayeredWindow,
 }
 
+struct CachedDib {
+    w: u32,
+    h: u32,
+    hdc_mem: HDC,
+    hbmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u8,
+}
+
+impl CachedDib {
+    unsafe fn ensure(&mut self, hdc_screen: HDC, w: u32, h: u32) -> bool {
+        if self.w == w && self.h == h && !self.hbmp.is_invalid() && !self.bits.is_null() {
+            return true;
+        }
+        self.release();
+        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        if hdc_mem.is_invalid() {
+            return false;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: w * h * 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbmp: HBITMAP =
+            CreateDIBSection(Some(hdc_mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .unwrap_or_default();
+        if hbmp.is_invalid() || bits.is_null() {
+            if !hbmp.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            }
+            let _ = DeleteDC(hdc_mem);
+            return false;
+        }
+        let old_obj = SelectObject(hdc_mem, HGDIOBJ(hbmp.0));
+        self.w = w;
+        self.h = h;
+        self.hdc_mem = hdc_mem;
+        self.hbmp = hbmp;
+        self.old_obj = old_obj;
+        self.bits = bits as *mut u8;
+        true
+    }
+
+    unsafe fn release(&mut self) {
+        if !self.hdc_mem.is_invalid() && !self.hbmp.is_invalid() {
+            let _ = SelectObject(self.hdc_mem, self.old_obj);
+        }
+        if !self.hbmp.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(self.hbmp.0));
+            self.hbmp = HBITMAP::default();
+        }
+        if !self.hdc_mem.is_invalid() {
+            let _ = DeleteDC(self.hdc_mem);
+            self.hdc_mem = HDC::default();
+        }
+        self.old_obj = HGDIOBJ::default();
+        self.bits = std::ptr::null_mut();
+        self.w = 0;
+        self.h = 0;
+    }
+}
+
+impl Default for CachedDib {
+    fn default() -> Self {
+        Self {
+            w: 0,
+            h: 0,
+            hdc_mem: HDC::default(),
+            hbmp: HBITMAP::default(),
+            old_obj: HGDIOBJ::default(),
+            bits: std::ptr::null_mut(),
+        }
+    }
+}
+
+impl Drop for CachedDib {
+    fn drop(&mut self) {
+        unsafe {
+            self.release();
+        }
+    }
+}
+
 /// `MaskOverlay`. `IMaskWindowHost` + `SoftwareMaskRenderer`。
 pub struct MaskOverlay {
     hwnd: HWND,
     mode: MaskOverlayMode,
     renderer: SoftwareMaskRenderer,
-    bgra_buf: Vec<u8>,
+    pixmap_cache: ReusablePixmap,
+    dib_cache: CachedDib,
     board: Arc<MaskDrawingBoard>,
     last_version: u64,
     width_px: u32,
@@ -136,7 +230,8 @@ impl MaskOverlay {
             hwnd,
             mode,
             renderer,
-            bgra_buf: Vec::new(),
+            pixmap_cache: ReusablePixmap::new(),
+            dib_cache: CachedDib::default(),
             board,
             last_version: u64::MAX,
             width_px: 1,
@@ -231,79 +326,59 @@ impl MaskOverlay {
 
     fn render_update_layered_window(&mut self, snap: &bgi_mask::MaskSnapshot) -> bool {
         let (snap2, size) = self.prepare_snapshot(snap);
-        if let Err(e) = self
-            .renderer
-            .render_premultiplied_bgra(&snap2, size, &mut self.bgra_buf)
-        {
-            tracing::warn!("遮罩软件渲染失败: {e}");
-            return false;
-        }
+        let w = size.w.max(1);
+        let h = size.h.max(1);
         unsafe {
-            self.update_layered_window_bgra(size.w, size.h);
-        }
-        true
-    }
-
-    /// `CreateDIBSection` + `UpdateLayeredWindow(ULW_ALPHA)`. `AC_SRC_OVER`, `AC_SRC_ALPHA`.
-    unsafe fn update_layered_window_bgra(&self, w: u32, h: u32) {
-        let premultiplied_bgra = &self.bgra_buf;
-        let hdc_screen = GetDC(None);
-        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w as i32,
-                biHeight: -(h as i32), // top-down
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                biSizeImage: w * h * 4,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let hbmp: HBITMAP =
-            CreateDIBSection(Some(hdc_mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-                .unwrap_or_default();
-        if !hbmp.is_invalid() && !bits.is_null() {
-            std::ptr::copy_nonoverlapping(
-                premultiplied_bgra.as_ptr(),
-                bits as *mut u8,
-                premultiplied_bgra.len(),
-            );
-            let old = SelectObject(hdc_mem, HGDIOBJ(hbmp.0));
-            let size = windows::Win32::Foundation::SIZE {
-                cx: w as i32,
-                cy: h as i32,
+            let hdc_screen = GetDC(None);
+            let ok = if self.dib_cache.ensure(hdc_screen, w, h) {
+                let len = (w as usize) * (h as usize) * 4;
+                let dst = std::slice::from_raw_parts_mut(self.dib_cache.bits, len);
+                match self.renderer.render_premultiplied_bgra_cached(
+                    &snap2,
+                    size,
+                    &mut self.pixmap_cache,
+                    dst,
+                ) {
+                    Ok(()) => {
+                        let win_size = windows::Win32::Foundation::SIZE {
+                            cx: w as i32,
+                            cy: h as i32,
+                        };
+                        let pt = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+                        let blend = BLENDFUNCTION {
+                            BlendOp: AC_SRC_OVER as u8,
+                            BlendFlags: 0,
+                            SourceConstantAlpha: 255,
+                            AlphaFormat: AC_SRC_ALPHA as u8,
+                        };
+                        let pos = self
+                            .game_bounds
+                            .map(|b| windows::Win32::Foundation::POINT { x: b.x, y: b.y })
+                            .unwrap_or(pt);
+                        let _ = UpdateLayeredWindow(
+                            self.hwnd,
+                            Some(hdc_screen),
+                            Some(&pos),
+                            Some(&win_size),
+                            Some(self.dib_cache.hdc_mem),
+                            Some(&pt),
+                            COLORREF(0),
+                            Some(&blend),
+                            ULW_ALPHA,
+                        );
+                        true
+                    }
+                    Err(e) => {
+                        tracing::warn!("遮罩软件渲染失败: {e}");
+                        false
+                    }
+                }
+            } else {
+                false
             };
-            let pt = windows::Win32::Foundation::POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            let pos = self
-                .game_bounds
-                .map(|b| windows::Win32::Foundation::POINT { x: b.x, y: b.y })
-                .unwrap_or(pt);
-            let _ = UpdateLayeredWindow(
-                self.hwnd,
-                Some(hdc_screen),
-                Some(&pos),
-                Some(&size),
-                Some(hdc_mem),
-                Some(&pt),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-            let _ = SelectObject(hdc_mem, old);
-            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            let _ = ReleaseDC(None, hdc_screen);
+            ok
         }
-        let _ = DeleteDC(hdc_mem);
-        let _ = ReleaseDC(None, hdc_screen);
     }
 
     /// `IMaskWindowHost::attach`.

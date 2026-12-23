@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 #[cfg(test)]
 use std::time::Instant;
@@ -626,6 +626,13 @@ impl TeyvatMiniMapLocalizer {
             .collect();
         manifests.sort();
 
+        struct LayerLoadJob {
+            item: LayerManifestItem,
+            color_path: PathBuf,
+            gray_path: PathBuf,
+        }
+
+        let mut jobs = Vec::new();
         for json_path in manifests {
             let text = fs::read_to_string(&json_path)?;
             let Ok(items) = serde_json::from_str::<Vec<LayerManifestItem>>(&text) else {
@@ -663,64 +670,136 @@ impl TeyvatMiniMapLocalizer {
                 if !color_path.exists() {
                     continue;
                 }
-                let (lazy_bytes, lazy_size) = match self.fine_gray_mode {
-                    FineGrayMode::Resident | FineGrayMode::SparseTile => {
-                        if !gray_path.exists() {
-                            continue;
-                        }
-                        (None, None)
-                    }
-                    FineGrayMode::LazyLru => {
-                        let bytes = match fs::read(&gray_path) {
-                            Ok(b) => b,
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                            Err(e) => return Err(e.into()),
-                        };
-                        let size = image_dims_from_bytes(&bytes).ok_or_else(|| {
-                            CvError::InvalidImage(format!("无法读取 gray 尺寸: {gray_path:?}"))
-                        })?;
-                        (Some(Arc::new(bytes)), Some(size))
-                    }
-                };
-                let color_mat = imread(&*color_path.to_string_lossy(), IMREAD_COLOR)?;
-                if color_mat.empty() {
+                if matches!(
+                    self.fine_gray_mode,
+                    FineGrayMode::Resident | FineGrayMode::SparseTile
+                ) && !gray_path.exists()
+                {
                     continue;
                 }
-                let (gray_size, sparse_fine) = match self.fine_gray_mode {
-                    FineGrayMode::Resident => {
-                        let gray_mat = imread(&*gray_path.to_string_lossy(), IMREAD_GRAYSCALE)?;
-                        if gray_mat.empty() {
-                            continue;
-                        }
-                        let size = (gray_mat.cols(), gray_mat.rows());
-                        self.fine_cache.push_back((loaded.len(), gray_mat));
-                        (size, None)
+                jobs.push(LayerLoadJob {
+                    item,
+                    color_path,
+                    gray_path,
+                });
+            }
+        }
+
+        let fine_gray_mode = self.fine_gray_mode;
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 6)
+            .min(jobs.len().max(1));
+        let next_idx = AtomicUsize::new(0);
+        let worker_errors = std::sync::Mutex::new(None::<CvError>);
+        let results: Vec<std::sync::Mutex<Option<(TemplateMapLayer, Option<Mat>)>>> =
+            (0..jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+
+        let load_one = |job: &LayerLoadJob| -> Result<Option<(TemplateMapLayer, Option<Mat>)>, CvError> {
+            let (lazy_bytes, lazy_size) = match fine_gray_mode {
+                FineGrayMode::Resident | FineGrayMode::SparseTile => (None, None),
+                FineGrayMode::LazyLru => {
+                    let bytes = match fs::read(&job.gray_path) {
+                        Ok(b) => b,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                        Err(e) => return Err(e.into()),
+                    };
+                    let size = image_dims_from_bytes(&bytes).ok_or_else(|| {
+                        CvError::InvalidImage(format!("无法读取 gray 尺寸: {:?}", job.gray_path))
+                    })?;
+                    (Some(Arc::new(bytes)), Some(size))
+                }
+            };
+            let color_mat = imread(&*job.color_path.to_string_lossy(), IMREAD_COLOR)?;
+            if color_mat.empty() {
+                return Ok(None);
+            }
+            let (gray_size, sparse_fine, resident_gray) = match fine_gray_mode {
+                FineGrayMode::Resident => {
+                    let gray_mat = imread(&*job.gray_path.to_string_lossy(), IMREAD_GRAYSCALE)?;
+                    if gray_mat.empty() {
+                        return Ok(None);
                     }
-                    FineGrayMode::SparseTile => {
-                        let gray_mat = imread(&*gray_path.to_string_lossy(), IMREAD_GRAYSCALE)?;
-                        if gray_mat.empty() {
-                            continue;
-                        }
-                        let size = (gray_mat.cols(), gray_mat.rows());
-                        let sparse = SparseTileGrayMap::from_gray_mat(&gray_mat, 0)?;
-                        (size, Some(sparse))
+                    let size = (gray_mat.cols(), gray_mat.rows());
+                    (size, None, Some(gray_mat))
+                }
+                FineGrayMode::SparseTile => {
+                    let gray_mat = imread(&*job.gray_path.to_string_lossy(), IMREAD_GRAYSCALE)?;
+                    if gray_mat.empty() {
+                        return Ok(None);
                     }
-                    FineGrayMode::LazyLru => (lazy_size.unwrap(), None),
-                };
-                let coarse_matcher =
-                    FastSqDiffMatcher::new(&color_mat, Size::new(ROUGH_SIZE, ROUGH_SIZE))?;
-                loaded.push(TemplateMapLayer {
-                    layer_id: item.layer_id,
-                    floor: item.floor,
-                    scale: item.scale,
-                    name: item.name,
-                    left: item.left,
-                    top: item.top,
+                    let size = (gray_mat.cols(), gray_mat.rows());
+                    let sparse = SparseTileGrayMap::from_gray_mat(&gray_mat, 0)?;
+                    (size, Some(sparse), None)
+                }
+                FineGrayMode::LazyLru => (lazy_size.unwrap(), None, None),
+            };
+            let coarse_matcher =
+                FastSqDiffMatcher::new(&color_mat, Size::new(ROUGH_SIZE, ROUGH_SIZE))?;
+            Ok(Some((
+                TemplateMapLayer {
+                    layer_id: job.item.layer_id.clone(),
+                    floor: job.item.floor,
+                    scale: job.item.scale,
+                    name: job.item.name.clone(),
+                    left: job.item.left,
+                    top: job.item.top,
                     coarse_matcher,
                     gray_bytes: lazy_bytes,
                     sparse_fine,
                     gray_size,
+                },
+                resident_gray,
+            )))
+        };
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    if cancel.load(Ordering::Relaxed)
+                        || worker_errors.lock().unwrap().is_some()
+                    {
+                        break;
+                    }
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= jobs.len() {
+                        break;
+                    }
+                    match load_one(&jobs[i]) {
+                        Ok(item) => {
+                            *results[i].lock().unwrap() = item;
+                        }
+                        Err(e) => {
+                            let mut g = worker_errors.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            break;
+                        }
+                    }
                 });
+            }
+        });
+
+        if cancel.load(Ordering::Relaxed) {
+            self.fine_cache.clear();
+            self.fine_gray_cap = 0;
+            self.tile_cache.clear();
+            self.spatial_grid.clear();
+            self.tier_layers = [Vec::new(), Vec::new(), Vec::new()];
+            return Ok(false);
+        }
+        if let Some(err) = worker_errors.into_inner().unwrap() {
+            return Err(err);
+        }
+
+        for slot in results {
+            if let Some((layer, resident_gray)) = slot.into_inner().unwrap() {
+                if let Some(gray_mat) = resident_gray {
+                    self.fine_cache.push_back((loaded.len(), gray_mat));
+                }
+                loaded.push(layer);
             }
         }
 

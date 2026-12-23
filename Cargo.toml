@@ -102,8 +102,9 @@ codegen-units = 16
 
 [profile.release]
 codegen-units = 16
+debug = 1
 incremental = true
-strip = "debuginfo"
+strip = false
 
 [patch.crates-io]
 opencv-binding-generator = { path = "vendor/opencv-binding-generator" }

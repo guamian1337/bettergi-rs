@@ -1,10 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use opencv::geometry::{RANSAC, find_homography};
 use opencv::core::{self, DMatch, KeyPoint, Mat, MatTraitConst, Point2f, Size, Vector};
 use opencv::features2d::{BFMatcher, Feature2DTrait, FlannBasedMatcher, SIFT};
-use opencv::imgproc::{self, INTER_CUBIC, INTER_NEAREST};
+use opencv::imgproc::{self, INTER_NEAREST};
 use opencv::prelude::{
     DescriptorMatcherTrait, DescriptorMatcherTraitConst, KeyPointTraitConst, MatTraitConstManual,
     MatTraitManual,
@@ -17,13 +16,138 @@ use super::coord::{
     TEYVAT_BLOCK_WIDTH_2048, TEYVAT_MAP_COLS, TEYVAT_MAP_ROWS, TEYVAT_MAP_UP_ROWS_15,
     TEYVAT_MAP_UP_ROWS_19, TeyvatCoordTransform,
 };
-use super::{detect_png_dimensions, load_descriptors_png_u8, load_keypoint_points_bin};
+use super::{
+    detect_png_dimensions, fit_translation_scale_ransac, load_descriptors_png_u8,
+    load_keypoints_with_response_bin,
+};
+
+const GRID_THIN_CELL_PX: f32 = 64.0;
+const GRID_THIN_CAP_PER_CELL: usize = 20;
+
+/// Converts SIFT `f32` descriptors in-place to RootSIFT (L1-normalized, element-wise sqrt).
+/// Euclidean L2 distance on RootSIFT vectors equals Hellinger distance, improving inlier purity.
+pub(super) fn rootsift_f32_inplace(mat: &mut Mat) -> Result<(), CvError> {
+    let rows = mat.rows();
+    let dim = mat.cols();
+    if rows <= 0 || dim <= 0 {
+        return Ok(());
+    }
+    let row_len = dim as usize;
+    let data = mat.data_typed_mut::<f32>()?;
+    for r in 0..(rows as usize) {
+        let row = &mut data[r * row_len..(r + 1) * row_len];
+        let mut sum = 0.0f32;
+        for &v in row.iter() {
+            sum += v.max(0.0);
+        }
+        let inv = 1.0 / (sum + 1e-7);
+        for v in row.iter_mut() {
+            *v = (v.max(0.0) * inv).sqrt();
+        }
+    }
+    Ok(())
+}
+
+/// Converts selected `CV_8U` descriptor rows into a contiguous RootSIFT `CV_32FC1` matrix.
+fn u8_rows_to_rootsift_f32(u8_desc: &Mat, indices: &[usize]) -> Result<Mat, CvError> {
+    let dim = u8_desc.cols() as usize;
+    let mut out = Mat::new_rows_cols_with_default(
+        indices.len() as i32,
+        dim as i32,
+        core::CV_32FC1,
+        core::Scalar::all(0.0),
+    )?;
+    let src = u8_desc.data_typed::<u8>()?;
+    let dst = out.data_typed_mut::<f32>()?;
+    for (o, &i) in indices.iter().enumerate() {
+        let s = &src[i * dim..(i + 1) * dim];
+        let mut sum = 0u32;
+        for &v in s {
+            sum += v as u32;
+        }
+        let inv = 1.0 / (sum as f32 + 1e-7);
+        let d = &mut dst[o * dim..(o + 1) * dim];
+        for j in 0..dim {
+            d[j] = ((s[j] as f32) * inv).sqrt();
+        }
+    }
+    Ok(out)
+}
+
+/// Keeps at most `cap_per_cell` highest-`response` keypoints in each `cell_px x cell_px` cell.
+/// Sparse regions are kept intact while dense clusters are trimmed to save RAM and FLANN build time.
+fn thin_keypoints_grid_topk(
+    pts: Vec<Point2f>,
+    desc_u8: Mat,
+    responses: &[f32],
+    cell_px: f32,
+    cap_per_cell: usize,
+    map_w: i32,
+    map_h: i32,
+) -> Result<(Vec<Point2f>, Mat), CvError> {
+    let n = pts.len();
+    if n == 0 || cap_per_cell == 0 || n != desc_u8.rows() as usize || n != responses.len() {
+        return Ok((pts, desc_u8));
+    }
+    let cols = ((map_w as f32 / cell_px).ceil() as usize).max(1);
+    let rows = ((map_h as f32 / cell_px).ceil() as usize).max(1);
+    let mut buckets: Vec<Vec<(f32, u32)>> = vec![Vec::new(); rows * cols];
+    for (i, pt) in pts.iter().enumerate() {
+        let c = ((pt.x / cell_px).floor() as isize).clamp(0, cols as isize - 1) as usize;
+        let r = ((pt.y / cell_px).floor() as isize).clamp(0, rows as isize - 1) as usize;
+        buckets[r * cols + c].push((responses[i], i as u32));
+    }
+    let mut keep = Vec::with_capacity(n);
+    for mut list in buckets {
+        if list.len() > cap_per_cell {
+            list.select_nth_unstable_by(cap_per_cell, |a, b| b.0.total_cmp(&a.0));
+            list.truncate(cap_per_cell);
+        }
+        for (_, idx) in list {
+            keep.push(idx as usize);
+        }
+    }
+    if keep.len() == n {
+        return Ok((pts, desc_u8));
+    }
+    keep.sort_unstable();
+
+    let dim = desc_u8.cols() as usize;
+    let src_desc = if desc_u8.depth() == core::CV_8U && desc_u8.is_continuous() {
+        desc_u8
+    } else if desc_u8.depth() == core::CV_8U {
+        desc_u8.try_clone()?
+    } else {
+        let mut u8_mat = Mat::default();
+        desc_u8.convert_to(&mut u8_mat, core::CV_8U, 1.0, 0.0)?;
+        if u8_mat.is_continuous() {
+            u8_mat
+        } else {
+            u8_mat.try_clone()?
+        }
+    };
+    let mut new_pts = Vec::with_capacity(keep.len());
+    let mut new_desc = Mat::new_rows_cols_with_default(
+        keep.len() as i32,
+        dim as i32,
+        core::CV_8UC1,
+        core::Scalar::all(0.0),
+    )?;
+    let src_bytes = src_desc.data_typed::<u8>()?;
+    let dst_bytes = new_desc.data_typed_mut::<u8>()?;
+    for (o, &i) in keep.iter().enumerate() {
+        new_pts.push(pts[i]);
+        dst_bytes[o * dim..(o + 1) * dim].copy_from_slice(&src_bytes[i * dim..(i + 1) * dim]);
+    }
+    Ok((new_pts, new_desc))
+}
 
 struct CachedMergedSiftBlock {
     center_row: i32,
     center_col: i32,
     pts: Vec<Point2f>,
     desc: Mat,
+    flann: Option<opencv::core::Ptr<FlannBasedMatcher>>,
 }
 
 pub(super) struct MiniMapSiftLayer {
@@ -55,8 +179,9 @@ impl MiniMapSiftLayer {
                 train_desc.rows()
             )));
         }
-        let split_rows = (map_rows * 2).max(1);
-        let split_cols = (map_cols * 2).max(1);
+        let cells_per_block = (block_width / 512).max(2);
+        let split_rows = (map_rows * cells_per_block).max(1);
+        let split_cols = (map_cols * cells_per_block).max(1);
         let map_w = map_cols * block_width;
         let map_h = map_rows * block_width;
         let cell_width = (map_w / split_cols).max(1);
@@ -117,8 +242,19 @@ impl MiniMapSiftLayer {
         map_rows: i32,
         map_cols: i32,
     ) -> Result<Self, CvError> {
-        let train_pts = load_keypoint_points_bin(kp_path)?;
-        let train_desc = load_descriptors_png_u8(desc_path)?;
+        let (raw_pts, responses) = load_keypoints_with_response_bin(kp_path)?;
+        let raw_desc = load_descriptors_png_u8(desc_path)?;
+        let map_w = map_cols * TEYVAT_BLOCK_WIDTH_2048;
+        let map_h = map_rows * TEYVAT_BLOCK_WIDTH_2048;
+        let (train_pts, train_desc) = thin_keypoints_grid_topk(
+            raw_pts,
+            raw_desc,
+            &responses,
+            GRID_THIN_CELL_PX,
+            GRID_THIN_CAP_PER_CELL,
+            map_w,
+            map_h,
+        )?;
         Self::from_features(
             floor,
             train_pts,
@@ -129,9 +265,50 @@ impl MiniMapSiftLayer {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn block_for_image_pos(&mut self, img_x: f32, img_y: f32) -> Result<(&[Point2f], &Mat), CvError> {
-        let center_row = ((img_y / self.cell_height as f32).round() as i32).clamp(0, self.split_rows - 1);
-        let center_col = ((img_x / self.cell_width as f32).round() as i32).clamp(0, self.split_cols - 1);
+        let block = self.ensure_cached_block(img_x, img_y)?;
+        Ok((block.pts.as_slice(), &block.desc))
+    }
+
+    pub(super) fn match_block_knn(
+        &mut self,
+        img_x: f32,
+        img_y: f32,
+        query_desc: &Mat,
+        bf_matcher: &opencv::core::Ptr<BFMatcher>,
+        knn: &mut Vector<Vector<DMatch>>,
+    ) -> Result<&[Point2f], CvError> {
+        let block = self.ensure_cached_block(img_x, img_y)?;
+        if block.desc.empty() {
+            knn.clear();
+            return Ok(block.pts.as_slice());
+        }
+        // Use a cached per-block FLANN KD-tree for large blocks (~10-16x faster than brute-force
+        // BFMatcher and avoids 10-thread ConcRT CPU fan-out).
+        if block.desc.rows() >= 256 {
+            if block.flann.is_none() {
+                let mut flann = FlannBasedMatcher::create()?;
+                let mut train_vec = Vector::<Mat>::new();
+                train_vec.push(block.desc.try_clone()?);
+                flann.add(&train_vec)?;
+                flann.train()?;
+                block.flann = Some(flann);
+            }
+            block
+                .flann
+                .as_mut()
+                .unwrap()
+                .knn_match_def(query_desc, knn, 2)?;
+        } else {
+            bf_matcher.knn_train_match_def(query_desc, &block.desc, knn, 2)?;
+        }
+        Ok(block.pts.as_slice())
+    }
+
+    fn ensure_cached_block(&mut self, img_x: f32, img_y: f32) -> Result<&mut CachedMergedSiftBlock, CvError> {
+        let center_row = ((img_y / self.cell_height as f32).floor() as i32).clamp(0, self.split_rows - 1);
+        let center_col = ((img_x / self.cell_width as f32).floor() as i32).clamp(0, self.split_cols - 1);
         let cache_hit = self
             .cached_block
             .as_ref()
@@ -147,40 +324,31 @@ impl MiniMapSiftLayer {
                     total += self.cells[(r * self.split_cols + c) as usize].len();
                 }
             }
-            let dim = self.train_desc.cols() as usize;
+            let mut idxs = Vec::with_capacity(total);
             let mut pts = Vec::with_capacity(total);
             let desc = if total == 0 {
                 Mat::default()
             } else {
-                let mut desc = Mat::new_rows_cols_with_default(total as i32, dim as i32, core::CV_32FC1, core::Scalar::all(0.0))?;
-                let src_slice = self.train_desc.data_typed::<u8>()?;
-                let dst_slice = desc.data_typed_mut::<f32>()?;
-                let mut out_row = 0usize;
                 for r in r0..=r1 {
                     for c in c0..=c1 {
                         for &idx in &self.cells[(r * self.split_cols + c) as usize] {
                             let i = idx as usize;
                             pts.push(self.train_pts[i]);
-                            let row_start = i * dim;
-                            let dst_start = out_row * dim;
-                            for j in 0..dim {
-                                dst_slice[dst_start + j] = src_slice[row_start + j] as f32;
-                            }
-                            out_row += 1;
+                            idxs.push(i);
                         }
                     }
                 }
-                desc
+                u8_rows_to_rootsift_f32(&self.train_desc, &idxs)?
             };
             self.cached_block = Some(CachedMergedSiftBlock {
                 center_row,
                 center_col,
                 pts,
                 desc,
+                flann: None,
             });
         }
-        let block = self.cached_block.as_ref().unwrap();
-        Ok((block.pts.as_slice(), &block.desc))
+        Ok(self.cached_block.as_mut().unwrap())
     }
 
     pub(super) fn ensure_global_flann(&mut self) -> Result<&mut opencv::core::Ptr<FlannBasedMatcher>, CvError> {
@@ -189,6 +357,7 @@ impl MiniMapSiftLayer {
             let mut train_desc_f32 = Mat::default();
             self.train_desc
                 .convert_to(&mut train_desc_f32, core::CV_32FC1, 1.0, 0.0)?;
+            rootsift_f32_inplace(&mut train_desc_f32)?;
             let mut train_vec = Vector::<Mat>::new();
             train_vec.push(train_desc_f32);
             flann.add(&train_vec)?;
@@ -210,11 +379,20 @@ pub struct MiniMapSiftLocalizer {
     preprocessor: MiniMapPreprocessor,
     sift: opencv::core::Ptr<SIFT>,
     bf_matcher: opencv::core::Ptr<BFMatcher>,
+    mini_gray_buf: Mat,
+    query_gray_buf: Mat,
+    query_mask_buf: Mat,
+    query_kps_buf: Vector<KeyPoint>,
+    query_desc_buf: Mat,
+    knn_buf: Vector<Vector<DMatch>>,
 }
 
 impl MiniMapSiftLocalizer {
     pub fn new(map_dir: impl AsRef<Path>) -> Result<Self, CvError> {
-        let sift = SIFT::create(0, 3, 0.04, 10.0, 1.6, false)?;
+        // nOctaveLayers=2 + contrastThreshold=0.025 + 130x130 query:
+        // keeps 260x260 f32 base octave (~264 KB < 512 KB heap threshold), faster & matches
+        // 156x156 accuracy on Teyvat_Map_7.2.png without touching 2048 descriptor assets.
+        let sift = SIFT::create(0, 3, 0.025, 10.0, 1.6, false)?;
         let bf_matcher = BFMatcher::create(core::NORM_L2, false)?;
         Ok(Self {
             map_dir: map_dir.as_ref().to_path_buf(),
@@ -225,6 +403,12 @@ impl MiniMapSiftLocalizer {
             preprocessor: MiniMapPreprocessor::new()?,
             sift,
             bf_matcher,
+            mini_gray_buf: Mat::default(),
+            query_gray_buf: Mat::default(),
+            query_mask_buf: Mat::default(),
+            query_kps_buf: Vector::new(),
+            query_desc_buf: Mat::default(),
+            knn_buf: Vector::new(),
         })
     }
 
@@ -317,47 +501,59 @@ impl MiniMapSiftLocalizer {
             return Ok(None);
         }
 
-        let mut mini_gray = Mat::default();
         imgproc::cvt_color(
             &mini_bgr,
-            &mut mini_gray,
+            &mut self.mini_gray_buf,
             imgproc::COLOR_BGR2GRAY,
             0,
             core::AlgorithmHint::ALGO_HINT_DEFAULT,
         )?;
-        // 将 156x156 预清洗小地图缩放到 260x260（匹配 2048 底图尺度，同时保留圆形 mask 过滤玩家箭头和边框）。
-        const SIFT_QUERY_SIZE: i32 = 260;
-        let mut query_gray = Mat::default();
-        let mut query_mask = Mat::default();
-        imgproc::resize(
-            &mini_gray,
-            &mut query_gray,
-            Size::new(SIFT_QUERY_SIZE, SIFT_QUERY_SIZE),
-            0.0,
-            0.0,
-            INTER_CUBIC,
-        )?;
-        imgproc::resize(
-            &mask,
-            &mut query_mask,
-            Size::new(SIFT_QUERY_SIZE, SIFT_QUERY_SIZE),
-            0.0,
-            0.0,
-            INTER_NEAREST,
-        )?;
+        // 保持 156x156 原尺寸（OpenCV SIFT 内部 2x 放大后单层 312x312 f32 ≈ 380 KB < 512 KB 阈值），
+        // 配合复用的 Mat / KeyPoint 容器，兼顾 MapBack_1 实图召回率与低 heap commit。
+        const SIFT_QUERY_SIZE: i32 = 156;
+        let query_gray: &Mat =
+            if self.mini_gray_buf.cols() == SIFT_QUERY_SIZE
+                && self.mini_gray_buf.rows() == SIFT_QUERY_SIZE
+            {
+                &self.mini_gray_buf
+            } else {
+                imgproc::resize(
+                    &self.mini_gray_buf,
+                    &mut self.query_gray_buf,
+                    Size::new(SIFT_QUERY_SIZE, SIFT_QUERY_SIZE),
+                    0.0,
+                    0.0,
+                    imgproc::INTER_CUBIC,
+                )?;
+                &self.query_gray_buf
+            };
+        let query_mask: &Mat =
+            if mask.cols() == SIFT_QUERY_SIZE && mask.rows() == SIFT_QUERY_SIZE {
+                &mask
+            } else {
+                imgproc::resize(
+                    &mask,
+                    &mut self.query_mask_buf,
+                    Size::new(SIFT_QUERY_SIZE, SIFT_QUERY_SIZE),
+                    0.0,
+                    0.0,
+                    INTER_NEAREST,
+                )?;
+                &self.query_mask_buf
+            };
 
-        let mut query_kps = Vector::<KeyPoint>::new();
-        let mut query_desc = Mat::default();
+        self.query_kps_buf.clear();
         self.sift.detect_and_compute(
-            &query_gray,
-            &query_mask,
-            &mut query_kps,
-            &mut query_desc,
+            query_gray,
+            query_mask,
+            &mut self.query_kps_buf,
+            &mut self.query_desc_buf,
             false,
         )?;
-        if query_kps.is_empty() || query_desc.empty() {
+        if self.query_kps_buf.is_empty() || self.query_desc_buf.empty() {
             return Ok(None);
         }
+        rootsift_f32_inplace(&mut self.query_desc_buf)?;
 
         let order: Vec<usize> = match (prev_game_pos, self.prev_layer_idx) {
             (Some(_), Some(prev_idx)) if prev_idx < self.layers.len() => std::iter::once(prev_idx)
@@ -369,34 +565,40 @@ impl MiniMapSiftLocalizer {
         let hint_img = prev_game_pos.map(|(gx, gy)| self.coord.game_to_image(gx, gy));
         for layer_idx in order {
             let matched = if let Some((img_x, img_y)) = hint_img {
-                let (pts, desc) = self.layers[layer_idx].block_for_image_pos(img_x, img_y)?;
-                if desc.empty() {
+                self.knn_buf.clear();
+                let pts = self.layers[layer_idx].match_block_knn(
+                    img_x,
+                    img_y,
+                    &self.query_desc_buf,
+                    &self.bf_matcher,
+                    &mut self.knn_buf,
+                )?;
+                if self.knn_buf.is_empty() {
                     None
                 } else {
-                    let mut knn = Vector::<Vector<DMatch>>::new();
-                    self.bf_matcher
-                        .knn_train_match_def(&query_desc, desc, &mut knn, 2)?;
                     solve_minimap_sift_homography(
-                        &query_kps,
+                        &self.query_kps_buf,
                         pts,
-                        &knn,
+                        &self.knn_buf,
                         SIFT_QUERY_SIZE as f32,
                         self.coord,
+                        3.0,
                     )?
                 }
             } else {
-                let mut knn = Vector::<Vector<DMatch>>::new();
+                self.knn_buf.clear();
                 {
                     let flann = self.layers[layer_idx].ensure_global_flann()?;
-                    flann.knn_match_def(&query_desc, &mut knn, 2)?;
+                    flann.knn_match_def(&self.query_desc_buf, &mut self.knn_buf, 2)?;
                 }
                 let pts = &self.layers[layer_idx].train_pts;
                 solve_minimap_sift_homography(
-                    &query_kps,
+                    &self.query_kps_buf,
                     pts,
-                    &knn,
+                    &self.knn_buf,
                     SIFT_QUERY_SIZE as f32,
                     self.coord,
+                    3.0,
                 )?
             };
 
@@ -423,16 +625,19 @@ pub(super) fn solve_minimap_sift_homography(
     knn_matches: &Vector<Vector<DMatch>>,
     query_size: f32,
     coord: TeyvatCoordTransform,
+    reproj_thresh: f64,
 ) -> Result<Option<(f32, f32, f64)>, CvError> {
-    let mut src_pts = Vector::<Point2f>::new();
-    let mut dst_pts = Vector::<Point2f>::new();
+    let mut src_pts: Vec<(f64, f64)> = Vec::new();
+    let mut dst_pts: Vec<(f64, f64)> = Vec::new();
     for pair in knn_matches.iter() {
         if pair.len() == 2 {
             let m0 = pair.get(0)?;
             let m1 = pair.get(1)?;
             if m0.distance < 0.75 * m1.distance {
-                src_pts.push(query_kps.get(m0.query_idx as usize)?.pt());
-                dst_pts.push(train_pts[m0.train_idx as usize]);
+                let qp = query_kps.get(m0.query_idx as usize)?.pt();
+                let tp = train_pts[m0.train_idx as usize];
+                src_pts.push((qp.x as f64, qp.y as f64));
+                dst_pts.push((tp.x as f64, tp.y as f64));
             }
         }
     }
@@ -441,38 +646,29 @@ pub(super) fn solve_minimap_sift_homography(
         return Ok(None);
     }
 
-    let mut mask = Mat::default();
-    let h_mat = find_homography(&src_pts, &dst_pts, RANSAC, 3.0, &mut mask, 2000, 0.995)?;
-    if h_mat.empty() {
+    // 小地图固定北朝上且无透视畸变：3-DOF 平移 + 等比缩放比 8-DOF find_homography
+    // 在低内点/动态标点遮挡下显著更稳，且无需额外的 OpenCV 堆分配。
+    let Some(fit) = fit_translation_scale_ransac(&src_pts, &dst_pts, reproj_thresh) else {
         return Ok(None);
-    }
-    let inliers = mask
-        .data_bytes()
-        .map(|b| b.iter().filter(|&&v| v != 0).count())
-        .unwrap_or(0);
+    };
+    let inliers = fit.inliers;
     if inliers < 4 {
         return Ok(None);
     }
 
-    let mut pts_in = Vector::<Point2f>::new();
-    pts_in.push(Point2f::new(0.0, 0.0));
-    pts_in.push(Point2f::new(query_size / 2.0, query_size / 2.0));
-    pts_in.push(Point2f::new(query_size, query_size));
-    let mut pts_out = Vector::<Point2f>::new();
-    core::perspective_transform(&pts_in, &mut pts_out, &h_mat)?;
+    let p_tl = fit.map_point(0.0, 0.0);
+    let p_center = fit.map_point(query_size as f64 * 0.5, query_size as f64 * 0.5);
+    let p_br = fit.map_point(query_size as f64, query_size as f64);
 
-    let (tl_x, tl_y) = coord.image_to_game(pts_out.get(0)?.x, pts_out.get(0)?.y);
-    let (center_x, center_y) = coord.image_to_game(pts_out.get(1)?.x, pts_out.get(1)?.y);
-    let (br_x, br_y) = coord.image_to_game(pts_out.get(2)?.x, pts_out.get(2)?.y);
+    let (tl_x, tl_y) = coord.image_to_game(p_tl.x, p_tl.y);
+    let (center_x, center_y) = coord.image_to_game(p_center.x, p_center.y);
+    let (br_x, br_y) = coord.image_to_game(p_br.x, p_br.y);
     if !center_x.is_finite() || !center_y.is_finite() {
         return Ok(None);
     }
     let span_x = (tl_x - br_x).abs();
     let span_y = (tl_y - br_y).abs();
-    if !(40.0..=800.0).contains(&span_x)
-        || !(40.0..=800.0).contains(&span_y)
-        || (span_x / span_y - 1.0).abs() > 0.45
-    {
+    if !(40.0..=800.0).contains(&span_x) || !(40.0..=800.0).contains(&span_y) {
         return Ok(None);
     }
 

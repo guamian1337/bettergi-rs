@@ -43,6 +43,38 @@ pub fn frame_to_bgr_mat(
     }
 }
 
+/// Zero-copy read-only BGR24 view over `bytes` scoped to closure `f` (falls back to conversion for BGRA).
+pub fn with_frame_bgr_view<R>(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    is_bgr24: bool,
+    f: impl FnOnce(&Mat) -> Result<R, CvError>,
+) -> Result<R, CvError> {
+    if is_bgr24 {
+        let expected = (width as usize) * (height as usize) * 3;
+        if width == 0 || height == 0 || bytes.len() < expected {
+            return Err(CvError::InvalidImage(format!(
+                "期望至少 {expected} 字节 BGR24 ({width}x{height})，实际 {}",
+                bytes.len()
+            )));
+        }
+        let view = unsafe {
+            Mat::new_rows_cols_with_data_unsafe(
+                height as i32,
+                width as i32,
+                core::CV_8UC3,
+                bytes.as_ptr() as *mut std::ffi::c_void,
+                (width as usize) * 3,
+            )
+        }?;
+        f(&view)
+    } else {
+        let bgr = bgra_to_bgr_mat(bytes, width, height)?;
+        f(&bgr)
+    }
+}
+
 pub fn bgra_to_bgr_mat(bgra: &[u8], width: u32, height: u32) -> Result<Mat, CvError> {
     let expected = (width as usize) * (height as usize) * 4;
     if width == 0 || height == 0 || bgra.len() < expected {

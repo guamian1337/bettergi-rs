@@ -1,16 +1,38 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use bgi_control::LogLevel;
 
 use crate::planner::{
-    PlannedWaypoint, StuckMonitor, distance_2d, signed_angle_diff_deg, target_orientation_deg,
-    turn_mouse_dx,
+    CameraTurnGainEstimator, PlannedWaypoint, StuckMonitor, distance_2d, signed_angle_diff_deg,
+    target_orientation_deg, turn_mouse_dx,
 };
 
 use super::{
     MinimapObservation, MotionStatus, PathExecutor, PathingHost, VK_A, VK_D, VK_LSHIFT, VK_S,
     VK_SPACE, VK_W, VK_X,
 };
+
+/// Process-wide learned camera turn sensitivity in `px / (deg * dpi_scale)` (`0.0` = uncalibrated).
+static LEARNED_UNIT_PX_PER_DEG: AtomicU32 = AtomicU32::new(0);
+
+fn load_turn_gain_estimator() -> CameraTurnGainEstimator {
+    let bits = LEARNED_UNIT_PX_PER_DEG.load(Ordering::Relaxed);
+    let seed = if bits == 0 {
+        None
+    } else {
+        Some(f32::from_bits(bits))
+    };
+    CameraTurnGainEstimator::from_seed(seed)
+}
+
+fn store_turn_gain_estimator(est: &CameraTurnGainEstimator) {
+    if est.updated()
+        && let Some(val) = est.unit_px_per_deg()
+    {
+        LEARNED_UNIT_PX_PER_DEG.store(val.to_bits(), Ordering::Relaxed);
+    }
+}
 
 impl PathExecutor {
     pub(super) fn locate_minimap_retry<H: PathingHost + ?Sized>(
@@ -30,6 +52,32 @@ impl PathExecutor {
         Ok(None)
     }
 
+    fn poll_minimap_for_turn<H: PathingHost + ?Sized>(
+        host: &mut H,
+        wait_first_frame: bool,
+    ) -> Result<(Option<(f32, f32)>, u32), String> {
+        let max_wait = if wait_first_frame {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis(120)
+        };
+        let poll_started = Instant::now();
+        let mut misses = 0u32;
+        loop {
+            if host.is_cancelled() {
+                return Err("已取消".to_string());
+            }
+            if let Some(orient) = host.capture_camera_orientation()? {
+                return Ok((Some(orient), misses));
+            }
+            misses += 1;
+            if poll_started.elapsed() >= max_wait {
+                return Ok((None, misses));
+            }
+            host.sleep_ms(12);
+        }
+    }
+
     pub(super) fn wait_until_rotated_to<H: PathingHost + ?Sized>(
         host: &mut H,
         target_angle: f32,
@@ -37,26 +85,111 @@ impl PathExecutor {
         max_tries: usize,
     ) -> Result<(), String> {
         let dpi = host.dpi_scale();
+        let started = Instant::now();
+        let mut gain = load_turn_gain_estimator();
         let mut last_diff = None;
-        for _ in 0..max_tries {
+        let mut last_cam: Option<f32> = None;
+        let mut last_conf = None;
+        let mut prev_move: Option<(i32, f32)> = None;
+        let mut stale_retries = 0usize;
+        let mut skip_observe_after_stale = false;
+        let mut total_dx: i32 = 0;
+        let mut missed = 0u32;
+        for attempt in 1..=max_tries {
             if host.is_cancelled() {
                 return Err("已取消".to_string());
             }
-            let Some(obs) = host.capture_minimap(None)? else {
-                host.sleep_ms(50);
+            let (obs_opt, poll_misses) = Self::poll_minimap_for_turn(host, prev_move.is_some())?;
+            missed = missed.saturating_add(poll_misses);
+            let Some((camera_angle, camera_confidence)) = obs_opt else {
+                host.on_log(
+                    LogLevel::Debug,
+                    format!(
+                        "[转头] try={attempt}/{max_tries} target={target_angle:.1}° 未获取到小地图 (missed={missed})"
+                    ),
+                );
                 continue;
             };
-            let diff = signed_angle_diff_deg(obs.camera_angle, target_angle);
+            if let Some((last_dx, prev_cam)) = prev_move {
+                let delta_cam = signed_angle_diff_deg(camera_angle, prev_cam);
+                let big_move = last_dx.abs() >= (150.0 * dpi.max(0.5)).round() as i32;
+                // Guard against a single post-move frame captured before the game rendered the turn
+                // (e.g. right after teleport), which would otherwise stack duplicate large moves.
+                if big_move && delta_cam.abs() < 0.3 {
+                    if stale_retries < 2 {
+                        stale_retries += 1;
+                        host.on_log(
+                            LogLevel::Debug,
+                            format!(
+                                "[转头] try={attempt}/{max_tries} cam={camera_angle:.1}° 大步后视角未动 (dx={last_dx})，额外等待渲染 ({stale_retries}/2)"
+                            ),
+                        );
+                        host.sleep_ms(60);
+                        continue;
+                    }
+                    // Exhausted stale wait; skip observing the next frame because delayed motion
+                    // from this move may stack onto the next move.
+                    skip_observe_after_stale = true;
+                } else if skip_observe_after_stale {
+                    skip_observe_after_stale = false;
+                } else if camera_confidence >= 0.60 {
+                    // Only learn camera gain from confident angle readings so low-confidence
+                    // terrain (e.g. grass/snow) cannot pull the gain estimate into oscillation.
+                    gain.observe(last_dx, prev_cam, camera_angle, dpi);
+                }
+                stale_retries = 0;
+                prev_move = None;
+            }
+            let diff = signed_angle_diff_deg(camera_angle, target_angle);
             last_diff = Some(diff);
+            last_cam = Some(camera_angle);
+            last_conf = Some(camera_confidence);
             if diff.abs() < max_diff {
+                store_turn_gain_estimator(&gain);
+                host.on_log(
+                    LogLevel::Debug,
+                    format!(
+                        "[转头] 完成 try={attempt}/{max_tries} cam={camera_angle:.1}° (conf={camera_confidence:.2}) target={target_angle:.1}° diff={diff:+.1}° total_dx={total_dx} dpi={dpi:.2} gain={} missed={missed} 耗时={}ms",
+                        gain.unit_px_per_deg()
+                            .map(|g| format!("{g:.2}"))
+                            .unwrap_or_else(|| "-".to_string()),
+                        started.elapsed().as_millis()
+                    ),
+                );
                 return Ok(());
             }
-            let dx = turn_mouse_dx(diff, dpi);
+            let dx = gain.turn_dx(diff, dpi);
+            total_dx = total_dx.saturating_add(dx);
+            host.on_log(
+                LogLevel::Debug,
+                format!(
+                    "[转头] try={attempt}/{max_tries} cam={camera_angle:.1}° (conf={camera_confidence:.2}) target={target_angle:.1}° diff={diff:+.1}° dx={dx} dpi={dpi:.2} gain={}",
+                    gain.unit_px_per_deg()
+                        .map(|g| format!("{g:.2}"))
+                        .unwrap_or_else(|| "-".to_string()),
+                ),
+            );
             if dx != 0 {
                 host.mouse_move_rel(dx, 0);
+                prev_move = Some((dx, camera_angle));
+                // Wait past the observed end-to-end game render + WGC latency (~120ms) so the
+                // next sample sees the settled post-turn angle instead of mid-turn frames.
+                host.sleep_ms(120);
+            } else {
+                host.sleep_ms(12);
             }
-            host.sleep_ms(45);
         }
+        store_turn_gain_estimator(&gain);
+        host.on_log(
+            LogLevel::Debug,
+            format!(
+                "[转头] 超时 tries={max_tries} missed={missed} last_cam={last_cam:?} last_conf={last_conf:?} target={target_angle:.1}° last_diff={last_diff:?} total_dx={total_dx} dpi={dpi:.2} gain={} 耗时={}ms",
+                gain.unit_px_per_deg()
+                    .map(|g| format!("{g:.2}"))
+                    .unwrap_or_else(|| "-".to_string()),
+                started.elapsed().as_millis()
+            ),
+        );
         Err(match last_diff {
             Some(diff) => format!("转向失败: 目标 {target_angle:.1}°，最后偏差 {diff:.1}°"),
             None => "转向失败: 未能获取小地图朝向".to_string(),
@@ -79,7 +212,26 @@ impl PathExecutor {
     ) -> Result<(), String> {
         let wp = &item.waypoint;
         let idx1 = item.index + 1;
-        let initial = Self::locate_minimap_retry(host, None, 6)?
+        let mut initial_opt = None;
+        for attempt in 1..=6 {
+            let obs = Self::locate_minimap_retry(host, None, 2)?
+                .ok_or_else(|| format!("[{idx1}/{total}] 小地图初始定位失败"))?;
+            let d = distance_2d(obs.game_x as f64, obs.game_y as f64, wp.x, wp.y);
+            if d <= 250.0 || attempt == 6 {
+                initial_opt = Some(obs);
+                break;
+            }
+            host.on_log(
+                LogLevel::Warn,
+                format!(
+                    "[{idx1}/{total}] 初始定位距目标过远 ({:.1},{:.1}) -> ({:.1},{:.1})={d:.1}，重置提示重试 #{attempt}",
+                    obs.game_x, obs.game_y, wp.x, wp.y
+                ),
+            );
+            host.reset_minimap_prev_pos();
+            host.sleep_ms(120);
+        }
+        let initial = initial_opt
             .ok_or_else(|| format!("[{idx1}/{total}] 小地图初始定位失败"))?;
 
         let init_dist = distance_2d(initial.game_x as f64, initial.game_y as f64, wp.x, wp.y);
@@ -212,8 +364,11 @@ impl PathExecutor {
                 too_far_count = 0;
             }
 
-            // 非攀爬状态下才检测卡死脱困（对齐 C# PathExecutor.cs:869）。
-            if wp.move_mode != "climb" && stuck.observe((obs.game_x as f64, obs.game_y as f64)) {
+            // 非攀爬状态下才检测卡死脱困（对齐 C# PathExecutor.cs:869），同时检查实际运动状态
+            // 以防在 walk/run/dash 点位上爬墙时误触发脱困按 X 掉墙。
+            if wp.move_mode == "climb" || obs.motion == MotionStatus::Climb {
+                stuck.reset();
+            } else if stuck.observe((obs.game_x as f64, obs.game_y as f64)) {
                 // 对齐 C# _inTrap：跨点位、跨段重试累计，不清零；第 3 次抛错走段重试。
                 *in_trap += 1;
                 if *in_trap > 2 {
@@ -262,6 +417,13 @@ impl PathExecutor {
                     .rem_euclid(360.0);
             let diff = signed_angle_diff_deg(obs.camera_angle, target_angle);
             if diff.abs() > 38.0 {
+                host.on_log(
+                    LogLevel::Debug,
+                    format!(
+                        "[{idx1}/{total}] 触发原地转头 cam={:.1}° (conf={:.2}) target={target_angle:.1}° diff={diff:+.1}° offset={angle_offset:+.1}° dist={dist:.1} motion={:?}",
+                        obs.camera_angle, obs.camera_confidence, obs.motion
+                    ),
+                );
                 host.key_up(VK_W);
                 if sprint_held {
                     host.mouse_right_up();

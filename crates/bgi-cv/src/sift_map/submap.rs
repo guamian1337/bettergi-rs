@@ -12,7 +12,7 @@ use crate::orientation::MiniMapPreprocessor;
 use crate::teyvat_minimap::MiniMapMatchOutput;
 use super::bigmap::BigMapRectMatch;
 use super::coord::{SceneMapKind, SubMapSpec, TeyvatCoordTransform};
-use super::minimap::{MiniMapSiftLayer, solve_minimap_sift_homography};
+use super::minimap::{MiniMapSiftLayer, rootsift_f32_inplace, solve_minimap_sift_homography};
 use super::{fit_translation_scale_ransac, load_descriptors_png_u8, load_keypoint_points_bin};
 
 /// 非提瓦特子地图统一 SIFT 定位器（同时支持大地图与小地图，覆盖渊下宫/层岩/旧日之海/远古圣山/空之神殿/霜月）。
@@ -29,6 +29,7 @@ pub struct SubMapSiftMatcher {
     prev_layer_idx: Option<usize>,
     preprocessor: MiniMapPreprocessor,
     sift: opencv::core::Ptr<SIFT>,
+    minimap_sift: opencv::core::Ptr<SIFT>,
     bf_matcher: opencv::core::Ptr<BFMatcher>,
 }
 
@@ -41,6 +42,7 @@ impl SubMapSiftMatcher {
             CvError::InvalidImage("SubMapSiftMatcher 仅用于非提瓦特子地图".to_string())
         })?;
         let sift = SIFT::create(0, 3, 0.04, 10.0, 1.6, false)?;
+        let minimap_sift = SIFT::create(0, 3, 0.025, 10.0, 1.6, false)?;
         let bf_matcher = BFMatcher::create(core::NORM_L2, false)?;
         Ok(Self {
             kind,
@@ -51,6 +53,7 @@ impl SubMapSiftMatcher {
             prev_layer_idx: None,
             preprocessor: MiniMapPreprocessor::new()?,
             sift,
+            minimap_sift,
             bf_matcher,
         })
     }
@@ -226,18 +229,21 @@ impl SubMapSiftMatcher {
         let frame_width = frame_bgr_or_gray.cols().max(1) as u32;
         let frame_height = frame_bgr_or_gray.rows().max(1) as u32;
 
-        let mut gray = Mat::default();
-        if frame_bgr_or_gray.channels() == 3 {
+        let gray_buf;
+        let gray: &Mat = if frame_bgr_or_gray.channels() == 3 {
+            let mut m = Mat::default();
             imgproc::cvt_color(
                 frame_bgr_or_gray,
-                &mut gray,
+                &mut m,
                 imgproc::COLOR_BGR2GRAY,
                 0,
                 core::AlgorithmHint::ALGO_HINT_DEFAULT,
             )?;
+            gray_buf = m;
+            &gray_buf
         } else {
-            gray = frame_bgr_or_gray.try_clone()?;
-        }
+            frame_bgr_or_gray
+        };
 
         // 1024 级子地图使用 0.5x 缩放（相对 1080p）提取特征，兼顾速度与精度。
         let resize_scale = if frame_height >= 720 {
@@ -247,7 +253,7 @@ impl SubMapSiftMatcher {
         };
         let mut resized = Mat::default();
         imgproc::resize(
-            &gray,
+            gray,
             &mut resized,
             Size::new(0, 0),
             resize_scale,
@@ -273,6 +279,7 @@ impl SubMapSiftMatcher {
                 self.kind.as_str()
             )));
         }
+        rootsift_f32_inplace(&mut query_desc)?;
 
         let mut best_match: Option<BigMapRectMatch> = None;
         let mut last_err = None;
@@ -399,33 +406,51 @@ impl SubMapSiftMatcher {
             0,
             core::AlgorithmHint::ALGO_HINT_DEFAULT,
         )?;
-        const SIFT_QUERY_SIZE: i32 = 260;
-        let mut query_img = Mat::default();
-        imgproc::resize(
-            &mini_gray,
-            &mut query_img,
-            Size::new(SIFT_QUERY_SIZE, SIFT_QUERY_SIZE),
-            0.0,
-            0.0,
-            INTER_CUBIC,
-        )?;
-        let mut query_mask = Mat::default();
-        imgproc::resize(
-            &mask,
-            &mut query_mask,
-            Size::new(SIFT_QUERY_SIZE, SIFT_QUERY_SIZE),
-            0.0,
-            0.0,
-            INTER_NEAREST,
-        )?;
+        // 子地图底图为 1024 级：直接用 156x156 原尺寸 + contrastThreshold=0.025 + 3-DOF 拟合，
+        // 避免无意义的 156->260 放大导致 SIFT 内部 2x 层超 512 KB 阈值。
+        const SIFT_QUERY_SIZE: i32 = 156;
+        let resized_img;
+        let query_img = if mini_gray.cols() == SIFT_QUERY_SIZE && mini_gray.rows() == SIFT_QUERY_SIZE
+        {
+            &mini_gray
+        } else {
+            let mut tmp = Mat::default();
+            imgproc::resize(
+                &mini_gray,
+                &mut tmp,
+                Size::new(SIFT_QUERY_SIZE, SIFT_QUERY_SIZE),
+                0.0,
+                0.0,
+                INTER_CUBIC,
+            )?;
+            resized_img = tmp;
+            &resized_img
+        };
+        let resized_mask;
+        let query_mask = if mask.cols() == SIFT_QUERY_SIZE && mask.rows() == SIFT_QUERY_SIZE {
+            &mask
+        } else {
+            let mut tmp = Mat::default();
+            imgproc::resize(
+                &mask,
+                &mut tmp,
+                Size::new(SIFT_QUERY_SIZE, SIFT_QUERY_SIZE),
+                0.0,
+                0.0,
+                INTER_NEAREST,
+            )?;
+            resized_mask = tmp;
+            &resized_mask
+        };
 
         let mut query_kps = Vector::<KeyPoint>::new();
         let mut query_desc = Mat::default();
-        self.sift
-            .detect_and_compute(&query_img, &query_mask, &mut query_kps, &mut query_desc, false)?;
+        self.minimap_sift
+            .detect_and_compute(query_img, query_mask, &mut query_kps, &mut query_desc, false)?;
         if query_kps.len() < 7 || query_desc.empty() {
             return Ok(None);
         }
+        rootsift_f32_inplace(&mut query_desc)?;
 
         let mut order: Vec<usize> = (0..self.layers.len()).collect();
         if let Some(prev_idx) = self.prev_layer_idx
@@ -437,17 +462,22 @@ impl SubMapSiftMatcher {
         for layer_idx in order {
             let matched = if let Some((px, py)) = prev_world {
                 let (img_x, img_y) = self.coord.game_to_image(px, py);
-                let (pts, desc) = self.layers[layer_idx].block_for_image_pos(img_x, img_y)?;
-                if pts.len() >= 7 && !desc.empty() {
-                    let mut knn = Vector::<Vector<DMatch>>::new();
-                    self.bf_matcher
-                        .knn_train_match_def(&query_desc, desc, &mut knn, 2)?;
+                let mut knn = Vector::<Vector<DMatch>>::new();
+                let pts = self.layers[layer_idx].match_block_knn(
+                    img_x,
+                    img_y,
+                    &query_desc,
+                    &self.bf_matcher,
+                    &mut knn,
+                )?;
+                if pts.len() >= 7 && !knn.is_empty() {
                     solve_minimap_sift_homography(
                         &query_kps,
                         pts,
                         &knn,
                         SIFT_QUERY_SIZE as f32,
                         self.coord,
+                        2.0,
                     )?
                 } else {
                     None
@@ -465,6 +495,7 @@ impl SubMapSiftMatcher {
                     &knn,
                     SIFT_QUERY_SIZE as f32,
                     self.coord,
+                    2.0,
                 )?
             };
 

@@ -38,6 +38,12 @@ fn main() {
 
     let variants = [
         (
+            "PP-OCRv6_tiny",
+            paddle_root.join(r"Det\V6\PP-OCRv6_tiny_det_infer\slim.onnx"),
+            paddle_root.join(r"Rec\V6\PP-OCRv6_tiny_rec_infer\slim.onnx"),
+            paddle_root.join(r"Rec\V6\PP-OCRv6_tiny_rec_infer\inference.yml"),
+        ),
+        (
             "PP-OCRv6_small",
             paddle_root.join(r"Det\V6\PP-OCRv6_small_det_infer\slim.onnx"),
             paddle_root.join(r"Rec\V6\PP-OCRv6_small_rec_infer\slim.onnx"),

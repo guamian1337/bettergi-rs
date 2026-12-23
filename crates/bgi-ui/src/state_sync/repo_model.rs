@@ -291,7 +291,7 @@ pub(crate) fn sync_repo_entries_to_window(
     } else {
         let mut xor = 0u64;
         let mut sum = 0u64;
-        for p in &snap.repo_catalog.subscribed_paths {
+        for p in snap.repo_catalog.subscribed_paths.iter() {
             let mut h = DefaultHasher::new();
             p.hash(&mut h);
             let hv = h.finish();
@@ -332,7 +332,7 @@ pub(crate) fn sync_repo_entries_to_window(
             }
         }
         let mut groups = BTreeSet::new();
-        for e in &snap.repo_catalog.entries {
+        for e in snap.repo_catalog.entries.iter() {
             if repo_matches_category(e, cat) && !e.parent_folder.is_empty() {
                 let g = repo_parent_group(&e.parent_folder);
                 if !g.is_empty() {
@@ -373,7 +373,7 @@ pub(crate) fn sync_repo_entries_to_window(
             w.global::<RepoStore>().set_repo_folder_idx(0);
         }
         let mut folders = BTreeSet::new();
-        for e in &snap.repo_catalog.entries {
+        for e in snap.repo_catalog.entries.iter() {
             if repo_matches_category(e, cat) && !e.parent_folder.is_empty() {
                 if let Some(target_group) = selected_group
                     && repo_parent_group(&e.parent_folder) != target_group
@@ -522,7 +522,7 @@ mod tests {
 
     fn sample_snapshot() -> Arc<UiSnapshot> {
         let mut snap = UiSnapshot::default();
-        snap.repo_catalog.entries = vec![
+        snap.repo_catalog.entries = Arc::new(vec![
             mk_entry(
                 "pathing/蒙德/清心.json",
                 "Pathing",
@@ -563,7 +563,7 @@ mod tests {
                 true,
                 &["tcg"],
             ),
-        ];
+        ]);
         Arc::new(snap)
     }
 

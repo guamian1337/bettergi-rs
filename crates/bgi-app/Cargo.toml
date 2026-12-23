@@ -8,6 +8,12 @@ license.workspace = true
 name = "bettergi"
 path = "src/main.rs"
 
+[features]
+default = []
+# Switch global allocator from mimalloc to OS System allocator (HeapAlloc) so WPR Heap tracing
+# captures both Rust and C++ (OpenCV/ONNX) allocations in one unified trace.
+sys-alloc = []
+
 [dependencies]
 bgi-capture = { path = "../bgi-capture" }
 bgi-control = { path = "../bgi-control" }

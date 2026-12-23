@@ -53,17 +53,32 @@ pub fn lz4_compress_block(input: &[u8]) -> Vec<u8> {
         return Vec::new();
     }
     let mut dst = Vec::with_capacity(input.len() / 2 + 16);
+    let mut hash_table = [0u32; LZ4_HASH_SIZE];
+    lz4_compress_block_into(input, &mut dst, &mut hash_table);
+    dst
+}
+
+/// Appends a standard LZ4 block for `input` directly into `dst`, reusing `hash_table`.
+fn lz4_compress_block_into(
+    input: &[u8],
+    dst: &mut Vec<u8>,
+    hash_table: &mut [u32; LZ4_HASH_SIZE],
+) {
+    if input.is_empty() {
+        return;
+    }
     if input.len() < LZ4_MF_LIMIT {
-        emit_literals(&mut dst, input);
-        return dst;
+        emit_literals(dst, input);
+        return;
     }
 
-    let mut hash_table = [0u32; LZ4_HASH_SIZE];
+    hash_table.fill(0);
     let limit = input.len() - LZ4_MF_LIMIT;
     let match_limit = input.len() - LZ4_LAST_LITERALS;
 
     let mut anchor = 0usize;
     let mut ip = 0usize;
+    let mut step_acc = 1u32 << 6;
 
     while ip <= limit {
         let cur = read_u32_le(input, ip);
@@ -72,13 +87,17 @@ pub fn lz4_compress_block(input: &[u8]) -> Vec<u8> {
         hash_table[h] = (ip + 1) as u32;
 
         if prev_plus1 == 0 {
-            ip += 1;
+            let step = (step_acc >> 6) as usize;
+            step_acc += 1;
+            ip += step;
             continue;
         }
         let match_pos = (prev_plus1 - 1) as usize;
         let offset = ip - match_pos;
         if offset == 0 || offset > LZ4_MAX_OFFSET || read_u32_le(input, match_pos) != cur {
-            ip += 1;
+            let step = (step_acc >> 6) as usize;
+            step_acc += 1;
+            ip += step;
             continue;
         }
 
@@ -94,16 +113,17 @@ pub fn lz4_compress_block(input: &[u8]) -> Vec<u8> {
         let token = ((lit_len.min(15) as u8) << 4) | (ml_code.min(15) as u8);
         dst.push(token);
         if lit_len >= 15 {
-            write_lz4_len(&mut dst, lit_len - 15);
+            write_lz4_len(dst, lit_len - 15);
         }
         dst.extend_from_slice(&input[anchor..ip]);
         dst.extend_from_slice(&(offset as u16).to_le_bytes());
         if ml_code >= 15 {
-            write_lz4_len(&mut dst, ml_code - 15);
+            write_lz4_len(dst, ml_code - 15);
         }
 
         ip += match_len;
         anchor = ip;
+        step_acc = 1u32 << 6;
 
         if ip <= limit {
             let h_prev = lz4_hash(read_u32_le(input, ip.saturating_sub(2)));
@@ -111,8 +131,7 @@ pub fn lz4_compress_block(input: &[u8]) -> Vec<u8> {
         }
     }
 
-    emit_literals(&mut dst, &input[anchor..]);
-    dst
+    emit_literals(dst, &input[anchor..]);
 }
 
 /// Decompresses a standard LZ4 block into a `Vec<u8>` of length `expected_len`.
@@ -325,6 +344,7 @@ impl SparseTileGrayMap {
         let mut arena = Vec::new();
         let mut tiles = Vec::with_capacity(total_tiles);
         let mut raw_buf = Vec::with_capacity((TILE_SIZE * TILE_SIZE) as usize);
+        let mut hash_table = Box::new([0u32; LZ4_HASH_SIZE]);
 
         for ty in 0..tiles_y {
             let y0 = ty * TILE_SIZE;
@@ -349,13 +369,13 @@ impl SparseTileGrayMap {
                 if all_fill {
                     tiles.push(TileEntry::EMPTY);
                 } else {
-                    let compressed = lz4_compress_block(&raw_buf);
-                    let offset = u32::try_from(arena.len())
+                    let start = arena.len();
+                    lz4_compress_block_into(&raw_buf, &mut arena, &mut hash_table);
+                    let offset = u32::try_from(start)
                         .map_err(|_| CvError::InvalidImage("LZ4 arena 超过 4GiB 上限".into()))?;
-                    let len = u32::try_from(compressed.len())
+                    let len = u32::try_from(arena.len() - start)
                         .map_err(|_| CvError::InvalidImage("单个 LZ4 瓦片超过 4GiB".into()))?;
                     let raw_len = raw_buf.len() as u32;
-                    arena.extend_from_slice(&compressed);
                     tiles.push(TileEntry {
                         offset,
                         len,

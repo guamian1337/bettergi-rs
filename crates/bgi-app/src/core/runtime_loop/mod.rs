@@ -593,7 +593,12 @@ pub(super) async fn run_core_loop(
             }, if use_event_select => {
                 match res {
                     Ok(()) => {
-                        if force_trigger_eval || last_event_capture.elapsed() >= preview_interval {
+                        // Allow ~6ms jitter margin so 60Hz frames (e.g. 3 x 16.67ms = 50ms)
+                        // arriving at 49.x ms aren't dropped to the next frame (15-16.6 FPS).
+                        let event_gate = preview_interval
+                            .saturating_sub(Duration::from_millis(6))
+                            .max(Duration::from_millis(1));
+                        if force_trigger_eval || last_event_capture.elapsed() >= event_gate {
                             last_event_capture = tokio::time::Instant::now();
                             SelectAction::CaptureTick
                         } else {

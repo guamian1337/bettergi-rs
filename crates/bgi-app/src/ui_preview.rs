@@ -218,11 +218,11 @@ fn sample_snapshot() -> UiSnapshot {
         updatable_count: 2,
         entries_rev: 1,
         sub_rev: 1,
-        subscribed_paths: vec![
+        subscribed_paths: std::sync::Arc::new(vec![
             "pathing/璃月/渌华池/202璃月-渌华池3.json".to_string(),
             "js/AutoClaimMail".to_string(),
-        ],
-        entries: vec![
+        ]),
+        entries: std::sync::Arc::new(vec![
             RepoEntrySummary {
                 rel_path: "pathing/璃月/渌华池/202璃月-渌华池3.json".to_string(),
                 category: "Pathing".to_string(),
@@ -251,7 +251,7 @@ fn sample_snapshot() -> UiSnapshot {
                 has_update: false,
                 subscribed: true,
             },
-        ],
+        ]),
     };
 
     snap.js_scripts = vec![bgi_control::JsScriptSummary {

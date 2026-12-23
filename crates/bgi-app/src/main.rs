@@ -36,6 +36,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use bgi_control::{CoreCommand, UiSnapshot, create_control_bus};
+#[cfg(not(feature = "sys-alloc"))]
 use mimalloc::MiMalloc;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -51,8 +52,13 @@ use crate::core::spawn_core_actor;
 use crate::tray::{TrayHost, WM_APP_CAPTURE_ONCE, WM_APP_EMERGENCY_STOP, WM_APP_OPEN_UI};
 use crate::ui_host::{UiHost, show_main_window_from_any_thread};
 
+#[cfg(not(feature = "sys-alloc"))]
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
+
+#[cfg(feature = "sys-alloc")]
+#[global_allocator]
+static GLOBAL: std::alloc::System = std::alloc::System;
 
 const OVERLAY_SYNC_TIMER_ID: usize = 9001;
 

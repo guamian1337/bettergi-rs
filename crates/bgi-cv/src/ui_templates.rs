@@ -387,60 +387,114 @@ impl UiScreenMatcher {
         let tl_h = top_left_bgr.rows();
         let mut screens = UiScreens::default();
         if tl_w > 0 && tl_h > 0 {
-            let mut tl_gray = Mat::default();
-            imgproc::cvt_color(
-                top_left_bgr,
-                &mut tl_gray,
-                COLOR_BGR2GRAY,
-                0,
-                core::AlgorithmHint::ALGO_HINT_DEFAULT,
-            )?;
-            if let Some(roi) = clamp_roi(0, 0, full_w / 4, full_h / 4, tl_w, tl_h) {
-                screens.paimon_menu =
-                    probe_in_gray(&tl_gray, roi, &self.paimon_menu, scale, SCREEN_THRESHOLD)?
-                        .hit
-                        .is_some();
-                screens.in_domain =
-                    probe_in_gray(&tl_gray, roi, &self.in_domain, scale, SCREEN_THRESHOLD)?
-                        .hit
-                        .is_some();
-            }
-            if let Some(roi) = clamp_roi(
-                0,
-                0,
-                (150.0 * scale).round() as i32,
-                (120.0 * scale).round() as i32,
-                tl_w,
-                tl_h,
-            ) {
-                screens.cooking_page =
-                    probe_in_gray(&tl_gray, roi, &self.cook_icon, scale, SCREEN_THRESHOLD)?
-                        .hit
-                        .is_some();
-            }
-            if let Some(roi) = clamp_roi(0, 0, full_w / 3, full_h / 8, tl_w, tl_h) {
-                screens.talk = probe_in_gray(&tl_gray, roi, &self.talk, scale, SCREEN_THRESHOLD)?
-                    .hit
-                    .is_some();
-            }
+            UI_MATCH_SCRATCH.with(|cell| -> Result<(), CvError> {
+                let mut scratch = cell.borrow_mut();
+                let UiMatchScratch {
+                    tl_gray,
+                    inv_gray: _,
+                    match_res: res_buf,
+                } = &mut *scratch;
+                imgproc::cvt_color(
+                    top_left_bgr,
+                    tl_gray,
+                    COLOR_BGR2GRAY,
+                    0,
+                    core::AlgorithmHint::ALGO_HINT_DEFAULT,
+                )?;
+                let tl_gray: &Mat = tl_gray;
+                // Keep per-call matchTemplate tile area small (~200x135) so OpenCV's internal
+                // CV_64F sum/sqsum & DFT scratch stays well below Windows Heap's 512 KB
+                // VirtualAlloc threshold while preserving 100% identical ROI coverage.
+                const UI_TILE_W: i32 = 200;
+                const UI_TILE_H: i32 = 135;
+                if let Some(roi) = clamp_roi(0, 0, full_w / 4, full_h / 4, tl_w, tl_h) {
+                    screens.paimon_menu = probe_in_gray_tiled_with_buf(
+                        tl_gray,
+                        roi,
+                        &self.paimon_menu,
+                        scale,
+                        SCREEN_THRESHOLD,
+                        UI_TILE_W,
+                        UI_TILE_H,
+                        res_buf,
+                    )?;
+                    screens.in_domain = probe_in_gray_tiled_with_buf(
+                        tl_gray,
+                        roi,
+                        &self.in_domain,
+                        scale,
+                        SCREEN_THRESHOLD,
+                        UI_TILE_W,
+                        UI_TILE_H,
+                        res_buf,
+                    )?;
+                }
+                if let Some(roi) = clamp_roi(
+                    0,
+                    0,
+                    (150.0 * scale).round() as i32,
+                    (120.0 * scale).round() as i32,
+                    tl_w,
+                    tl_h,
+                ) {
+                    screens.cooking_page = probe_in_gray_tiled_with_buf(
+                        tl_gray,
+                        roi,
+                        &self.cook_icon,
+                        scale,
+                        SCREEN_THRESHOLD,
+                        UI_TILE_W,
+                        UI_TILE_H,
+                        res_buf,
+                    )?;
+                }
+                if let Some(roi) = clamp_roi(0, 0, full_w / 3, full_h / 8, tl_w, tl_h) {
+                    screens.talk = probe_in_gray_tiled_with_buf(
+                        tl_gray,
+                        roi,
+                        &self.talk,
+                        scale,
+                        SCREEN_THRESHOLD,
+                        UI_TILE_W,
+                        UI_TILE_H,
+                        res_buf,
+                    )?;
+                }
+                Ok(())
+            })?;
         }
         if let Some(inv) = inventory_bgr {
             let inv_w = inv.cols();
             let inv_h = inv.rows();
             if inv_w > 0 && inv_h > 0 {
-                let mut inv_gray = Mat::default();
-                imgproc::cvt_color(
-                    inv,
-                    &mut inv_gray,
-                    COLOR_BGR2GRAY,
-                    0,
-                    core::AlgorithmHint::ALGO_HINT_DEFAULT,
-                )?;
-                let roi = Rect::new(0, 0, inv_w, inv_h);
-                screens.inventory =
-                    probe_gray_roi(&inv_gray, roi, &self.inventory, scale, SCREEN_THRESHOLD)?
-                        .hit
-                        .is_some();
+                UI_MATCH_SCRATCH.with(|cell| -> Result<(), CvError> {
+                    let mut scratch = cell.borrow_mut();
+                    let UiMatchScratch {
+                        tl_gray: _,
+                        inv_gray,
+                        match_res: res_buf,
+                    } = &mut *scratch;
+                    imgproc::cvt_color(
+                        inv,
+                        inv_gray,
+                        COLOR_BGR2GRAY,
+                        0,
+                        core::AlgorithmHint::ALGO_HINT_DEFAULT,
+                    )?;
+                    let inv_gray: &Mat = inv_gray;
+                    let roi = Rect::new(0, 0, inv_w, inv_h);
+                    screens.inventory = probe_in_gray_tiled_with_buf(
+                        inv_gray,
+                        roi,
+                        &self.inventory,
+                        scale,
+                        SCREEN_THRESHOLD,
+                        200,
+                        135,
+                        res_buf,
+                    )?;
+                    Ok(())
+                })?;
             }
         }
         Ok(screens)
@@ -545,9 +599,10 @@ pub fn ui_classify_inventory_roi(cw: u32, ch: u32) -> Option<Rect> {
 }
 
 pub(crate) fn roi_to_gray(full_bgr: &Mat, roi: Rect) -> Result<Mat, CvError> {
+    let roi_bgr = Mat::roi(full_bgr, roi)?;
     let mut gray = Mat::default();
     imgproc::cvt_color(
-        &Mat::roi(full_bgr, roi)?.clone_pointee(),
+        &roi_bgr,
         &mut gray,
         COLOR_BGR2GRAY,
         0,
@@ -557,7 +612,7 @@ pub(crate) fn roi_to_gray(full_bgr: &Mat, roi: Rect) -> Result<Mat, CvError> {
 }
 
 fn probe_gray_roi(
-    roi_gray: &Mat,
+    roi_gray: &impl core::ToInputArray,
     roi: Rect,
     template: &Mat,
     scale: f64,
@@ -568,17 +623,6 @@ fn probe_gray_roi(
         return Ok(ScreenProbe::default());
     };
     Ok(ScreenProbe::at(best, max_loc, &tpl, roi, threshold))
-}
-
-fn probe_in_gray(
-    gray: &Mat,
-    roi: Rect,
-    template: &Mat,
-    scale: f64,
-    threshold: f64,
-) -> Result<ScreenProbe, CvError> {
-    let roi_gray = Mat::roi(gray, roi)?.clone_pointee();
-    probe_gray_roi(&roi_gray, roi, template, scale, threshold)
 }
 
 fn detect_color_in_roi(
@@ -621,6 +665,105 @@ pub(crate) fn clamp_roi(x: i32, y: i32, w: i32, h: i32, max_w: i32, max_h: i32) 
     }
 }
 
+struct UiMatchScratch {
+    tl_gray: Mat,
+    inv_gray: Mat,
+    match_res: Mat,
+}
+
+impl Default for UiMatchScratch {
+    fn default() -> Self {
+        Self {
+            tl_gray: Mat::default(),
+            inv_gray: Mat::default(),
+            match_res: Mat::default(),
+        }
+    }
+}
+
+thread_local! {
+    static UI_MATCH_SCRATCH: std::cell::RefCell<UiMatchScratch> =
+        std::cell::RefCell::new(UiMatchScratch::default());
+}
+
+/// Checks whether `template` (scaled by `scale`) matches anywhere inside `roi` at or above
+/// `threshold`, splitting large ROIs into overlapping tiles of at most `max_tile_w x max_tile_h`
+/// so OpenCV's internal `matchTemplate` work buffers stay below Windows Heap's 512 KB
+/// `VirtualAlloc` threshold. Short-circuits on the first hit and never clones the template.
+#[allow(clippy::too_many_arguments)]
+fn probe_in_gray_tiled_with_buf(
+    gray: &Mat,
+    roi: Rect,
+    template: &Mat,
+    scale: f64,
+    threshold: f64,
+    max_tile_w: i32,
+    max_tile_h: i32,
+    res_buf: &mut Mat,
+) -> Result<bool, CvError> {
+    let scaled_storage: Mat;
+    let tpl_ref: &Mat = if (scale - 1.0).abs() > 0.02 {
+        let tw = ((template.cols() as f64) * scale).round().max(4.0) as i32;
+        let th = ((template.rows() as f64) * scale).round().max(4.0) as i32;
+        let interp = if scale < 1.0 { INTER_AREA } else { INTER_CUBIC };
+        let mut out = Mat::default();
+        imgproc::resize(template, &mut out, Size::new(tw, th), 0.0, 0.0, interp)?;
+        scaled_storage = out;
+        &scaled_storage
+    } else {
+        template
+    };
+    let tw = tpl_ref.cols();
+    let th = tpl_ref.rows();
+    if tw <= 0 || th <= 0 || tw > roi.width || th > roi.height {
+        return Ok(false);
+    }
+
+    let tile_w = max_tile_w.max(tw);
+    let tile_h = max_tile_h.max(th);
+    let step_x = (tile_w - tw + 1).max(1);
+    let step_y = (tile_h - th + 1).max(1);
+
+    let mut ty = 0;
+    loop {
+        let cur_h = (roi.height - ty).min(tile_h);
+        let mut tx = 0;
+        loop {
+            let cur_w = (roi.width - tx).min(tile_w);
+            let sub_roi = Rect::new(roi.x + tx, roi.y + ty, cur_w, cur_h);
+            let roi_gray = Mat::roi(gray, sub_roi)?;
+            imgproc::match_template(
+                &roi_gray,
+                tpl_ref,
+                res_buf,
+                TM_CCOEFF_NORMED,
+                &core::no_array(),
+            )?;
+            let mut max_val = 0.0f64;
+            core::min_max_loc(
+                res_buf,
+                None,
+                Some(&mut max_val),
+                None,
+                None,
+                &core::no_array(),
+            )?;
+            if max_val.is_finite() && max_val >= threshold {
+                return Ok(true);
+            }
+            if tx + cur_w >= roi.width {
+                break;
+            }
+            tx += step_x;
+        }
+        if ty + cur_h >= roi.height {
+            break;
+        }
+        ty += step_y;
+    }
+    Ok(false)
+}
+
 /// Peak template correlation inside `roi`, without applying a threshold.
 /// Returns `None` when the (scaled) template does not fit the ROI.
 fn match_scaled_template_raw(
@@ -628,6 +771,19 @@ fn match_scaled_template_raw(
     tpl: &Mat,
     roi: Rect,
     scale: f64,
+) -> Result<Option<(f64, core::Point, Mat)>, CvError> {
+    UI_MATCH_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        match_scaled_template_raw_with_buf(roi_img, tpl, roi, scale, &mut scratch.match_res)
+    })
+}
+
+fn match_scaled_template_raw_with_buf(
+    roi_img: &impl core::ToInputArray,
+    tpl: &Mat,
+    roi: Rect,
+    scale: f64,
+    res: &mut Mat,
 ) -> Result<Option<(f64, core::Point, Mat)>, CvError> {
     let scaled_storage: Mat;
     let tpl_ref: &Mat = if (scale - 1.0).abs() > 0.02 {
@@ -646,18 +802,17 @@ fn match_scaled_template_raw(
         return Ok(None);
     }
 
-    let mut res = Mat::default();
     imgproc::match_template(
         roi_img,
         tpl_ref,
-        &mut res,
+        res,
         TM_CCOEFF_NORMED,
         &core::no_array(),
     )?;
     let mut max_val = 0.0f64;
     let mut max_loc = core::Point::default();
     core::min_max_loc(
-        &res,
+        res,
         None,
         Some(&mut max_val),
         None,

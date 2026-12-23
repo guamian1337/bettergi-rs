@@ -37,13 +37,18 @@ pub struct PaddleOcrPaths {
 }
 
 impl PaddleOcrPaths {
-    /// Resolves PP-OCRv6 (falling back to V5, then V4 if absent) under an `Assets/Model/PaddleOCR` folder.
+    /// Resolves PP-OCRv6 tiny (falling back to V6 small, V5, then V4 if absent) under an `Assets/Model/PaddleOCR` folder.
     pub fn from_model_root(
         paddle_dir: impl AsRef<Path>,
         ort_dll_path: Option<PathBuf>,
     ) -> Option<Self> {
         let root = paddle_dir.as_ref();
         let candidates = [
+            (
+                root.join(r"Det\V6\PP-OCRv6_tiny_det_infer\slim.onnx"),
+                root.join(r"Rec\V6\PP-OCRv6_tiny_rec_infer\slim.onnx"),
+                root.join(r"Rec\V6\PP-OCRv6_tiny_rec_infer\inference.yml"),
+            ),
             (
                 root.join(r"Det\V6\PP-OCRv6_small_det_infer\slim.onnx"),
                 root.join(r"Rec\V6\PP-OCRv6_small_rec_infer\slim.onnx"),
@@ -1184,8 +1189,26 @@ mod tests {
             r"Rec\V6\PP-OCRv6_small_rec_infer\slim.onnx",
             r"Rec\V6\PP-OCRv6_small_rec_infer\inference.yml",
         );
-        let p6 = PaddleOcrPaths::from_model_root(&temp_root, None).unwrap();
-        assert!(p6.det_model_path.to_string_lossy().contains("PP-OCRv6"));
+        let p6_small = PaddleOcrPaths::from_model_root(&temp_root, None).unwrap();
+        assert!(
+            p6_small
+                .det_model_path
+                .to_string_lossy()
+                .contains("PP-OCRv6_small")
+        );
+
+        create_triplet(
+            r"Det\V6\PP-OCRv6_tiny_det_infer\slim.onnx",
+            r"Rec\V6\PP-OCRv6_tiny_rec_infer\slim.onnx",
+            r"Rec\V6\PP-OCRv6_tiny_rec_infer\inference.yml",
+        );
+        let p6_tiny = PaddleOcrPaths::from_model_root(&temp_root, None).unwrap();
+        assert!(
+            p6_tiny
+                .det_model_path
+                .to_string_lossy()
+                .contains("PP-OCRv6_tiny")
+        );
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }
@@ -1203,8 +1226,11 @@ mod tests {
             return;
         };
         assert!(
-            paths.det_model_path.to_string_lossy().contains("PP-OCRv6"),
-            "expected V6 det model, got {:?}",
+            paths
+                .det_model_path
+                .to_string_lossy()
+                .contains("PP-OCRv6_tiny"),
+            "expected V6 tiny det model, got {:?}",
             paths.det_model_path
         );
         let test_img = root.join("test_pp_ocr.png");

@@ -536,7 +536,7 @@ impl PathingHost for CorePathingHost {
         if let Some(hub) = self.latest_frame_hub.as_ref() {
             let last_cam_move = *LAST_CAMERA_MOVE_AT.lock().unwrap();
             let waiting_post_turn = last_cam_move
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(80));
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(120));
             if let Some(view) = hub.load_view() {
                 let minimap_rect =
                     crate::cv_service::minimap_roi_rect(view.full_width, view.full_height);
@@ -545,9 +545,11 @@ impl PathingHost for CorePathingHost {
                 let covers_minimap = view.covers(minimap_rect)
                     && motion_rect.is_none_or(|m| view.covers(m));
                 if covers_minimap {
+                    // End-to-end latency from SendInput -> game render -> DWM -> WGC readback
+                    // is ~60-100ms; 16ms let pre-turn frames slip through and stack 3x turns.
                     let pre_turn_frame = waiting_post_turn
                         && last_cam_move.is_some_and(|t| {
-                            view.captured_at < t + Duration::from_millis(16)
+                            view.captured_at < t + Duration::from_millis(75)
                         });
                     if pre_turn_frame
                         || (waiting_post_turn && view.seq <= self.last_minimap_hub_seq)
@@ -593,6 +595,60 @@ impl PathingHost for CorePathingHost {
             frame.height,
             frame.format.is_bgr24(),
             prev_pos,
+        )
+    }
+
+    fn capture_camera_orientation(&mut self) -> Result<Option<(f32, f32)>, String> {
+        if let Some(hub) = self.latest_frame_hub.as_ref() {
+            let last_cam_move = *LAST_CAMERA_MOVE_AT.lock().unwrap();
+            let waiting_post_turn = last_cam_move
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(120));
+            if let Some(view) = hub.load_view() {
+                let minimap_rect =
+                    crate::cv_service::minimap_roi_rect(view.full_width, view.full_height);
+                if view.covers(minimap_rect) {
+                    let pre_turn_frame = waiting_post_turn
+                        && last_cam_move.is_some_and(|t| {
+                            view.captured_at < t + Duration::from_millis(75)
+                        });
+                    if pre_turn_frame
+                        || (waiting_post_turn && view.seq <= self.last_minimap_hub_seq)
+                    {
+                        return Ok(None);
+                    }
+                    if view.seq > self.last_minimap_hub_seq {
+                        self.last_minimap_hub_seq = view.seq;
+                        let mut guard = self.cv_ocr.lock().unwrap();
+                        return guard.orient_minimap_step_view(&view);
+                    }
+                }
+            }
+            if waiting_post_turn {
+                return Ok(None);
+            }
+        }
+        if let Some((w, h)) = bgi_input::window_client_size(self.hwnd)
+            && w > 0
+            && h > 0
+        {
+            let minimap_rect = crate::cv_service::minimap_roi_rect(w, h);
+            let Some(view) = self.capture_raw_rois(&[minimap_rect])? else {
+                return Ok(None);
+            };
+            if view.covers(minimap_rect) {
+                let mut guard = self.cv_ocr.lock().unwrap();
+                return guard.orient_minimap_step_view(&view);
+            }
+        }
+        let Some(frame) = self.capture_raw_frame()? else {
+            return Ok(None);
+        };
+        let mut guard = self.cv_ocr.lock().unwrap();
+        guard.orient_minimap_step(
+            frame.data.as_slice(),
+            frame.width,
+            frame.height,
+            frame.format.is_bgr24(),
         )
     }
 

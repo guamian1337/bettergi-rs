@@ -878,7 +878,7 @@ mod tests {
 
         // repo 徽标：仅有订阅 -> (订阅数, updating)
         snap.repo_catalog.updating = false;
-        snap.repo_catalog.subscribed_paths = vec!["a".to_string(), "b".to_string()];
+        snap.repo_catalog.subscribed_paths = vec!["a".to_string(), "b".to_string()].into();
         assert_eq!(format_repo_badge(&snap), ("2".to_string(), false));
 
         // repo 徽标：有可更新项时优先显示 +N 且红点为 true

@@ -1,10 +1,10 @@
 use opencv::core::{
-    self, BORDER_CONSTANT, CMP_EQ, CMP_LT, CV_8UC1, CV_8UC3, CV_32F, CV_32FC1, Mat, MatTraitConst,
+    self, BORDER_CONSTANT, CMP_EQ, CMP_LT, CV_8UC1, CV_8UC3, CV_32F, Mat, MatTraitConst,
     MatTraitConstManual, Point, Point2f, Rect, Scalar, Size, Vector,
 };
 use opencv::imgproc::{
-    self, CHAIN_APPROX_SIMPLE, COLOR_BGR2GRAY, COLOR_BGR2HLS_FULL, COLOR_BGR2HSV, COLOR_GRAY2BGR,
-    INTER_CUBIC, INTER_LINEAR, INTER_NEAREST, MORPH_CLOSE, MORPH_ELLIPSE, MORPH_OPEN,
+    self, CHAIN_APPROX_SIMPLE, COLOR_BGR2GRAY, COLOR_BGR2HSV, COLOR_GRAY2BGR,
+    INTER_LINEAR, MORPH_CLOSE, MORPH_ELLIPSE, MORPH_OPEN,
     RETR_EXTERNAL, THRESH_BINARY, WARP_POLAR_LINEAR,
 };
 use opencv::prelude::{MatExprTraitConst, MatTrait};
@@ -12,13 +12,24 @@ use opencv::prelude::{MatExprTraitConst, MatTrait};
 use crate::CvError;
 
 pub const MINIMAP_SIZE: i32 = 156;
-const TPL_OUT_RAD: f32 = 78.0;
+const TPL_OUT_RAD: f32 = 75.0;
 const TPL_INN_RAD: f32 = 19.0;
-const R_LENGTH: usize = 60;
 const THETA_LENGTH: usize = 360;
-const F_LENGTH: usize = 256;
 const ORIENT_SCALE: usize = 2;
-const PEAK_WIDTH: i32 = (THETA_LENGTH as i32 / 4) * (ORIENT_SCALE as i32) + 1;
+const SCALED_LENGTH: usize = THETA_LENGTH * ORIENT_SCALE;
+const TANGENT_STEP_PX: f32 = 1.5;
+const RESIDUAL_SIGMA: f32 = 7.0;
+const MIN_PURITY: f32 = 0.25;
+const MIN_VALID_WEIGHT: f32 = 0.35;
+const SINGLE_SIDE_WEIGHT: f32 = 0.15;
+const GENERATIVE_CONSISTENCY_WEIGHT: f32 = 0.25;
+const GEN_INNER_RADIUS: f32 = 65.0;
+const VIOLATION_ALPHA_SCALE: f32 = 0.90;
+const VIOLATION_PENALTY_SCALE: f32 = 100.0;
+const GRAY_BINS: usize = 32;
+const LUT_SIZE: usize = 256;
+const LUT_SCALE: f32 = 4.0;
+const SMOOTH_KERNEL: [f32; 5] = [0.15, 0.20, 0.30, 0.20, 0.15];
 
 const ALPHA_PARAMS1: [f32; 13] = [
     18.632, 20.157, 24.093, 34.617, 38.566, 41.94, 47.654, 51.087, 58.561, 63.925, 67.759, 71.77,
@@ -44,12 +55,16 @@ fn alpha1_lut_value(v: f32) -> f32 {
     (229 + idx).min(255) as f32
 }
 
-fn apply_mask_inplace(input_f32: &mut Mat, mask: &Mat, bkg: Scalar) -> Result<(), CvError> {
-    let mut sub = Mat::default();
-    core::subtract(input_f32, &bkg, &mut sub, &core::no_array(), -1)?;
-    let mut div = Mat::default();
-    core::divide2(&sub, mask, &mut div, 255.0, CV_32F)?;
-    core::add(&div, &bkg, input_f32, &core::no_array(), -1)?;
+fn apply_mask_inplace_buf(
+    input_f32: &mut Mat,
+    mask: &Mat,
+    bkg: Scalar,
+    sub: &mut Mat,
+    div: &mut Mat,
+) -> Result<(), CvError> {
+    core::subtract(input_f32, &bkg, sub, &core::no_array(), -1)?;
+    core::divide2(sub, mask, div, 255.0, CV_32F)?;
+    core::add(div, &bkg, input_f32, &core::no_array(), -1)?;
     Ok(())
 }
 
@@ -63,6 +78,8 @@ pub struct MaskCalculator {
     kernel5: Mat,
     out_mat_f: Mat,
     out_mask: Mat,
+    mask_sub_buf: Mat,
+    mask_div_buf: Mat,
 }
 
 impl MaskCalculator {
@@ -148,7 +165,22 @@ impl MaskCalculator {
             kernel5,
             out_mat_f,
             out_mask,
+            mask_sub_buf: Mat::default(),
+            mask_div_buf: Mat::default(),
         })
+    }
+
+    /// 零拷贝视角识别快速路径：仅计算图标掩膜，不克隆 `src` / `out_mask`、不做 `CV_32FC3` 转换。
+    fn process1_and_predict(
+        &mut self,
+        bgr: &Mat,
+        co_calc: &CameraOrientationCalculator,
+    ) -> Result<(f32, f32), CvError> {
+        let off = (bgr.cols() - MINIMAP_SIZE).max(0) / 2;
+        let roi = Mat::roi(bgr, Rect::new(off, off, MINIMAP_SIZE, MINIMAP_SIZE))?;
+        let roi_mat = roi.try_clone()?;
+        self.create_icon_mask(&roi_mat)?;
+        co_calc.predict_rotation(&roi_mat, &self.out_mask)
     }
 
     pub fn process1(&mut self, bgr: &Mat) -> Result<(Mat, Mat), CvError> {
@@ -176,8 +208,20 @@ impl MaskCalculator {
             0,
         )?;
 
-        apply_mask_inplace(&mut self.out_mat_f, &sector_mask, Scalar::all(255.0))?;
-        apply_mask_inplace(&mut self.out_mat_f, &self.alpha_mask1, Scalar::all(0.0))?;
+        apply_mask_inplace_buf(
+            &mut self.out_mat_f,
+            &sector_mask,
+            Scalar::all(255.0),
+            &mut self.mask_sub_buf,
+            &mut self.mask_div_buf,
+        )?;
+        apply_mask_inplace_buf(
+            &mut self.out_mat_f,
+            &self.alpha_mask1,
+            Scalar::all(0.0),
+            &mut self.mask_sub_buf,
+            &mut self.mask_div_buf,
+        )?;
 
         let mut out_mat = Mat::default();
         self.out_mat_f.convert_to(&mut out_mat, CV_8UC3, 1.0, 0.0)?;
@@ -331,223 +375,413 @@ impl MaskCalculator {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RingSample {
+    y: u8,
+    x: u8,
+    ym: u8,
+    xm: u8,
+    yp: u8,
+    xp: u8,
+    theta_bin: u16,
+    ux: f32,
+    uy: f32,
+    one_minus_alpha: f32,
+    white_alpha: f32,
+    weight_norm: f32,
+    inner_weight_norm: f32,
+    alpha1_inv_scale: f32,
+}
+
+/// 小地图视角物理边界识别器（移植自 PR #4024 `PredictRotationCartesian`）。
+/// 纯 Rust 栈上计算：零 OpenCV 调用、零每帧堆分配，修复雪地/亮白区域视角识别失败。
 pub struct CameraOrientationCalculator {
-    remap_x: Mat,
-    remap_y: Mat,
-    alpha_mask1_remap: Mat,
-    alpha_mask2_remap: Mat,
+    samples: Vec<RingSample>,
+    exp_lut: [f32; LUT_SIZE],
 }
 
 impl CameraOrientationCalculator {
     pub fn new() -> Result<Self, CvError> {
-        let r_arr = linear_spaced(TPL_INN_RAD, TPL_OUT_RAD, R_LENGTH, true);
-        let theta_arr = linear_spaced(0.0, 360.0, THETA_LENGTH, false);
+        let center = (MINIMAP_SIZE as f32) / 2.0;
+        let rad_to_deg = 180.0 / std::f32::consts::PI;
 
-        let r_base = Mat::from_slice(&r_arr)?;
-        let r_row = r_base.reshape(1, 1)?;
-        let theta_base = Mat::from_slice(&theta_arr)?;
-        let theta_col = theta_base.reshape(1, THETA_LENGTH as i32)?;
-        let r_mat = core::repeat(&r_row, THETA_LENGTH as i32, 1)?;
-        let theta_mat = core::repeat(&theta_col, 1, R_LENGTH as i32)?;
+        let mut raw = Vec::with_capacity(18_000);
+        let mut bin_weight_sum = [0.0f32; THETA_LENGTH];
+        let mut bin_inner_weight_sum = [0.0f32; THETA_LENGTH];
 
-        let mut remap_x = Mat::default();
-        let mut remap_y = Mat::default();
-        core::polar_to_cart(&r_mat, &theta_mat, &mut remap_x, &mut remap_y, true)?;
-        let mut rx_shift = Mat::default();
-        let mut ry_shift = Mat::default();
-        let half = Scalar::all((MINIMAP_SIZE as f64) / 2.0);
-        core::add(&remap_x, &half, &mut rx_shift, &core::no_array(), -1)?;
-        core::add(&remap_y, &half, &mut ry_shift, &core::no_array(), -1)?;
+        for y in 1..(MINIMAP_SIZE - 1) {
+            let dy = (y as f32) - center;
+            for x in 1..(MINIMAP_SIZE - 1) {
+                let dx = (x as f32) - center;
+                let r = (dx * dx + dy * dy).sqrt();
+                if !(TPL_INN_RAD..=TPL_OUT_RAD).contains(&r) {
+                    continue;
+                }
 
-        let a2_vals: Vec<f32> = r_arr.iter().map(|&v| 137.0 + 1.43 * v).collect();
-        let a1_vals: Vec<f32> = r_arr.iter().map(|&v| alpha1_lut_value(v)).collect();
-        let a2_base = Mat::from_slice(&a2_vals)?;
-        let a2_row = a2_base.reshape(1, 1)?;
-        let a1_base = Mat::from_slice(&a1_vals)?;
-        let a1_row = a1_base.reshape(1, 1)?;
-        let alpha_mask2_remap = core::repeat(&a2_row, THETA_LENGTH as i32, 1)?;
-        let alpha_mask1_remap = core::repeat(&a1_row, THETA_LENGTH as i32, 1)?;
+                let mut angle_deg = dy.atan2(dx) * rad_to_deg;
+                if angle_deg < 0.0 {
+                    angle_deg += 360.0;
+                }
+                let mut bin = angle_deg as usize;
+                if bin >= THETA_LENGTH {
+                    bin -= THETA_LENGTH;
+                }
 
-        Ok(Self {
-            remap_x: rx_shift,
-            remap_y: ry_shift,
-            alpha_mask1_remap,
-            alpha_mask2_remap,
-        })
+                let inv_r = 1.0 / r;
+                let ux = dx * inv_r;
+                let uy = dy * inv_r;
+                let tx = -uy * TANGENT_STEP_PX;
+                let ty = ux * TANGENT_STEP_PX;
+
+                let max_idx = (MINIMAP_SIZE - 1) as f32;
+                let xm = ((x as f32) - tx).round().clamp(0.0, max_idx) as u8;
+                let ym = ((y as f32) - ty).round().clamp(0.0, max_idx) as u8;
+                let xp = ((x as f32) + tx).round().clamp(0.0, max_idx) as u8;
+                let yp = ((y as f32) + ty).round().clamp(0.0, max_idx) as u8;
+
+                let oma = ((137.0 + 1.43 * r) / 255.0).clamp(0.0, 1.0);
+                let alpha = 1.0 - oma;
+                let wa = 255.0 * alpha;
+
+                let w = alpha.powf(1.5) * inv_r;
+                let w_in = if r <= GEN_INNER_RADIUS { inv_r } else { 0.0 };
+                let a1_val = alpha1_lut_value(r);
+                let a1_inv = 255.0 / a1_val;
+
+                bin_weight_sum[bin] += w;
+                bin_inner_weight_sum[bin] += w_in;
+
+                raw.push((
+                    y as u8, x as u8, ym, xm, yp, xp, bin as u16, ux, uy, oma, wa, w, w_in, a1_inv,
+                ));
+            }
+        }
+
+        let mut samples = Vec::with_capacity(raw.len());
+        for (y, x, ym, xm, yp, xp, bin, ux, uy, oma, wa, w, w_in, a1_inv) in raw {
+            let denom = bin_weight_sum[bin as usize].max(1e-6);
+            let inner_denom = bin_inner_weight_sum[bin as usize].max(1e-6);
+            samples.push(RingSample {
+                y,
+                x,
+                ym,
+                xm,
+                yp,
+                xp,
+                theta_bin: bin,
+                ux,
+                uy,
+                one_minus_alpha: oma,
+                white_alpha: wa,
+                weight_norm: w / denom,
+                inner_weight_norm: w_in / inner_denom,
+                alpha1_inv_scale: a1_inv,
+            });
+        }
+
+        let inv_two_sigma_sq = 1.0 / (2.0 * RESIDUAL_SIGMA * RESIDUAL_SIGMA);
+        let mut exp_lut = [0.0f32; LUT_SIZE];
+        for (i, slot) in exp_lut.iter_mut().enumerate() {
+            let e = (i as f32) / LUT_SCALE;
+            *slot = (-e * e * inv_two_sigma_sq).exp();
+        }
+
+        Ok(Self { samples, exp_lut })
     }
 
     pub fn predict_rotation(&self, src: &Mat, mask: &Mat) -> Result<(f32, f32), CvError> {
-        let mut remap_src = Mat::default();
-        let mut remap_mask = Mat::default();
-        imgproc::remap(
-            src,
-            &mut remap_src,
-            &self.remap_x,
-            &self.remap_y,
-            INTER_LINEAR,
-            BORDER_CONSTANT,
-            Scalar::default(),
-            core::AlgorithmHint::ALGO_HINT_DEFAULT,
-        )?;
-        imgproc::remap(
-            mask,
-            &mut remap_mask,
-            &self.remap_x,
-            &self.remap_y,
-            INTER_NEAREST,
-            BORDER_CONSTANT,
-            Scalar::default(),
-            core::AlgorithmHint::ALGO_HINT_DEFAULT,
-        )?;
+        let channels = src.channels() as usize;
+        if src.empty()
+            || src.rows() < MINIMAP_SIZE
+            || src.cols() < MINIMAP_SIZE
+            || src.depth() != core::CV_8U
+            || channels < 3
+        {
+            return Ok((0.0, 0.0));
+        }
 
-        let mut hls = Mat::default();
-        let mut gray = Mat::default();
-        imgproc::cvt_color(
-            &remap_src,
-            &mut hls,
-            COLOR_BGR2HLS_FULL,
-            0,
-            core::AlgorithmHint::ALGO_HINT_DEFAULT,
-        )?;
-        imgproc::cvt_color(
-            &remap_src,
-            &mut gray,
-            COLOR_BGR2GRAY,
-            0,
-            core::AlgorithmHint::ALGO_HINT_DEFAULT,
-        )?;
-        let mut h_u8 = Mat::default();
-        core::extract_channel(&hls, &mut h_u8, 0)?;
+        let has_mask = !mask.empty()
+            && mask.rows() >= MINIMAP_SIZE
+            && mask.cols() >= MINIMAP_SIZE
+            && mask.typ() == CV_8UC1;
 
-        let mut h_img = Mat::default();
-        let mut fa_img = Mat::default();
-        h_u8.convert_to(&mut h_img, CV_32FC1, 1.0, 0.0)?;
-        gray.convert_to(&mut fa_img, CV_32FC1, 1.0, 0.0)?;
+        let src_stride = src.mat_step()[0];
+        let mask_stride = if has_mask { mask.mat_step()[0] } else { 0 };
+        let src_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(src.data(), src_stride * (src.rows() as usize))
+        };
+        let mask_bytes: &[u8] = if has_mask {
+            unsafe { std::slice::from_raw_parts(mask.data(), mask_stride * (mask.rows() as usize)) }
+        } else {
+            &[]
+        };
 
-        let temp = fa_img.try_clone()?;
-        apply_mask_inplace(&mut fa_img, &self.alpha_mask1_remap, Scalar::all(0.0))?;
-        temp.copy_to_masked(&mut fa_img, &remap_mask)?;
+        let mut score_l = [0.0f32; THETA_LENGTH];
+        let mut score_r = [0.0f32; THETA_LENGTH];
+        let mut valid_weights = [0.0f32; THETA_LENGTH];
+        let mut viol = [0.0f32; THETA_LENGTH];
+        let mut gen_ray = [0.0f32; THETA_LENGTH];
+        let mut hist_out = [0.0f32; GRAY_BINS];
+        let mut hist_in = [0.0f32; GRAY_BINS];
 
-        let mut temp_b = temp.try_clone()?;
-        apply_mask_inplace(&mut temp_b, &self.alpha_mask2_remap, Scalar::all(255.0))?;
-        let mut fb_img = temp_b.try_clone()?;
-        apply_mask_inplace(&mut fb_img, &self.alpha_mask1_remap, Scalar::all(0.0))?;
-        temp_b.copy_to_masked(&mut fb_img, &remap_mask)?;
+        let lut = &self.exp_lut;
+        let lut_scale_div3 = LUT_SCALE / 3.0;
 
-        let mut imgs_a = Vector::<Mat>::new();
-        imgs_a.push(h_img.clone());
-        imgs_a.push(fa_img.clone());
-        let mut imgs_b = Vector::<Mat>::new();
-        imgs_b.push(h_img.clone());
-        imgs_b.push(fb_img.clone());
+        // Pass 1: 物理下界违背度 + 1D 逆 Alpha 直方图 + 切向边缘梯度打分
+        for s in &self.samples {
+            let bin = s.theta_bin as usize;
+            let sy = s.y as usize;
+            let sx = s.x as usize;
+            let center_off = sy * src_stride + sx * channels;
+            let cb = src_bytes[center_off] as f32;
+            let cg = src_bytes[center_off + 1] as f32;
+            let cr = src_bytes[center_off + 2] as f32;
 
-        let channels = Vector::<i32>::from_slice(&[0, 1]);
-        let hist_size = Vector::<i32>::from_slice(&[F_LENGTH as i32, F_LENGTH as i32]);
-        let ranges = Vector::<f32>::from_slice(&[0.0, 256.0, 0.0, 256.0]);
+            if s.inner_weight_norm > 0.0
+                && (!has_mask || mask_bytes[sy * mask_stride + sx] == 0)
+            {
+                let gray_raw = 0.114 * cb + 0.587 * cg + 0.299 * cr;
+                let v_out = (gray_raw * s.alpha1_inv_scale).clamp(0.0, 255.0);
+                let v_in = ((gray_raw - s.white_alpha) / s.one_minus_alpha.max(0.1))
+                    * s.alpha1_inv_scale;
 
-        let mut hist_a = Mat::default();
-        let mut hist_b = Mat::default();
-        imgproc::calc_hist(
-            &imgs_a,
-            &channels,
-            &core::no_array(),
-            &mut hist_a,
-            &hist_size,
-            &ranges,
-            false,
-        )?;
-        imgproc::calc_hist(
-            &imgs_b,
-            &channels,
-            &core::no_array(),
-            &mut hist_b,
-            &hist_size,
-            &ranges,
-            false,
-        )?;
+                let min_c = cb.min(cg).min(cr);
+                let min_c_out = (min_c * s.alpha1_inv_scale).clamp(0.0, 255.0);
+                let min_expected = s.white_alpha * VIOLATION_ALPHA_SCALE;
+                if min_c_out < min_expected {
+                    viol[bin] += ((min_expected - min_c_out) * (1.0 / 255.0)) * s.inner_weight_norm;
+                }
 
-        let h_data = h_img.data_typed::<f32>()?;
-        let fa_data = fa_img.data_typed::<f32>()?;
-        let fb_data = fb_img.data_typed::<f32>()?;
-        let ha_data = hist_a.data_typed::<f32>()?;
-        let hb_data = hist_b.data_typed::<f32>()?;
+                let b_out = ((v_out * (1.0 / 8.0)) as usize).min(GRAY_BINS - 1);
+                hist_out[b_out] += s.inner_weight_norm;
+                if v_in >= 0.0 {
+                    let b_in = ((v_in * (1.0 / 8.0)) as usize).min(GRAY_BINS - 1);
+                    hist_in[b_in] += s.inner_weight_norm;
+                }
+            }
 
-        let mut vote_row = vec![0.0f32; THETA_LENGTH];
-        for i in 0..(THETA_LENGTH * R_LENGTH) {
-            let h = h_data[i];
-            let fa = fa_data[i];
-            let fb = fb_data[i];
-            if !(0.0..256.0).contains(&h) || fa < 0.0 || fb >= 256.0 {
+            let ym = s.ym as usize;
+            let xm = s.xm as usize;
+            let yp = s.yp as usize;
+            let xp = s.xp as usize;
+            if has_mask
+                && (mask_bytes[ym * mask_stride + xm] != 0
+                    || mask_bytes[yp * mask_stride + xp] != 0)
+            {
                 continue;
             }
-            let row_idx = i / R_LENGTH;
-            if fa >= 256.0 {
-                vote_row[row_idx] += 255.0;
-            } else if fb < 0.0 {
-                vote_row[row_idx] += -255.0;
+
+            let w = s.weight_norm;
+            valid_weights[bin] += w;
+
+            let left_off = center_off - channels;
+            let right_off = center_off + channels;
+            let up_off = center_off - src_stride;
+            let down_off = center_off + src_stride;
+
+            let gx = ((src_bytes[right_off] as i32)
+                + ((src_bytes[right_off + 1] as i32) << 1)
+                + (src_bytes[right_off + 2] as i32)
+                - (src_bytes[left_off] as i32)
+                - ((src_bytes[left_off + 1] as i32) << 1)
+                - (src_bytes[left_off + 2] as i32)) as f32;
+            let gy = ((src_bytes[down_off] as i32)
+                + ((src_bytes[down_off + 1] as i32) << 1)
+                + (src_bytes[down_off + 2] as i32)
+                - (src_bytes[up_off] as i32)
+                - ((src_bytes[up_off + 1] as i32) << 1)
+                - (src_bytes[up_off + 2] as i32)) as f32;
+
+            let gt = -gx * s.uy + gy * s.ux;
+            let gr = gx * s.ux + gy * s.uy;
+            let gt2 = gt * gt;
+            let purity = gt2 / (gt2 + gr * gr + 1e-4);
+            if purity < MIN_PURITY {
+                continue;
+            }
+
+            let off_m = ym * src_stride + xm * channels;
+            let off_p = yp * src_stride + xp * channels;
+            let bm = src_bytes[off_m] as f32;
+            let gm = src_bytes[off_m + 1] as f32;
+            let rm = src_bytes[off_m + 2] as f32;
+            let bp = src_bytes[off_p] as f32;
+            let gp = src_bytes[off_p + 1] as f32;
+            let rp = src_bytes[off_p + 2] as f32;
+
+            let e0 = ((bp - bm).abs() + (gp - gm).abs() + (rp - rm).abs()) * lut_scale_div3;
+            let idx0 = e0 as usize;
+            let p0 = if idx0 < LUT_SIZE { lut[idx0] } else { 0.0 };
+
+            let oma = s.one_minus_alpha;
+            let wa = s.white_alpha;
+            if gt > 0.0 {
+                let e_l = ((bp - (oma * bm + wa)).abs()
+                    + (gp - (oma * gm + wa)).abs()
+                    + (rp - (oma * rm + wa)).abs())
+                    * lut_scale_div3;
+                let idx_l = e_l as usize;
+                let p_l = if idx_l < LUT_SIZE { lut[idx_l] } else { 0.0 };
+                if p_l > p0 {
+                    score_l[bin] += (p_l - p0) * purity * w;
+                }
             } else {
-                let hx = ((h / 256.0) * (F_LENGTH as f32)) as usize;
-                let ay = ((fa / 256.0) * (F_LENGTH as f32)) as usize;
-                let by = ((fb / 256.0) * (F_LENGTH as f32)) as usize;
-                let ha = ha_data[hx * F_LENGTH + ay];
-                let hb = hb_data[hx * F_LENGTH + by];
-                vote_row[row_idx] += if ha > hb {
-                    0.0
-                } else if (ha - hb).abs() < 0.0001 {
-                    100.0
-                } else {
-                    255.0
-                };
+                let e_r = ((bm - (oma * bp + wa)).abs()
+                    + (gm - (oma * gp + wa)).abs()
+                    + (rm - (oma * rp + wa)).abs())
+                    * lut_scale_div3;
+                let idx_r = e_r as usize;
+                let p_r = if idx_r < LUT_SIZE { lut[idx_r] } else { 0.0 };
+                if p_r > p0 {
+                    score_r[bin] += (p_r - p0) * purity * w;
+                }
             }
         }
 
-        let vote_base = Mat::from_slice(&vote_row)?;
-        let vote_mat = vote_base.reshape(1, 1)?;
-        let mut upscaled = Mat::default();
-        imgproc::resize(
-            &vote_mat,
-            &mut upscaled,
-            Size::new((THETA_LENGTH * ORIENT_SCALE) as i32, 1),
-            0.0,
-            0.0,
-            INTER_CUBIC,
-        )?;
+        // Pass 2: 1D 32-bin 逆 Alpha 区域生成一致性投票
+        for s in &self.samples {
+            if s.inner_weight_norm <= 0.0 {
+                continue;
+            }
+            let sy = s.y as usize;
+            let sx = s.x as usize;
+            if has_mask && mask_bytes[sy * mask_stride + sx] != 0 {
+                continue;
+            }
+            let center_off = sy * src_stride + sx * channels;
+            let gray_raw = 0.114 * (src_bytes[center_off] as f32)
+                + 0.587 * (src_bytes[center_off + 1] as f32)
+                + 0.299 * (src_bytes[center_off + 2] as f32);
+            let v_out = (gray_raw * s.alpha1_inv_scale).clamp(0.0, 255.0);
+            let v_in =
+                ((gray_raw - s.white_alpha) / s.one_minus_alpha.max(0.1)) * s.alpha1_inv_scale;
 
-        let cols = upscaled.cols();
-        let part1 = Mat::roi(&upscaled, Rect::new(cols - PEAK_WIDTH, 0, PEAK_WIDTH, 1))?;
-        let part2 = Mat::roi(&upscaled, Rect::new(0, 0, cols - PEAK_WIDTH, 1))?;
-        let mut hconcat_in = Vector::<Mat>::new();
-        hconcat_in.push(part1.clone_pointee());
-        hconcat_in.push(part2.clone_pointee());
-        let mut result_shift = Mat::default();
-        core::hconcat(&hconcat_in, &mut result_shift)?;
+            let vote = if v_in < 0.0 {
+                -1.0
+            } else if v_out > 250.0 {
+                0.5
+            } else {
+                let b_out = ((v_out * (1.0 / 8.0)) as usize).min(GRAY_BINS - 1);
+                let b_in = ((v_in * (1.0 / 8.0)) as usize).min(GRAY_BINS - 1);
+                let p_out = hist_out[b_out];
+                let p_in = hist_in[b_in];
+                (p_in - p_out) / (p_in + p_out + 1e-3)
+            };
+            gen_ray[s.theta_bin as usize] += vote * s.inner_weight_norm;
+        }
 
-        let peak_region = Mat::roi(&result_shift, Rect::new(0, 0, PEAK_WIDTH, 1))?;
-        let peak_region_sum = core::sum_elems(&peak_region)?[0];
+        if has_mask {
+            for t in 0..THETA_LENGTH {
+                let inv_denom = 1.0 / valid_weights[t].max(MIN_VALID_WEIGHT);
+                score_l[t] *= inv_denom;
+                score_r[t] *= inv_denom;
+            }
+        }
 
-        let mut diff = Mat::default();
-        core::subtract(&upscaled, &result_shift, &mut diff, &core::no_array(), -1)?;
-        let mut integral_mat = Mat::default();
-        imgproc::integral(&diff, &mut integral_mat, -1)?;
+        let mut viol_prefix = [0.0f32; THETA_LENGTH * 2 + 1];
+        let mut gen_prefix = [0.0f32; THETA_LENGTH * 2 + 1];
+        for i in 0..(THETA_LENGTH * 2) {
+            let idx = if i >= THETA_LENGTH {
+                i - THETA_LENGTH
+            } else {
+                i
+            };
+            viol_prefix[i + 1] = viol_prefix[i] + viol[idx];
+            gen_prefix[i + 1] = gen_prefix[i] + gen_ray[idx];
+        }
 
-        let mut max_val = 0.0;
-        let mut max_loc = Point::default();
-        core::min_max_loc(
-            &integral_mat,
-            None,
-            Some(&mut max_val),
-            None,
-            Some(&mut max_loc),
-            &core::no_array(),
-        )?;
+        let mut sector_gen = [0.0f32; THETA_LENGTH];
+        let mut g_min = f32::INFINITY;
+        let mut g_max = f32::NEG_INFINITY;
+        for t in 0..THETA_LENGTH {
+            let start = (t + THETA_LENGTH - 44) % THETA_LENGTH;
+            let g_val = (gen_prefix[start + 89] - gen_prefix[start]) * (1.0 / 89.0);
+            sector_gen[t] = g_val;
+            if g_val < g_min {
+                g_min = g_val;
+            }
+            if g_val > g_max {
+                g_max = g_val;
+            }
+        }
+        let inv_gen_span = 1.0 / (g_max - g_min).max(0.15);
 
-        let mut degree =
-            ((max_loc.x - 1) as f32) / (THETA_LENGTH as f32) * 360.0 / (ORIENT_SCALE as f32) - 45.0;
+        let mut edge_360 = [0.0f32; THETA_LENGTH];
+        for t in 0..THETA_LENGTH {
+            let idx_l = (t + THETA_LENGTH - 45) % THETA_LENGTH;
+            let idx_r = (t + 45) % THETA_LENGTH;
+            let start = (t + THETA_LENGTH - 44) % THETA_LENGTH;
+            let sector_viol = (viol_prefix[start + 89] - viol_prefix[start]) * (1.0 / 89.0);
+            let gen_norm = ((sector_gen[t] - g_min) * inv_gen_span).clamp(0.0, 1.0);
+            let l = score_l[idx_l];
+            let r = score_r[idx_r];
+            edge_360[t] = ((l * r).sqrt()
+                + SINGLE_SIDE_WEIGHT * (l + r)
+                + GENERATIVE_CONSISTENCY_WEIGHT * gen_norm)
+                * (-VIOLATION_PENALTY_SCALE * sector_viol).exp();
+        }
+
+        // Catmull-Rom 2 倍循环上采样到 0.5° 网格
+        let mut edge_scaled = [0.0f32; SCALED_LENGTH];
+        for i in 0..THETA_LENGTH {
+            let im1 = if i == 0 { THETA_LENGTH - 1 } else { i - 1 };
+            let ip1 = if i + 1 == THETA_LENGTH { 0 } else { i + 1 };
+            let ip2 = (i + 2) % THETA_LENGTH;
+            edge_scaled[i * 2] = edge_360[i];
+            edge_scaled[i * 2 + 1] =
+                (-edge_360[im1] + 9.0 * edge_360[i] + 9.0 * edge_360[ip1] - edge_360[ip2]) * 0.0625;
+        }
+
+        let mut smoothed = [0.0f32; SCALED_LENGTH];
+        let mut max_idx = 0usize;
+        let mut max_val = f32::NEG_INFINITY;
+        for i in 0..SCALED_LENGTH {
+            let mut s = 0.0f32;
+            for (k, &kw) in SMOOTH_KERNEL.iter().enumerate() {
+                let j = (i + SCALED_LENGTH + k - 2) % SCALED_LENGTH;
+                s += edge_scaled[j] * kw;
+            }
+            smoothed[i] = s;
+            if s > max_val {
+                max_val = s;
+                max_idx = i;
+            }
+        }
+
+        let left_idx = if max_idx == 0 {
+            SCALED_LENGTH - 1
+        } else {
+            max_idx - 1
+        };
+        let right_idx = if max_idx + 1 == SCALED_LENGTH {
+            0
+        } else {
+            max_idx + 1
+        };
+        let ym = smoothed[left_idx];
+        let y0 = max_val;
+        let yp = smoothed[right_idx];
+        let quad_denom = ym - 2.0 * y0 + yp;
+        let delta = if quad_denom.abs() > 1e-6 {
+            (0.5 * (ym - yp) / quad_denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+
+        let mut degree = ((max_idx as f32) + delta) / (ORIENT_SCALE as f32);
         if degree < 0.0 {
             degree += 360.0;
+        } else if degree >= 360.0 {
+            degree -= 360.0;
         }
-        let confidence = ((max_val + peak_region_sum)
-            / ((PEAK_WIDTH as f64) * (R_LENGTH as f64) * 255.0)) as f32;
+
+        let mean_smoothed = smoothed.iter().sum::<f32>() / (SCALED_LENGTH as f32);
+        let dominance = if max_val > 0.06 {
+            (max_val / (max_val + mean_smoothed * 2.0 + 1e-4)) * 0.6
+        } else {
+            0.0
+        };
+        let confidence = max_val.max(dominance).clamp(0.0, 1.0);
         Ok((degree, confidence))
     }
 }
@@ -777,8 +1011,8 @@ impl MiniMapPreprocessor {
         &mut self,
         minimap_bgr: &Mat,
     ) -> Result<(f32, f32), CvError> {
-        let (src, mask) = self.mask_calc.process1(minimap_bgr)?;
-        self.co_calc.predict_rotation(&src, &mask)
+        self.mask_calc
+            .process1_and_predict(minimap_bgr, &self.co_calc)
     }
 
     pub fn compute_camera_orientation(&mut self, minimap_bgr: &Mat) -> Result<(f32, f32), CvError> {

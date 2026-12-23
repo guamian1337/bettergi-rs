@@ -13,6 +13,12 @@ use super::{
     PathingHost, VK_ESCAPE, VK_M,
 };
 
+enum AreaSwitchOutcome {
+    Switched,
+    StillInWorld,
+    NotFound,
+}
+
 pub struct TpTask;
 
 impl TpTask {
@@ -477,6 +483,7 @@ impl TpTask {
         tp_y: f64,
     ) -> Result<BigMapObservation, String> {
         let mut tried_area_switch = false;
+        let mut retried_open_m = false;
         for attempt in 0..5 {
             if host.is_cancelled() {
                 return Err("已取消".to_string());
@@ -542,14 +549,19 @@ impl TpTask {
                 tried_area_switch = true;
                 let map_name = host.active_map_name().to_string();
                 let (w, h) = host.viewport_size();
+                let mut still_in_world = false;
                 if let Some((display_name, aliases)) = submap_switch_aliases(&map_name) {
                     host.on_log(
                         LogLevel::Info,
                         format!("TpTask: 当前不在子地图 [{display_name}]，尝试通过地区抽屉切换"),
                     );
-                    if Self::switch_area_by_aliases(host, display_name, aliases, w, h)? {
-                        host.sleep_ms(500);
-                        continue;
+                    match Self::switch_area_by_aliases_ex(host, display_name, aliases, w, h)? {
+                        AreaSwitchOutcome::Switched => {
+                            host.sleep_ms(500);
+                            continue;
+                        }
+                        AreaSwitchOutcome::StillInWorld => still_in_world = true,
+                        AreaSwitchOutcome::NotFound => {}
                     }
                 } else if is_teyvat_map(&map_name)
                     && let Some(anchor) = should_switch_country(None, tp_x, tp_y)
@@ -561,10 +573,32 @@ impl TpTask {
                             anchor.name
                         ),
                     );
-                    if Self::switch_country_map(host, anchor, w, h)? {
-                        host.sleep_ms(500);
-                        continue;
+                    match Self::switch_area_by_aliases_ex(
+                        host,
+                        anchor.name,
+                        anchor.aliases,
+                        w,
+                        h,
+                    )? {
+                        AreaSwitchOutcome::Switched => {
+                            host.sleep_ms(500);
+                            continue;
+                        }
+                        AreaSwitchOutcome::StillInWorld => still_in_world = true,
+                        AreaSwitchOutcome::NotFound => {}
                     }
+                }
+                if still_in_world && !retried_open_m {
+                    retried_open_m = true;
+                    tried_area_switch = false;
+                    host.on_log(
+                        LogLevel::Warn,
+                        "TpTask: OCR 确认仍在大世界 HUD（可能首下 M 被吞），补按 M 打开大地图"
+                            .to_string(),
+                    );
+                    host.key_tap(VK_M, 50);
+                    host.sleep_ms(850);
+                    continue;
                 }
             }
 
@@ -586,13 +620,13 @@ impl TpTask {
         Self::switch_area_by_aliases(host, anchor.name, anchor.aliases, frame_width, frame_height)
     }
 
-    fn switch_area_by_aliases<H: PathingHost + ?Sized>(
+    fn switch_area_by_aliases_ex<H: PathingHost + ?Sized>(
         host: &mut H,
         display_name: &str,
         raw_aliases: &[&str],
         frame_width: u32,
         frame_height: u32,
-    ) -> Result<bool, String> {
+    ) -> Result<AreaSwitchOutcome, String> {
         let w = frame_width.max(640) as f32;
         let h = frame_height.max(360) as f32;
         let scale = (w / 1920.0).min(h / 1080.0);
@@ -614,6 +648,7 @@ impl TpTask {
             .map(|a| normalize_region_ocr_text(a))
             .collect();
         let mut last_candidates = Vec::new();
+        let mut world_hud_streak = 0usize;
 
         for _attempt in 0..16 {
             if host.is_cancelled() {
@@ -640,7 +675,27 @@ impl TpTask {
                 );
                 host.mouse_left_click_client(hit.center_x, hit.center_y);
                 host.sleep_ms(480);
-                return Ok(true);
+                return Ok(AreaSwitchOutcome::Switched);
+            }
+
+            let has_map_label = hits.iter().any(|h| h.text.contains("地图"));
+            let skill_keys = ["E", "Q", "R"]
+                .iter()
+                .filter(|k| hits.iter().any(|h| h.text.trim() == **k))
+                .count();
+            if !has_map_label && skill_keys >= 2 {
+                world_hud_streak += 1;
+                if world_hud_streak >= 2 {
+                    host.on_log(
+                        LogLevel::Warn,
+                        format!(
+                            "TpTask: 切换地区 [{display_name}] 连续检测到世界 HUD（E/Q/R），提前退出并判定地图未打开"
+                        ),
+                    );
+                    return Ok(AreaSwitchOutcome::StillInWorld);
+                }
+            } else {
+                world_hud_streak = 0;
             }
             host.sleep_ms(80);
         }
@@ -655,7 +710,26 @@ impl TpTask {
         // Close region drawer if still open before falling back to dragging.
         host.mouse_left_click_client((w * 0.45).round() as i32, (h * 0.50).round() as i32);
         host.sleep_ms(150);
-        Ok(false)
+        Ok(AreaSwitchOutcome::NotFound)
+    }
+
+    fn switch_area_by_aliases<H: PathingHost + ?Sized>(
+        host: &mut H,
+        display_name: &str,
+        raw_aliases: &[&str],
+        frame_width: u32,
+        frame_height: u32,
+    ) -> Result<bool, String> {
+        Ok(matches!(
+            Self::switch_area_by_aliases_ex(
+                host,
+                display_name,
+                raw_aliases,
+                frame_width,
+                frame_height
+            )?,
+            AreaSwitchOutcome::Switched
+        ))
     }
 
     fn normalize_teleport_ocr(text: &str) -> String {

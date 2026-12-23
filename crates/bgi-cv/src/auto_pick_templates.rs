@@ -338,8 +338,15 @@ impl AutoPickPromptMatcher {
             return Ok((observation, None));
         };
         let pick_gray = roi_to_gray(frame, pick_local, is_bgr24)?;
-        let Some(pick) =
-            match_scaled_template(&pick_gray, &self.pick, scale, pick_roi, MATCH_THRESHOLD)?
+        let Some(pick) = match_scaled_template_tiled(
+            &pick_gray,
+            &self.pick,
+            scale,
+            pick_roi,
+            MATCH_THRESHOLD,
+            64,
+            160,
+        )?
         else {
             return Ok((observation, None));
         };
@@ -510,6 +517,10 @@ fn rect(
     (width > 0 && height > 0).then_some(Rect::new(x, y, width, height))
 }
 
+thread_local! {
+    static AUTO_PICK_MATCH_RES: std::cell::RefCell<Mat> = std::cell::RefCell::new(Mat::default());
+}
+
 fn match_scaled_template(
     image: &impl core::ToInputArray,
     template: &Mat,
@@ -534,24 +545,27 @@ fn match_scaled_template(
     if template.cols() > roi.width || template.rows() > roi.height {
         return Ok(None);
     }
-    let mut result = Mat::default();
-    imgproc::match_template(
-        image,
-        template,
-        &mut result,
-        TM_CCOEFF_NORMED,
-        &core::no_array(),
-    )?;
-    let mut score = 0.0;
-    let mut location = Point::default();
-    core::min_max_loc(
-        &result,
-        None,
-        Some(&mut score),
-        None,
-        Some(&mut location),
-        &core::no_array(),
-    )?;
+    let (score, location) = AUTO_PICK_MATCH_RES.with(|cell| -> Result<(f64, Point), CvError> {
+        let mut result = cell.borrow_mut();
+        imgproc::match_template(
+            image,
+            template,
+            &mut *result,
+            TM_CCOEFF_NORMED,
+            &core::no_array(),
+        )?;
+        let mut score = 0.0;
+        let mut location = Point::default();
+        core::min_max_loc(
+            &*result,
+            None,
+            Some(&mut score),
+            None,
+            Some(&mut location),
+            &core::no_array(),
+        )?;
+        Ok((score, location))
+    })?;
     Ok(
         (score.is_finite() && score >= threshold).then_some(TemplateMatch {
             rect: Rect::new(
@@ -562,6 +576,100 @@ fn match_scaled_template(
             ),
         }),
     )
+}
+
+/// Tiled variant of `match_scaled_template` keeping each OpenCV `matchTemplate` call inside
+/// `max_tile_w x max_tile_h` so internal work buffers stay well below Windows Heap's 512 KB
+/// `VirtualAlloc` threshold while finding the exact global peak above `threshold`.
+#[allow(clippy::too_many_arguments)]
+fn match_scaled_template_tiled(
+    image: &Mat,
+    template: &Mat,
+    scale: f64,
+    roi: Rect,
+    threshold: f64,
+    max_tile_w: i32,
+    max_tile_h: i32,
+) -> Result<Option<TemplateMatch>, CvError> {
+    let scaled_storage: Mat;
+    let template = if (scale - 1.0).abs() > 0.02 {
+        let size = Size::new(
+            (f64::from(template.cols()) * scale).round().max(4.0) as i32,
+            (f64::from(template.rows()) * scale).round().max(4.0) as i32,
+        );
+        let interpolation = if scale < 1.0 { INTER_AREA } else { INTER_CUBIC };
+        let mut resized = Mat::default();
+        imgproc::resize(template, &mut resized, size, 0.0, 0.0, interpolation)?;
+        scaled_storage = resized;
+        &scaled_storage
+    } else {
+        template
+    };
+    let tw = template.cols();
+    let th = template.rows();
+    if tw <= 0 || th <= 0 || tw > roi.width || th > roi.height {
+        return Ok(None);
+    }
+
+    let tile_w = max_tile_w.max(tw);
+    let tile_h = max_tile_h.max(th);
+    let step_x = (tile_w - tw + 1).max(1);
+    let step_y = (tile_h - th + 1).max(1);
+
+    let mut best: Option<(f64, Rect)> = None;
+    AUTO_PICK_MATCH_RES.with(|cell| -> Result<(), CvError> {
+        let mut result = cell.borrow_mut();
+        let mut ty = 0;
+        loop {
+            let cur_h = (roi.height - ty).min(tile_h);
+            let mut tx = 0;
+            loop {
+                let cur_w = (roi.width - tx).min(tile_w);
+                let sub = Mat::roi(image, Rect::new(tx, ty, cur_w, cur_h))?;
+                imgproc::match_template(
+                    &sub,
+                    template,
+                    &mut *result,
+                    TM_CCOEFF_NORMED,
+                    &core::no_array(),
+                )?;
+                let mut score = 0.0;
+                let mut location = Point::default();
+                core::min_max_loc(
+                    &*result,
+                    None,
+                    Some(&mut score),
+                    None,
+                    Some(&mut location),
+                    &core::no_array(),
+                )?;
+                if score.is_finite()
+                    && score >= threshold
+                    && best.is_none_or(|(prev, _)| score > prev)
+                {
+                    best = Some((
+                        score,
+                        Rect::new(
+                            roi.x + tx + location.x,
+                            roi.y + ty + location.y,
+                            tw,
+                            th,
+                        ),
+                    ));
+                }
+                if tx + cur_w >= roi.width {
+                    break;
+                }
+                tx += step_x;
+            }
+            if ty + cur_h >= roi.height {
+                break;
+            }
+            ty += step_y;
+        }
+        Ok(())
+    })?;
+    Ok(best.map(|(_, r)| TemplateMatch { rect: r }))
 }
 
 fn normalized_lower(value: i32, size: i32) -> f32 {
