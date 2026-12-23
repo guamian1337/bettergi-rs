@@ -98,6 +98,241 @@ pub fn extract_minimap_bgr(full_bgr: &Mat) -> Result<Mat, CvError> {
     }
 }
 
+/// Extracts a `CV_8UC3` BGR ROI directly from tightly packed `BGR24` or `BGRA32` frame bytes
+/// using a full-frame row stride view so only the target `rect` is copied or color-converted.
+pub fn extract_roi_bgr_from_bytes(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    is_bgr24: bool,
+    rect: Rect,
+) -> Result<Mat, CvError> {
+    let bpp = if is_bgr24 { 3usize } else { 4usize };
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(bpp))
+        .ok_or_else(|| CvError::InvalidImage("图像字节大小溢出".into()))?;
+    if width == 0 || height == 0 || bytes.len() < expected {
+        return Err(CvError::InvalidImage(format!(
+            "期望至少 {expected} 字节 {} ({width}x{height})，实际 {}",
+            if is_bgr24 { "BGR24" } else { "BGRA" },
+            bytes.len()
+        )));
+    }
+    let w_i32 = width as i32;
+    let h_i32 = height as i32;
+    if rect.x < 0
+        || rect.y < 0
+        || rect.width <= 0
+        || rect.height <= 0
+        || rect.x.checked_add(rect.width).is_none_or(|r| r > w_i32)
+        || rect.y.checked_add(rect.height).is_none_or(|b| b > h_i32)
+    {
+        return Err(CvError::InvalidImage(format!(
+            "ROI ({},{},{}x{}) 超出图像范围 ({width}x{height})",
+            rect.x, rect.y, rect.width, rect.height
+        )));
+    }
+
+    let row_stride = (width as usize) * bpp;
+    let offset = (rect.y as usize) * row_stride + (rect.x as usize) * bpp;
+    let cv_type = if is_bgr24 {
+        core::CV_8UC3
+    } else {
+        core::CV_8UC4
+    };
+    let roi_view = unsafe {
+        Mat::new_rows_cols_with_data_unsafe(
+            rect.height,
+            rect.width,
+            cv_type,
+            bytes.as_ptr().add(offset) as *mut std::ffi::c_void,
+            row_stride,
+        )
+    }?;
+    if is_bgr24 {
+        Ok(roi_view.try_clone()?)
+    } else {
+        let mut bgr = Mat::default();
+        imgproc::cvt_color(
+            &roi_view,
+            &mut bgr,
+            imgproc::COLOR_BGRA2BGR,
+            0,
+            core::AlgorithmHint::ALGO_HINT_DEFAULT,
+        )?;
+        Ok(bgr)
+    }
+}
+
+/// Extracts the minimap region directly from raw `BGR24` or `BGRA32` frame bytes without
+/// cloning or converting the full frame, resizing to `212x212` when needed.
+pub fn extract_minimap_bgr_from_bytes(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    is_bgr24: bool,
+) -> Result<Mat, CvError> {
+    let rect = crop_minimap_rect(width as i32, height as i32);
+    let roi = extract_roi_bgr_from_bytes(bytes, width, height, is_bgr24, rect)?;
+    if roi.cols() == 212 && roi.rows() == 212 {
+        Ok(roi)
+    } else {
+        let mut out = Mat::default();
+        let interp = if roi.cols() > 212 {
+            imgproc::INTER_AREA
+        } else {
+            imgproc::INTER_CUBIC
+        };
+        imgproc::resize(&roi, &mut out, Size::new(212, 212), 0.0, 0.0, interp)?;
+        Ok(out)
+    }
+}
+
+/// Safely wraps a strided `BGR24` or `BGRA32` byte slice in a scoped OpenCV `Mat` view and
+/// invokes `f` with a `CV_8UC3` `Mat` before the view is dropped.
+///
+/// For `is_bgr24 == true`, zero bytes are copied: `f` receives a direct strided view over `slice`.
+/// For `is_bgr24 == false` (`BGRA32`), only the viewed region is color-converted into a local `Mat`.
+pub fn with_strided_bgr_view<R, E, F>(
+    slice: &[u8],
+    width: u32,
+    height: u32,
+    row_stride: usize,
+    is_bgr24: bool,
+    f: F,
+) -> Result<R, E>
+where
+    E: From<CvError>,
+    F: FnOnce(&Mat) -> Result<R, E>,
+{
+    let bpp = if is_bgr24 { 3usize } else { 4usize };
+    let row_bytes = (width as usize)
+        .checked_mul(bpp)
+        .ok_or_else(|| CvError::InvalidImage("图像行字节数溢出".into()))?;
+    if width == 0 || height == 0 || row_stride < row_bytes {
+        return Err(CvError::InvalidImage(format!(
+            "无效的图像尺寸或行跨度 ({width}x{height}, stride={row_stride}, min={row_bytes})"
+        ))
+        .into());
+    }
+    let required = (height as usize - 1)
+        .checked_mul(row_stride)
+        .and_then(|n| n.checked_add(row_bytes))
+        .ok_or_else(|| CvError::InvalidImage("图像字节大小溢出".into()))?;
+    if slice.len() < required {
+        return Err(CvError::InvalidImage(format!(
+            "期望至少 {required} 字节 {} ({width}x{height}, stride={row_stride})，实际 {}",
+            if is_bgr24 { "BGR24" } else { "BGRA" },
+            slice.len()
+        ))
+        .into());
+    }
+    let rows = i32::try_from(height)
+        .map_err(|_| CvError::InvalidImage("图像高度超出 i32 范围".into()))?;
+    let cols =
+        i32::try_from(width).map_err(|_| CvError::InvalidImage("图像宽度超出 i32 范围".into()))?;
+    let cv_type = if is_bgr24 {
+        core::CV_8UC3
+    } else {
+        core::CV_8UC4
+    };
+    let roi_view = unsafe {
+        Mat::new_rows_cols_with_data_unsafe(
+            rows,
+            cols,
+            cv_type,
+            slice.as_ptr() as *mut std::ffi::c_void,
+            row_stride,
+        )
+    }
+    .map_err(CvError::from)?;
+    if is_bgr24 {
+        f(&roi_view)
+    } else {
+        let mut bgr = Mat::default();
+        imgproc::cvt_color(
+            &roi_view,
+            &mut bgr,
+            imgproc::COLOR_BGRA2BGR,
+            0,
+            core::AlgorithmHint::ALGO_HINT_DEFAULT,
+        )
+        .map_err(CvError::from)?;
+        f(&bgr)
+    }
+}
+
+/// Safely invokes `f` with a `212x212` `CV_8UC3` BGR view of the minimap region extracted
+/// directly from raw tightly packed `BGR24` or `BGRA32` frame bytes.
+///
+/// On `1920x1080` `BGR24` frames where the minimap crop is already `212x212`, zero bytes are copied.
+pub fn with_minimap_bgr_view<R, E, F>(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    is_bgr24: bool,
+    f: F,
+) -> Result<R, E>
+where
+    E: From<CvError>,
+    F: FnOnce(&Mat) -> Result<R, E>,
+{
+    let bpp = if is_bgr24 { 3usize } else { 4usize };
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(bpp))
+        .ok_or_else(|| CvError::InvalidImage("图像字节大小溢出".into()))?;
+    if width == 0 || height == 0 || bytes.len() < expected {
+        return Err(CvError::InvalidImage(format!(
+            "期望至少 {expected} 字节 {} ({width}x{height})，实际 {}",
+            if is_bgr24 { "BGR24" } else { "BGRA" },
+            bytes.len()
+        ))
+        .into());
+    }
+    let rect = crop_minimap_rect(width as i32, height as i32);
+    let w_i32 = width as i32;
+    let h_i32 = height as i32;
+    if rect.x < 0
+        || rect.y < 0
+        || rect.width <= 0
+        || rect.height <= 0
+        || rect.x.checked_add(rect.width).is_none_or(|r| r > w_i32)
+        || rect.y.checked_add(rect.height).is_none_or(|b| b > h_i32)
+    {
+        return Err(CvError::InvalidImage(format!(
+            "ROI ({},{},{}x{}) 超出图像范围 ({width}x{height})",
+            rect.x, rect.y, rect.width, rect.height
+        ))
+        .into());
+    }
+    let row_stride = (width as usize) * bpp;
+    let offset = (rect.y as usize) * row_stride + (rect.x as usize) * bpp;
+    with_strided_bgr_view(
+        &bytes[offset..],
+        rect.width as u32,
+        rect.height as u32,
+        row_stride,
+        is_bgr24,
+        |roi| {
+            if roi.cols() == 212 && roi.rows() == 212 {
+                f(roi)
+            } else {
+                let mut out = Mat::default();
+                let interp = if roi.cols() > 212 {
+                    imgproc::INTER_AREA
+                } else {
+                    imgproc::INTER_CUBIC
+                };
+                imgproc::resize(roi, &mut out, Size::new(212, 212), 0.0, 0.0, interp)
+                    .map_err(CvError::from)?;
+                f(&out)
+            }
+        },
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct TemplateMatchNormalizer {
     pub mode: i32,
@@ -268,7 +503,8 @@ impl FastSqDiffMatcher {
         let mut split_src = Vector::<Mat>::new();
         core::split(source, &mut split_src)?;
         let source: Vec<Mat> = split_src.into_iter().collect();
-        let source_sq_sum = Self::sq_sum_from(&source)?;
+        let src_refs: Vec<&Mat> = source.iter().collect();
+        let source_sq_sum = Self::sq_sum_from(&src_refs)?;
 
         Ok(Self {
             source,
@@ -277,7 +513,7 @@ impl FastSqDiffMatcher {
     }
 
     /// 由若干 8U 单通道图构造 `Σ_c I_c²`（单通道 CV_32F）。
-    fn sq_sum_from(channels: &[Mat]) -> Result<Mat, CvError> {
+    fn sq_sum_from(channels: &[&Mat]) -> Result<Mat, CvError> {
         const SQ_LUT: [f32; 256] = {
             let mut lut = [0.0f32; 256];
             let mut i = 0;
@@ -395,7 +631,9 @@ impl FastSqDiffMatcher {
         masked_templates: &[Mat],
         mask_f: &Mat,
     ) -> Result<(Point, f64), CvError> {
-        self.match_slices(&self.source, &self.source_sq_sum, masked_templates, mask_f)
+        let src_refs: Vec<&Mat> = self.source.iter().collect();
+        let tpl_refs: Vec<&Mat> = masked_templates.iter().collect();
+        self.match_slices(&src_refs, &self.source_sq_sum, &tpl_refs, mask_f)
     }
 
     pub fn match_roi(
@@ -405,38 +643,44 @@ impl FastSqDiffMatcher {
         rect: Rect,
         channels: Option<&[usize]>,
     ) -> Result<(Point, f64), CvError> {
-        let mut src_views = Vec::with_capacity(self.source.len());
-        let mut tpl_views = Vec::with_capacity(masked_templates.len());
-
-        let indices: Vec<usize> = match channels {
-            Some(chs) => chs
-                .iter()
-                .copied()
-                .filter(|&i| i < self.source.len())
-                .collect(),
-            None => (0..self.source.len()).collect(),
-        };
-
-        for &idx in &indices {
-            src_views.push(Mat::roi(&self.source[idx], rect)?.clone_pointee());
-            tpl_views.push(masked_templates[idx].clone());
+        match channels {
+            None => {
+                let mut src_rois = Vec::with_capacity(self.source.len());
+                let mut tpl_refs = Vec::with_capacity(masked_templates.len());
+                for i in 0..self.source.len() {
+                    src_rois.push(Mat::roi(&self.source[i], rect)?.clone_pointee());
+                    tpl_refs.push(&masked_templates[i]);
+                }
+                let src_refs: Vec<&Mat> = src_rois.iter().collect();
+                let sq_roi = Mat::roi(&self.source_sq_sum, rect)?.clone_pointee();
+                self.match_slices(&src_refs, &sq_roi, &tpl_refs, mask_f)
+            }
+            Some(chs) => {
+                let mut src_rois = Vec::with_capacity(chs.len());
+                let mut tpl_refs = Vec::with_capacity(chs.len());
+                for &idx in chs {
+                    if idx < self.source.len() {
+                        src_rois.push(Mat::roi(&self.source[idx], rect)?.clone_pointee());
+                        tpl_refs.push(&masked_templates[idx]);
+                    }
+                }
+                let src_refs: Vec<&Mat> = src_rois.iter().collect();
+                if src_refs.len() == self.source.len() {
+                    let sq_roi = Mat::roi(&self.source_sq_sum, rect)?.clone_pointee();
+                    self.match_slices(&src_refs, &sq_roi, &tpl_refs, mask_f)
+                } else {
+                    let sq_sum = Self::sq_sum_from(&src_refs)?;
+                    self.match_slices(&src_refs, &sq_sum, &tpl_refs, mask_f)
+                }
+            }
         }
-
-        // 全通道直接用预计算的通道平方和；只取部分通道时按需重算（ROI 很小）。
-        let sq_view = if indices.len() == self.source.len() {
-            Mat::roi(&self.source_sq_sum, rect)?.clone_pointee()
-        } else {
-            Self::sq_sum_from(&src_views)?
-        };
-
-        self.match_slices(&src_views, &sq_view, &tpl_views, mask_f)
     }
 
     fn match_slices(
         &self,
-        source: &[Mat],
+        source: &[&Mat],
         source_sq_sum: &Mat,
-        masked_templates: &[Mat],
+        masked_templates: &[&Mat],
         mask_f: &Mat,
     ) -> Result<(Point, f64), CvError> {
         let n = source.len();
@@ -451,16 +695,16 @@ impl FastSqDiffMatcher {
         let mut temp = Mat::default();
         let mut sum = Mat::default();
         imgproc::match_template(
-            &source[0],
-            &masked_templates[0],
+            source[0],
+            masked_templates[0],
             &mut cross_corr,
             TM_CCORR,
             &core::no_array(),
         )?;
         for i in 1..n {
             imgproc::match_template(
-                &source[i],
-                &masked_templates[i],
+                source[i],
+                masked_templates[i],
                 &mut temp,
                 TM_CCORR,
                 &core::no_array(),
@@ -658,5 +902,85 @@ mod tests {
             m_from_bgra.data_bytes().unwrap(),
             m_from_bgr.data_bytes().unwrap()
         );
+    }
+
+    #[test]
+    fn extract_minimap_from_bytes_matches_full_frame_for_bgr24_and_bgra32() {
+        let (w, h) = (1920u32, 1080u32);
+        let pixels = (w * h) as usize;
+        let mut bgr = vec![0u8; pixels * 3];
+        let mut bgra = vec![0u8; pixels * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = y * w as usize + x;
+                let b = ((x * 3 + y) & 0xff) as u8;
+                let g = ((x + y * 5) & 0xff) as u8;
+                let r = ((x * 7 ^ y * 11) & 0xff) as u8;
+                bgr[i * 3] = b;
+                bgr[i * 3 + 1] = g;
+                bgr[i * 3 + 2] = r;
+                bgra[i * 4] = b;
+                bgra[i * 4 + 1] = g;
+                bgra[i * 4 + 2] = r;
+                bgra[i * 4 + 3] = 255;
+            }
+        }
+
+        let full_bgr = frame_to_bgr_mat(&bgr, w, h, true).unwrap();
+        let expected_bgr = extract_minimap_bgr(&full_bgr).unwrap();
+        let actual_bgr = extract_minimap_bgr_from_bytes(&bgr, w, h, true).unwrap();
+        assert_eq!(
+            actual_bgr.data_bytes().unwrap(),
+            expected_bgr.data_bytes().unwrap()
+        );
+
+        let full_bgra = frame_to_bgr_mat(&bgra, w, h, false).unwrap();
+        let expected_bgra = extract_minimap_bgr(&full_bgra).unwrap();
+        let actual_bgra = extract_minimap_bgr_from_bytes(&bgra, w, h, false).unwrap();
+        assert_eq!(
+            actual_bgra.data_bytes().unwrap(),
+            expected_bgra.data_bytes().unwrap()
+        );
+    }
+
+    #[test]
+    fn with_minimap_bgr_view_matches_extract_minimap_from_bytes() {
+        let (w, h) = (1920u32, 1080u32);
+        let pixels = (w * h) as usize;
+        let mut bgr = vec![0u8; pixels * 3];
+        let mut bgra = vec![0u8; pixels * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = y * w as usize + x;
+                let b = ((x * 3 + y) & 0xff) as u8;
+                let g = ((x + y * 5) & 0xff) as u8;
+                let r = ((x * 7 ^ y * 11) & 0xff) as u8;
+                bgr[i * 3] = b;
+                bgr[i * 3 + 1] = g;
+                bgr[i * 3 + 2] = r;
+                bgra[i * 4] = b;
+                bgra[i * 4 + 1] = g;
+                bgra[i * 4 + 2] = r;
+                bgra[i * 4 + 3] = 255;
+            }
+        }
+
+        let expected_bgr = extract_minimap_bgr_from_bytes(&bgr, w, h, true).unwrap();
+        let bgr_bytes: Vec<u8> = with_minimap_bgr_view::<_, CvError, _>(&bgr, w, h, true, |view| {
+            assert!(!view.is_continuous());
+            let cloned = view.try_clone()?;
+            Ok(cloned.data_bytes()?.to_vec())
+        })
+        .unwrap();
+        assert_eq!(bgr_bytes.as_slice(), expected_bgr.data_bytes().unwrap());
+
+        let expected_bgra = extract_minimap_bgr_from_bytes(&bgra, w, h, false).unwrap();
+        let bgra_bytes: Vec<u8> =
+            with_minimap_bgr_view::<_, CvError, _>(&bgra, w, h, false, |view| {
+                assert!(view.is_continuous());
+                Ok(view.data_bytes()?.to_vec())
+            })
+            .unwrap();
+        assert_eq!(bgra_bytes.as_slice(), expected_bgra.data_bytes().unwrap());
     }
 }

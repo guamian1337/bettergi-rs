@@ -3,7 +3,7 @@ use opencv::imgcodecs::IMREAD_GRAYSCALE;
 use opencv::imgproc::{self, INTER_AREA, INTER_CUBIC, TM_CCOEFF_NORMED};
 
 use crate::CvError;
-use crate::ui_templates::{clamp_roi, decode_png, match_scaled_template};
+use crate::ui_templates::{clamp_roi, decode_png, match_scaled_template, roi_to_gray};
 
 const ICON_OPTION_PNG: &[u8] = include_bytes!("../assets/ui/icon_option.png");
 const ICON_EXCLAMATION_PNG: &[u8] = include_bytes!("../assets/ui/icon_exclamation.png");
@@ -272,15 +272,6 @@ impl QuickTeleportMatcher {
         }
         let scale = (cw as f64 / 1920.0).min(ch as f64 / 1080.0);
 
-        let mut gray_full = Mat::default();
-        imgproc::cvt_color(
-            full_bgr,
-            &mut gray_full,
-            imgproc::COLOR_BGR2GRAY,
-            0,
-            core::AlgorithmHint::ALGO_HINT_DEFAULT,
-        )?;
-
         // 先确认在大地图界面（左下角设置按钮），避免在主界面/菜单/加载动画误触。
         let in_big_map = clamp_roi(
             (10.0 * scale).round() as i32,
@@ -291,7 +282,7 @@ impl QuickTeleportMatcher {
             ch,
         )
         .and_then(|roi| {
-            let sub = Mat::roi(&gray_full, roi).ok()?;
+            let sub = roi_to_gray(full_bgr, roi).ok()?;
             match_scaled_template(
                 &sub,
                 &self.map_settings_gray,
@@ -316,7 +307,7 @@ impl QuickTeleportMatcher {
             ch,
         )
         .and_then(|roi| {
-            let sub = Mat::roi(&gray_full, roi).ok()?;
+            let sub = roi_to_gray(full_bgr, roi).ok()?;
             if let Some((x, y, _)) = match_scaled_template(
                 &sub,
                 &self.go_teleport_gray,
@@ -362,7 +353,7 @@ impl QuickTeleportMatcher {
             ch,
         )
         .and_then(|roi| {
-            let sub = Mat::roi(&gray_full, roi).ok()?;
+            let sub = roi_to_gray(full_bgr, roi).ok()?;
             match_scaled_template(&sub, &self.map_close_gray, roi, scale, MAP_CHROME_THRESHOLD)
                 .ok()?
         })
@@ -384,7 +375,7 @@ impl QuickTeleportMatcher {
             ch,
         )
         .and_then(|roi| {
-            let sub = Mat::roi(&gray_full, roi).ok()?;
+            let sub = roi_to_gray(full_bgr, roi).ok()?;
             match_scaled_template(&sub, &self.map_choose_gray, roi, scale, MAP_CHROME_THRESHOLD)
                 .ok()?
         })
@@ -410,7 +401,7 @@ impl QuickTeleportMatcher {
                 ..Default::default()
             });
         };
-        let sub = Mat::roi(&gray_full, cand_roi)?;
+        let sub = roi_to_gray(full_bgr, cand_roi)?;
         let mut candidates: Vec<(i32, i32, i32, &'static str)> = Vec::new();
         for (name, tpl, thresh) in &self.candidate_icons {
             let (hits, tw, th) = match_scaled_multi(&sub, tpl, cand_roi, scale, *thresh, 4)?;

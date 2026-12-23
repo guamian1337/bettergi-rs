@@ -15,10 +15,10 @@ use opencv::core::{
 };
 use opencv::imgproc::{INTER_NEAREST, resize};
 use ort::session::Session;
-use ort::value::{Tensor, TensorElementType, ValueType};
+use ort::value::{TensorElementType, TensorRef, ValueType};
 
 use crate::InferError;
-use crate::paddle_ocr::get_or_init_ort_env;
+use crate::paddle_ocr::{build_cpu_session, get_or_init_ort_env};
 
 const MODEL_SIZE: usize = 64;
 const DEFAULT_TOP_N: usize = 3;
@@ -78,6 +78,7 @@ struct LoadedModel {
     labels: Vec<String>,
     input_name: String,
     session: Session,
+    nchw_buf: Vec<f32>,
 }
 
 /// Owns the CPU ONNX sessions for Avatar/Q and, optionally, E.
@@ -259,8 +260,7 @@ fn load_model(
     })?;
 
     let env = get_or_init_ort_env(ort_dll_path)?;
-    let session = Session::builder(&env)
-        .and_then(|builder| builder.with_intra_threads(2)?.commit_from_file(&path))
+    let session = build_cpu_session(&env, &path, 2)
         .map_err(|error| {
             InferError::Runtime(format!(
                 "加载 {} 模型 {} 失败: {error}",
@@ -279,6 +279,7 @@ fn load_model(
         labels,
         input_name,
         session,
+        nchw_buf: vec![0.0f32; 3 * MODEL_SIZE * MODEL_SIZE],
     })
 }
 
@@ -386,14 +387,17 @@ fn classify(
     if top_n == 0 {
         return Err(InferError::Runtime("top_n 必须大于 0".into()));
     }
-    let input = preprocess_bgr(bgr)?;
-    let tensor =
-        Tensor::from_array(([1usize, 3, MODEL_SIZE, MODEL_SIZE], input)).map_err(|error| {
-            InferError::Runtime(format!("构造 {display_name} 输入 Tensor 失败: {error}"))
-        })?;
+    preprocess_bgr_into(bgr, &mut model.nchw_buf)?;
+    let tensor = TensorRef::from_array_view((
+        [1usize, 3, MODEL_SIZE, MODEL_SIZE],
+        model.nchw_buf.as_slice(),
+    ))
+    .map_err(|error| {
+        InferError::Runtime(format!("构造 {display_name} 输入 Tensor 失败: {error}"))
+    })?;
     let outputs = model
         .session
-        .run(ort::inputs![model.input_name.clone() => tensor])
+        .run(ort::inputs![model.input_name.as_str() => tensor])
         .map_err(|error| InferError::Runtime(format!("{display_name} 推理失败: {error}")))?;
     let output = outputs
         .get("output0")
@@ -407,7 +411,17 @@ fn classify(
 
 /// Exact combat preprocessing: BGR -> RGB, nearest-neighbor resize with the
 /// long side at 64, centered zero padding, planar NCHW, and `/255` only.
+#[cfg(test)]
 fn preprocess_bgr(bgr: &(impl MatTraitConst + ToInputArray)) -> Result<Vec<f32>, InferError> {
+    let mut buf = Vec::new();
+    preprocess_bgr_into(bgr, &mut buf)?;
+    Ok(buf)
+}
+
+fn preprocess_bgr_into(
+    bgr: &(impl MatTraitConst + ToInputArray),
+    out: &mut Vec<f32>,
+) -> Result<(), InferError> {
     if bgr.empty() || bgr.typ() != CV_8UC3 {
         return Err(InferError::Runtime(format!(
             "战斗分类输入必须为非空 CV_8UC3 BGR 图像，实际 {}x{}、类型 {}",
@@ -452,7 +466,8 @@ fn preprocess_bgr(bgr: &(impl MatTraitConst + ToInputArray)) -> Result<Vec<f32>,
     let bytes = padded
         .data_bytes()
         .map_err(|error| InferError::Runtime(format!("读取战斗分类预处理像素失败: {error}")))?;
-    Ok(bgr_to_rgb_nchw(bytes))
+    bgr_to_rgb_nchw_into(bytes, out);
+    Ok(())
 }
 
 fn letterbox_dimensions(width: i32, height: i32) -> Result<(i32, i32, i32, i32), InferError> {
@@ -472,16 +487,18 @@ fn letterbox_dimensions(width: i32, height: i32) -> Result<(i32, i32, i32, i32),
     ))
 }
 
-fn bgr_to_rgb_nchw(bytes: &[u8]) -> Vec<f32> {
+fn bgr_to_rgb_nchw_into(bytes: &[u8], out: &mut Vec<f32>) {
     let plane = MODEL_SIZE * MODEL_SIZE;
-    let mut input = vec![0.0f32; 3 * plane];
+    let needed = 3 * plane;
+    if out.len() != needed {
+        out.resize(needed, 0.0f32);
+    }
     for index in 0..plane {
         let base = index * 3;
-        input[index] = f32::from(bytes[base + 2]) / 255.0;
-        input[plane + index] = f32::from(bytes[base + 1]) / 255.0;
-        input[2 * plane + index] = f32::from(bytes[base]) / 255.0;
+        out[index] = f32::from(bytes[base + 2]) / 255.0;
+        out[plane + index] = f32::from(bytes[base + 1]) / 255.0;
+        out[2 * plane + index] = f32::from(bytes[base]) / 255.0;
     }
-    input
 }
 
 fn parse_classification(

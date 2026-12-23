@@ -125,27 +125,26 @@ impl UiTemplateMatcher {
     pub fn detect_motion_status(&self, full_bgr: &Mat) -> Result<MotionStatus, CvError> {
         let cw = full_bgr.cols();
         let ch = full_bgr.rows();
-        if cw < 320 || ch < 240 {
-            return Ok(MotionStatus::Normal);
-        }
-        let scale = (cw as f64 / 1920.0).min(ch as f64 / 1080.0);
-        // Matches Element/Assets/Recognition.json `@keyTip`: rect(cw - 350*s, ch - 70*s, 200*s, 70*s).
-        let roi = clamp_roi(
-            ((cw as f64) - 350.0 * scale).round() as i32,
-            ((ch as f64) - 70.0 * scale).round() as i32,
-            (200.0 * scale).round() as i32,
-            (70.0 * scale).round() as i32,
-            cw,
-            ch,
-        );
-        let Some(roi) = roi else {
+        let Some(roi) = motion_status_roi(cw, ch) else {
             return Ok(MotionStatus::Normal);
         };
+        let roi_bgr = Mat::roi(full_bgr, roi)?.clone_pointee();
+        self.detect_motion_status_roi(&roi_bgr, cw, ch)
+    }
 
-        let roi_bgr = Mat::roi(full_bgr, roi)?;
+    pub fn detect_motion_status_roi(
+        &self,
+        roi_bgr: &Mat,
+        full_w: i32,
+        full_h: i32,
+    ) -> Result<MotionStatus, CvError> {
+        let Some(roi) = motion_status_roi(full_w, full_h) else {
+            return Ok(MotionStatus::Normal);
+        };
+        let scale = (full_w as f64 / 1920.0).min(full_h as f64 / 1080.0);
         let mut roi_gray = Mat::default();
         imgproc::cvt_color(
-            &roi_bgr,
+            roi_bgr,
             &mut roi_gray,
             COLOR_BGR2GRAY,
             0,
@@ -173,6 +172,22 @@ impl UiTemplateMatcher {
             MotionStatus::Fly
         })
     }
+}
+
+pub fn motion_status_roi(cw: i32, ch: i32) -> Option<Rect> {
+    if cw < 320 || ch < 240 {
+        return None;
+    }
+    let scale = (cw as f64 / 1920.0).min(ch as f64 / 1080.0);
+    // Matches Element/Assets/Recognition.json `@keyTip`: rect(cw - 350*s, ch - 70*s, 200*s, 70*s).
+    clamp_roi(
+        ((cw as f64) - 350.0 * scale).round() as i32,
+        ((ch as f64) - 70.0 * scale).round() as i32,
+        (200.0 * scale).round() as i32,
+        (70.0 * scale).round() as i32,
+        cw,
+        ch,
+    )
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -332,33 +347,103 @@ impl UiScreenMatcher {
             cw,
             ch,
         );
-        // One grayscale pass for all five ROIs: every screen template is decoded as
-        // grayscale, so converting each ROI separately only burns CPU.
-        let mut gray = Mat::default();
-        imgproc::cvt_color(
-            full_bgr,
-            &mut gray,
-            COLOR_BGR2GRAY,
-            0,
-            core::AlgorithmHint::ALGO_HINT_DEFAULT,
-        )?;
         let mut probes = UiScreenProbes::default();
         if let Some(roi) = top_left {
+            let roi_gray = roi_to_gray(full_bgr, roi)?;
             probes.paimon_menu =
-                probe_in_gray(&gray, roi, &self.paimon_menu, scale, SCREEN_THRESHOLD)?;
-            probes.in_domain = probe_in_gray(&gray, roi, &self.in_domain, scale, SCREEN_THRESHOLD)?;
+                probe_gray_roi(&roi_gray, roi, &self.paimon_menu, scale, SCREEN_THRESHOLD)?;
+            probes.in_domain =
+                probe_gray_roi(&roi_gray, roi, &self.in_domain, scale, SCREEN_THRESHOLD)?;
         }
         if let Some(roi) = top_right {
-            probes.inventory = probe_in_gray(&gray, roi, &self.inventory, scale, SCREEN_THRESHOLD)?;
+            let roi_gray = roi_to_gray(full_bgr, roi)?;
+            probes.inventory =
+                probe_gray_roi(&roi_gray, roi, &self.inventory, scale, SCREEN_THRESHOLD)?;
         }
         if let Some(roi) = cook_roi {
+            let roi_gray = roi_to_gray(full_bgr, roi)?;
             probes.cooking_page =
-                probe_in_gray(&gray, roi, &self.cook_icon, scale, SCREEN_THRESHOLD)?;
+                probe_gray_roi(&roi_gray, roi, &self.cook_icon, scale, SCREEN_THRESHOLD)?;
         }
         if let Some(roi) = clamp_roi(0, 0, cw / 3, ch / 8, cw, ch) {
-            probes.talk = probe_in_gray(&gray, roi, &self.talk, scale, SCREEN_THRESHOLD)?;
+            let roi_gray = roi_to_gray(full_bgr, roi)?;
+            probes.talk = probe_gray_roi(&roi_gray, roi, &self.talk, scale, SCREEN_THRESHOLD)?;
         }
         Ok(probes)
+    }
+
+    pub fn detect_from_rois(
+        &self,
+        top_left_bgr: &Mat,
+        inventory_bgr: Option<&Mat>,
+        full_w: i32,
+        full_h: i32,
+    ) -> Result<UiScreens, CvError> {
+        if full_w < 320 || full_h < 240 {
+            return Ok(UiScreens::default());
+        }
+        let scale = (full_w as f64 / 1920.0).min(full_h as f64 / 1080.0);
+        let tl_w = top_left_bgr.cols();
+        let tl_h = top_left_bgr.rows();
+        let mut screens = UiScreens::default();
+        if tl_w > 0 && tl_h > 0 {
+            let mut tl_gray = Mat::default();
+            imgproc::cvt_color(
+                top_left_bgr,
+                &mut tl_gray,
+                COLOR_BGR2GRAY,
+                0,
+                core::AlgorithmHint::ALGO_HINT_DEFAULT,
+            )?;
+            if let Some(roi) = clamp_roi(0, 0, full_w / 4, full_h / 4, tl_w, tl_h) {
+                screens.paimon_menu =
+                    probe_in_gray(&tl_gray, roi, &self.paimon_menu, scale, SCREEN_THRESHOLD)?
+                        .hit
+                        .is_some();
+                screens.in_domain =
+                    probe_in_gray(&tl_gray, roi, &self.in_domain, scale, SCREEN_THRESHOLD)?
+                        .hit
+                        .is_some();
+            }
+            if let Some(roi) = clamp_roi(
+                0,
+                0,
+                (150.0 * scale).round() as i32,
+                (120.0 * scale).round() as i32,
+                tl_w,
+                tl_h,
+            ) {
+                screens.cooking_page =
+                    probe_in_gray(&tl_gray, roi, &self.cook_icon, scale, SCREEN_THRESHOLD)?
+                        .hit
+                        .is_some();
+            }
+            if let Some(roi) = clamp_roi(0, 0, full_w / 3, full_h / 8, tl_w, tl_h) {
+                screens.talk = probe_in_gray(&tl_gray, roi, &self.talk, scale, SCREEN_THRESHOLD)?
+                    .hit
+                    .is_some();
+            }
+        }
+        if let Some(inv) = inventory_bgr {
+            let inv_w = inv.cols();
+            let inv_h = inv.rows();
+            if inv_w > 0 && inv_h > 0 {
+                let mut inv_gray = Mat::default();
+                imgproc::cvt_color(
+                    inv,
+                    &mut inv_gray,
+                    COLOR_BGR2GRAY,
+                    0,
+                    core::AlgorithmHint::ALGO_HINT_DEFAULT,
+                )?;
+                let roi = Rect::new(0, 0, inv_w, inv_h);
+                screens.inventory =
+                    probe_gray_roi(&inv_gray, roi, &self.inventory, scale, SCREEN_THRESHOLD)?
+                        .hit
+                        .is_some();
+            }
+        }
+        Ok(screens)
     }
 
     pub fn detect_auto_eat(&self, full_bgr: &Mat) -> Result<(bool, bool, bool), CvError> {
@@ -378,14 +463,6 @@ impl UiScreenMatcher {
         };
         // C# `AutoEat/Assets/Recognition.json`: RecoveryIcon is rect(1810s,778s,23s,23s)
         // and ResurrectionIcon is rect(1810s,778s,18s,19s) — same origin, different sizes.
-        let mut gray = Mat::default();
-        imgproc::cvt_color(
-            full_bgr,
-            &mut gray,
-            COLOR_BGR2GRAY,
-            0,
-            core::AlgorithmHint::ALGO_HINT_DEFAULT,
-        )?;
         let probe = |template: &Mat, w: f64, h: f64| -> Result<bool, CvError> {
             let Some(roi) = clamp_roi(
                 (1810.0 * scale).round() as i32,
@@ -397,8 +474,8 @@ impl UiScreenMatcher {
             ) else {
                 return Ok(false);
             };
-            let roi_img = Mat::roi(&gray, roi)?;
-            Ok(match_scaled_template(&roi_img, template, roi, scale, 0.80)?.is_some())
+            let roi_gray = roi_to_gray(full_bgr, roi)?;
+            Ok(match_scaled_template(&roi_gray, template, roi, scale, 0.80)?.is_some())
         };
         let recovery = probe(&self.recovery, 23.0, 23.0)?;
         let resurrection = probe(&self.resurrection, 18.0, 19.0)?;
@@ -438,6 +515,61 @@ impl UiScreenMatcher {
     }
 }
 
+pub fn ui_classify_top_left_roi(cw: u32, ch: u32) -> Option<Rect> {
+    if cw < 320 || ch < 240 {
+        return None;
+    }
+    clamp_roi(
+        0,
+        0,
+        (cw as i32 / 3).max(1),
+        (ch as i32 / 4).max(1),
+        cw as i32,
+        ch as i32,
+    )
+}
+
+pub fn ui_classify_inventory_roi(cw: u32, ch: u32) -> Option<Rect> {
+    if cw < 320 || ch < 240 {
+        return None;
+    }
+    let scale = (cw as f64 / 1920.0).min(ch as f64 / 1080.0);
+    clamp_roi(
+        (cw as i32 * 3) / 4,
+        0,
+        cw as i32 - (cw as i32 * 3) / 4,
+        (100.0 * scale).round() as i32,
+        cw as i32,
+        ch as i32,
+    )
+}
+
+pub(crate) fn roi_to_gray(full_bgr: &Mat, roi: Rect) -> Result<Mat, CvError> {
+    let mut gray = Mat::default();
+    imgproc::cvt_color(
+        &Mat::roi(full_bgr, roi)?.clone_pointee(),
+        &mut gray,
+        COLOR_BGR2GRAY,
+        0,
+        core::AlgorithmHint::ALGO_HINT_DEFAULT,
+    )?;
+    Ok(gray)
+}
+
+fn probe_gray_roi(
+    roi_gray: &Mat,
+    roi: Rect,
+    template: &Mat,
+    scale: f64,
+    threshold: f64,
+) -> Result<ScreenProbe, CvError> {
+    let Some((best, max_loc, tpl)) = match_scaled_template_raw(roi_gray, template, roi, scale)?
+    else {
+        return Ok(ScreenProbe::default());
+    };
+    Ok(ScreenProbe::at(best, max_loc, &tpl, roi, threshold))
+}
+
 fn probe_in_gray(
     gray: &Mat,
     roi: Rect,
@@ -445,12 +577,8 @@ fn probe_in_gray(
     scale: f64,
     threshold: f64,
 ) -> Result<ScreenProbe, CvError> {
-    let roi_gray = Mat::roi(gray, roi)?;
-    let Some((best, max_loc, tpl)) = match_scaled_template_raw(&roi_gray, template, roi, scale)?
-    else {
-        return Ok(ScreenProbe::default());
-    };
-    Ok(ScreenProbe::at(best, max_loc, &tpl, roi, threshold))
+    let roi_gray = Mat::roi(gray, roi)?.clone_pointee();
+    probe_gray_roi(&roi_gray, roi, template, scale, threshold)
 }
 
 fn detect_color_in_roi(

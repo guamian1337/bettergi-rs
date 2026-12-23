@@ -563,14 +563,23 @@ impl TriggerRuntime {
     pub(crate) fn dispatch(
         &mut self,
         seq: u64,
-        frame: &CapturedFrame,
+        frame: &bgi_capture::FrameView,
         snapshot: &UiSnapshot,
         ui: UiCategory,
         core: &CoreEndpoint,
     ) -> Result<Vec<Decision>, RuntimeError> {
-        if let Some(recorder) = self.recorder.as_mut() {
+        if let Some(recorder) = self.recorder.as_mut()
+            && let Some(full_bytes) = frame.as_full_slice()
+        {
+            let recorded = CapturedFrame {
+                width: frame.full_width,
+                height: frame.full_height,
+                format: frame.format,
+                data: self.pool.checkout_copy(full_bytes),
+                reused: false,
+            };
             recorder
-                .record_frame(seq, SystemTime::now(), frame)
+                .record_frame(seq, SystemTime::now(), &recorded)
                 .map_err(|e| RuntimeError::Trigger {
                     name: "FrameRecorder".into(),
                     callback: "record",
@@ -585,9 +594,9 @@ impl TriggerRuntime {
         let context = FrameContext {
             frame_id: seq,
             captured_at: Instant::now(),
-            pixels: frame.data.as_slice(),
-            width: frame.width,
-            height: frame.height,
+            pixels: frame.as_full_slice().unwrap_or(&[]),
+            width: frame.full_width,
+            height: frame.full_height,
             bgr24: frame.format.is_bgr24(),
             ui,
             foreground,

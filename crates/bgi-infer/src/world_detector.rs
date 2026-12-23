@@ -16,7 +16,7 @@ use ort::value::{TensorElementType, TensorRef, ValueType};
 
 use crate::InferError;
 use crate::combat_classifier::parse_names_metadata;
-use crate::paddle_ocr::get_or_init_ort_env;
+use crate::paddle_ocr::{build_cpu_session, get_or_init_ort_env};
 
 const DEFAULT_CONFIDENCE: f32 = 0.30;
 const NMS_IOU: f32 = 0.45;
@@ -67,8 +67,7 @@ impl WorldDetector {
     ) -> Result<Self, InferError> {
         let model_path = model_path.as_ref().to_path_buf();
         let env = get_or_init_ort_env(ort_dll_path.as_deref())?;
-        let session = Session::builder(&env)
-            .and_then(|builder| builder.with_intra_threads(2)?.commit_from_file(&model_path))
+        let session = build_cpu_session(&env, &model_path, 2)
             .map_err(|error| {
                 InferError::Runtime(format!(
                     "加载 BgiWorld YOLO 模型 {} 失败: {error}",

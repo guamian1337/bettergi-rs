@@ -1,4 +1,4 @@
-﻿#[allow(unused_imports)]
+#[allow(unused_imports)]
 use crate::core::*;
 use super::LoopCtx;
 
@@ -23,7 +23,7 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
     let pace: &mut CapturePaceState = ctx.pace;
     let next_capture_at: &mut tokio::time::Instant = ctx.next_capture_at;
     let scheduler: &mut FrameScheduler = ctx.scheduler;
-    let pending_frames: &mut VecDeque<(u64, Option<u64>, CapturedFrame, std::time::Instant)> = ctx.pending_frames;
+    let pending_frames: &mut VecDeque<(u64, Option<u64>, Arc<bgi_capture::FrameView>, bool, std::time::Instant)> = ctx.pending_frames;
     let pipeline: &mut PipelineMetrics = ctx.pipeline;
     let last_ui: &mut UiCategory = ctx.last_ui;
     let last_ui_classification: &mut tokio::time::Instant = ctx.last_ui_classification;
@@ -51,9 +51,9 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
     if let Some(ticket) = scheduler.poll(now) {
         let position = pending_frames
             .iter()
-            .position(|(frame_id, _, _, _)| *frame_id == ticket.frame_id)
+            .position(|(frame_id, _, _, _, _)| *frame_id == ticket.frame_id)
             .expect("scheduled frame is retained");
-        let (_, captured_task_id, frame, captured_at) =
+        let (_, captured_task_id, view, frame_reused, captured_at) =
             pending_frames.remove(position).unwrap();
         let decision_started = std::time::Instant::now();
         let game_hwnd = snapshot.selected_window.as_ref().map(|w| w.hwnd);
@@ -63,7 +63,7 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
         }
         match trigger_runtime.dispatch(
             ticket.frame_id,
-            &frame,
+            &view,
             &snapshot,
             *last_ui,
             &core,
@@ -85,7 +85,32 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
             }
         }
 
-        let want_ui_classify = last_ui_classification.elapsed() >= Duration::from_millis(250);
+        if !game_foreground {
+            *last_ui = UiCategory::Unknown;
+        }
+        let last_talk_within_8s =
+            last_talk_seen_at.is_some_and(|t| t.elapsed() <= Duration::from_secs(8));
+        let view_covers_ui_roi = view.is_full_frame()
+            || bgi_cv::ui_templates::ui_classify_top_left_roi(view.full_width, view.full_height).is_some_and(|r| {
+                r.x >= 0
+                    && r.y >= 0
+                    && r.width > 0
+                    && r.height > 0
+                    && view.covers(bgi_capture::RoiRect {
+                        x: r.x as u32,
+                        y: r.y as u32,
+                        width: r.width as u32,
+                        height: r.height as u32,
+                    })
+            });
+        let want_ui_classify = view_covers_ui_roi
+            && super::frame_demand::ui_classify_interval(
+                snapshot,
+                *last_ui,
+                last_talk_within_8s,
+                game_foreground,
+            )
+            .is_some_and(|interval| last_ui_classification.elapsed() >= interval);
         let want_auto_eat = snapshot.config.auto_eat && game_foreground;
         let want_skip_options = snapshot.config.auto_skip
             && game_foreground
@@ -113,15 +138,10 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
         let in_gameplay = matches!(last_ui, UiCategory::Gameplay | UiCategory::Domain);
         if snapshot.config.skill_cd.enabled
             && in_gameplay
-            && !frame.reused
+            && !frame_reused
         {
             skill_cd_state.push_frame_crop(
-                crate::skill_cd::extract_e_cooldown_crop_from_raw(
-                    frame.data.as_slice(),
-                    frame.width,
-                    frame.height,
-                    frame.format.is_bgr24(),
-                ),
+                crate::skill_cd::extract_e_cooldown_crop_from_view(&view),
             );
         }
         skill_cd_state.advance_and_poll_input(
@@ -129,7 +149,7 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
             false,
             in_gameplay,
             game_foreground,
-            (frame.width, frame.height),
+            (view.full_width, view.full_height),
             &snapshot.config.skill_cd,
         );
         let want_skill_cd_team = skill_cd_state.should_sync_team(
@@ -163,7 +183,7 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
         if snapshot.config.html_mask.enabled {
             crate::overlay_features::sync_custom_html_mask(
                 &snapshot.config.html_mask,
-                (frame.width, frame.height),
+                (view.full_width, view.full_height),
             );
         }
 
@@ -193,10 +213,10 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
                 *last_map_mask_probe = now;
             }
             let cv = cv_ocr.clone();
-            let data = frame.data.as_slice().to_vec();
-            let width = frame.width;
-            let height = frame.height;
-            let is_bgr24 = frame.format.is_bgr24();
+            let view_for_vision = Arc::clone(&view);
+            let width = view.full_width;
+            let height = view.full_height;
+            let is_bgr24 = view.format.is_bgr24();
             let option_mode = snapshot.config.auto_skip_option_mode;
             let custom_kws: Vec<String> = snapshot
                 .config
@@ -224,70 +244,93 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
                             elapsed: started.elapsed(),
                         };
                     };
-                    let ui = want_ui_classify.then(|| {
-                        guard.classify_ui_step(&data, width, height, is_bgr24)
-                    });
-                    let auto_eat = want_auto_eat.then(|| {
-                        guard.detect_auto_eat_step(&data, width, height, is_bgr24)
-                    });
-                    let skip_option = if want_skip_options {
-                        guard.detect_auto_skip_option_target(
-                            &data,
-                            width,
-                            height,
-                            is_bgr24,
-                            option_mode,
-                            &custom_kws,
-                        )
-                    } else {
-                        None
-                    };
-                    let black_screen = if want_black_screen {
-                        guard.detect_auto_skip_black_screen(&data, width, height, is_bgr24)
-                    } else {
-                        None
-                    };
-                    let quick_tp = if want_quick_tp {
-                        guard
-                            .detect_quick_teleport_step(&data, width, height, is_bgr24)
-                            .ok()
-                    } else {
-                        None
-                    };
-                    let skill_cd_team = if want_skill_cd_team {
-                        guard
-                            .detect_skill_cd_team_step(&data, width, height, is_bgr24)
-                            .ok()
-                    } else {
-                        None
-                    };
                     let skill_cd_probe = if let Some(probe) = skill_cd_probe_req {
                         let ocr_cd = if probe.source
                             == crate::skill_cd::SkillCdProbeSource::Switch
                             && let Some(crop_data) = probe.pre_switch_e_crop
                             && let Some(crop_mat) = crop_data.to_mat()
                         {
-                            crate::skill_cd::ocr_e_cooldown_from_crop(
-                                &mut guard, &crop_mat,
-                            )
+                            crate::skill_cd::ocr_e_cooldown_from_crop(&mut guard, &crop_mat)
                         } else {
-                            bgi_cv::matchers::frame_to_bgr_mat(
-                                &data, width, height, is_bgr24,
-                            )
-                            .ok()
-                            .and_then(|mat| {
-                                crate::skill_cd::ocr_e_cooldown_from_bgr(
-                                    &mut guard, &mat,
-                                )
-                            })
+                            crate::skill_cd::extract_e_cooldown_crop_from_view(&view_for_vision)
+                                .and_then(|crop_data| crop_data.to_mat())
+                                .and_then(|crop_mat| {
+                                    crate::skill_cd::ocr_e_cooldown_from_crop(&mut guard, &crop_mat)
+                                })
                         };
                         Some((probe.slot, ocr_cd))
                     } else {
                         None
                     };
+                    let ui = want_ui_classify.then(|| {
+                        guard.classify_ui_step_view(&view_for_vision)
+                    });
+                    let Some(data) = view_for_vision.as_full_slice() else {
+                        return VisionStepOutput {
+                            ui,
+                            auto_eat: None,
+                            skip_option: None,
+                            skip_option_checked: false,
+                            black_screen: None,
+                            quick_tp: None,
+                            skill_cd_probe,
+                            skill_cd_team: None,
+                            fishing_entry: false,
+                            map_mask_proj: None,
+                            elapsed: started.elapsed(),
+                        };
+                    };
+                    let need_full_bgr = want_auto_eat
+                        || want_skip_options
+                        || want_black_screen
+                        || want_quick_tp
+                        || want_map_mask;
+                    let full_bgr = if need_full_bgr {
+                        bgi_cv::matchers::frame_to_bgr_mat(data, width, height, is_bgr24).ok()
+                    } else {
+                        None
+                    };
+                    let auto_eat = want_auto_eat.then(|| {
+                        full_bgr
+                            .as_ref()
+                            .map(|bgr| guard.detect_auto_eat_from_bgr(bgr))
+                            .unwrap_or_default()
+                    });
+                    let skip_option = if want_skip_options {
+                        full_bgr.as_ref().and_then(|bgr| {
+                            guard.detect_auto_skip_option_target_from_bgr(
+                                bgr,
+                                option_mode,
+                                &custom_kws,
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    let black_screen = if want_black_screen {
+                        full_bgr
+                            .as_ref()
+                            .and_then(|bgr| guard.detect_auto_skip_black_screen_from_bgr(bgr))
+                    } else {
+                        None
+                    };
+                    let quick_tp = if want_quick_tp {
+                        full_bgr
+                            .as_ref()
+                            .and_then(|bgr| guard.detect_quick_teleport_from_bgr(bgr).ok())
+                    } else {
+                        None
+                    };
+                    let skill_cd_team = if want_skill_cd_team {
+                        guard
+                            .detect_skill_cd_team_step(data, width, height, is_bgr24)
+                            .ok()
+                    } else {
+                        None
+                    };
                     let fishing_entry = if want_auto_fishing_probe {
                         guard
-                            .detect_fishing_step(&data, width, height, is_bgr24)
+                            .detect_fishing_step(data, width, height, is_bgr24)
                             .ok()
                             .is_some_and(|obs| obs.in_fishing)
                     } else {
@@ -298,16 +341,16 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
                             .as_ref()
                             .map(|p| p.in_big_map)
                             .unwrap_or_else(|| {
-                                guard
-                                    .detect_quick_teleport_step(
-                                        &data, width, height, is_bgr24,
-                                    )
-                                    .ok()
+                                full_bgr
+                                    .as_ref()
+                                    .and_then(|bgr| {
+                                        guard.detect_quick_teleport_from_bgr(bgr).ok()
+                                    })
                                     .is_some_and(|p| p.in_big_map)
                             });
                         if is_big_map {
                             let proj = guard
-                                .locate_bigmap_step(&data, width, height, is_bgr24)
+                                .locate_bigmap_step(data, width, height, is_bgr24)
                                 .ok()
                                 .flatten()
                                 .and_then(|(p, inliers)| (inliers >= 12).then_some(p));
@@ -362,17 +405,17 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
                 snapshot.selected_window.as_ref().map(|window| window.hwnd),
             )
         {
-            let width = frame.width;
-            let height = frame.height;
-            let is_bgr24 = frame.format.is_bgr24();
+            let width = view.full_width;
+            let height = view.full_height;
+            let is_bgr24 = view.format.is_bgr24();
             let started = std::time::Instant::now();
             let force = trigger_runtime.take_auto_pick_force();
             let rec_only = snapshot.config.auto_pick_rec_only;
             let cv = cv_ocr.clone();
             let matcher_cache = auto_pick_matcher_cache.clone();
+            let view_for_pick = Arc::clone(&view);
             let join = tokio::spawn(async move {
                 tokio::task::spawn_blocking(move || {
-                    let bytes = frame.data.as_slice();
                     let (obs, fast_crop) = {
                         let mut cache_guard = matcher_cache.lock().unwrap();
                         if cache_guard.is_none() {
@@ -381,19 +424,66 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
                             *cache_guard = Some(matcher);
                         }
                         let matcher = cache_guard.as_ref().unwrap();
-                        if force || !rec_only {
-                            (
-                                matcher
-                                    .observe_frame(bytes, width, height, is_bgr24)
-                                    .map_err(|e| e.to_string())?,
-                                None,
-                            )
-                        } else {
-                            matcher
-                                .observe_frame_with_ocr_crop(
-                                    bytes, width, height, is_bgr24,
+                        if let Some(full_bytes) = view_for_pick.as_full_slice() {
+                            if force || !rec_only {
+                                (
+                                    matcher
+                                        .observe_frame(full_bytes, width, height, is_bgr24)
+                                        .map_err(|e| e.to_string())?,
+                                    None,
                                 )
-                                .map_err(|e| e.to_string())?
+                            } else {
+                                matcher
+                                    .observe_frame_with_ocr_crop(
+                                        full_bytes, width, height, is_bgr24,
+                                    )
+                                    .map_err(|e| e.to_string())?
+                            }
+                        } else {
+                            let (rx, ry, rw, rh) =
+                                bgi_cv::auto_pick_templates::auto_pick_capture_roi(width, height);
+                            let Some((roi_slice, row_stride)) = view_for_pick.subrect_view(
+                                bgi_capture::RoiRect {
+                                    x: rx,
+                                    y: ry,
+                                    width: rw,
+                                    height: rh,
+                                },
+                            ) else {
+                                return Ok((None, Vec::new()));
+                            };
+                            if force || !rec_only {
+                                (
+                                    matcher
+                                        .observe_roi(
+                                            roi_slice,
+                                            rx,
+                                            ry,
+                                            rw,
+                                            rh,
+                                            row_stride,
+                                            width,
+                                            height,
+                                            is_bgr24,
+                                        )
+                                        .map_err(|e| e.to_string())?,
+                                    None,
+                                )
+                            } else {
+                                matcher
+                                    .observe_roi_with_ocr_crop(
+                                        roi_slice,
+                                        rx,
+                                        ry,
+                                        rw,
+                                        rh,
+                                        row_stride,
+                                        width,
+                                        height,
+                                        is_bgr24,
+                                    )
+                                    .map_err(|e| e.to_string())?
+                            }
                         }
                     };
                     if force {
@@ -407,10 +497,10 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
                                 crop.center_x,
                                 crop.center_y,
                             )?
-                        } else {
+                        } else if let Some(full_bytes) = view_for_pick.as_full_slice() {
                             let roi = prompt.text_roi;
                             cv.lock().unwrap().ocr_roi_step_with_level(
-                                bytes,
+                                full_bytes,
                                 width,
                                 height,
                                 is_bgr24,
@@ -420,6 +510,51 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
                                 roi.y1,
                                 LogLevel::Debug,
                             )?
+                        } else {
+                            let roi = prompt.text_roi;
+                            let x0 = ((roi.x0 * width as f32).floor() as i32)
+                                .clamp(0, (width as i32 - 1).max(0));
+                            let y0 = ((roi.y0 * height as f32).floor() as i32)
+                                .clamp(0, (height as i32 - 1).max(0));
+                            let x1 = ((roi.x1 * width as f32).ceil() as i32)
+                                .clamp(x0 + 1, width as i32);
+                            let y1 = ((roi.y1 * height as f32).ceil() as i32)
+                                .clamp(y0 + 1, height as i32);
+                            let roi_rect = bgi_capture::RoiRect {
+                                x: x0 as u32,
+                                y: y0 as u32,
+                                width: (x1 - x0) as u32,
+                                height: (y1 - y0) as u32,
+                            };
+                            if let Some((sub_slice, row_stride)) =
+                                view_for_pick.subrect_view(roi_rect)
+                            {
+                                let ocr_res = bgi_cv::matchers::with_strided_bgr_view(
+                                    sub_slice,
+                                    roi_rect.width,
+                                    roi_rect.height,
+                                    row_stride,
+                                    is_bgr24,
+                                    |mat| {
+                                        Ok::<_, bgi_cv::CvError>(
+                                            cv.lock().unwrap().ocr_script_mat(mat, None),
+                                        )
+                                    },
+                                )
+                                .map_err(|e| e.to_string())??;
+                                ocr_res
+                                    .regions
+                                    .into_iter()
+                                    .map(|r| bgi_pathing::OcrHit {
+                                        text: r.text,
+                                        center_x: x0 + (r.x + r.width * 0.5).round() as i32,
+                                        center_y: y0 + (r.y + r.height * 0.5).round() as i32,
+                                        confidence: r.score,
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            }
                         };
                         Ok((Some(prompt), hits))
                     } else {

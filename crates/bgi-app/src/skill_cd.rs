@@ -457,6 +457,65 @@ pub fn e_cooldown_roi_for_size(width: i32, height: i32) -> Option<Rect> {
     Some(r)
 }
 
+pub fn e_cooldown_roi_rect(width: u32, height: u32) -> Option<bgi_capture::RoiRect> {
+    let r = e_cooldown_roi_for_size(width as i32, height as i32)?;
+    Some(bgi_capture::RoiRect {
+        x: r.x as u32,
+        y: r.y as u32,
+        width: r.width as u32,
+        height: r.height as u32,
+    })
+}
+
+/// 仅从 `FrameView`（支持完整帧或 Multi-ROI 局部帧）提取 tiny `e_cooldown` BGR ROI。
+pub fn extract_e_cooldown_crop_from_view(
+    view: &bgi_capture::FrameView,
+) -> Option<SkillCdCropData> {
+    let rect = e_cooldown_roi_rect(view.full_width, view.full_height)?;
+    let (sub_slice, stride) = view.subrect_view(rect)?;
+    let is_bgr24 = view.format.is_bgr24();
+    let channels = if is_bgr24 { 3usize } else { 4usize };
+    let row_bytes = (rect.width as usize).checked_mul(channels)?;
+    let required = (rect.height as usize)
+        .checked_sub(1)?
+        .checked_mul(stride)?
+        .checked_add(row_bytes)?;
+    if sub_slice.len() < required {
+        return None;
+    }
+    let src_type = if is_bgr24 { CV_8UC3 } else { CV_8UC4 };
+    let roi = unsafe {
+        Mat::new_rows_cols_with_data_unsafe(
+            rect.height as i32,
+            rect.width as i32,
+            src_type,
+            sub_slice.as_ptr() as *mut std::ffi::c_void,
+            stride,
+        )
+    }
+    .ok()?;
+    let bgr = if is_bgr24 {
+        roi.try_clone().ok()?
+    } else {
+        let mut dst = Mat::default();
+        imgproc::cvt_color(
+            &roi,
+            &mut dst,
+            imgproc::COLOR_BGRA2BGR,
+            0,
+            opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
+        )
+        .ok()?;
+        dst
+    };
+    let bytes = bgr.data_bytes().ok()?;
+    Some(SkillCdCropData {
+        bgr: bytes.to_vec(),
+        width: rect.width as i32,
+        height: rect.height as i32,
+    })
+}
+
 /// 仅从原始帧字节复制 tiny `e_cooldown` BGR ROI（约 41x18），避免整帧转换/克隆开销。
 pub fn extract_e_cooldown_crop_from_raw(
     bytes: &[u8],

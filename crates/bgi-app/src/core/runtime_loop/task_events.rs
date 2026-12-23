@@ -1,4 +1,4 @@
-﻿#[allow(unused_imports)]
+#[allow(unused_imports)]
 use crate::core::*;
 use super::LoopCtx;
 
@@ -23,7 +23,7 @@ pub(super) async fn handle_script_finished(finished: ScriptFinished, ctx: &mut L
     let pace: &mut CapturePaceState = ctx.pace;
     let next_capture_at: &mut tokio::time::Instant = ctx.next_capture_at;
     let scheduler: &mut FrameScheduler = ctx.scheduler;
-    let pending_frames: &mut VecDeque<(u64, Option<u64>, CapturedFrame, std::time::Instant)> = ctx.pending_frames;
+    let pending_frames: &mut VecDeque<(u64, Option<u64>, Arc<bgi_capture::FrameView>, bool, std::time::Instant)> = ctx.pending_frames;
     let pipeline: &mut PipelineMetrics = ctx.pipeline;
     let last_ui: &mut UiCategory = ctx.last_ui;
     let last_ui_classification: &mut tokio::time::Instant = ctx.last_ui_classification;
@@ -113,7 +113,7 @@ pub(super) async fn handle_pathing_event(pev: PathingEvent, ctx: &mut LoopCtx<'_
     let pace: &mut CapturePaceState = ctx.pace;
     let next_capture_at: &mut tokio::time::Instant = ctx.next_capture_at;
     let scheduler: &mut FrameScheduler = ctx.scheduler;
-    let pending_frames: &mut VecDeque<(u64, Option<u64>, CapturedFrame, std::time::Instant)> = ctx.pending_frames;
+    let pending_frames: &mut VecDeque<(u64, Option<u64>, Arc<bgi_capture::FrameView>, bool, std::time::Instant)> = ctx.pending_frames;
     let pipeline: &mut PipelineMetrics = ctx.pipeline;
     let last_ui: &mut UiCategory = ctx.last_ui;
     let last_ui_classification: &mut tokio::time::Instant = ctx.last_ui_classification;

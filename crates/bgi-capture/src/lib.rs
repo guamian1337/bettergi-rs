@@ -1,12 +1,14 @@
 pub mod bitblt;
 pub mod dwm_shared;
+pub mod frame_view;
 pub mod gpu_bgr;
 pub mod pool;
 pub mod replay;
 pub mod wgc;
 pub mod windows_enum;
 
-use bgi_control::{CaptureMode, FramePreview};
+pub use bgi_control::FramePreview;
+use bgi_control::CaptureMode;
 use thiserror::Error;
 
 use arc_swap::ArcSwapOption;
@@ -14,6 +16,7 @@ use tokio::sync::watch;
 
 pub use bitblt::BitBltCapturer;
 pub use dwm_shared::DwmSharedCapturer;
+pub use frame_view::{FrameView, RoiPatch, RoiRect};
 pub use pool::{FrameBufferPool, PooledBuffer};
 pub use replay::{FrameRecord, FrameRecorder, FrameReplay, ReplayError};
 pub use wgc::{WgcCapturer, WgcReadbackMode};
@@ -50,12 +53,13 @@ pub struct SharedFrame {
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
-    pub data: Vec<u8>,
+    pub data: PooledBuffer,
 }
 
 /// Combined `ArcSwap` (latest-frame sharing) + `tokio::sync::watch` (async wakeup) hub.
 pub struct LatestFrameHub {
     latest: ArcSwapOption<SharedFrame>,
+    latest_view: ArcSwapOption<FrameView>,
     seq_tx: watch::Sender<u64>,
 }
 
@@ -64,6 +68,7 @@ impl LatestFrameHub {
         let (seq_tx, _seq_rx) = watch::channel(0u64);
         Self {
             latest: ArcSwapOption::empty(),
+            latest_view: ArcSwapOption::empty(),
             seq_tx,
         }
     }
@@ -78,6 +83,20 @@ impl LatestFrameHub {
         self.latest.load_full()
     }
 
+    pub fn publish_arc_view(&self, view: std::sync::Arc<FrameView>) {
+        let seq = view.seq;
+        self.latest_view.store(Some(view));
+        self.seq_tx.send_replace(seq);
+    }
+
+    pub fn publish_view(&self, view: FrameView) {
+        self.publish_arc_view(std::sync::Arc::new(view));
+    }
+
+    pub fn load_view(&self) -> Option<std::sync::Arc<FrameView>> {
+        self.latest_view.load_full()
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.seq_tx.subscribe()
     }
@@ -88,6 +107,7 @@ impl LatestFrameHub {
 
     pub fn clear(&self) {
         self.latest.store(None);
+        self.latest_view.store(None);
     }
 }
 
@@ -269,6 +289,28 @@ impl CapturerBackend {
             }
         }
     }
+
+    pub fn capture_rois(
+        &mut self,
+        pool: &FrameBufferPool,
+        rois: &[RoiRect],
+    ) -> Result<FrameView, CaptureError> {
+        match self {
+            Self::Wgc(c) => c.capture_bgr_rois(pool, rois),
+            Self::BitBlt(c) => c.capture_rois(pool, rois),
+            Self::DwmShared(d) => {
+                let (width, height, data) = d.capture_bgr(pool)?;
+                Ok(FrameView::from_full_frame(
+                    0,
+                    0,
+                    width,
+                    height,
+                    PixelFormat::Bgr24,
+                    data,
+                ))
+            }
+        }
+    }
 }
 
 struct PreviewPixels<'a> {
@@ -424,12 +466,13 @@ mod tests {
         assert_eq!(*rx.borrow(), 0);
         assert!(hub.load().is_none());
 
+        let pool = FrameBufferPool::new(1);
         hub.publish(SharedFrame {
             seq: 42,
             width: 2,
             height: 2,
             format: PixelFormat::Bgr24,
-            data: vec![1; 12],
+            data: pool.checkout_copy(&[1; 12]),
         });
         assert_eq!(*rx.borrow(), 42);
         let snap = hub.load().expect("latest frame present");
@@ -438,6 +481,7 @@ mod tests {
 
         hub.clear();
         assert!(hub.load().is_none());
+        assert!(hub.load_view().is_none());
     }
 
     #[test]

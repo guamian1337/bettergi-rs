@@ -59,6 +59,7 @@ pub struct MaskCalculator {
     radius_u8: Mat,
     angle_u8: Mat,
     circle_mask: Mat,
+    kernel2: Mat,
     kernel5: Mat,
     out_mat_f: Mat,
     out_mask: Mat,
@@ -131,6 +132,7 @@ impl MaskCalculator {
             0,
         )?;
 
+        let kernel2 = Mat::ones(2, 2, CV_8UC1)?.to_mat()?;
         let kernel5 =
             imgproc::get_structuring_element(MORPH_ELLIPSE, Size::new(5, 5), Point::new(-1, -1))?;
         let out_mat_f = Mat::zeros(MINIMAP_SIZE, MINIMAP_SIZE, core::CV_32FC3)?.to_mat()?;
@@ -142,6 +144,7 @@ impl MaskCalculator {
             radius_u8,
             angle_u8,
             circle_mask,
+            kernel2,
             kernel5,
             out_mat_f,
             out_mask,
@@ -282,13 +285,12 @@ impl MaskCalculator {
             &Scalar::new(180.0, 180.0, 75.0, 0.0),
             &mut temp,
         )?;
-        let kernel2 = Mat::ones(2, 2, CV_8UC1)?.to_mat()?;
         let mut opened = Mat::default();
         imgproc::morphology_ex(
             &temp,
             &mut opened,
             MORPH_OPEN,
-            &kernel2,
+            &self.kernel2,
             Point::new(-1, -1),
             1,
             BORDER_CONSTANT,

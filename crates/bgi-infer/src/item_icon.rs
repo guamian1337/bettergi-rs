@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 
 use opencv::core::{CV_8UC3, Mat, MatTraitConst, MatTraitConstManual};
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::TensorRef;
 
 use crate::InferError;
-use crate::paddle_ocr::get_or_init_ort_env;
+use crate::paddle_ocr::{build_cpu_session, get_or_init_ort_env};
 
 const INPUT_SIZE: usize = 125;
 const EMBEDDING_DIM: usize = 256;
@@ -36,7 +36,9 @@ pub type ItemIconMatch = ArtifactIconMatch;
 pub struct ItemIconRecognizer {
     paths: ItemIconPaths,
     session: Session,
+    input_name: String,
     prototypes: Vec<IconPrototype>,
+    nchw_buf: Vec<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,18 +63,16 @@ impl ItemIconRecognizer {
         let csv = fs::read_to_string(&paths.csv_path)?;
         let prototypes = parse_prototypes(&csv)?;
         let env = get_or_init_ort_env(paths.ort_dll_path.as_deref())?;
-        let session = Session::builder(&env)
-            .and_then(|builder| {
-                builder
-                    .with_intra_threads(2)?
-                    .commit_from_file(&paths.model_path)
-            })
+        let session = build_cpu_session(&env, &paths.model_path, 2)
             .map_err(|e| InferError::Runtime(format!("加载 ItemV2 模型失败: {e}")))?;
+        let input_name = session.inputs()[0].name().to_string();
 
         Ok(Self {
             paths,
             session,
+            input_name,
             prototypes,
+            nchw_buf: vec![0.0f32; 3 * INPUT_SIZE * INPUT_SIZE],
         })
     }
 
@@ -107,14 +107,16 @@ impl ItemIconRecognizer {
         let bytes = bgr
             .data_bytes()
             .map_err(|e| InferError::Runtime(format!("读取 ItemV2 输入失败: {e}")))?;
-        let input = bgr_to_rgb_nchw(bytes);
+        bgr_to_rgb_nchw_into(bytes, &mut self.nchw_buf);
         let visual_id = icon_visual_hash(bgr);
-        let tensor = Tensor::from_array(([1usize, 3, INPUT_SIZE, INPUT_SIZE], input))
-            .map_err(|e| InferError::Runtime(format!("构造 ItemV2 输入 Tensor 失败: {e}")))?;
-        let input_name = self.session.inputs()[0].name().to_string();
+        let tensor = TensorRef::from_array_view((
+            [1usize, 3, INPUT_SIZE, INPUT_SIZE],
+            self.nchw_buf.as_slice(),
+        ))
+        .map_err(|e| InferError::Runtime(format!("构造 ItemV2 输入 Tensor 失败: {e}")))?;
         let outputs = self
             .session
-            .run(ort::inputs![input_name => tensor])
+            .run(ort::inputs![self.input_name.as_str() => tensor])
             .map_err(|e| InferError::Runtime(format!("ItemV2 推理失败: {e}")))?;
         let output = outputs
             .get("embedding")
@@ -139,17 +141,26 @@ impl ItemIconRecognizer {
     }
 }
 
+#[cfg(test)]
 fn bgr_to_rgb_nchw(bytes: &[u8]) -> Vec<f32> {
+    let mut buf = Vec::new();
+    bgr_to_rgb_nchw_into(bytes, &mut buf);
+    buf
+}
+
+fn bgr_to_rgb_nchw_into(bytes: &[u8], out: &mut Vec<f32>) {
     let plane = INPUT_SIZE * INPUT_SIZE;
-    let mut input = vec![0.0f32; 3 * plane];
+    let needed = 3 * plane;
+    if out.len() != needed {
+        out.resize(needed, 0.0f32);
+    }
     for index in 0..plane {
         let base = index * 3;
         // ItemV2 expects RGB planar data, normalized to [-1, 1].
-        input[index] = (f32::from(bytes[base + 2]) / 255.0 - 0.5) / 0.5;
-        input[plane + index] = (f32::from(bytes[base + 1]) / 255.0 - 0.5) / 0.5;
-        input[2 * plane + index] = (f32::from(bytes[base]) / 255.0 - 0.5) / 0.5;
+        out[index] = (f32::from(bytes[base + 2]) / 255.0 - 0.5) / 0.5;
+        out[plane + index] = (f32::from(bytes[base + 1]) / 255.0 - 0.5) / 0.5;
+        out[2 * plane + index] = (f32::from(bytes[base]) / 255.0 - 0.5) / 0.5;
     }
-    input
 }
 
 fn icon_visual_hash(bgr: &Mat) -> u64 {
@@ -178,14 +189,15 @@ fn icon_visual_hash(bgr: &Mat) -> u64 {
     hash
 }
 
-fn normalize_model_output(shape: &[i64], values: &[f32]) -> Result<Vec<f32>, InferError> {
+fn normalize_model_output(shape: &[i64], values: &[f32]) -> Result<[f32; EMBEDDING_DIM], InferError> {
     if shape != [1, EMBEDDING_DIM as i64] || values.len() != EMBEDDING_DIM {
         return Err(InferError::Runtime(format!(
             "ItemV2 模型输出维度异常: shape={shape:?}, 元素数={}，期望 [1, {EMBEDDING_DIM}]",
             values.len()
         )));
     }
-    let mut embedding = values.to_vec();
+    let mut embedding = [0.0f32; EMBEDDING_DIM];
+    embedding.copy_from_slice(values);
     normalize_l2(&mut embedding)
         .map_err(|message| InferError::Runtime(format!("ItemV2 模型输出无效: {message}")))?;
     Ok(embedding)
@@ -680,7 +692,7 @@ mod tests {
     fn model_output_requires_exact_shape_finite_values_and_nonzero_norm() {
         let query = unit_embedding();
         let normalized = normalize_model_output(&[1, EMBEDDING_DIM as i64], &query).unwrap();
-        assert_eq!(normalized, query);
+        assert_eq!(normalized.as_slice(), query.as_slice());
         for shape in [vec![1, 255], vec![256], vec![2, 256]] {
             assert!(normalize_model_output(&shape, &query).is_err());
         }

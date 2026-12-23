@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,6 +15,7 @@ use serde::Deserialize;
 use crate::CvError;
 use crate::matchers::{FastSqDiffMatcher, TemplateMatchNormalizer, match_template_subpix};
 use crate::orientation::MiniMapPreprocessor;
+use crate::sparse_tile::{SparseTileGrayMap, TileCache};
 
 const ROUGH_SIZE: i32 = 52;
 const EXACT_SIZE: i32 = 260;
@@ -22,6 +23,8 @@ const ROUGH_ZOOM: f32 = 5.0;
 const EXACT_ZOOM: f32 = 1.0;
 const ROUGH_SEARCH_RADIUS: f32 = 50.0;
 const EXACT_SEARCH_RADIUS: i32 = 20;
+const EXACT_TRACK_RADIUS: i32 = 10;
+const SPATIAL_CELL_SIZE: f32 = 1024.0;
 const CONFIDENCE_THRESHOLDS: [f64; 3] = [0.99, 0.97, 0.95];
 
 type ScoredWorldPosition = ((f32, f32), f64);
@@ -57,14 +60,40 @@ pub struct TemplateMapLayer {
     pub top: f32,
     coarse_matcher: FastSqDiffMatcher,
     /// `LazyLru` 模式下保留的压缩字节（从内存解码，不依赖 page cache）；
-    /// `Resident` 模式解码完成后即释放（None）。
+    /// `Resident` / `SparseTile` 模式解码完成后即释放（None）。
     gray_bytes: Option<Arc<Vec<u8>>>,
+    /// `SparseTile` 模式下压缩后的 256×256 稀疏灰度瓦片地图。
+    sparse_fine: Option<SparseTileGrayMap>,
     /// 精匹配 ROI 边界裁剪所需的灰度图尺寸，解码前即可用。
     #[cfg_attr(not(test), allow(dead_code))]
     gray_size: (i32, i32),
 }
 
 impl TemplateMapLayer {
+    fn layer_tier(&self) -> u8 {
+        if self.layer_id.starts_with("MapBack_") {
+            0
+        } else if self.floor == 0 && !self.layer_id.starts_with("LayeredMap_") {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn world_cell_bounds(&self) -> (i32, i32, i32, i32) {
+        let scale = if self.scale > 0.0 { self.scale } else { 1.0 };
+        let min_x = self.left - (self.gray_size.0 as f32) / scale;
+        let max_x = self.left;
+        let min_y = self.top - (self.gray_size.1 as f32) / scale;
+        let max_y = self.top;
+        (
+            (min_x / SPATIAL_CELL_SIZE).floor() as i32,
+            (max_x / SPATIAL_CELL_SIZE).floor() as i32,
+            (min_y / SPATIAL_CELL_SIZE).floor() as i32,
+            (max_y / SPATIAL_CELL_SIZE).floor() as i32,
+        )
+    }
+
     fn world_to_map(&self, world_x: f32, world_y: f32, zoom: f32) -> (i32, i32) {
         (
             ((self.left - world_x) * self.scale / zoom).round() as i32,
@@ -142,9 +171,10 @@ impl TemplateMapLayer {
         mini_exact: &Mat,
         mask_exact: &Mat,
         rough_world: (f32, f32),
+        search_radius: i32,
     ) -> Result<Option<ScoredWorldPosition>, CvError> {
         let (ex, ey) = self.world_to_map(rough_world.0, rough_world.1, EXACT_ZOOM);
-        let desired = Self::search_rect(ex, ey, EXACT_SEARCH_RADIUS, EXACT_SIZE);
+        let desired = Self::search_rect(ex, ey, search_radius, EXACT_SIZE);
         let bounds = Rect::new(0, 0, gray.cols(), gray.rows());
         let roi = desired & bounds;
         if roi.width < EXACT_SIZE || roi.height < EXACT_SIZE {
@@ -152,6 +182,40 @@ impl TemplateMapLayer {
         }
         let big_roi = Mat::roi(gray, roi)?;
         let (loc, val) = match_template_subpix(&big_roi, mini_exact, TM_SQDIFF, Some(mask_exact))?;
+        Ok(Some((
+            self.map_to_world(
+                (roi.x as f32) + loc.x,
+                (roi.y as f32) + loc.y,
+                EXACT_ZOOM,
+                EXACT_SIZE,
+            ),
+            val,
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exact_match_sparse(
+        &self,
+        layer_idx: usize,
+        cache: &mut TileCache,
+        roi_buf: &mut Mat,
+        mini_exact: &Mat,
+        mask_exact: &Mat,
+        rough_world: (f32, f32),
+        search_radius: i32,
+    ) -> Result<Option<ScoredWorldPosition>, CvError> {
+        let sparse = self.sparse_fine.as_ref().ok_or_else(|| {
+            CvError::InvalidImage(format!("层 {} 缺少 sparse_fine 瓦片数据", self.layer_id))
+        })?;
+        let (ex, ey) = self.world_to_map(rough_world.0, rough_world.1, EXACT_ZOOM);
+        let desired = Self::search_rect(ex, ey, search_radius, EXACT_SIZE);
+        let bounds = Rect::new(0, 0, sparse.width, sparse.height);
+        let roi = desired & bounds;
+        if roi.width < EXACT_SIZE || roi.height < EXACT_SIZE {
+            return Ok(None);
+        }
+        sparse.extract_roi_into(layer_idx, roi, roi_buf, cache)?;
+        let (loc, val) = match_template_subpix(roi_buf, mini_exact, TM_SQDIFF, Some(mask_exact))?;
         Ok(Some((
             self.map_to_world(
                 (roi.x as f32) + loc.x,
@@ -189,13 +253,20 @@ pub enum FineGrayMode {
     Resident,
     /// 优化模式：压缩字节驻内存（全部约 51 MB），精匹配候选按需解码 + LRU(3)。
     LazyLru,
+    /// 稀疏瓦片模式：256×256 稀疏 LZ4 块驻内存，精匹配仅解压相交瓦片（≤ 300×300 ROI）。
+    SparseTile,
 }
 
 impl FineGrayMode {
-    /// 解析配置字符串："resident" → 原版，其余（含缺省）→ 优化模式。
+    /// 解析配置字符串："resident"|"full" → 原版，"sparse"|"tiled"|"compact" → 稀疏瓦片，其余 → LazyLru。
     pub fn parse(value: &str) -> Self {
         if value.eq_ignore_ascii_case("resident") || value.eq_ignore_ascii_case("full") {
             Self::Resident
+        } else if value.eq_ignore_ascii_case("sparse")
+            || value.eq_ignore_ascii_case("tiled")
+            || value.eq_ignore_ascii_case("compact")
+        {
+            Self::SparseTile
         } else {
             Self::LazyLru
         }
@@ -205,6 +276,7 @@ impl FineGrayMode {
         match self {
             Self::Resident => "resident",
             Self::LazyLru => "lazy",
+            Self::SparseTile => "sparse",
         }
     }
 }
@@ -277,12 +349,20 @@ pub struct TeyvatMiniMapLocalizer {
     load_scope: LayerLoadScope,
     preprocessor: MiniMapPreprocessor,
     layers: Vec<TemplateMapLayer>,
+    /// 1024×1024 世界坐标空间均匀网格，用于局部追踪时 O(1) 查询重叠图层。
+    spatial_grid: HashMap<(i32, i32), Vec<usize>>,
+    /// 预分区层级列表（0=MapBack_*, 1=其他地表, 2=LayeredMap_*），避免全局扫描时重复过滤。
+    tier_layers: [Vec<usize>; 3],
     prev_layer_idx: Option<usize>,
     fine_gray_mode: FineGrayMode,
     /// 已解码灰度图缓存：(层索引, Mat)。队首 = 最近使用。
     /// `Resident` 模式下预填全部层且不逐出；`LazyLru` 模式容量为 [`FINE_GRAY_LRU_CAP`]。
     fine_cache: VecDeque<(usize, Mat)>,
     fine_gray_cap: usize,
+    /// `SparseTile` 模式下的 16 瓦片 LRU 缓存。
+    tile_cache: TileCache,
+    /// `SparseTile` 模式精匹配复用的 ≤ 300×300 ROI 缓冲区。
+    exact_roi_buf: Mat,
     #[cfg(test)]
     fine_decode_count: usize,
 }
@@ -305,10 +385,14 @@ impl TeyvatMiniMapLocalizer {
             load_scope,
             preprocessor: MiniMapPreprocessor::new()?,
             layers: Vec::new(),
+            spatial_grid: HashMap::new(),
+            tier_layers: [Vec::new(), Vec::new(), Vec::new()],
             prev_layer_idx: None,
             fine_gray_mode,
             fine_cache: VecDeque::new(),
             fine_gray_cap: 0,
+            tile_cache: TileCache::default(),
+            exact_roi_buf: Mat::default(),
             #[cfg(test)]
             fine_decode_count: 0,
         })
@@ -320,6 +404,57 @@ impl TeyvatMiniMapLocalizer {
 
     pub fn has_layer(&self, layer_id: &str) -> bool {
         self.layers.iter().any(|l| l.layer_id == layer_id)
+    }
+
+    fn overlapping_layers(&self, world_pos: (f32, f32), radius: f32) -> Vec<usize> {
+        let min_cx = ((world_pos.0 - radius) / SPATIAL_CELL_SIZE).floor() as i32;
+        let max_cx = ((world_pos.0 + radius) / SPATIAL_CELL_SIZE).floor() as i32;
+        let min_cy = ((world_pos.1 - radius) / SPATIAL_CELL_SIZE).floor() as i32;
+        let max_cy = ((world_pos.1 + radius) / SPATIAL_CELL_SIZE).floor() as i32;
+        let mut out = Vec::new();
+        for cy in min_cy..=max_cy {
+            for cx in min_cx..=max_cx {
+                if let Some(indices) = self.spatial_grid.get(&(cx, cy)) {
+                    for &idx in indices {
+                        if !out.contains(&idx) {
+                            out.push(idx);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn run_exact_match_for_layer(
+        &mut self,
+        layer_idx: usize,
+        mini_exact: &Mat,
+        mask_exact: &Mat,
+        rough_world: (f32, f32),
+        search_radius: i32,
+    ) -> Result<Option<ScoredWorldPosition>, CvError> {
+        if self.fine_gray_mode == FineGrayMode::SparseTile {
+            self.layers[layer_idx].exact_match_sparse(
+                layer_idx,
+                &mut self.tile_cache,
+                &mut self.exact_roi_buf,
+                mini_exact,
+                mask_exact,
+                rough_world,
+                search_radius,
+            )
+        } else {
+            let slot = self.fine_gray_slot(layer_idx)?;
+            let gray = &self.fine_cache[slot].1;
+            self.layers[layer_idx].exact_match(
+                gray,
+                mini_exact,
+                mask_exact,
+                rough_world,
+                search_radius,
+            )
+        }
     }
 
     /// Returns `false` for solid black/white/loading frames whose minimap lacks terrain contrast.
@@ -470,6 +605,9 @@ impl TeyvatMiniMapLocalizer {
         }
         self.fine_cache.clear();
         self.fine_gray_cap = 0;
+        self.tile_cache.clear();
+        self.spatial_grid.clear();
+        self.tier_layers = [Vec::new(), Vec::new(), Vec::new()];
 
         let mut loaded = Vec::new();
         let mut seen_layer_ids = HashSet::new();
@@ -497,6 +635,9 @@ impl TeyvatMiniMapLocalizer {
                 if cancel.load(Ordering::Relaxed) {
                     self.fine_cache.clear();
                     self.fine_gray_cap = 0;
+                    self.tile_cache.clear();
+                    self.spatial_grid.clear();
+                    self.tier_layers = [Vec::new(), Vec::new(), Vec::new()];
                     return Ok(false);
                 }
                 if self.load_scope == LayerLoadScope::SurfaceOnly
@@ -523,7 +664,7 @@ impl TeyvatMiniMapLocalizer {
                     continue;
                 }
                 let (lazy_bytes, lazy_size) = match self.fine_gray_mode {
-                    FineGrayMode::Resident => {
+                    FineGrayMode::Resident | FineGrayMode::SparseTile => {
                         if !gray_path.exists() {
                             continue;
                         }
@@ -545,7 +686,7 @@ impl TeyvatMiniMapLocalizer {
                 if color_mat.empty() {
                     continue;
                 }
-                let gray_size = match self.fine_gray_mode {
+                let (gray_size, sparse_fine) = match self.fine_gray_mode {
                     FineGrayMode::Resident => {
                         let gray_mat = imread(&*gray_path.to_string_lossy(), IMREAD_GRAYSCALE)?;
                         if gray_mat.empty() {
@@ -553,9 +694,18 @@ impl TeyvatMiniMapLocalizer {
                         }
                         let size = (gray_mat.cols(), gray_mat.rows());
                         self.fine_cache.push_back((loaded.len(), gray_mat));
-                        size
+                        (size, None)
                     }
-                    FineGrayMode::LazyLru => lazy_size.unwrap(),
+                    FineGrayMode::SparseTile => {
+                        let gray_mat = imread(&*gray_path.to_string_lossy(), IMREAD_GRAYSCALE)?;
+                        if gray_mat.empty() {
+                            continue;
+                        }
+                        let size = (gray_mat.cols(), gray_mat.rows());
+                        let sparse = SparseTileGrayMap::from_gray_mat(&gray_mat, 0)?;
+                        (size, Some(sparse))
+                    }
+                    FineGrayMode::LazyLru => (lazy_size.unwrap(), None),
                 };
                 let coarse_matcher =
                     FastSqDiffMatcher::new(&color_mat, Size::new(ROUGH_SIZE, ROUGH_SIZE))?;
@@ -568,6 +718,7 @@ impl TeyvatMiniMapLocalizer {
                     top: item.top,
                     coarse_matcher,
                     gray_bytes: lazy_bytes,
+                    sparse_fine,
                     gray_size,
                 });
             }
@@ -579,10 +730,26 @@ impl TeyvatMiniMapLocalizer {
                 self.map_dir
             )));
         }
+
+        let mut spatial_grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        let mut tier_layers: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for (idx, layer) in loaded.iter().enumerate() {
+            tier_layers[layer.layer_tier() as usize].push(idx);
+            let (min_cx, max_cx, min_cy, max_cy) = layer.world_cell_bounds();
+            for cy in min_cy..=max_cy {
+                for cx in min_cx..=max_cx {
+                    spatial_grid.entry((cx, cy)).or_default().push(idx);
+                }
+            }
+        }
+
         self.layers = loaded;
+        self.spatial_grid = spatial_grid;
+        self.tier_layers = tier_layers;
         self.fine_gray_cap = match self.fine_gray_mode {
             FineGrayMode::Resident => self.layers.len().max(1),
             FineGrayMode::LazyLru => FINE_GRAY_LRU_CAP,
+            FineGrayMode::SparseTile => 0,
         };
         Ok(true)
     }
@@ -703,15 +870,40 @@ impl TeyvatMiniMapLocalizer {
                         best_pos = pos;
                         conf = norm_rough.confidence();
                     }
+
+                    // Tracking-state fast path: if previous layer already clears the rough
+                    // threshold (0.95), immediately try a tighter exact match (radius 10).
+                    if best_layer_idx == Some(prev_idx) && conf >= CONFIDENCE_THRESHOLDS[2] {
+                        let (mini_exact, mask_exact, norm_exact) = match &exact_tpl {
+                            Some(t) => t,
+                            None => exact_tpl.insert(build_exact_tpl()?),
+                        };
+                        if let Some((exact_pos, exact_val)) = self.run_exact_match_for_layer(
+                            prev_idx,
+                            mini_exact,
+                            mask_exact,
+                            best_pos,
+                            EXACT_TRACK_RADIUS,
+                        )? {
+                            let mut exact_probe = norm_exact.clone();
+                            if exact_probe.update(exact_val) {
+                                let c = exact_probe.confidence();
+                                if c >= CONFIDENCE_THRESHOLDS[0] && c <= 1.0 {
+                                    best_exact = Some((prev_idx, exact_pos, c));
+                                }
+                            }
+                        }
+                    }
                 }
 
-                if conf < CONFIDENCE_THRESHOLDS[0] {
-                    for (idx, layer) in self.layers.iter().enumerate() {
+                if best_exact.is_none() && conf < CONFIDENCE_THRESHOLDS[0] {
+                    let nearby = self.overlapping_layers(prev, ROUGH_SEARCH_RADIUS);
+                    for idx in nearby {
                         if Some(idx) == self.prev_layer_idx {
                             continue;
                         }
                         if let Some((pos, val)) =
-                            layer.rough_match_local(&masked_roughs, &mask_rough_f, prev)?
+                            self.layers[idx].rough_match_local(&masked_roughs, &mask_rough_f, prev)?
                         {
                             record_candidate(idx, pos, val);
                             if norm_rough.update(val + tpl_sum_sq) {
@@ -724,23 +916,17 @@ impl TeyvatMiniMapLocalizer {
                 }
             }
             None => {
-                // Tiered global scan: MapBack_* (main surface) -> other surface -> LayeredMap_*.
+                // Tiered global scan using pre-partitioned tier lists:
+                // MapBack_* (main surface) -> other surface -> LayeredMap_*.
                 // Only stop early after exact_match confirms >= CONFIDENCE_THRESHOLDS[0] so a
                 // false 52x52 rough hit on a surface layer can never drop recall for underground layers.
                 let mut tested_exact: Option<(usize, (f32, f32))> = None;
-                for tier in 0u8..3 {
-                    for (idx, layer) in self.layers.iter().enumerate() {
-                        let layer_tier = if layer.layer_id.starts_with("MapBack_") {
-                            0u8
-                        } else if layer.floor == 0 && !layer.layer_id.starts_with("LayeredMap_") {
-                            1u8
-                        } else {
-                            2u8
-                        };
-                        if layer_tier != tier {
-                            continue;
-                        }
-                        let (pos, val) = layer.rough_match_global(&masked_roughs, &mask_rough_f)?;
+                for tier in 0usize..3 {
+                    let tier_len = self.tier_layers[tier].len();
+                    for ti in 0..tier_len {
+                        let idx = self.tier_layers[tier][ti];
+                        let (pos, val) =
+                            self.layers[idx].rough_match_global(&masked_roughs, &mask_rough_f)?;
                         record_candidate(idx, pos, val);
                         if norm_rough.update(val + tpl_sum_sq) {
                             best_layer_idx = Some(idx);
@@ -758,11 +944,13 @@ impl TeyvatMiniMapLocalizer {
                             Some(t) => t,
                             None => exact_tpl.insert(build_exact_tpl()?),
                         };
-                        let slot = self.fine_gray_slot(top_idx)?;
-                        let gray = &self.fine_cache[slot].1;
-                        if let Some((exact_pos, exact_val)) =
-                            self.layers[top_idx].exact_match(gray, mini_exact, mask_exact, best_pos)?
-                        {
+                        if let Some((exact_pos, exact_val)) = self.run_exact_match_for_layer(
+                            top_idx,
+                            mini_exact,
+                            mask_exact,
+                            best_pos,
+                            EXACT_SEARCH_RADIUS,
+                        )? {
                             let mut exact_probe = norm_exact.clone();
                             if exact_probe.update(exact_val) {
                                 let c = exact_probe.confidence();
@@ -815,12 +1003,13 @@ impl TeyvatMiniMapLocalizer {
                     self.decode_fine_parallel(&rest_idxs);
                     remaining_decoded = true;
                 }
-                let slot = self.fine_gray_slot(layer_idx)?;
-                let gray = &self.fine_cache[slot].1;
-                let layer = &self.layers[layer_idx];
-                if let Some((exact_pos, exact_val)) =
-                    layer.exact_match(gray, mini_exact, mask_exact, rough_pos)?
-                {
+                if let Some((exact_pos, exact_val)) = self.run_exact_match_for_layer(
+                    layer_idx,
+                    mini_exact,
+                    mask_exact,
+                    rough_pos,
+                    EXACT_SEARCH_RADIUS,
+                )? {
                     let mut exact_probe = norm_exact.clone();
                     if exact_probe.update(exact_val) {
                         let c = exact_probe.confidence();
@@ -1189,5 +1378,130 @@ mod tests {
             out.game_y,
             out.confidence
         );
+    }
+
+    #[test]
+    fn fine_gray_mode_parse_sparse_aliases() {
+        assert_eq!(FineGrayMode::parse("sparse"), FineGrayMode::SparseTile);
+        assert_eq!(FineGrayMode::parse("tiled"), FineGrayMode::SparseTile);
+        assert_eq!(FineGrayMode::parse("compact"), FineGrayMode::SparseTile);
+        assert_eq!(FineGrayMode::SparseTile.as_str(), "sparse");
+        assert_eq!(FineGrayMode::parse("resident"), FineGrayMode::Resident);
+        assert_eq!(FineGrayMode::parse("full"), FineGrayMode::Resident);
+        assert_eq!(FineGrayMode::Resident.as_str(), "resident");
+        assert_eq!(FineGrayMode::parse("lazy"), FineGrayMode::LazyLru);
+        assert_eq!(FineGrayMode::LazyLru.as_str(), "lazy");
+    }
+
+    #[test]
+    fn sparse_tile_mode_matches_resident_exact_match_on_synthetic_map() {
+        use opencv::core::{CV_8UC1, MatTraitManual, Scalar};
+        use opencv::imgcodecs::imwrite;
+
+        // Build a synthetic 600x600 grayscale fine map (non-multiple of 256) and 120x120 color coarse map.
+        let (gw, gh) = (600i32, 600i32);
+        let mut gray = Mat::new_rows_cols_with_default(gh, gw, CV_8UC1, Scalar::all(0.0)).unwrap();
+        {
+            let data = gray.data_typed_mut::<u8>().unwrap();
+            for y in 120..500 {
+                for x in 120..500 {
+                    let v = (((x * 13) ^ (y * 29)) + (x / 7) * 5 + (y / 11) * 3) & 0xff;
+                    data[y * gw as usize + x] = v as u8;
+                }
+            }
+        }
+        let mut color = Mat::default();
+        imgproc::cvt_color(
+            &gray,
+            &mut color,
+            imgproc::COLOR_GRAY2BGR,
+            0,
+            core::AlgorithmHint::ALGO_HINT_DEFAULT,
+        )
+        .unwrap();
+        let mut color_coarse = Mat::default();
+        imgproc::resize(
+            &color,
+            &mut color_coarse,
+            Size::new(gw / 5, gh / 5),
+            0.0,
+            0.0,
+            INTER_AREA,
+        )
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "bgi_cv_sparse_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let manifest = r#"[{"LayerId":"MapBack_Synthetic","Floor":0,"Scale":1.0,"Name":"Synthetic","Left":300.0,"Top":300.0,"IsOverSize":true}]"#;
+        fs::write(dir.join("mapback_info.json"), manifest).unwrap();
+        let params = opencv::core::Vector::<i32>::new();
+        imwrite(
+            dir.join("MapBack_Synthetic_color.webp").as_os_str(),
+            &color_coarse,
+            &params,
+        )
+        .unwrap();
+        imwrite(
+            dir.join("MapBack_Synthetic_gray.png").as_os_str(),
+            &gray,
+            &params,
+        )
+        .unwrap();
+
+        // Crop a 260x260 template crossing the 256px tile boundary.
+        let tpl_roi = Rect::new(170, 175, EXACT_SIZE, EXACT_SIZE);
+        let mini_exact = Mat::roi(&gray, tpl_roi).unwrap().try_clone().unwrap();
+        let mask_exact =
+            Mat::new_rows_cols_with_default(EXACT_SIZE, EXACT_SIZE, CV_8UC1, Scalar::all(255.0))
+                .unwrap();
+        let rough_world = (300.0 - (170.0 + 130.0) + 3.0, 300.0 - (175.0 + 130.0) - 2.0);
+
+        let mut resident = TeyvatMiniMapLocalizer::new_with_mode(
+            &dir,
+            LayerLoadScope::SurfaceOnly,
+            FineGrayMode::Resident,
+        )
+        .unwrap();
+        resident.ensure_loaded().unwrap();
+
+        let mut sparse = TeyvatMiniMapLocalizer::new_with_mode(
+            &dir,
+            LayerLoadScope::SurfaceOnly,
+            FineGrayMode::SparseTile,
+        )
+        .unwrap();
+        sparse.ensure_loaded().unwrap();
+        assert_eq!(sparse.fine_cache_len(), 0);
+        assert!(sparse.layers[0].sparse_fine.is_some());
+        assert!(sparse.layers[0].gray_bytes.is_none());
+
+        let res_out = resident
+            .run_exact_match_for_layer(0, &mini_exact, &mask_exact, rough_world, EXACT_SEARCH_RADIUS)
+            .unwrap()
+            .expect("resident exact_match should succeed");
+        let sp_out = sparse
+            .run_exact_match_for_layer(0, &mini_exact, &mask_exact, rough_world, EXACT_SEARCH_RADIUS)
+            .unwrap()
+            .expect("sparse exact_match should succeed");
+
+        assert!(
+            (res_out.0.0 - sp_out.0.0).abs() < 1e-6 && (res_out.0.1 - sp_out.0.1).abs() < 1e-6,
+            "coords mismatch: resident={:?} sparse={:?}",
+            res_out.0,
+            sp_out.0
+        );
+        assert!(
+            (res_out.1 - sp_out.1).abs() < 1e-9,
+            "score mismatch: resident={} sparse={}",
+            res_out.1,
+            sp_out.1
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

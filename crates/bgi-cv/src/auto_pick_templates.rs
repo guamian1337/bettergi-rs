@@ -143,6 +143,48 @@ impl AutoPickPromptMatcher {
         self.observe_frame_internal(bytes, width, height, is_bgr24, true)
     }
 
+    /// Observes a sub-rectangle `(roi_x, roi_y, roi_w, roi_h)` (with explicit `row_stride`) in
+    /// full-frame `(full_w, full_h)` coordinates without copying the full frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_roi(
+        &self,
+        slice: &[u8],
+        roi_x: u32,
+        roi_y: u32,
+        roi_w: u32,
+        roi_h: u32,
+        row_stride: usize,
+        full_w: u32,
+        full_h: u32,
+        is_bgr24: bool,
+    ) -> Result<AutoPickObservation, CvError> {
+        let (observation, _) = self.observe_roi_internal(
+            slice, roi_x, roi_y, roi_w, roi_h, row_stride, full_w, full_h, is_bgr24, false,
+        )?;
+        Ok(observation)
+    }
+
+    /// Observes a sub-rectangle `(roi_x, roi_y, roi_w, roi_h)` (with explicit `row_stride`) and,
+    /// when a pickup prompt is active (not fading out), extracts a tight white-text BGR crop for
+    /// `rec-only` OCR. Returned coordinates are in full-frame `(full_w, full_h)` space.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_roi_with_ocr_crop(
+        &self,
+        slice: &[u8],
+        roi_x: u32,
+        roi_y: u32,
+        roi_w: u32,
+        roi_h: u32,
+        row_stride: usize,
+        full_w: u32,
+        full_h: u32,
+        is_bgr24: bool,
+    ) -> Result<(AutoPickObservation, Option<AutoPickFastOcrCrop>), CvError> {
+        self.observe_roi_internal(
+            slice, roi_x, roi_y, roi_w, roi_h, row_stride, full_w, full_h, is_bgr24, true,
+        )
+    }
+
     fn observe_frame_internal(
         &self,
         bytes: &[u8],
@@ -175,6 +217,70 @@ impl AutoPickPromptMatcher {
         self.observe_mat(&view, is_bgr24, extract_ocr_crop)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn observe_roi_internal(
+        &self,
+        slice: &[u8],
+        roi_x: u32,
+        roi_y: u32,
+        roi_w: u32,
+        roi_h: u32,
+        row_stride: usize,
+        full_w: u32,
+        full_h: u32,
+        is_bgr24: bool,
+        extract_ocr_crop: bool,
+    ) -> Result<(AutoPickObservation, Option<AutoPickFastOcrCrop>), CvError> {
+        let channels = if is_bgr24 { 3 } else { 4 };
+        let min_row_bytes = (roi_w as usize)
+            .checked_mul(channels)
+            .ok_or_else(|| CvError::InvalidImage("ROI 行宽溢出".into()))?;
+        if roi_w == 0 || roi_h == 0 || full_w == 0 || full_h == 0 {
+            return Ok((
+                AutoPickObservation {
+                    width: full_w,
+                    height: full_h,
+                    ..AutoPickObservation::default()
+                },
+                None,
+            ));
+        }
+        if row_stride < min_row_bytes {
+            return Err(CvError::InvalidImage(format!(
+                "ROI 行跨度 {row_stride} 小于最小行宽 {min_row_bytes} ({roi_w}x{channels})"
+            )));
+        }
+        let required = ((roi_h - 1) as usize)
+            .checked_mul(row_stride)
+            .and_then(|v| v.checked_add(min_row_bytes))
+            .ok_or_else(|| CvError::InvalidImage("ROI 字节数溢出".into()))?;
+        if slice.len() < required {
+            return Err(CvError::InvalidImage(format!(
+                "期望至少 {required} 字节 (ROI {roi_w}x{roi_h} stride={row_stride})，实际 {}",
+                slice.len()
+            )));
+        }
+        let mat_type = if is_bgr24 { CV_8UC3 } else { CV_8UC4 };
+        let view = unsafe {
+            Mat::new_rows_cols_with_data_unsafe(
+                roi_h as i32,
+                roi_w as i32,
+                mat_type,
+                slice.as_ptr() as *mut std::ffi::c_void,
+                row_stride,
+            )
+        }?;
+        self.observe_mat_in_roi(
+            &view,
+            roi_x as i32,
+            roi_y as i32,
+            full_w as i32,
+            full_h as i32,
+            is_bgr24,
+            extract_ocr_crop,
+        )
+    }
+
     fn observe_mat(
         &self,
         frame: &Mat,
@@ -184,8 +290,33 @@ impl AutoPickPromptMatcher {
         if frame.empty() {
             return Ok((AutoPickObservation::default(), None));
         }
-        let width = frame.cols();
-        let height = frame.rows();
+        self.observe_mat_in_roi(
+            frame,
+            0,
+            0,
+            frame.cols(),
+            frame.rows(),
+            is_bgr24,
+            extract_ocr_crop,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_mat_in_roi(
+        &self,
+        frame: &Mat,
+        origin_x: i32,
+        origin_y: i32,
+        width: i32,
+        height: i32,
+        is_bgr24: bool,
+        extract_ocr_crop: bool,
+    ) -> Result<(AutoPickObservation, Option<AutoPickFastOcrCrop>), CvError> {
+        if frame.empty() {
+            return Ok((AutoPickObservation::default(), None));
+        }
+        let view_w = frame.cols();
+        let view_h = frame.rows();
         let mut observation = AutoPickObservation {
             width: width as u32,
             height: height as u32,
@@ -203,7 +334,10 @@ impl AutoPickPromptMatcher {
         let Some(pick_roi) = scaled_roi(PICK_ROI, scale, width, height) else {
             return Ok((observation, None));
         };
-        let pick_gray = roi_to_gray(frame, pick_roi, is_bgr24)?;
+        let Some(pick_local) = full_to_local(pick_roi, origin_x, origin_y, view_w, view_h) else {
+            return Ok((observation, None));
+        };
+        let pick_gray = roi_to_gray(frame, pick_local, is_bgr24)?;
         let Some(pick) =
             match_scaled_template(&pick_gray, &self.pick, scale, pick_roi, MATCH_THRESHOLD)?
         else {
@@ -211,8 +345,10 @@ impl AutoPickPromptMatcher {
         };
 
         let l_roi = scaled_roi((BASE_WIDTH - 110, 550, 70, 100), scale, width, height);
-        if let Some(roi) = l_roi {
-            let l_gray = roi_to_gray(frame, roi, is_bgr24)?;
+        if let Some(roi) = l_roi
+            && let Some(l_local) = full_to_local(roi, origin_x, origin_y, view_w, view_h)
+        {
+            let l_gray = roi_to_gray(frame, l_local, is_bgr24)?;
             if match_scaled_template(&l_gray, &self.l, scale, roi, MATCH_THRESHOLD)?.is_some() {
                 observation.blocked = true;
                 return Ok((observation, None));
@@ -230,7 +366,11 @@ impl AutoPickPromptMatcher {
             observation.blocked = true;
             return Ok((observation, None));
         };
-        let icon_gray = roi_to_gray(frame, icon_roi, is_bgr24)?;
+        let Some(icon_local) = full_to_local(icon_roi, origin_x, origin_y, view_w, view_h) else {
+            observation.blocked = true;
+            return Ok((observation, None));
+        };
+        let icon_gray = roi_to_gray(frame, icon_local, is_bgr24)?;
         for template in [&self.chat, &self.settings] {
             if match_scaled_template(&icon_gray, template, scale, icon_roi, MATCH_THRESHOLD)?
                 .is_some()
@@ -250,7 +390,11 @@ impl AutoPickPromptMatcher {
             observation.blocked = true;
             return Ok((observation, None));
         };
-        let text_gray = roi_to_gray(frame, text_rect, is_bgr24)?;
+        let Some(text_local) = full_to_local(text_rect, origin_x, origin_y, view_w, view_h) else {
+            observation.blocked = true;
+            return Ok((observation, None));
+        };
+        let text_gray = roi_to_gray(frame, text_local, is_bgr24)?;
         if is_picking_fade(&text_gray)? {
             observation.blocked = true;
             return Ok((observation, None));
@@ -258,7 +402,7 @@ impl AutoPickPromptMatcher {
 
         let fast_crop = if extract_ocr_crop {
             Some(extract_text_crop_bgr(
-                frame, text_rect, &text_gray, is_bgr24,
+                frame, origin_x, origin_y, text_rect, &text_gray, is_bgr24,
             )?)
         } else {
             None
@@ -274,6 +418,43 @@ impl AutoPickPromptMatcher {
         });
         Ok((observation, fast_crop))
     }
+}
+
+/// Returns `(x, y, width, height)` in full-frame pixel coordinates covering the F-key search
+/// region (`PICK_ROI`), the adjacent chat/settings icon filter region, and the entire pickup-item
+/// text OCR region (`text_roi` / `rec_only_bgr`).
+pub fn auto_pick_capture_roi(full_w: u32, full_h: u32) -> (u32, u32, u32, u32) {
+    if full_w < 320 || full_h < 240 {
+        return (0, 0, full_w, full_h);
+    }
+    let scale = (f64::from(full_w) / f64::from(BASE_WIDTH))
+        .min(f64::from(full_h) / f64::from(BASE_HEIGHT));
+    // Covers PICK_ROI (1090, 330, 60, 420), icon_roi (+60, +55), and text_rect (+115, +285):
+    // x ∈ [1090, 1550], y ∈ [330, 750] at 1920x1080.
+    match scaled_roi(
+        (PICK_ROI.0, PICK_ROI.1, 460, PICK_ROI.3),
+        scale,
+        full_w as i32,
+        full_h as i32,
+    ) {
+        Some(r) => (r.x as u32, r.y as u32, r.width as u32, r.height as u32),
+        None => (0, 0, full_w, full_h),
+    }
+}
+
+fn full_to_local(
+    full_rect: Rect,
+    origin_x: i32,
+    origin_y: i32,
+    view_w: i32,
+    view_h: i32,
+) -> Option<Rect> {
+    let lx = full_rect.x - origin_x;
+    let ly = full_rect.y - origin_y;
+    if lx < 0 || ly < 0 || lx + full_rect.width > view_w || ly + full_rect.height > view_h {
+        return None;
+    }
+    Some(Rect::new(lx, ly, full_rect.width, full_rect.height))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -451,6 +632,8 @@ fn is_picking_fade(text_gray: &Mat) -> Result<bool, CvError> {
 /// 对齐 C# `TextRectExtractor.GetTextBoundingRect` 提取纯白文字紧凑区域供 `rec-only` OCR。
 fn extract_text_crop_bgr(
     frame: &Mat,
+    origin_x: i32,
+    origin_y: i32,
     text_rect: Rect,
     text_gray: &Mat,
     is_bgr24: bool,
@@ -499,7 +682,12 @@ fn extract_text_crop_bgr(
     let center_y = text_rect.y + text_rect.height / 2;
     if last_non_empty > 5 && text_rect.height > 5 {
         let crop_w = (last_non_empty + 5).min(text_rect.width);
-        let crop_rect = Rect::new(text_rect.x, text_rect.y, crop_w, text_rect.height);
+        let crop_rect = Rect::new(
+            text_rect.x - origin_x,
+            text_rect.y - origin_y,
+            crop_w,
+            text_rect.height,
+        );
         let sub = Mat::roi(frame, crop_rect)?;
         let bgr = if is_bgr24 {
             sub.try_clone()?

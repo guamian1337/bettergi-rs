@@ -23,7 +23,7 @@ pub(super) async fn process_raw_signal(sig: RawInputSignal, ctx: &mut LoopCtx<'_
     let pace: &mut CapturePaceState = ctx.pace;
     let next_capture_at: &mut tokio::time::Instant = ctx.next_capture_at;
     let scheduler: &mut FrameScheduler = ctx.scheduler;
-    let pending_frames: &mut VecDeque<(u64, Option<u64>, CapturedFrame, std::time::Instant)> = ctx.pending_frames;
+    let pending_frames: &mut VecDeque<(u64, Option<u64>, Arc<bgi_capture::FrameView>, bool, std::time::Instant)> = ctx.pending_frames;
     let pipeline: &mut PipelineMetrics = ctx.pipeline;
     let last_ui: &mut UiCategory = ctx.last_ui;
     let last_ui_classification: &mut tokio::time::Instant = ctx.last_ui_classification;
@@ -157,7 +157,7 @@ pub(super) fn handle_capture_tick(
     let pace: &mut CapturePaceState = ctx.pace;
     let next_capture_at: &mut tokio::time::Instant = ctx.next_capture_at;
     let scheduler: &mut FrameScheduler = ctx.scheduler;
-    let pending_frames: &mut VecDeque<(u64, Option<u64>, CapturedFrame, std::time::Instant)> = ctx.pending_frames;
+    let pending_frames: &mut VecDeque<(u64, Option<u64>, Arc<bgi_capture::FrameView>, bool, std::time::Instant)> = ctx.pending_frames;
     let pipeline: &mut PipelineMetrics = ctx.pipeline;
     let last_ui: &mut UiCategory = ctx.last_ui;
     let last_ui_classification: &mut tokio::time::Instant = ctx.last_ui_classification;
@@ -189,51 +189,98 @@ pub(super) fn handle_capture_tick(
     } else {
         *next_capture_at + preview_interval
     };
+    let in_gameplay = matches!(last_ui, UiCategory::Gameplay | UiCategory::Domain);
+    let game_fg = is_game_foreground(snapshot);
+    let alt_pressed = snapshot.config.quick_teleport
+        && snapshot.config.quick_teleport_require_alt
+        && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x12) < 0 };
+    let demand = super::frame_demand::FrameDemand::compute(super::frame_demand::FrameDemandInput {
+        snapshot,
+        last_ui: *last_ui,
+        is_replaying: trigger_runtime.is_replaying(),
+        is_recording: trigger_runtime.is_recording(),
+        preview_consumer_active: core.is_preview_consumer_active(),
+        game_loading_active: game_loading.is_active(),
+        game_foreground: game_fg,
+        ui_classify_elapsed: last_ui_classification.elapsed(),
+        last_talk_seen_within_8s: last_talk_seen_at
+            .is_some_and(|t| t.elapsed() <= Duration::from_secs(8)),
+        alt_pressed,
+        skill_cd_team_sync: skill_cd_state.should_sync_team(
+            snapshot.config.skill_cd.enabled,
+            false,
+            in_gameplay,
+            game_fg,
+        ),
+        active_script: active_script.is_some(),
+        active_pathing: active_pathing.is_some(),
+    });
     let captured = if trigger_runtime.is_replaying() {
-        trigger_runtime.next_frame()
+        trigger_runtime.next_frame().map(|opt| {
+            opt.map(|(seq, frame)| {
+                let reused = frame.reused;
+                let view = bgi_capture::FrameView::from_full_frame(
+                    seq,
+                    0,
+                    frame.width,
+                    frame.height,
+                    frame.format,
+                    frame.data,
+                );
+                (seq, view, reused)
+            })
+        })
     } else if let Ok(mut cap_guard) = capturer.try_lock() {
-        capture_frame(
+        let rois = if !demand.need_full_frame
+            && let Some((w, h)) = snapshot
+                .selected_window
+                .as_ref()
+                .and_then(|win| bgi_input::window_client_size(win.hwnd))
+            && w > 0
+            && h > 0
+        {
+            demand.capture_rois(w, h)
+        } else {
+            Vec::new()
+        };
+        capture_frame_view(
             snapshot,
             &mut cap_guard,
             pool,
             frame_seq,
             pace,
             core,
+            (!rois.is_empty()).then_some(rois.as_slice()),
         )
     } else {
         Ok(None)
     };
     match captured {
-        Ok(Some((seq, frame))) => {
+        Ok(Some((seq, view, reused))) => {
             pipeline.observe(PipelineStage::Capture, capture_started.elapsed());
-            if !frame.reused
-                && crate::capture_host::is_event_delivery_mode(snapshot)
-                && latest_frame_hub.has_subscribers()
-            {
-                latest_frame_hub.publish(bgi_capture::SharedFrame {
-                    seq,
-                    width: frame.width,
-                    height: frame.height,
-                    format: frame.format,
-                    data: frame.data.as_slice().to_vec(),
-                });
-            }
-            if !frame.reused
+            let view = Arc::new(view);
+            let should_publish_hub = !reused
+                && (latest_frame_hub.has_subscribers()
+                    || active_pathing.is_some()
+                    || snapshot.task_state.is_task_active());
+            if !reused
                 && snapshot.preview_enabled
                 && !snapshot.config.capture_only_no_render
                 && core.is_preview_consumer_active()
+                && view.as_full_slice().is_some()
             {
                 if last_preview_sent.elapsed()
                     >= Duration::from_millis(((preview_period.as_millis() as u64) * 4 / 5).max(1))
                 {
                     *last_preview_sent = tokio::time::Instant::now();
-                    core.publish_preview(frame_to_preview(
-                        seq,
-                        &frame,
+                    if let Some(preview) = full_frame_view_to_preview(
+                        &view,
                         960,
                         540,
                         snapshot.capture_stats.last_capture_ms,
-                    ));
+                    ) {
+                        core.publish_preview(preview);
+                    }
                 }
             }
             if snapshot.preview_enabled
@@ -246,24 +293,29 @@ pub(super) fn handle_capture_tick(
                 && !snapshot.task_state.is_task_active()
                 && game_loading.is_active()
                 && let Some(win) = &snapshot.selected_window
+                && let Some(full_bytes) = view.as_full_slice()
             {
                 let log_pub = core.log_publisher();
                 if let Ok(mut cv_guard) = cv_ocr.try_lock() {
                     game_loading.tick(
                         win.hwnd,
-                        frame.data.as_slice(),
-                        frame.width,
-                        frame.height,
-                        frame.format.is_bgr24(),
+                        full_bytes,
+                        view.full_width,
+                        view.full_height,
+                        view.format.is_bgr24(),
                         &mut cv_guard,
                         &log_pub,
                     );
                 }
             }
-            if (snapshot.triggers_active || snapshot.config.skill_cd.enabled)
-                && (!frame.reused || *force_trigger_eval)
-                && (snapshot.capturer_active || snapshot.task_state.is_task_active())
-            {
+            if should_publish_hub {
+                latest_frame_hub.publish_arc_view(Arc::clone(&view));
+            }
+            let should_enqueue_trigger = (snapshot.triggers_active
+                || snapshot.config.skill_cd.enabled)
+                && (!reused || *force_trigger_eval)
+                && (snapshot.capturer_active || snapshot.task_state.is_task_active());
+            if should_enqueue_trigger {
                 let enqueued_at = std::time::Instant::now();
                 let deadline = enqueued_at + scheduler.interval();
                 if let Err(error) = scheduler.submit_immediate(seq, deadline, enqueued_at) {
@@ -280,7 +332,7 @@ pub(super) fn handle_capture_tick(
                                 crate::trigger_runtime::STANDALONE_AUTO_PICK_TASK_ID,
                             )
                     });
-                    pending_frames.push_back((seq, task_id, frame, capture_started));
+                    pending_frames.push_back((seq, task_id, view, reused, capture_started));
                 }
             }
         }

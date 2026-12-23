@@ -63,6 +63,18 @@ pub(crate) fn live_gemini_delay_scales() -> (f32, f32) {
     (op, recog)
 }
 
+static LIVE_FRAME_HUB: std::sync::OnceLock<Mutex<Option<Arc<bgi_capture::LatestFrameHub>>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn set_live_frame_hub(hub: Arc<bgi_capture::LatestFrameHub>) {
+    let slot = LIVE_FRAME_HUB.get_or_init(|| Mutex::new(None));
+    *slot.lock().unwrap() = Some(hub);
+}
+
+pub(crate) fn live_frame_hub() -> Option<Arc<bgi_capture::LatestFrameHub>> {
+    LIVE_FRAME_HUB.get()?.lock().unwrap().clone()
+}
+
 pub(crate) enum PathingEvent {
     Progress {
         task_id: u64,
@@ -98,6 +110,10 @@ pub(crate) struct CorePathingHost {
     pub cancel: Arc<AtomicBool>,
     pub capturer: Arc<Mutex<ActiveCapturer>>,
     pub pool: Arc<FrameBufferPool>,
+    pub latest_frame_hub: Option<Arc<bgi_capture::LatestFrameHub>>,
+    pub(crate) last_loading_hub_seq: u64,
+    pub(crate) last_minimap_hub_seq: u64,
+    pub(crate) last_motion_hub_seq: u64,
     pub cv_ocr: Arc<Mutex<CvOcrServices>>,
     pub events_tx: mpsc::UnboundedSender<PathingEvent>,
     pub current_index: Option<usize>,
@@ -152,6 +168,32 @@ impl CorePathingHost {
         }
         let (_, _, backend) = guard.as_mut().unwrap();
         match backend.capture_roi(&self.pool, x, y, width, height) {
+            Ok(res) => Ok(Some(res)),
+            Err(bgi_capture::CaptureError::FrameNotReady) => Ok(None),
+            Err(e) => {
+                *guard = None;
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub(crate) fn capture_raw_rois(
+        &self,
+        rois: &[bgi_capture::RoiRect],
+    ) -> Result<Option<bgi_capture::FrameView>, String> {
+        let mut guard = self.capturer.lock().unwrap();
+        let need_reopen = match &*guard {
+            Some((h, m, _)) => *h != self.hwnd || *m != self.mode,
+            None => true,
+        };
+        if need_reopen {
+            *guard = None;
+            let backend = CapturerBackend::open(self.hwnd, self.mode, 16)
+                .map_err(|e| format!("打开抓图会话失败: {e}"))?;
+            *guard = Some((self.hwnd, self.mode, backend));
+        }
+        let (_, _, backend) = guard.as_mut().unwrap();
+        match backend.capture_rois(&self.pool, rois) {
             Ok(res) => Ok(Some(res)),
             Err(bgi_capture::CaptureError::FrameNotReady) => Ok(None),
             Err(e) => {
@@ -435,12 +477,38 @@ impl PathingHost for CorePathingHost {
     }
 
     fn detect_loading(&mut self) -> Result<bool, String> {
+        if let Some(hub) = self.latest_frame_hub.as_ref() {
+            if let Some(view) = hub.load_view() {
+                let rect = crate::cv_service::minimap_roi_rect(view.full_width, view.full_height);
+                if view.seq > self.last_loading_hub_seq && view.covers(rect) {
+                    self.last_loading_hub_seq = view.seq;
+                    let mut guard = self.cv_ocr.lock().unwrap();
+                    return Ok(guard
+                        .locate_minimap_step_view(&view, None, false)?
+                        .is_none());
+                }
+            }
+        }
+        if let Some((w, h)) = bgi_input::window_client_size(self.hwnd) {
+            if w > 0 && h > 0 {
+                let rect = crate::cv_service::minimap_roi_rect(w, h);
+                let Some(view) = self.capture_raw_rois(&[rect])? else {
+                    return Ok(true);
+                };
+                if view.covers(rect) {
+                    let mut guard = self.cv_ocr.lock().unwrap();
+                    return Ok(guard
+                        .locate_minimap_step_view(&view, None, false)?
+                        .is_none());
+                }
+            }
+        }
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(true);
         };
         let mut guard = self.cv_ocr.lock().unwrap();
         Ok(guard
-            .locate_minimap_step(
+            .locate_minimap_step_no_motion(
                 frame.data.as_slice(),
                 frame.width,
                 frame.height,
@@ -463,6 +531,40 @@ impl PathingHost for CorePathingHost {
         &mut self,
         prev_pos: Option<(f32, f32)>,
     ) -> Result<Option<MinimapObservation>, String> {
+        if let Some(hub) = self.latest_frame_hub.as_ref() {
+            if let Some(view) = hub.load_view() {
+                let minimap_rect =
+                    crate::cv_service::minimap_roi_rect(view.full_width, view.full_height);
+                let motion_rect =
+                    crate::cv_service::motion_status_roi_rect(view.full_width, view.full_height);
+                if view.seq > self.last_minimap_hub_seq
+                    && view.covers(minimap_rect)
+                    && motion_rect.is_none_or(|m| view.covers(m))
+                {
+                    self.last_minimap_hub_seq = view.seq;
+                    let mut guard = self.cv_ocr.lock().unwrap();
+                    return guard.locate_minimap_step_view(&view, prev_pos, true);
+                }
+            }
+        }
+        if let Some((w, h)) = bgi_input::window_client_size(self.hwnd)
+            && w > 0
+            && h > 0
+        {
+            let minimap_rect = crate::cv_service::minimap_roi_rect(w, h);
+            let motion_rect = crate::cv_service::motion_status_roi_rect(w, h);
+            let rois = match motion_rect {
+                Some(m) => vec![minimap_rect, m],
+                None => vec![minimap_rect],
+            };
+            let Some(view) = self.capture_raw_rois(&rois)? else {
+                return Ok(None);
+            };
+            if view.covers(minimap_rect) && motion_rect.is_none_or(|m| view.covers(m)) {
+                let mut guard = self.cv_ocr.lock().unwrap();
+                return guard.locate_minimap_step_view(&view, prev_pos, true);
+            }
+        }
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(None);
         };
@@ -805,6 +907,32 @@ impl PathingHost for CorePathingHost {
     }
 
     fn detect_motion_status(&mut self) -> Result<MotionStatus, String> {
+        if let Some(hub) = self.latest_frame_hub.as_ref() {
+            if let Some(view) = hub.load_view() {
+                if view.seq > self.last_motion_hub_seq
+                    && let Some(motion_rect) =
+                        crate::cv_service::motion_status_roi_rect(view.full_width, view.full_height)
+                    && view.covers(motion_rect)
+                {
+                    self.last_motion_hub_seq = view.seq;
+                    let mut guard = self.cv_ocr.lock().unwrap();
+                    return guard.detect_motion_status_view(&view);
+                }
+            }
+        }
+        if let Some((w, h)) = bgi_input::window_client_size(self.hwnd) {
+            if w > 0 && h > 0 {
+                if let Some(motion_rect) = crate::cv_service::motion_status_roi_rect(w, h) {
+                    let Some(view) = self.capture_raw_rois(&[motion_rect])? else {
+                        return Err("当前帧尚未就绪，无法判断运动状态".to_string());
+                    };
+                    if view.covers(motion_rect) {
+                        let mut guard = self.cv_ocr.lock().unwrap();
+                        return guard.detect_motion_status_view(&view);
+                    }
+                }
+            }
+        }
         let Some(frame) = self.capture_raw_frame()? else {
             return Err("当前帧尚未就绪，无法判断运动状态".to_string());
         };

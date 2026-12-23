@@ -1,4 +1,4 @@
-﻿#[allow(unused_imports)]
+#[allow(unused_imports)]
 use crate::commands::*;
 use super::DispatchCtx;
 
@@ -187,6 +187,10 @@ pub(super) async fn try_handle(
                 cancel: cancel.clone(),
                 capturer: capturer.clone(),
                 pool: pool.clone(),
+                latest_frame_hub: crate::pathing_host::live_frame_hub(),
+                last_loading_hub_seq: 0,
+                last_minimap_hub_seq: 0,
+                last_motion_hub_seq: 0,
                 cv_ocr: cv_ocr.clone(),
                 events_tx: pathing_tx.clone(),
                 current_index: None,
@@ -274,6 +278,10 @@ pub(super) async fn try_handle(
                 cancel: cancel.clone(),
                 capturer: capturer.clone(),
                 pool: pool.clone(),
+                latest_frame_hub: crate::pathing_host::live_frame_hub(),
+                last_loading_hub_seq: 0,
+                last_minimap_hub_seq: 0,
+                last_motion_hub_seq: 0,
                 cv_ocr: cv_ocr.clone(),
                 events_tx: pathing_tx.clone(),
                 current_index: None,

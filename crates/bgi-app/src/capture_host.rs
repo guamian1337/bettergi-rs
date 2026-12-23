@@ -186,6 +186,121 @@ pub(crate) fn capture_frame(
     Ok(Some((*frame_seq, frame)))
 }
 
+pub(crate) fn capture_frame_view(
+    snapshot: &mut UiSnapshot,
+    capturer: &mut ActiveCapturer,
+    pool: &FrameBufferPool,
+    frame_seq: &mut u64,
+    pace: &mut CapturePaceState,
+    core: &CoreEndpoint,
+    rois: Option<&[bgi_capture::RoiRect]>,
+) -> Result<Option<(u64, bgi_capture::FrameView, bool)>, String> {
+    let started = Instant::now();
+    if let Some(list) = rois.filter(|r| !r.is_empty()) {
+        let backend = ensure_capturer(snapshot, capturer, core)?;
+        let mut view = match backend.capture_rois(pool, list) {
+            Ok(v) => v,
+            Err(bgi_capture::CaptureError::FrameNotReady) => return Ok(None),
+            Err(e) => {
+                close_capturer(capturer, core);
+                return Err(e.to_string());
+            }
+        };
+        let capture_ms = started.elapsed().as_secs_f32() * 1000.0;
+        record_capture_stats(snapshot, pace, view.full_width, view.full_height, capture_ms);
+        *frame_seq += 1;
+        view.seq = *frame_seq;
+        return Ok(Some((*frame_seq, view, false)));
+    }
+    let bypass = snapshot.task_state.is_task_active();
+    let backend = ensure_capturer(snapshot, capturer, core)?;
+    let frame = match backend.capture_ex(pool, bypass) {
+        Ok(f) => f,
+        Err(bgi_capture::CaptureError::FrameNotReady) => return Ok(None),
+        Err(e) => {
+            close_capturer(capturer, core);
+            return Err(e.to_string());
+        }
+    };
+    let reused = frame.reused;
+    if !reused {
+        let capture_ms = started.elapsed().as_secs_f32() * 1000.0;
+        record_capture_stats(snapshot, pace, frame.width, frame.height, capture_ms);
+        *frame_seq += 1;
+    }
+    let seq = *frame_seq;
+    let view = bgi_capture::FrameView::from_full_frame(
+        seq,
+        0,
+        frame.width,
+        frame.height,
+        frame.format,
+        frame.data,
+    );
+    Ok(Some((seq, view, reused)))
+}
+
+pub(crate) fn full_frame_view_to_preview(
+    view: &bgi_capture::FrameView,
+    max_w: u32,
+    max_h: u32,
+    capture_ms: f32,
+) -> Option<bgi_capture::FramePreview> {
+    let pixels = view.as_full_slice()?;
+    let src_w = view.full_width;
+    let src_h = view.full_height;
+    if !view.format.is_bgr24() {
+        return Some(bgi_capture::bgra_to_preview(
+            view.seq, src_w, src_h, pixels, max_w, max_h, capture_ms,
+        ));
+    }
+    let bpp = 3usize;
+    if src_w == 0 || src_h == 0 || pixels.len() < (src_w as usize) * (src_h as usize) * bpp {
+        return Some(bgi_capture::FramePreview {
+            seq: view.seq,
+            width: 1,
+            height: 1,
+            source_width: src_w,
+            source_height: src_h,
+            capture_ms,
+            rgba: vec![0, 0, 0, 255],
+        });
+    }
+    let scale = ((max_w as f32) / (src_w as f32))
+        .min((max_h as f32) / (src_h as f32))
+        .min(1.0);
+    let dst_w = ((src_w as f32) * scale).round().max(1.0) as u32;
+    let dst_h = ((src_h as f32) * scale).round().max(1.0) as u32;
+    let sx_lut: Vec<usize> = (0..dst_w)
+        .map(|dx| {
+            (((dx as u64) * (src_w as u64) / (dst_w as u64)).min((src_w - 1) as u64) as usize) * bpp
+        })
+        .collect();
+    let src_stride = (src_w as usize) * bpp;
+    let mut rgba = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    for dy in 0..dst_h {
+        let sy = ((dy as u64) * (src_h as u64) / (dst_h as u64)).min((src_h - 1) as u64) as usize;
+        let src_row = &pixels[sy * src_stride..(sy + 1) * src_stride];
+        let dst_row = &mut rgba[(dy as usize) * (dst_w as usize) * 4..(dy as usize + 1) * (dst_w as usize) * 4];
+        for (dx, &sx) in sx_lut.iter().enumerate() {
+            let di = dx * 4;
+            dst_row[di] = src_row[sx + 2];
+            dst_row[di + 1] = src_row[sx + 1];
+            dst_row[di + 2] = src_row[sx];
+            dst_row[di + 3] = 255;
+        }
+    }
+    Some(bgi_capture::FramePreview {
+        seq: view.seq,
+        width: dst_w,
+        height: dst_h,
+        source_width: src_w,
+        source_height: src_h,
+        capture_ms,
+        rgba,
+    })
+}
+
 pub(crate) fn capture_once(
     snapshot: &mut UiSnapshot,
     capturer: &mut ActiveCapturer,

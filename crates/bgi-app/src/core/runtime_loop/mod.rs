@@ -1,4 +1,5 @@
-﻿mod capture_tick;
+mod capture_tick;
+mod frame_demand;
 mod recognition_tick;
 mod task_events;
 mod vision_events;
@@ -26,7 +27,7 @@ pub(super) struct LoopCtx<'a> {
     pub pace: &'a mut CapturePaceState,
     pub next_capture_at: &'a mut tokio::time::Instant,
     pub scheduler: &'a mut FrameScheduler,
-    pub pending_frames: &'a mut VecDeque<(u64, Option<u64>, CapturedFrame, std::time::Instant)>,
+    pub pending_frames: &'a mut VecDeque<(u64, Option<u64>, Arc<bgi_capture::FrameView>, bool, std::time::Instant)>,
     pub pipeline: &'a mut PipelineMetrics,
     pub last_ui: &'a mut UiCategory,
     pub last_ui_classification: &'a mut tokio::time::Instant,
@@ -255,7 +256,7 @@ pub(super) async fn run_core_loop(
     let mut next_capture_at = tokio::time::Instant::now();
     let mut metrics_interval = tokio::time::interval(Duration::from_secs(5));
     let mut scheduler = FrameScheduler::new(Duration::from_millis(50), 4);
-    let mut pending_frames: VecDeque<(u64, Option<u64>, CapturedFrame, std::time::Instant)> =
+    let mut pending_frames: VecDeque<(u64, Option<u64>, Arc<bgi_capture::FrameView>, bool, std::time::Instant)> =
         VecDeque::new();
     let mut pipeline = PipelineMetrics::default();
     let mut last_ui = UiCategory::Unknown;
@@ -284,6 +285,7 @@ pub(super) async fn run_core_loop(
     let mut last_preview_sent = tokio::time::Instant::now() - Duration::from_secs(1);
     let mut force_trigger_eval = false;
     let latest_frame_hub = Arc::new(bgi_capture::LatestFrameHub::new());
+    crate::pathing_host::set_live_frame_hub(latest_frame_hub.clone());
     let mut frame_arrived_rx: Option<tokio::sync::watch::Receiver<u64>> = None;
     let mut last_event_capture = tokio::time::Instant::now() - Duration::from_secs(1);
     let auto_pick_matcher_cache = cv_ocr.lock().unwrap().auto_pick_matcher_cache();

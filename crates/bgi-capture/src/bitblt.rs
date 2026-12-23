@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsIconic, IsWindow};
 
-use crate::CaptureError;
+use crate::{CaptureError, FrameView, PixelFormat, RoiPatch, RoiRect};
 use crate::pool::{FrameBufferPool, PooledBuffer};
 
 pub struct BitBltCapturer {
@@ -192,17 +192,118 @@ impl BitBltCapturer {
         let total = row_bytes * (rh as usize);
         let mut out = pool.checkout_empty(total);
         let dst = out.as_mut_vec();
-        dst.resize(total, 0);
+        dst.clear();
+        dst.reserve(total);
         unsafe {
+            let dst_ptr = dst.spare_capacity_mut().as_mut_ptr() as *mut u8;
             for row in 0..(rh as usize) {
                 copy_nonoverlapping(
                     self.bits_ptr.add(row * src_stride),
-                    dst.as_mut_ptr().add(row * row_bytes),
+                    dst_ptr.add(row * row_bytes),
                     row_bytes,
                 );
             }
+            dst.set_len(total);
         }
         Ok((rw, rh, out))
+    }
+
+    /// Captures multiple client sub-rectangles via GDI `BitBlt` and packs them into one `FrameView`.
+    pub fn capture_rois(
+        &mut self,
+        pool: &FrameBufferPool,
+        rois: &[RoiRect],
+    ) -> Result<FrameView, CaptureError> {
+        if rois.is_empty() || rois.len() > crate::gpu_bgr::MAX_MULTI_ROI {
+            let (w, h, data) = self.capture(pool)?;
+            return Ok(FrameView::from_full_frame(
+                0,
+                0,
+                w,
+                h,
+                PixelFormat::Bgra32,
+                data,
+            ));
+        }
+        if unsafe { !IsWindow(Some(self.hwnd)).as_bool() } {
+            return Err(CaptureError::InvalidWindow);
+        }
+        if unsafe { IsIconic(self.hwnd).as_bool() } {
+            return Err(CaptureError::WindowMinimized);
+        }
+
+        let (cur_w, cur_h) = client_size(self.hwnd)?;
+        if cur_w != self.width || cur_h != self.height {
+            let new_sess = Self::create_session(self.hwnd, cur_w, cur_h)?;
+            *self = new_sess;
+        }
+
+        let fw = self.width as u32;
+        let fh = self.height as u32;
+        let mut patches = Vec::with_capacity(rois.len());
+        let mut total_bytes = 0usize;
+        for roi in rois {
+            if let Some(clamped) = roi.clamp_to(fw, fh) {
+                let stride = (clamped.width as usize) * 4;
+                patches.push(RoiPatch {
+                    rect: clamped,
+                    offset: total_bytes,
+                    stride,
+                });
+                total_bytes = total_bytes
+                    .checked_add(stride.saturating_mul(clamped.height as usize))
+                    .ok_or_else(|| CaptureError::Api("Multi-ROI 缓冲区大小溢出".into()))?;
+            }
+        }
+        if patches.is_empty() {
+            return Err(CaptureError::Api("所有 ROI 均超出窗口范围或为空".into()));
+        }
+
+        let src_stride = (self.width as usize) * 4;
+        let mut out = pool.checkout_empty(total_bytes);
+        let dst = out.as_mut_vec();
+        dst.clear();
+        dst.reserve(total_bytes);
+        let dst_base = dst.spare_capacity_mut().as_mut_ptr() as *mut u8;
+
+        for patch in &patches {
+            let r = patch.rect;
+            unsafe {
+                BitBlt(
+                    self.hdc_dest,
+                    0,
+                    0,
+                    r.width as i32,
+                    r.height as i32,
+                    Some(self.hdc_src),
+                    r.x as i32,
+                    r.y as i32,
+                    SRCCOPY,
+                )
+                .map_err(|e| CaptureError::Api(format!("BitBlt(Multi-ROI) 失败: {e}")))?;
+                let patch_dst = dst_base.add(patch.offset);
+                for row in 0..(r.height as usize) {
+                    copy_nonoverlapping(
+                        self.bits_ptr.add(row * src_stride),
+                        patch_dst.add(row * patch.stride),
+                        patch.stride,
+                    );
+                }
+            }
+        }
+        unsafe {
+            dst.set_len(total_bytes);
+        }
+
+        Ok(FrameView::from_patches(
+            0,
+            0,
+            fw,
+            fh,
+            PixelFormat::Bgra32,
+            patches,
+            out,
+        ))
     }
 }
 

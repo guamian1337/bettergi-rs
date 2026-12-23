@@ -40,8 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{IInspectable, Interface};
 use tokio::sync::watch;
 
-use crate::CaptureError;
-use crate::gpu_bgr::{Bgr24Crop, GpuBgr24Packer};
+use crate::{CaptureError, FrameView, PixelFormat, RoiPatch, RoiRect};
+use crate::gpu_bgr::{Bgr24Crop, GpuBgr24Packer, MAX_MULTI_ROI};
 use crate::pool::{FrameBufferPool, PooledBuffer};
 
 const CAPTURE_POOL_SIZE: i32 = 2;
@@ -723,6 +723,142 @@ impl WgcCapturer {
         Ok((out_w, out_h, out))
     }
 
+    /// Captures up to `MAX_MULTI_ROI` client sub-rectangles in a single GPU pass via
+    /// `GpuBgr24Packer::stage_multi_roi_bgr24`, returning a zero-copy `FrameView`.
+    /// On-demand single-slot Sync readback; immediately closes the WinRT frame after staging.
+    pub fn capture_bgr_rois(
+        &mut self,
+        pool: &FrameBufferPool,
+        rois: &[RoiRect],
+    ) -> Result<FrameView, CaptureError> {
+        if rois.is_empty() || rois.len() > MAX_MULTI_ROI {
+            let (w, h, data, _) = self.capture_bgr_ex(pool, true)?;
+            return Ok(FrameView::from_full_frame(
+                0,
+                self.last_ts,
+                w,
+                h,
+                PixelFormat::Bgr24,
+                data,
+            ));
+        }
+        if unsafe { !IsWindow(Some(self.hwnd)).as_bool() } {
+            return Err(CaptureError::InvalidWindow);
+        }
+        if unsafe { IsIconic(self.hwnd).as_bool() } {
+            return Err(CaptureError::WindowMinimized);
+        }
+
+        let deadline = Instant::now() + FRAME_WAIT_TIMEOUT;
+        let need_wait = self.cached_w == 0;
+        let Some((frame, frame_gen)) = self.take_produced_frame(need_wait, deadline)? else {
+            if self.cached_w > 0 {
+                return self.checkout_cached_multi_roi(pool, rois);
+            }
+            return Err(CaptureError::FrameNotReady);
+        };
+
+        if frame_gen != self.current_gen {
+            let _ = frame.Close();
+            if self.cached_w > 0 {
+                return self.checkout_cached_multi_roi(pool, rois);
+            }
+            return Err(CaptureError::FrameNotReady);
+        }
+
+        let Ok(content_size) = frame.ContentSize() else {
+            let _ = frame.Close();
+            return Err(CaptureError::FrameNotReady);
+        };
+        if content_size.Width <= 0 || content_size.Height <= 0 {
+            let _ = frame.Close();
+            return Err(CaptureError::FrameNotReady);
+        }
+        if content_size.Width != self.cap_size.Width
+            || content_size.Height != self.cap_size.Height
+        {
+            let _ = frame.Close();
+            self.recreate_pool_for_size(content_size)?;
+            return Err(CaptureError::FrameNotReady);
+        }
+
+        let frame_ts = frame.SystemRelativeTime().map(|t| t.Duration).unwrap_or(0);
+        let staged = match extract_frame_texture(&frame) {
+            Ok(src_tex) => {
+                let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { src_tex.GetDesc(&mut src_desc) };
+                if src_desc.Width == 0 || src_desc.Height == 0 {
+                    Err(CaptureError::FrameNotReady)
+                } else {
+                    let (left, top, client_w, client_h) =
+                        clamp_client_crop(self.client_offsets, src_desc.Width, src_desc.Height);
+                    let mut client_rects = Vec::with_capacity(rois.len());
+                    let mut crops = Vec::with_capacity(rois.len());
+                    for roi in rois {
+                        if let Some(clamped) = roi.clamp_to(client_w, client_h) {
+                            client_rects.push(clamped);
+                            crops.push(Bgr24Crop {
+                                x: left + clamped.x,
+                                y: top + clamped.y,
+                                width: clamped.width,
+                                height: clamped.height,
+                            });
+                        }
+                    }
+                    if crops.is_empty() {
+                        Err(CaptureError::Api("所有 ROI 均超出窗口范围或为空".into()))
+                    } else {
+                        let roi_packer = self
+                            .roi_packer
+                            .get_or_insert_with(|| GpuBgr24Packer::new(&self.d3d_device));
+                        roi_packer
+                            .stage_multi_roi_bgr24(
+                                &self.d3d_device,
+                                &self.d3d_context,
+                                &src_tex,
+                                src_desc.Format,
+                                &crops,
+                            )
+                            .map(|(used_cs, mut patches, total_bytes)| {
+                                for (patch, rect) in patches.iter_mut().zip(client_rects.iter()) {
+                                    patch.rect = *rect;
+                                }
+                                (used_cs, patches, total_bytes, client_w, client_h)
+                            })
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        };
+        let _ = frame.Close();
+        drop(frame);
+
+        let (used_cs, patches, total_bytes, client_w, client_h) = staged?;
+        let roi_packer = self.roi_packer.as_ref().expect("roi_packer initialized");
+        let mut out = pool.checkout_empty(total_bytes as usize);
+        roi_packer.map_staged_multi_roi_bgr24(
+            &self.d3d_context,
+            used_cs,
+            total_bytes,
+            out.as_mut_vec(),
+        )?;
+        let seq = self
+            .shared
+            .telemetry
+            .copied_frames
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        Ok(FrameView::from_patches(
+            seq,
+            frame_ts,
+            client_w,
+            client_h,
+            PixelFormat::Bgr24,
+            patches,
+            out,
+        ))
+    }
+
     fn take_produced_frame(
         &self,
         wait_if_empty: bool,
@@ -836,6 +972,57 @@ impl WgcCapturer {
                 .copy_from_slice(&self.cached_bgr[s_off..s_off + row_bytes]);
         }
         (rw, rh, out)
+    }
+
+    fn checkout_cached_multi_roi(
+        &self,
+        pool: &FrameBufferPool,
+        rois: &[RoiRect],
+    ) -> Result<FrameView, CaptureError> {
+        let mut patches = Vec::with_capacity(rois.len());
+        let mut total_bytes = 0usize;
+        for roi in rois {
+            if let Some(clamped) = roi.clamp_to(self.cached_w, self.cached_h) {
+                let total_pixels = clamped.width.saturating_mul(clamped.height).max(1);
+                let aligned_patch_bytes = (total_pixels.div_ceil(4) as usize).saturating_mul(12);
+                patches.push(RoiPatch {
+                    rect: clamped,
+                    offset: total_bytes,
+                    stride: (clamped.width as usize).saturating_mul(3),
+                });
+                total_bytes = total_bytes
+                    .checked_add(aligned_patch_bytes)
+                    .ok_or_else(|| CaptureError::Api("Cached Multi-ROI 缓冲区大小溢出".into()))?;
+            }
+        }
+        if patches.is_empty() {
+            return Err(CaptureError::Api("所有 ROI 均超出窗口范围或为空".into()));
+        }
+
+        let src_stride = (self.cached_w as usize) * 3;
+        let mut out = pool.checkout(total_bytes);
+        let dst = out.as_mut_slice();
+        for patch in &patches {
+            let r = patch.rect;
+            let row_bytes = patch.stride;
+            for row in 0..(r.height as usize) {
+                let s_off = ((r.y as usize) + row) * src_stride + (r.x as usize) * 3;
+                let d_off = patch.offset + row * row_bytes;
+                dst[d_off..d_off + row_bytes]
+                    .copy_from_slice(&self.cached_bgr[s_off..s_off + row_bytes]);
+            }
+        }
+
+        let seq = self.shared.telemetry.copied_frames.load(Ordering::Relaxed);
+        Ok(FrameView::from_patches(
+            seq,
+            self.last_ts,
+            self.cached_w,
+            self.cached_h,
+            PixelFormat::Bgr24,
+            patches,
+            out,
+        ))
     }
 
     fn dispatch_on_wgc_thread<F>(&self, f: F) -> Result<(), CaptureError>

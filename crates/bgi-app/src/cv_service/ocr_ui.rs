@@ -2,6 +2,80 @@
 use super::*;
 
 impl CvOcrServices {
+    pub(crate) fn classify_ui_step_view(&mut self, view: &bgi_capture::FrameView) -> UiCategory {
+        let is_bgr24 = view.format.is_bgr24();
+        let full_w = view.full_width as i32;
+        let full_h = view.full_height as i32;
+        if let Some(tl_rect) = bgi_cv::ui_templates::ui_classify_top_left_roi(
+            view.full_width,
+            view.full_height,
+        )
+        .and_then(cv_rect_to_roi_rect)
+            && let Some((tl_slice, tl_stride)) = view.subrect_view(tl_rect)
+        {
+            let inv_view = bgi_cv::ui_templates::ui_classify_inventory_roi(
+                view.full_width,
+                view.full_height,
+            )
+            .and_then(cv_rect_to_roi_rect)
+            .and_then(|inv_rect| {
+                view.subrect_view(inv_rect)
+                    .map(|(slice, stride)| (inv_rect, slice, stride))
+            });
+            if let Ok(matcher) = self.ensure_ui_screens() {
+                let detected: Result<bgi_cv::ui_templates::UiScreens, bgi_cv::CvError> =
+                    with_strided_bgr_view(
+                        tl_slice,
+                        tl_rect.width,
+                        tl_rect.height,
+                        tl_stride,
+                        is_bgr24,
+                        |tl_bgr| {
+                            if let Some((inv_rect, inv_slice, inv_stride)) = inv_view {
+                                with_strided_bgr_view(
+                                    inv_slice,
+                                    inv_rect.width,
+                                    inv_rect.height,
+                                    inv_stride,
+                                    is_bgr24,
+                                    |inv_bgr| {
+                                        matcher.detect_from_rois(
+                                            tl_bgr,
+                                            Some(inv_bgr),
+                                            full_w,
+                                            full_h,
+                                        )
+                                    },
+                                )
+                            } else {
+                                matcher.detect_from_rois(tl_bgr, None, full_w, full_h)
+                            }
+                        },
+                    );
+                if let Ok(screens) = detected {
+                    let category = classify_screens(&screens);
+                    if category != UiCategory::Unknown {
+                        return category;
+                    }
+                }
+            }
+        }
+        UiCategory::Unknown
+    }
+
+    pub(crate) fn classify_ui_from_bgr(&mut self, full_bgr: &opencv::core::Mat) -> UiCategory {
+        if let Ok(screens) = self
+            .ensure_ui_screens()
+            .and_then(|matcher| matcher.detect(full_bgr).map_err(|e| e.to_string()))
+        {
+            let category = classify_screens(&screens);
+            if category != UiCategory::Unknown {
+                return category;
+            }
+        }
+        UiCategory::Unknown
+    }
+
     pub(crate) fn classify_ui_step(
         &mut self,
         bytes: &[u8],
@@ -13,49 +87,17 @@ impl CvOcrServices {
             Ok(frame) => frame,
             Err(_) => return UiCategory::Unknown,
         };
-        if let Ok(screens) = self
-            .ensure_ui_screens()
-            .and_then(|matcher| matcher.detect(&full_bgr).map_err(|e| e.to_string()))
-        {
-            let category = classify_screens(&screens);
-            if category != UiCategory::Unknown {
-                return category;
-            }
-        }
-        // 仅当当前活动地图对应的定位引擎已加载时才做 UI 分类兜底，
-        // 避免空闲态意外触发模板/SIFT 冷加载（尤其在切换 SIFT 或子地图时）。
-        let active_minimap_ready = if !self.active_map.is_teyvat() {
-            self.submap_matchers.contains_key(&self.active_map)
-        } else if self.uses_sift_minimap() {
-            self.minimap_sift.is_some()
-        } else {
-            self.minimap.is_some()
-        };
-        if !active_minimap_ready {
-            return UiCategory::Unknown;
-        }
-        let previous = self.last_minimap_pos;
-        let previous_misses = self.consecutive_minimap_template_misses;
-        let result = self.locate_minimap_step_ex(&full_bgr, None, false);
-        self.last_minimap_pos = previous;
-        self.consecutive_minimap_template_misses = previous_misses;
-        match result {
-            Ok(Some(_)) => UiCategory::Gameplay,
-            Ok(None) => UiCategory::Loading,
-            Err(_) => UiCategory::Unknown,
-        }
+        self.classify_ui_from_bgr(&full_bgr)
     }
 
-    pub(crate) fn detect_auto_eat_step(
+    pub(crate) fn detect_auto_eat_from_bgr(
         &mut self,
-        bytes: &[u8],
-        width: u32,
-        height: u32,
-        is_bgr24: bool,
+        frame: &opencv::core::Mat,
     ) -> bgi_task::AutoEatObservation {
-        let detected = frame_to_bgr_mat(bytes, width, height, is_bgr24)
+        let detected = self
+            .ensure_ui_screens()
             .ok()
-            .and_then(|frame| self.ensure_ui_screens().ok()?.detect_auto_eat(&frame).ok());
+            .and_then(|matcher| matcher.detect_auto_eat(frame).ok());
         match detected {
             Some((low_hp, recovery_icon, resurrection_icon)) => bgi_task::AutoEatObservation {
                 low_hp,
@@ -66,22 +108,30 @@ impl CvOcrServices {
         }
     }
 
-
-    pub(crate) fn detect_auto_skip_option_target(
+    pub(crate) fn detect_auto_eat_step(
         &mut self,
         bytes: &[u8],
         width: u32,
         height: u32,
         is_bgr24: bool,
+    ) -> bgi_task::AutoEatObservation {
+        match frame_to_bgr_mat(bytes, width, height, is_bgr24) {
+            Ok(frame) => self.detect_auto_eat_from_bgr(&frame),
+            Err(_) => bgi_task::AutoEatObservation::default(),
+        }
+    }
+
+    pub(crate) fn detect_auto_skip_option_target_from_bgr(
+        &mut self,
+        frame: &opencv::core::Mat,
         option_mode: bgi_control::AutoSkipOptionMode,
         custom_keywords: &[String],
     ) -> Option<(i32, i32, String, Vec<String>)> {
-        let frame = frame_to_bgr_mat(bytes, width, height, is_bgr24).ok()?;
         let (excl, rows) = {
             let matcher = self.ensure_auto_skip_matcher().ok()?;
-            let excl = matcher.detect_exclamation(&frame).ok().flatten();
+            let excl = matcher.detect_exclamation(frame).ok().flatten();
             let rows = if excl.is_none() {
-                matcher.detect_option_rows(&frame).ok()?
+                matcher.detect_option_rows(frame).ok()?
             } else {
                 Vec::new()
             };
@@ -96,7 +146,7 @@ impl CvOcrServices {
         let mut row_texts: Vec<String> = Vec::with_capacity(rows.len());
         for row in rows.iter().take(5) {
             let roi = opencv::core::Rect::new(row.ocr_x, row.ocr_y, row.ocr_w, row.ocr_h);
-            let text = opencv::core::Mat::roi(&frame, roi)
+            let text = opencv::core::Mat::roi(frame, roi)
                 .ok()
                 .and_then(|sub| sub.try_clone().ok())
                 .and_then(|sub_owned| self.ocr_rec_only_mat(&sub_owned).ok())
@@ -147,6 +197,31 @@ impl CvOcrServices {
         }
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn detect_auto_skip_option_target(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        option_mode: bgi_control::AutoSkipOptionMode,
+        custom_keywords: &[String],
+    ) -> Option<(i32, i32, String, Vec<String>)> {
+        let frame = frame_to_bgr_mat(bytes, width, height, is_bgr24).ok()?;
+        self.detect_auto_skip_option_target_from_bgr(&frame, option_mode, custom_keywords)
+    }
+
+    pub(crate) fn detect_auto_skip_black_screen_from_bgr(
+        &mut self,
+        frame: &opencv::core::Mat,
+    ) -> Option<(i32, i32)> {
+        self.ensure_auto_skip_matcher()
+            .ok()?
+            .black_screen_click_target(frame)
+            .ok()?
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn detect_auto_skip_black_screen(
         &mut self,
         bytes: &[u8],
@@ -155,23 +230,16 @@ impl CvOcrServices {
         is_bgr24: bool,
     ) -> Option<(i32, i32)> {
         let frame = frame_to_bgr_mat(bytes, width, height, is_bgr24).ok()?;
-        self.ensure_auto_skip_matcher()
-            .ok()?
-            .black_screen_click_target(&frame)
-            .ok()?
+        self.detect_auto_skip_black_screen_from_bgr(&frame)
     }
 
-    pub(crate) fn detect_quick_teleport_step(
+    pub(crate) fn detect_quick_teleport_from_bgr(
         &mut self,
-        bytes: &[u8],
-        width: u32,
-        height: u32,
-        is_bgr24: bool,
+        frame: &opencv::core::Mat,
     ) -> Result<QuickTeleportProbe, String> {
-        let frame = frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
         let mut probe = self
             .ensure_quick_teleport_matcher()?
-            .detect(&frame)
+            .detect(frame)
             .map_err(|e| e.to_string())?;
         if probe.in_big_map && probe.teleport_button.is_none() && probe.has_map_close {
             let cw = frame.cols();
@@ -182,7 +250,7 @@ impl CvOcrServices {
             let roi_w = (cw - roi_x - (20.0 * scale).round() as i32).max(1);
             let roi_h = (ch - roi_y - (10.0 * scale).round() as i32).max(1);
             let roi = opencv::core::Rect::new(roi_x, roi_y, roi_w, roi_h);
-            if let Ok(ocr) = self.ocr_script_mat(&frame, Some(roi))
+            if let Ok(ocr) = self.ocr_script_mat(frame, Some(roi))
                 && let Some(hit) = ocr.regions.iter().find(|r| {
                     let t = r.text.trim();
                     (t.contains("传送") && !t.contains("锚点") && !t.contains("传送点"))
@@ -196,6 +264,18 @@ impl CvOcrServices {
             }
         }
         Ok(probe)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn detect_quick_teleport_step(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<QuickTeleportProbe, String> {
+        let frame = frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
+        self.detect_quick_teleport_from_bgr(&frame)
     }
 
     pub(crate) fn reset_cooking_ui_cache(&mut self) {
@@ -413,4 +493,16 @@ pub(super) fn classify_screens(screens: &bgi_cv::ui_templates::UiScreens) -> UiC
     } else {
         UiCategory::Unknown
     }
+}
+
+fn cv_rect_to_roi_rect(r: opencv::core::Rect) -> Option<bgi_capture::RoiRect> {
+    if r.x < 0 || r.y < 0 || r.width <= 0 || r.height <= 0 {
+        return None;
+    }
+    Some(bgi_capture::RoiRect {
+        x: r.x as u32,
+        y: r.y as u32,
+        width: r.width as u32,
+        height: r.height as u32,
+    })
 }

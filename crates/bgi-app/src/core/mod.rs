@@ -12,7 +12,10 @@ use bgi_control::{
 use bgi_input::{RawInputHub, RawInputSignal};
 use tokio::sync::mpsc;
 
-use crate::capture_host::{ActiveCapturer, CapturePaceState, capture_frame, release_idle_capturer};
+use crate::capture_host::{
+    ActiveCapturer, CapturePaceState, capture_frame, capture_frame_view,
+    full_frame_view_to_preview, release_idle_capturer,
+};
 use crate::commands::{handle_command, handle_raw_signal, stop_and_join_active_pathing};
 use crate::cv_service::CvOcrServices;
 use crate::pathing_host::PathingEvent;

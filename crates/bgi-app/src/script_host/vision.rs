@@ -279,14 +279,22 @@ impl CoreHostKernel {
             RecognitionKind::Ocr => {
                 let source_cols = source.cols();
                 let source_rows = source.rows();
-                let ocr_result = self
+                let rect = roi.unwrap_or(Rect::new(0, 0, source_cols, source_rows));
+                let roi_mat = Mat::roi(source, rect)
+                    .and_then(|view| view.try_clone())
+                    .map_err(|e| HostError::Runtime("OCR".into(), e.to_string()))?;
+                drop(guard);
+                let mut ocr_result = self
                     .runtime()?
                     .cv_ocr
                     .lock()
                     .unwrap()
-                    .ocr_script_mat(source, roi)
+                    .ocr_script_mat(&roi_mat, None)
                     .map_err(|e| HostError::Runtime("OCR".into(), e))?;
-                drop(guard);
+                for item in &mut ocr_result.regions {
+                    item.x += rect.x as f32;
+                    item.y += rect.y as f32;
+                }
                 if multi {
                     return Ok(Value::Array(
                         ocr_result
@@ -306,7 +314,6 @@ impl CoreHostKernel {
                             .collect(),
                     ));
                 }
-                let rect = roi.unwrap_or(Rect::new(0, 0, source_cols, source_rows));
                 return Ok(self.alloc_region(RegionResult {
                     x: rect.x as f64,
                     y: rect.y as f64,

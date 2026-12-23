@@ -17,7 +17,9 @@ use bgi_cv::combat_templates::{
 };
 use bgi_cv::expedition::{ExpeditionMatcher, ExpeditionObservation};
 use bgi_cv::fishing_templates::FishingMatcher;
-use bgi_cv::matchers::{extract_minimap_bgr, frame_to_bgr_mat};
+use bgi_cv::matchers::{
+    extract_minimap_bgr, frame_to_bgr_mat, with_minimap_bgr_view, with_strided_bgr_view,
+};
 use bgi_cv::orientation::{MiniMapPreprocessor, compute_character_orientation};
 use bgi_cv::quick_triggers::{AutoSkipTemplateMatcher, QuickTeleportMatcher, QuickTeleportProbe};
 use bgi_cv::reward_cards::{
@@ -51,6 +53,7 @@ use crate::pathing_host::to_projection;
 
 mod combat_pick;
 mod map;
+pub(crate) use map::{minimap_roi_rect, motion_status_roi_rect};
 mod ocr_ui;
 mod tasks;
 #[cfg(test)]

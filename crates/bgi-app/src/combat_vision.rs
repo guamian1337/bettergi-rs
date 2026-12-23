@@ -1011,22 +1011,6 @@ pub(crate) fn read_e_skill_state(
             return Some(ESkillReadiness::unknown());
         }
     };
-    // Prepare the OCR image from this exact captured frame before inference. It is
-    // used only when the classifier explicitly reports Cooldown.
-    let cd_image = hsv_white_mask(&frame, rois.e_cooldown)
-        .ok()
-        .and_then(|mask| {
-            let mut bgr = Mat::default();
-            imgproc::cvt_color(
-                &mask,
-                &mut bgr,
-                imgproc::COLOR_GRAY2BGR,
-                0,
-                opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
-            )
-            .ok()?;
-            Some(bgr)
-        });
     let (classification, cd_seconds) = {
         let cv_ocr = host.cv_ocr.clone();
         let mut cv = cv_ocr.lock().unwrap();
@@ -1053,13 +1037,29 @@ pub(crate) fn read_e_skill_state(
             && classification.confidence > CLASSIFY_CONFIDENCE
             && e_state_from_label(&classification.label, &config.name_en).0
                 == SkillCdState::Cooldown
-            && let Some(cd_image) = cd_image.as_ref()
         {
-            cd_seconds = cv
-                .ocr_rec_only_mat(cd_image)
+            // Prepare the OCR image lazily only when the classifier reports Cooldown.
+            let cd_image = hsv_white_mask(&frame, rois.e_cooldown)
                 .ok()
-                .and_then(|result| try_parse_double(&result.text))
-                .filter(|cd| *cd > 0.0 && *cd <= config.skill_cd);
+                .and_then(|mask| {
+                    let mut bgr = Mat::default();
+                    imgproc::cvt_color(
+                        &mask,
+                        &mut bgr,
+                        imgproc::COLOR_GRAY2BGR,
+                        0,
+                        opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
+                    )
+                    .ok()?;
+                    Some(bgr)
+                });
+            if let Some(cd_image) = cd_image.as_ref() {
+                cd_seconds = cv
+                    .ocr_rec_only_mat(cd_image)
+                    .ok()
+                    .and_then(|result| try_parse_double(&result.text))
+                    .filter(|cd| *cd > 0.0 && *cd <= config.skill_cd);
+            }
         }
         (classification, cd_seconds)
     };

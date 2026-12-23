@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
-const SMALL_BUFFER_THRESHOLD: usize = 512 * 1024;
+const TINY_BUFFER_THRESHOLD: usize = 64 * 1024;
+const SMALL_BUFFER_THRESHOLD: usize = 2 * 1024 * 1024;
 
 /// Fixed-capacity buffer pool to prevent high-frequency frame heap churn.
 #[derive(Clone)]
@@ -11,7 +12,8 @@ pub struct FrameBufferPool {
 
 struct PoolState {
     free_large: Vec<Vec<u8>>,
-    free_small: Vec<Vec<u8>>,
+    free_medium: Vec<Vec<u8>>,
+    free_tiny: Vec<Vec<u8>>,
 }
 
 impl FrameBufferPool {
@@ -20,7 +22,8 @@ impl FrameBufferPool {
         Self {
             inner: Arc::new(Mutex::new(PoolState {
                 free_large: Vec::with_capacity(cap),
-                free_small: Vec::with_capacity(cap),
+                free_medium: Vec::with_capacity(cap),
+                free_tiny: Vec::with_capacity(cap),
             })),
             max_buffers: cap,
         }
@@ -50,7 +53,7 @@ impl FrameBufferPool {
     }
 
     /// Checks out an empty buffer sized for `required_bytes` without zero-filling it.
-    pub(crate) fn checkout_empty(&self, required_bytes: usize) -> PooledBuffer {
+    pub fn checkout_empty(&self, required_bytes: usize) -> PooledBuffer {
         let mut buf = self.pop_buffer(required_bytes);
         buf.clear();
         buf.reserve(required_bytes);
@@ -62,12 +65,18 @@ impl FrameBufferPool {
 
     fn pop_buffer(&self, required_bytes: usize) -> Vec<u8> {
         let mut guard = self.inner.lock().unwrap();
-        let bucket = if required_bytes <= SMALL_BUFFER_THRESHOLD {
-            &mut guard.free_small
+        let bucket = if required_bytes <= TINY_BUFFER_THRESHOLD {
+            &mut guard.free_tiny
+        } else if required_bytes <= SMALL_BUFFER_THRESHOLD {
+            &mut guard.free_medium
         } else {
             &mut guard.free_large
         };
-        bucket.pop().unwrap_or_default()
+        if let Some(idx) = bucket.iter().position(|b| b.capacity() >= required_bytes) {
+            bucket.swap_remove(idx)
+        } else {
+            bucket.pop().unwrap_or_default()
+        }
     }
 
     fn return_buffer(&self, mut buf: Vec<u8>) {
@@ -75,8 +84,10 @@ impl FrameBufferPool {
             return;
         }
         let mut guard = self.inner.lock().unwrap();
-        let bucket = if buf.capacity() <= SMALL_BUFFER_THRESHOLD {
-            &mut guard.free_small
+        let bucket = if buf.capacity() <= TINY_BUFFER_THRESHOLD {
+            &mut guard.free_tiny
+        } else if buf.capacity() <= SMALL_BUFFER_THRESHOLD {
+            &mut guard.free_medium
         } else {
             &mut guard.free_large
         };
@@ -123,6 +134,11 @@ impl Drop for PooledBuffer {
     }
 }
 
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<PooledBuffer>();
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,7 +159,8 @@ mod tests {
         assert_eq!(reused.len(), 1024);
         let _ = ptr1;
         let guard = pool.inner.lock().unwrap();
-        assert!(guard.free_small.len() <= 2);
+        assert!(guard.free_tiny.len() <= 2);
+        assert!(guard.free_medium.is_empty());
         assert!(guard.free_large.is_empty());
     }
 
@@ -163,6 +180,45 @@ mod tests {
 
         let guard = pool.inner.lock().unwrap();
         assert_eq!(guard.free_large.len(), 1);
-        assert_eq!(guard.free_small.len(), 1);
+        assert!(guard.free_medium.is_empty());
+        assert_eq!(guard.free_tiny.len(), 1);
+    }
+
+    #[test]
+    fn three_tier_bucket_isolation_and_capacity_matched_reuse() {
+        let pool = FrameBufferPool::new(4);
+
+        let tiny = pool.checkout(TINY_BUFFER_THRESHOLD);
+        let medium = pool.checkout(TINY_BUFFER_THRESHOLD + 1);
+        let large = pool.checkout(SMALL_BUFFER_THRESHOLD + 1);
+        drop(tiny);
+        drop(medium);
+        drop(large);
+
+        {
+            let guard = pool.inner.lock().unwrap();
+            assert_eq!(guard.free_tiny.len(), 1);
+            assert_eq!(guard.free_medium.len(), 1);
+            assert_eq!(guard.free_large.len(), 1);
+        }
+
+        // Put a larger buffer first and a smaller buffer on top of free_tiny.
+        let big_tiny = pool.checkout(32 * 1024);
+        let big_tiny_ptr = big_tiny.as_slice().as_ptr();
+        let small_tiny = pool.checkout(4 * 1024);
+        // Clear existing tiny buffer first so ordering is deterministic.
+        let _drain = pool.checkout(TINY_BUFFER_THRESHOLD);
+        drop(big_tiny);
+        drop(small_tiny);
+
+        // Requesting 16 KiB should skip the smaller LIFO tail and reuse big_tiny.
+        let matched = pool.checkout(16 * 1024);
+        assert_eq!(matched.as_slice().as_ptr(), big_tiny_ptr);
+        assert_eq!(matched.len(), 16 * 1024);
+
+        let guard = pool.inner.lock().unwrap();
+        assert_eq!(guard.free_tiny.len(), 1);
+        assert_eq!(guard.free_medium.len(), 1);
+        assert_eq!(guard.free_large.len(), 1);
     }
 }

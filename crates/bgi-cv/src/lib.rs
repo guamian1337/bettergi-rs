@@ -27,6 +27,7 @@ pub mod reward_cards;
 pub mod reward_templates;
 #[cfg(feature = "opencv411")]
 pub mod sift_map;
+pub mod sparse_tile;
 #[cfg(feature = "opencv411")]
 pub mod teyvat_minimap;
 #[cfg(feature = "opencv411")]

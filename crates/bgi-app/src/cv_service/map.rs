@@ -80,12 +80,65 @@ impl CvOcrServices {
         height: u32,
         is_bgr24: bool,
     ) -> Result<MotionStatus, String> {
-        let full_bgr =
-            frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
-        let status = self
-            .ensure_ui_matcher()?
-            .detect_motion_status(&full_bgr)
-            .map_err(|e| e.to_string())?;
+        let motion_rect = motion_status_roi_rect(width, height)
+            .ok_or_else(|| "Invalid motion status ROI for frame size".to_string())?;
+        let bpp = if is_bgr24 { 3usize } else { 4usize };
+        let stride = (width as usize)
+            .checked_mul(bpp)
+            .ok_or_else(|| "Frame stride overflow".to_string())?;
+        let start = (motion_rect.y as usize)
+            .checked_mul(stride)
+            .and_then(|row| {
+                (motion_rect.x as usize)
+                    .checked_mul(bpp)
+                    .and_then(|col| row.checked_add(col))
+            })
+            .ok_or_else(|| "Motion status ROI offset overflow".to_string())?;
+        let sub_slice = bytes
+            .get(start..)
+            .ok_or_else(|| "Frame buffer too small for motion status ROI".to_string())?;
+        self.ensure_ui_matcher()?;
+        let matcher = self.ui_matcher.as_ref().unwrap();
+        let status = with_strided_bgr_view(
+            sub_slice,
+            motion_rect.width,
+            motion_rect.height,
+            stride,
+            is_bgr24,
+            |motion_bgr| {
+                matcher.detect_motion_status_roi(motion_bgr, width as i32, height as i32)
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(map_motion_status(status))
+    }
+
+    pub(crate) fn detect_motion_status_view(
+        &mut self,
+        view: &bgi_capture::FrameView,
+    ) -> Result<MotionStatus, String> {
+        let motion_rect = motion_status_roi_rect(view.full_width, view.full_height)
+            .ok_or_else(|| "Invalid motion status ROI for frame size".to_string())?;
+        let (sub_slice, stride) = view
+            .subrect_view(motion_rect)
+            .ok_or_else(|| "FrameView does not cover motion status ROI".to_string())?;
+        self.ensure_ui_matcher()?;
+        let matcher = self.ui_matcher.as_ref().unwrap();
+        let status = with_strided_bgr_view(
+            sub_slice,
+            motion_rect.width,
+            motion_rect.height,
+            stride,
+            view.format.is_bgr24(),
+            |motion_bgr| {
+                matcher.detect_motion_status_roi(
+                    motion_bgr,
+                    view.full_width as i32,
+                    view.full_height as i32,
+                )
+            },
+        )
+        .map_err(|e| e.to_string())?;
         Ok(map_motion_status(status))
     }
 
@@ -98,9 +151,130 @@ impl CvOcrServices {
         is_bgr24: bool,
         prev_override: Option<(f32, f32)>,
     ) -> Result<Option<MinimapObservation>, String> {
-        let full_bgr =
-            frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
-        self.locate_minimap_step_ex(&full_bgr, prev_override, true)
+        let Some(m) = with_minimap_bgr_view(bytes, width, height, is_bgr24, |minimap_bgr| {
+            Ok::<_, bgi_cv::CvError>(self.locate_minimap_from_bgr(minimap_bgr, prev_override))
+        })
+        .map_err(|e: bgi_cv::CvError| e.to_string())??
+        else {
+            return Ok(None);
+        };
+        let motion = self
+            .detect_motion_status_step(bytes, width, height, is_bgr24)
+            .unwrap_or(MotionStatus::Normal);
+        Ok(Some(MinimapObservation {
+            game_x: m.game_x,
+            game_y: m.game_y,
+            confidence: m.confidence,
+            camera_angle: m.camera_angle,
+            camera_confidence: m.camera_confidence,
+            motion,
+        }))
+    }
+
+    pub(crate) fn locate_minimap_step_no_motion(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        prev_override: Option<(f32, f32)>,
+    ) -> Result<Option<MinimapObservation>, String> {
+        let Some(m) = with_minimap_bgr_view(bytes, width, height, is_bgr24, |minimap_bgr| {
+            Ok::<_, bgi_cv::CvError>(self.locate_minimap_from_bgr(minimap_bgr, prev_override))
+        })
+        .map_err(|e: bgi_cv::CvError| e.to_string())??
+        else {
+            return Ok(None);
+        };
+        Ok(Some(MinimapObservation {
+            game_x: m.game_x,
+            game_y: m.game_y,
+            confidence: m.confidence,
+            camera_angle: m.camera_angle,
+            camera_confidence: m.camera_confidence,
+            motion: MotionStatus::Normal,
+        }))
+    }
+
+    pub(crate) fn locate_minimap_step_view(
+        &mut self,
+        view: &bgi_capture::FrameView,
+        prev_override: Option<(f32, f32)>,
+        include_motion: bool,
+    ) -> Result<Option<MinimapObservation>, String> {
+        let rect = minimap_roi_rect(view.full_width, view.full_height);
+        if !view.covers(rect) {
+            return Err("FrameView does not cover minimap ROI".to_string());
+        }
+        let (sub_slice, stride) = view
+            .subrect_view(rect)
+            .ok_or_else(|| "FrameView does not cover minimap ROI".to_string())?;
+        let Some(m) = with_strided_bgr_view(
+            sub_slice,
+            rect.width,
+            rect.height,
+            stride,
+            view.format.is_bgr24(),
+            |roi_bgr| {
+                if rect.width == 212 && rect.height == 212 {
+                    Ok::<_, bgi_cv::CvError>(self.locate_minimap_from_bgr(roi_bgr, prev_override))
+                } else {
+                    use opencv::core::{Mat, Size};
+                    use opencv::imgproc;
+                    let mut resized = Mat::default();
+                    let interp = if rect.width > 212 {
+                        imgproc::INTER_AREA
+                    } else {
+                        imgproc::INTER_CUBIC
+                    };
+                    imgproc::resize(roi_bgr, &mut resized, Size::new(212, 212), 0.0, 0.0, interp)
+                        .map_err(bgi_cv::CvError::from)?;
+                    Ok::<_, bgi_cv::CvError>(
+                        self.locate_minimap_from_bgr(&resized, prev_override),
+                    )
+                }
+            },
+        )
+        .map_err(|e: bgi_cv::CvError| e.to_string())??
+        else {
+            return Ok(None);
+        };
+        let motion = if include_motion {
+            if let Some(motion_rect) = motion_status_roi_rect(view.full_width, view.full_height)
+                && let Some((motion_slice, motion_stride)) = view.subrect_view(motion_rect)
+            {
+                self.ensure_ui_matcher()?;
+                let matcher = self.ui_matcher.as_ref().unwrap();
+                with_strided_bgr_view(
+                    motion_slice,
+                    motion_rect.width,
+                    motion_rect.height,
+                    motion_stride,
+                    view.format.is_bgr24(),
+                    |motion_bgr| {
+                        matcher.detect_motion_status_roi(
+                            motion_bgr,
+                            view.full_width as i32,
+                            view.full_height as i32,
+                        )
+                    },
+                )
+                .map(map_motion_status)
+                .unwrap_or(MotionStatus::Normal)
+            } else {
+                MotionStatus::Normal
+            }
+        } else {
+            MotionStatus::Normal
+        };
+        Ok(Some(MinimapObservation {
+            game_x: m.game_x,
+            game_y: m.game_y,
+            confidence: m.confidence,
+            camera_angle: m.camera_angle,
+            camera_confidence: m.camera_confidence,
+            motion,
+        }))
     }
 
     pub(crate) fn locate_minimap_step_ex(
@@ -110,7 +284,33 @@ impl CvOcrServices {
         include_motion: bool,
     ) -> Result<Option<MinimapObservation>, String> {
         let minimap_bgr = extract_minimap_bgr(full_bgr).map_err(|e| e.to_string())?;
-        if !TeyvatMiniMapLocalizer::has_terrain_contrast(&minimap_bgr) {
+        let Some(m) = self.locate_minimap_from_bgr(&minimap_bgr, prev_override)? else {
+            return Ok(None);
+        };
+        let motion = if include_motion {
+            self.ensure_ui_matcher()?
+                .detect_motion_status(full_bgr)
+                .map(map_motion_status)
+                .unwrap_or(MotionStatus::Normal)
+        } else {
+            MotionStatus::Normal
+        };
+        Ok(Some(MinimapObservation {
+            game_x: m.game_x,
+            game_y: m.game_y,
+            confidence: m.confidence,
+            camera_angle: m.camera_angle,
+            camera_confidence: m.camera_confidence,
+            motion,
+        }))
+    }
+
+    fn locate_minimap_from_bgr(
+        &mut self,
+        minimap_bgr: &opencv::core::Mat,
+        prev_override: Option<(f32, f32)>,
+    ) -> Result<Option<bgi_cv::teyvat_minimap::MiniMapMatchOutput>, String> {
+        if !TeyvatMiniMapLocalizer::has_terrain_contrast(minimap_bgr) {
             return Ok(None);
         }
         let hint = prev_override.or(self.last_minimap_pos);
@@ -118,22 +318,22 @@ impl CvOcrServices {
             let kind = self.active_map;
             let mut hit = self
                 .ensure_submap(kind)?
-                .locate_minimap(&minimap_bgr, hint)
+                .locate_minimap(minimap_bgr, hint)
                 .map_err(|e| e.to_string())?;
             if hit.is_none() && hint.is_some() {
                 hit = self
                     .ensure_submap(kind)?
-                    .locate_minimap(&minimap_bgr, None)
+                    .locate_minimap(minimap_bgr, None)
                     .map_err(|e| e.to_string())?;
             }
             hit
         } else if self.uses_sift_minimap() {
             self.ensure_minimap_sift()?
-                .locate(&minimap_bgr, hint)
+                .locate(minimap_bgr, hint)
                 .map_err(|e| e.to_string())?
         } else {
             self.ensure_minimap()?
-                .locate(&minimap_bgr, hint, 2)
+                .locate(minimap_bgr, hint, 2)
                 .map_err(|e| e.to_string())?
         };
         if self.active_map.is_teyvat() && located.is_none() && hint.is_some() && prev_override.is_some() {
@@ -144,11 +344,11 @@ impl CvOcrServices {
             );
             located = if self.uses_sift_minimap() {
                 self.ensure_minimap_sift()?
-                    .locate(&minimap_bgr, None)
+                    .locate(minimap_bgr, None)
                     .map_err(|e| e.to_string())?
             } else {
                 self.ensure_minimap()?
-                    .locate(&minimap_bgr, None, 2)
+                    .locate(minimap_bgr, None, 2)
                     .map_err(|e| e.to_string())?
             };
         }
@@ -164,7 +364,7 @@ impl CvOcrServices {
             {
                 if let Ok(Some(sift_hit)) = self
                     .ensure_minimap_sift()
-                    .and_then(|s| s.locate(&minimap_bgr, hint).map_err(|e| e.to_string()))
+                    .and_then(|s| s.locate(minimap_bgr, hint).map_err(|e| e.to_string()))
                 {
                     self.log_pub.emit(
                         LogLevel::Info,
@@ -183,23 +383,8 @@ impl CvOcrServices {
         }
         if let Some(m) = located {
             self.consecutive_minimap_template_misses = 0;
-            let motion = if include_motion {
-                self.ensure_ui_matcher()?
-                    .detect_motion_status(full_bgr)
-                    .map(map_motion_status)
-                    .unwrap_or(MotionStatus::Normal)
-            } else {
-                MotionStatus::Normal
-            };
             self.last_minimap_pos = Some((m.game_x, m.game_y));
-            Ok(Some(MinimapObservation {
-                game_x: m.game_x,
-                game_y: m.game_y,
-                confidence: m.confidence,
-                camera_angle: m.camera_angle,
-                camera_confidence: m.camera_confidence,
-                motion,
-            }))
+            Ok(Some(m))
         } else {
             Ok(None)
         }
@@ -472,4 +657,33 @@ pub(super) fn map_motion_status(s: CvMotionStatus) -> MotionStatus {
         CvMotionStatus::Fly => MotionStatus::Fly,
         CvMotionStatus::Climb => MotionStatus::Climb,
     }
+}
+
+pub(crate) fn minimap_roi_rect(width: u32, height: u32) -> bgi_capture::RoiRect {
+    let w_i = width as i32;
+    let h_i = height as i32;
+    let scale = (w_i as f64 / 1920.0).min(h_i as f64 / 1080.0);
+    let x = ((62.0 * scale).round() as i32).clamp(0, (w_i - 1).max(0));
+    let y = ((19.0 * scale).round() as i32).clamp(0, (h_i - 1).max(0));
+    let rw = ((212.0 * scale).round() as i32).min(w_i - x).max(1);
+    let rh = ((212.0 * scale).round() as i32).min(h_i - y).max(1);
+    bgi_capture::RoiRect {
+        x: x as u32,
+        y: y as u32,
+        width: rw as u32,
+        height: rh as u32,
+    }
+}
+
+pub(crate) fn motion_status_roi_rect(width: u32, height: u32) -> Option<bgi_capture::RoiRect> {
+    let r = bgi_cv::ui_templates::motion_status_roi(width as i32, height as i32)?;
+    if r.x < 0 || r.y < 0 || r.width <= 0 || r.height <= 0 {
+        return None;
+    }
+    Some(bgi_capture::RoiRect {
+        x: r.x as u32,
+        y: r.y as u32,
+        width: r.width as u32,
+        height: r.height as u32,
+    })
 }

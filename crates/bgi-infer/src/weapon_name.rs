@@ -77,21 +77,21 @@ impl WeaponNameCatalog {
         if normalized.is_empty() {
             return Err(InferError::Runtime("武器名称 OCR 结果为空".into()));
         }
+        let normalized_len = normalized.chars().count();
         let mut candidates: Vec<_> = self
             .names
             .iter()
-            .map(|name| {
+            .filter_map(|name| {
                 let normalized_name = normalize_weapon_name(name);
+                if normalized_name.chars().count() != normalized_len {
+                    return None;
+                }
                 let distance = levenshtein_distance(&normalized, &normalized_name);
-                (name, normalized_name, distance)
-            })
-            .filter(|(_, normalized_name, _)| {
-                normalized_name.chars().count() == normalized.chars().count()
-            })
-            .map(|(name, _, distance)| WeaponNameMatch {
-                name: name.clone(),
-                distance,
-                reliable: false,
+                Some(WeaponNameMatch {
+                    name: name.clone(),
+                    distance,
+                    reliable: false,
+                })
             })
             .collect();
         candidates.sort_by(|left, right| {
