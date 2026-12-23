@@ -455,6 +455,7 @@ impl PathExecutor {
         // 报错（保持 JS 层能感知路线失败）。其余错误直接传播。
         // in_trap 对齐 C# _inTrap：跨段、跨重试累计，不清零。
         let mut in_trap = 0usize;
+        let mut prev_wp_meta: Option<(String, Option<String>)> = None;
         let segment_count = segments.len();
         for (seg_idx, segment) in segments.into_iter().enumerate() {
             let is_last_segment = seg_idx + 1 == segment_count;
@@ -463,6 +464,7 @@ impl PathExecutor {
                 // 第 1 次可按断点跳过已完成点位；段重试时必须从段首（含传送点）重跑，
                 // 避免神像复活后跳过段首传送点、直接在神像旁继续走路。
                 let seg_resume_index = if attempt == 0 { resume_index } else { 0 };
+                let mut seg_prev_meta = prev_wp_meta.clone();
                 if let Some(first) = segment.iter().find(|item| item.index >= seg_resume_index)
                     && first.waypoint.waypoint_type != "teleport"
                 {
@@ -501,16 +503,23 @@ impl PathExecutor {
                         ok = tracing::field::Empty
                     );
                     let _wp_guard = wp_span.enter();
-                    if let Err(err) = Self::execute_waypoint(guard.host, item, total, &mut in_trap)
-                    {
+                    if let Err(err) = Self::execute_waypoint(
+                        guard.host,
+                        item,
+                        total,
+                        &mut in_trap,
+                        seg_prev_meta.as_ref(),
+                    ) {
                         wp_span.record("ok", false);
                         outcome = Err(err);
                         break;
                     }
                     wp_span.record("ok", true);
+                    seg_prev_meta = Some((wp.waypoint_type.clone(), wp.action.clone()));
                 }
                 match outcome {
                     Ok(()) => {
+                        prev_wp_meta = seg_prev_meta;
                         final_error = None;
                         break;
                     }
@@ -552,12 +561,30 @@ impl PathExecutor {
         item: &PlannedWaypoint,
         total: usize,
         in_trap: &mut usize,
+        prev_wp: Option<&(String, Option<String>)>,
     ) -> Result<(), String> {
         let wp = &item.waypoint;
         let idx1 = item.index + 1;
         // 每个点位开始前先做焦点门控：失焦期间不发任何输入（传送/转视角/移动）。
         host.ensure_focus()?;
         if wp.waypoint_type == "teleport" {
+            // 对齐 C# PathExecutor.cs:193-210：若上一个点不是传送点且未执行自带等待的采集/战斗动作，
+            // 在按 M 开大地图前停顿 1s，给刚弹出的 [F] 拾取提示留出 AutoPick 窗口。
+            if let Some((prev_type, prev_action)) = prev_wp {
+                let prev_act = prev_action.as_deref().map(str::trim);
+                let skip_delay = prev_type == "teleport"
+                    || matches!(
+                        prev_act,
+                        Some("fight" | "nahida_collect" | "pick_around")
+                    );
+                if !skip_delay {
+                    host.on_log(
+                        LogLevel::Debug,
+                        format!("[{idx1}/{total}] 传送前等待 1000ms（给拾取触发器留出窗口）"),
+                    );
+                    host.sleep_ms(1000);
+                }
+            }
             host.on_log(
                 LogLevel::Info,
                 format!("[{idx1}/{total}] 传送点 ({:.1}, {:.1})", wp.x, wp.y),
