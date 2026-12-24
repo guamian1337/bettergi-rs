@@ -14,7 +14,7 @@ pub(super) async fn try_handle(
     let frame_seq: &mut u64 = ctx.frame_seq;
     let dbg_seq: &mut u64 = ctx.dbg_seq;
     let pace: &mut CapturePaceState = ctx.pace;
-    let cv_ocr: &Arc<Mutex<CvOcrServices>> = ctx.cv_ocr;
+    let cv_ocr: &Arc<CvOcrServices> = ctx.cv_ocr;
     let trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime = ctx.trigger_runtime;
     let active_pathing: &mut Option<ActiveTask> = ctx.active_pathing;
     let next_task_id: &mut u64 = ctx.next_task_id;

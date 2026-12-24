@@ -26,7 +26,7 @@ pub(crate) struct FishingHost {
     pub cancel: Arc<AtomicBool>,
     pub capturer: CaptureService,
     pub pool: Arc<FrameBufferPool>,
-    pub cv_ocr: Arc<Mutex<CvOcrServices>>,
+    pub cv_ocr: Arc<CvOcrServices>,
     pub events_tx: mpsc::UnboundedSender<PathingEvent>,
     pub pauses: PauseController,
 }
@@ -391,18 +391,12 @@ impl FishingHost {
         &self,
         frame: &CapturedFrame,
     ) -> Result<(FishingObservation, (u32, u32)), String> {
-        let detected = {
-            let mut guard = self
-                .cv_ocr
-                .lock()
-                .map_err(|_| "CV/OCR 会话锁已中毒".to_string())?;
-            guard.detect_fishing_step(
-                frame.data.as_slice(),
-                frame.width,
-                frame.height,
-                frame.format.is_bgr24(),
-            )
-        };
+        let detected = self.cv_ocr.detect_fishing_step(
+            frame.data.as_slice(),
+            frame.width,
+            frame.height,
+            frame.format.is_bgr24(),
+        );
         match detected {
             Ok(observation) => Ok((observation, (frame.width, frame.height))),
             Err(error) => {
@@ -706,10 +700,10 @@ mod tests {
                         Arc::new(bgi_capture::LatestFrameHub::new()),
                     ),
                     pool: pool.clone(),
-                    cv_ocr: Arc::new(Mutex::new(CvOcrServices::new(
+                    cv_ocr: Arc::new(CvOcrServices::new(
                         std::path::PathBuf::from("."),
                         core.log_publisher(),
-                    ))),
+                    )),
                     events_tx,
                     pauses: PauseController::default(),
                 },
@@ -866,10 +860,10 @@ mod tests {
             cancel,
             capturer: capturer.clone(),
             pool,
-            cv_ocr: Arc::new(Mutex::new(CvOcrServices::new(
+            cv_ocr: Arc::new(CvOcrServices::new(
                 std::path::PathBuf::from("."),
                 core.log_publisher(),
-            ))),
+            )),
             events_tx,
             pauses: PauseController::default(),
         };

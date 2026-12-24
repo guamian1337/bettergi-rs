@@ -6,7 +6,7 @@ use super::LoopCtx;
 pub(super) async fn handle_script_finished(finished: ScriptFinished, ctx: &mut LoopCtx<'_>) {
     let snapshot: &mut UiSnapshot = ctx.snapshot;
     let persisted_config_path: &PathBuf = ctx.persisted_config_path;
-    let cv_ocr: &Arc<Mutex<CvOcrServices>> = ctx.cv_ocr;
+    let cv_ocr: &Arc<CvOcrServices> = ctx.cv_ocr;
     let raw_hub: &Option<RawInputHub> = ctx.raw_hub;
     let group_runner: &mut GroupRunner = ctx.group_runner;
     let group_task_id: &mut Option<u64> = ctx.group_task_id;
@@ -97,7 +97,7 @@ pub(super) async fn handle_script_finished(finished: ScriptFinished, ctx: &mut L
 pub(super) async fn handle_pathing_event(pev: PathingEvent, ctx: &mut LoopCtx<'_>) {
     let snapshot: &mut UiSnapshot = ctx.snapshot;
     let persisted_config_path: &PathBuf = ctx.persisted_config_path;
-    let cv_ocr: &Arc<Mutex<CvOcrServices>> = ctx.cv_ocr;
+    let cv_ocr: &Arc<CvOcrServices> = ctx.cv_ocr;
     let raw_hub: &Option<RawInputHub> = ctx.raw_hub;
     let group_runner: &mut GroupRunner = ctx.group_runner;
     let group_task_id: &mut Option<u64> = ctx.group_task_id;

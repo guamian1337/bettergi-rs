@@ -56,32 +56,35 @@ fn reward_count_ocr_rejects_low_confidence_and_preserves_structural_corrections(
 #[test]
 fn weapon_name_catalog_resets_with_assets() {
     let (_, _, core) = create_control_bus(UiSnapshot::default());
-    let mut services = CvOcrServices::new(PathBuf::from("."), core.log_publisher());
-    services.weapon_name_catalog = Some(
+    let services = CvOcrServices::new(PathBuf::from("."), core.log_publisher());
+    services.infer.lock().unwrap().weapon_name_catalog = Some(
         WeaponNameCatalog::from_csv("item_name,item_class_id\n西风剑,weapon:sword\n").unwrap(),
     );
     services.set_assets_dir(PathBuf::from("."));
-    assert!(services.weapon_name_catalog.is_none());
+    assert!(services.infer.lock().unwrap().weapon_name_catalog.is_none());
 }
 
 #[test]
 fn fishing_matcher_is_lazy_builtin_and_resets_with_assets() {
     let (_, _, core) = create_control_bus(UiSnapshot::default());
-    let mut services = CvOcrServices::new(PathBuf::from("."), core.log_publisher());
-    assert!(services.fishing_matcher.is_none());
+    let services = CvOcrServices::new(PathBuf::from("."), core.log_publisher());
+    assert!(services.templates.lock().unwrap().fishing_matcher.is_none());
 
-    services.ensure_fishing_matcher().unwrap();
-    assert!(services.fishing_matcher.is_some());
+    {
+        let mut tpl = services.templates.lock().unwrap();
+        services.ensure_fishing_matcher_locked(&mut tpl).unwrap();
+        assert!(tpl.fishing_matcher.is_some());
+    }
 
     services.set_assets_dir(PathBuf::from("."));
-    assert!(services.fishing_matcher.is_none());
+    assert!(services.templates.lock().unwrap().fishing_matcher.is_none());
 }
 
 #[test]
 fn expedition_matcher_is_lazy_builtin_and_never_invents_completion() {
     let (_, _, core) = create_control_bus(UiSnapshot::default());
-    let mut services = CvOcrServices::new(PathBuf::from("."), core.log_publisher());
-    assert!(services.expedition_matcher.is_none());
+    let services = CvOcrServices::new(PathBuf::from("."), core.log_publisher());
+    assert!(services.templates.lock().unwrap().expedition_matcher.is_none());
 
     let blank = vec![0_u8; 1920 * 1080 * 3].into_boxed_slice();
     assert!(
@@ -91,7 +94,7 @@ fn expedition_matcher_is_lazy_builtin_and_never_invents_completion() {
             .is_none()
     );
     services.set_assets_dir(PathBuf::from("."));
-    assert!(services.expedition_matcher.is_none());
+    assert!(services.templates.lock().unwrap().expedition_matcher.is_none());
 }
 
 #[test]
@@ -359,4 +362,140 @@ fn screen_classification_uses_specific_ui_precedence() {
         }),
         UiCategory::Domain
     );
+}
+
+#[test]
+fn lock_domains_are_independent_and_do_not_block_each_other() {
+    let (_, _, core) = create_control_bus(UiSnapshot::default());
+    let services = Arc::new(CvOcrServices::new(PathBuf::from("."), core.log_publisher()));
+
+    // Holding `ocr` must NOT block `map`, `infer`, `templates`, or `assets_root`.
+    {
+        let _ocr_guard = services.ocr.lock().unwrap();
+        let s = services.clone();
+        let h = std::thread::spawn(move || {
+            s.set_last_minimap_pos(Some((12.0, 34.0)));
+            let _ = s.active_map_kind();
+            s.reset_cooking_ui_cache();
+            let _ = s.assets_root();
+            drop(s.infer.try_lock().expect("infer lock must stay free while ocr is held"));
+            drop(s.templates.try_lock().expect("templates lock must stay free while ocr is held"));
+        });
+        h.join().expect("other domains must not block while ocr lock is held");
+    }
+
+    // Holding `map` must NOT block `ocr`, `infer`, or `templates`.
+    {
+        let _map_guard = services.map.lock().unwrap();
+        let s = services.clone();
+        let h = std::thread::spawn(move || {
+            s.set_ocr_backend(bgi_infer::paddle_ocr::OcrBackend::OpenCvDnn);
+            drop(s.infer.try_lock().expect("infer lock must stay free while map is held"));
+            drop(s.templates.try_lock().expect("templates lock must stay free while map is held"));
+        });
+        h.join().expect("other domains must not block while map lock is held");
+    }
+
+    // Holding `templates` must NOT block `reset_cooking_ui_cache` (non-blocking try_lock).
+    {
+        let _tpl_guard = services.templates.lock().unwrap();
+        let s = services.clone();
+        let h = std::thread::spawn(move || {
+            s.reset_cooking_ui_cache();
+        });
+        h.join().expect("reset_cooking_ui_cache must not block when templates is busy");
+    }
+}
+
+#[test]
+fn unload_idle_models_is_non_blocking_when_ocr_is_busy_and_keeps_idle_ttl() {
+    let (_, _, core) = create_control_bus(UiSnapshot::default());
+    let services = Arc::new(CvOcrServices::new(PathBuf::from("."), core.log_publisher()));
+
+    // Set an expired last_used timestamp while OCR lock is held by another thread:
+    // `unload_idle_models` must return promptly via try_lock instead of blocking.
+    {
+        let mut ocr = services.ocr.lock().unwrap();
+        ocr.last_used = Some(Instant::now() - Duration::from_secs(600));
+        let s = services.clone();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            s.unload_idle_models(Duration::from_secs(120));
+        })
+        .join()
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "unload_idle_models should not block while ocr lock is held"
+        );
+    }
+
+    // Once free, unload_idle_models executes cleanly even with no loaded engine.
+    services.unload_idle_models(Duration::from_secs(120));
+}
+
+#[test]
+fn ocr_lock_poisoning_does_not_poison_other_domains() {
+    let (_, _, core) = create_control_bus(UiSnapshot::default());
+    let services = Arc::new(CvOcrServices::new(PathBuf::from("."), core.log_publisher()));
+
+    let s = services.clone();
+    let res = std::thread::spawn(move || {
+        let _guard = s.ocr.lock().unwrap();
+        panic!("simulated OCR panic");
+    })
+    .join();
+    assert!(res.is_err());
+    assert!(services.ocr.is_poisoned());
+    assert!(!services.map.is_poisoned());
+    assert!(!services.infer.is_poisoned());
+    assert!(!services.templates.is_poisoned());
+
+    // Other domains continue operating normally.
+    services.set_last_minimap_pos(Some((1.0, 2.0)));
+    assert_eq!(services.map.lock().unwrap().last_minimap_pos, Some((1.0, 2.0)));
+    services.reset_cooking_ui_cache();
+}
+
+#[test]
+fn set_assets_dir_resets_all_domains_without_deadlock() {
+    let (_, _, core) = create_control_bus(UiSnapshot::default());
+    let services = CvOcrServices::new(PathBuf::from("."), core.log_publisher());
+
+    services.set_last_minimap_pos(Some((100.0, 200.0)));
+    services.ocr.lock().unwrap().last_used = Some(Instant::now());
+    services.templates.lock().unwrap().cooking_page = true;
+    services.infer.lock().unwrap().combat_load_e = Some(true);
+    let prev_gen = services.map.lock().unwrap().map_assets_gen;
+
+    services.set_assets_dir(PathBuf::from("."));
+
+    assert_eq!(services.map.lock().unwrap().last_minimap_pos, None);
+    assert_eq!(
+        services.map.lock().unwrap().map_assets_gen,
+        prev_gen.wrapping_add(1)
+    );
+    assert!(services.ocr.lock().unwrap().last_used.is_none());
+    assert!(!services.templates.lock().unwrap().cooking_page);
+    assert!(services.infer.lock().unwrap().combat_load_e.is_none());
+}
+
+#[test]
+fn try_ocr_roi_returns_none_immediately_when_ocr_is_busy() {
+    let (_, _, core) = create_control_bus(UiSnapshot::default());
+    let services = Arc::new(CvOcrServices::new(PathBuf::from("."), core.log_publisher()));
+    let _ocr_guard = services.ocr.lock().unwrap();
+    let blank = vec![0u8; 64 * 64 * 3];
+    let out = services.try_ocr_roi_step_with_level(
+        &blank,
+        64,
+        64,
+        true,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        LogLevel::Debug,
+    );
+    assert!(out.is_none(), "expected None when OCR domain lock is busy");
 }

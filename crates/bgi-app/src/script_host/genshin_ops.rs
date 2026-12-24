@@ -33,7 +33,7 @@ impl CoreHostKernel {
     ) -> Result<bgi_pathing::MinimapObservation, HostError> {
         let runtime = self.runtime()?;
         let frame = runtime.capture_frame(&self.cancel)?;
-        let mut guard = runtime.cv_ocr.lock().unwrap();
+        let guard = &runtime.cv_ocr;
         if let Some(name) = map_name.map(str::trim).filter(|s| !s.is_empty()) {
             guard.set_active_map(name);
         }
@@ -57,8 +57,6 @@ impl CoreHostKernel {
         let frame = runtime.capture_frame(&self.cancel)?;
         runtime
             .cv_ocr
-            .lock()
-            .unwrap()
             .locate_bigmap_step(
                 frame.data.as_slice(),
                 frame.width,
@@ -167,8 +165,6 @@ impl CoreHostKernel {
         );
         let current = runtime
             .cv_ocr
-            .lock()
-            .unwrap()
             .ocr_script_mat(&source, Some(current_roi))
             .map_err(|e| HostError::Runtime("partyOcr".into(), e))?;
         let current_name = current
@@ -229,8 +225,6 @@ impl CoreHostKernel {
             );
             let ocr = runtime
                 .cv_ocr
-                .lock()
-                .unwrap()
                 .ocr_script_mat(&source, Some(roi))
                 .map_err(|e| HostError::Runtime("partyOcr".into(), e))?;
             if let Some(found) = ocr
@@ -471,7 +465,7 @@ impl CoreHostKernel {
     ) -> Result<(), HostError> {
         let frame = runtime.capture_frame(&cancel)?;
         let position = {
-            let mut guard = runtime.cv_ocr.lock().unwrap();
+            let guard = &runtime.cv_ocr;
             // tp.json 中的七天神像仅在 Teyvat 坐标系下，显式切回以防上一条子地图路线留在 TheChasm 等。
             guard.set_active_map("Teyvat");
             guard
@@ -584,7 +578,7 @@ impl CoreHostKernel {
                 return Err(HostError::Cancelled);
             }
             let frame = runtime.capture_frame(&cancel)?;
-            let category = runtime.cv_ocr.lock().unwrap().classify_ui_step(
+            let category = runtime.cv_ocr.classify_ui_step(
                 frame.data.as_slice(),
                 frame.width,
                 frame.height,
@@ -606,29 +600,29 @@ impl CoreHostKernel {
 
     pub(super) fn read_uid(runtime: Arc<ScriptHostRuntime>, cancel: Arc<AtomicBool>) -> Result<u64, HostError> {
         let frame = runtime.capture_frame(&cancel)?;
-        let mat = frame_to_bgr_mat(
+        let ocr = bgi_cv::matchers::with_frame_bgr_view(
             frame.data.as_slice(),
             frame.width,
             frame.height,
             frame.format.is_bgr24(),
+            |mat| {
+                let w = mat.cols();
+                let h = mat.rows();
+                let roi_x = ((w as f64) * 0.84).round() as i32;
+                let roi_y = ((h as f64) * 0.94).round() as i32;
+                let roi = Rect::new(
+                    roi_x.clamp(0, w - 1),
+                    roi_y.clamp(0, h - 1),
+                    (w - roi_x).max(1),
+                    (h - roi_y).max(1),
+                );
+                Ok(runtime
+                    .cv_ocr
+                    .ocr_script_mat(mat, Some(roi)))
+            },
         )
-        .map_err(|e| HostError::Runtime("genshin.uid".into(), e.to_string()))?;
-        let w = mat.cols();
-        let h = mat.rows();
-        let roi_x = ((w as f64) * 0.84).round() as i32;
-        let roi_y = ((h as f64) * 0.94).round() as i32;
-        let roi = Rect::new(
-            roi_x.clamp(0, w - 1),
-            roi_y.clamp(0, h - 1),
-            (w - roi_x).max(1),
-            (h - roi_y).max(1),
-        );
-        let ocr = runtime
-            .cv_ocr
-            .lock()
-            .unwrap()
-            .ocr_script_mat(&mat, Some(roi))
-            .map_err(|e| HostError::Runtime("genshin.uid".into(), e))?;
+        .map_err(|e| HostError::Runtime("genshin.uid".into(), e.to_string()))?
+        .map_err(|e| HostError::Runtime("genshin.uid".into(), e))?;
         let mut best_digits = String::new();
         let mut cur = String::new();
         for ch in ocr.text.chars() {
@@ -666,8 +660,6 @@ impl CoreHostKernel {
             let frame = runtime.capture_frame(&cancel)?;
             let proj = runtime
                 .cv_ocr
-                .lock()
-                .unwrap()
                 .locate_bigmap_step(
                     frame.data.as_slice(),
                     frame.width,
@@ -714,8 +706,6 @@ impl CoreHostKernel {
             let frame = runtime.capture_frame(&cancel)?;
             let proj = runtime
                 .cv_ocr
-                .lock()
-                .unwrap()
                 .locate_bigmap_step(
                     frame.data.as_slice(),
                     frame.width,

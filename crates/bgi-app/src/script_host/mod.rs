@@ -57,7 +57,7 @@ pub(crate) struct ScriptHostRuntime {
     pub mode: CaptureMode,
     pub capturer: CaptureService,
     pub pool: Arc<FrameBufferPool>,
-    pub cv_ocr: Arc<Mutex<CvOcrServices>>,
+    pub cv_ocr: Arc<CvOcrServices>,
     pub assets_dir: PathBuf,
     pub pathing_dir: PathBuf,
     pub pathing_tx: mpsc::UnboundedSender<PathingEvent>,
@@ -164,8 +164,6 @@ impl ScriptHostRuntime {
     fn camera_orientation(&self, cancel: &AtomicBool) -> Result<i32, HostError> {
         let frame = self.capture_frame(cancel)?;
         self.cv_ocr
-            .lock()
-            .unwrap()
             .locate_minimap_step(
                 frame.data.as_slice(),
                 frame.width,
@@ -356,7 +354,7 @@ impl CoreHostKernel {
         mode: CaptureMode,
         capturer: CaptureService,
         pool: Arc<FrameBufferPool>,
-        cv_ocr: Arc<Mutex<CvOcrServices>>,
+        cv_ocr: Arc<CvOcrServices>,
         assets_dir: PathBuf,
         pathing_dir: PathBuf,
         pathing_tx: mpsc::UnboundedSender<PathingEvent>,

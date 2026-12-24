@@ -1136,9 +1136,14 @@ mod tests {
     fn detects_underground_layered_map_and_ignores_surface_map() {
         let matcher = UiTemplateMatcher::new().unwrap();
 
-        let underground_img = Path::new(
-            r"d:\bgiprro\bettergi-rs\target\release\log\failed\20261125-105423_157-bigmap_low_inliers-3.png",
-        );
+        let failed_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("release")
+            .join("log")
+            .join("failed");
+        let underground_img = failed_dir.join("20261125-105423_157-bigmap_low_inliers-3.png");
         if underground_img.exists() {
             let mat = imread(&*underground_img.to_string_lossy(), IMREAD_COLOR).unwrap();
             let btns = matcher.detect_bigmap_layer_buttons(&mat).unwrap();
@@ -1148,9 +1153,7 @@ mod tests {
             );
         }
 
-        let surface_img = Path::new(
-            r"d:\bgiprro\bettergi-rs\target\release\log\failed\20261125-103243_283-bigmap_sift_fail-3.png",
-        );
+        let surface_img = failed_dir.join("20261125-103243_283-bigmap_sift_fail-3.png");
         if surface_img.exists() {
             let mat = imread(&*surface_img.to_string_lossy(), IMREAD_COLOR).unwrap();
             let btns = matcher.detect_bigmap_layer_buttons(&mat).unwrap();

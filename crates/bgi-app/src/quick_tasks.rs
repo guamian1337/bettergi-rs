@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bgi_capture::{CapturedFrame, FrameBufferPool};
@@ -75,11 +75,11 @@ fn capture_one(
 }
 
 fn ocr_hits_roi(
-    cv: &Arc<Mutex<CvOcrServices>>,
+    cv: &Arc<CvOcrServices>,
     frame: &CapturedFrame,
     roi: [f32; 4],
 ) -> Result<Vec<bgi_pathing::OcrHit>, String> {
-    cv.lock().unwrap().ocr_roi_step(
+    cv.ocr_roi_step(
         frame.data.as_slice(),
         frame.width,
         frame.height,
@@ -96,7 +96,7 @@ fn find_and_click_ocr(
     mode: CaptureMode,
     capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
-    cv: &Arc<Mutex<CvOcrServices>>,
+    cv: &Arc<CvOcrServices>,
     roi: [f32; 4],
     keywords: &[&str],
 ) -> Result<Option<String>, String> {
@@ -152,7 +152,7 @@ pub(crate) fn run_quick_buy(
     mode: CaptureMode,
     capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
-    cv: &Arc<Mutex<CvOcrServices>>,
+    cv: &Arc<CvOcrServices>,
     cancel: &AtomicBool,
     log_pub: &LogPublisher,
 ) -> Result<(), String> {
@@ -214,7 +214,7 @@ pub(crate) fn run_quick_forge(
     mode: CaptureMode,
     capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
-    cv: &Arc<Mutex<CvOcrServices>>,
+    cv: &Arc<CvOcrServices>,
     cancel: &AtomicBool,
     log_pub: &LogPublisher,
 ) -> Result<(), String> {
@@ -251,7 +251,7 @@ pub(crate) fn run_quick_serenitea_pot(
     mode: CaptureMode,
     capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
-    cv: &Arc<Mutex<CvOcrServices>>,
+    cv: &Arc<CvOcrServices>,
     cancel: &AtomicBool,
     log_pub: &LogPublisher,
 ) -> Result<(), String> {
@@ -331,7 +331,7 @@ pub(crate) fn run_artifact_salvage_execute(
     mode: CaptureMode,
     capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
-    cv: &Arc<Mutex<CvOcrServices>>,
+    cv: &Arc<CvOcrServices>,
     cancel: &AtomicBool,
     max_star: u8,
     log_pub: &LogPublisher,

@@ -48,6 +48,90 @@ impl RoiRect {
     pub fn pixel_count(&self) -> u64 {
         (self.width as u64) * (self.height as u64)
     }
+
+    pub fn union(&self, other: RoiRect) -> RoiRect {
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = (self.x as u64 + self.width as u64).max(other.x as u64 + other.width as u64);
+        let y1 = (self.y as u64 + self.height as u64).max(other.y as u64 + other.height as u64);
+        RoiRect {
+            x: x0,
+            y: y0,
+            width: x1.saturating_sub(x0 as u64).min(u32::MAX as u64) as u32,
+            height: y1.saturating_sub(y0 as u64).min(u32::MAX as u64) as u32,
+        }
+    }
+
+    pub fn intersection_area(&self, other: RoiRect) -> u64 {
+        let x0 = (self.x as u64).max(other.x as u64);
+        let y0 = (self.y as u64).max(other.y as u64);
+        let x1 = (self.x as u64 + self.width as u64).min(other.x as u64 + other.width as u64);
+        let y1 = (self.y as u64 + self.height as u64).min(other.y as u64 + other.height as u64);
+        if x1 <= x0 || y1 <= y0 {
+            0
+        } else {
+            (x1 - x0) * (y1 - y0)
+        }
+    }
+}
+
+/// Clamps, deduplicates, drops contained rectangles, and greedily merges least-waste pairs
+/// until at most `max_slots` rectangles remain. Returns an empty `Vec` if nothing survives clamping.
+pub fn normalize_rois(rois: &[RoiRect], full_w: u32, full_h: u32, max_slots: usize) -> Vec<RoiRect> {
+    if max_slots == 0 || rois.is_empty() || full_w == 0 || full_h == 0 {
+        return Vec::new();
+    }
+    let mut rects: Vec<RoiRect> = Vec::with_capacity(rois.len());
+    for roi in rois {
+        let Some(clamped) = roi.clamp_to(full_w, full_h) else {
+            continue;
+        };
+        if rects.iter().any(|existing| existing.contains(clamped)) {
+            continue;
+        }
+        rects.retain(|existing| !clamped.contains(*existing));
+        rects.push(clamped);
+    }
+    while rects.len() > max_slots {
+        let mut best_pair = (0usize, 1usize);
+        let mut best_waste = u64::MAX;
+        let mut best_area = u64::MAX;
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let u = rects[i].union(rects[j]);
+                let u_area = u.pixel_count();
+                let inter = rects[i].intersection_area(rects[j]);
+                let covered = rects[i]
+                    .pixel_count()
+                    .saturating_add(rects[j].pixel_count())
+                    .saturating_sub(inter);
+                let waste = u_area.saturating_sub(covered);
+                if waste < best_waste || (waste == best_waste && u_area < best_area) {
+                    best_waste = waste;
+                    best_area = u_area;
+                    best_pair = (i, j);
+                }
+            }
+        }
+        let (i, j) = best_pair;
+        let merged = rects[i].union(rects[j]);
+        rects[i] = merged;
+        rects.remove(j);
+    }
+    rects
+}
+
+/// Returns `true` when the total pixel count of `rois` exceeds 65% of the full frame,
+/// where a single full-frame capture is cheaper than Multi-ROI packing.
+pub fn rois_exceed_full_frame_threshold(rois: &[RoiRect], full_w: u32, full_h: u32) -> bool {
+    let full_pixels = (full_w as u64).saturating_mul(full_h as u64);
+    if full_pixels == 0 {
+        return true;
+    }
+    let roi_pixels = rois
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.pixel_count()));
+    roi_pixels.saturating_mul(100) > full_pixels.saturating_mul(65)
 }
 
 /// Describes one contiguous patch inside a `FrameView`'s backing `PooledBuffer`.
@@ -183,7 +267,7 @@ impl FrameView {
     }
 
     pub fn covers(&self, rect: RoiRect) -> bool {
-        self.patches.iter().any(|p| p.rect.contains(rect))
+        self.patch_for(rect).is_some()
     }
 
     /// Returns the patch containing `rect` and the backing slice starting at `patch.offset`.
@@ -545,6 +629,54 @@ mod tests {
                 height: 1,
             })
             .is_none());
+        assert!(!view.covers(RoiRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        }));
+    }
+
+    #[test]
+    fn normalize_rois_dedups_drops_contained_and_merges_over_limit() {
+        let r_big = RoiRect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        let r_dup = r_big;
+        let r_inside = RoiRect {
+            x: 10,
+            y: 10,
+            width: 20,
+            height: 20,
+        };
+        let r_outside = RoiRect {
+            x: 500,
+            y: 500,
+            width: 10,
+            height: 10,
+        };
+        let norm = normalize_rois(&[r_inside, r_big, r_dup, r_outside], 200, 200, 4);
+        assert_eq!(norm, vec![r_big]);
+
+        let many = [
+            RoiRect { x: 0, y: 0, width: 20, height: 20 },
+            RoiRect { x: 18, y: 0, width: 20, height: 20 },
+            RoiRect { x: 100, y: 0, width: 20, height: 20 },
+            RoiRect { x: 0, y: 100, width: 20, height: 20 },
+            RoiRect { x: 100, y: 100, width: 20, height: 20 },
+        ];
+        let merged = normalize_rois(&many, 200, 200, 4);
+        assert_eq!(merged.len(), 4);
+        assert!(merged.iter().any(|p| p.contains(many[0]) && p.contains(many[1])));
+        assert!(!rois_exceed_full_frame_threshold(&merged, 200, 200));
+        assert!(rois_exceed_full_frame_threshold(
+            &[RoiRect { x: 0, y: 0, width: 180, height: 180 }],
+            200,
+            200,
+        ));
     }
 
     #[test]

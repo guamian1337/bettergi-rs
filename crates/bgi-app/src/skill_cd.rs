@@ -570,7 +570,7 @@ pub fn extract_e_cooldown_crop_from_bgr(bgr: &Mat) -> Option<Mat> {
     Mat::roi(bgr, r).ok()?.try_clone().ok()
 }
 
-fn ocr_masked_cooldown(cv: &mut CvOcrServices, mask_gray: &Mat) -> Option<f64> {
+fn ocr_masked_cooldown(cv: &CvOcrServices, mask_gray: &Mat) -> Option<f64> {
     let mut mask_bgr = Mat::default();
     imgproc::cvt_color(
         mask_gray,
@@ -586,7 +586,7 @@ fn ocr_masked_cooldown(cv: &mut CvOcrServices, mask_gray: &Mat) -> Option<f64> {
     (val > 0.0 && val < 60.0).then(|| (val - PROBE_COMPENSATION_SECS).max(0.1))
 }
 
-pub fn ocr_e_cooldown_from_crop(cv: &mut CvOcrServices, crop: &Mat) -> Option<f64> {
+pub fn ocr_e_cooldown_from_crop(cv: &CvOcrServices, crop: &Mat) -> Option<f64> {
     if crop.empty() || crop.cols() <= 0 || crop.rows() <= 0 {
         return None;
     }
@@ -627,7 +627,7 @@ pub fn ocr_e_cooldown_from_crop(cv: &mut CvOcrServices, crop: &Mat) -> Option<f6
     ocr_masked_cooldown(cv, &bgr_mask)
 }
 
-pub fn ocr_e_cooldown_from_bgr(cv: &mut CvOcrServices, bgr: &Mat) -> Option<f64> {
+pub fn ocr_e_cooldown_from_bgr(cv: &CvOcrServices, bgr: &Mat) -> Option<f64> {
     let crop = extract_e_cooldown_crop_from_bgr(bgr)?;
     ocr_e_cooldown_from_crop(cv, &crop)
 }

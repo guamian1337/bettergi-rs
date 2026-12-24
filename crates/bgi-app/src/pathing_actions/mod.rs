@@ -67,7 +67,7 @@ pub(super) fn find_template(
     frame: &opencv::core::Mat,
     template_id: &str,
 ) -> Result<Option<(i32, i32, f64)>, String> {
-    let mut guard = host.cv_ocr.lock().unwrap();
+    let guard = &host.cv_ocr;
     guard.find_template_step(frame, template_id, 0.8)
 }
 

@@ -215,7 +215,7 @@ pub(super) fn start_artifact_salvage_preview_task(
     snapshot: &mut UiSnapshot,
     capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
-    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    cv_ocr: &Arc<CvOcrServices>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
     active_pathing: &mut Option<ActiveTask>,
     next_task_id: &mut u64,

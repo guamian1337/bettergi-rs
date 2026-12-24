@@ -29,6 +29,7 @@ use bgi_task::{
 
 
 mod group_commands;
+pub(crate) use group_commands::is_group_command;
 mod group_runner;
 mod runtime_loop;
 

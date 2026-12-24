@@ -272,6 +272,14 @@ struct SpanData {
     fields: BTreeMap<String, Value>,
 }
 
+fn trace_file_name(date: &str) -> String {
+    if crate::config_store::has_custom_data_dir() {
+        format!("trace-{date}.jsonl")
+    } else {
+        format!("trace-{date}-p{}.jsonl", std::process::id())
+    }
+}
+
 struct RollingTraceWriter {
     dir: PathBuf,
     current_date: String,
@@ -299,12 +307,7 @@ impl RollingTraceWriter {
             let _ = old.flush();
         }
         fs::create_dir_all(&self.dir)?;
-        let path = if crate::config_store::has_custom_data_dir() {
-            self.dir.join(format!("trace-{date}.jsonl"))
-        } else {
-            self.dir
-                .join(format!("trace-{date}-p{}.jsonl", std::process::id()))
-        };
+        let path = self.dir.join(trace_file_name(date));
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         self.current_date = date.to_owned();
         self.writer = Some(BufWriter::new(file));
@@ -1045,7 +1048,7 @@ mod tests {
         store.flush();
 
         let (date, _) = local_date_and_time();
-        let file = dir.join(format!("trace-{date}.jsonl"));
+        let file = dir.join(trace_file_name(&date));
         let content = fs::read_to_string(&file).expect("jsonl file written");
         let parsed: Vec<CausalRecord> = content
             .lines()
@@ -1113,7 +1116,7 @@ mod tests {
 
         // 黑匣子默认模式不应写全量 jsonl
         let (date, _) = local_date_and_time();
-        assert!(!dir.join(format!("trace-{date}.jsonl")).exists());
+        assert!(!dir.join(trace_file_name(&date)).exists());
 
         let failures_dir = dir.join("failures");
         let files: Vec<PathBuf> = fs::read_dir(&failures_dir)

@@ -5,7 +5,7 @@ pub(super) fn start_basic_pathing_task(
     snapshot: &mut UiSnapshot,
     capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
-    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    cv_ocr: &Arc<CvOcrServices>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
     active_pathing: &mut Option<ActiveTask>,
     next_task_id: &mut u64,
@@ -289,7 +289,7 @@ pub(super) fn start_auto_cook_task(
     snapshot: &mut UiSnapshot,
     capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
-    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    cv_ocr: &Arc<CvOcrServices>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
     active_pathing: &mut Option<ActiveTask>,
     next_task_id: &mut u64,
@@ -330,9 +330,7 @@ pub(super) fn start_auto_cook_task(
         combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
     };
     trigger_runtime.set_auto_pick_config(None);
-    if let Ok(mut guard) = cv_ocr.try_lock() {
-        guard.reset_cooking_ui_cache();
-    }
+    cv_ocr.reset_cooking_ui_cache();
     let join = std::thread::Builder::new()
         .name(format!("bgi-cooking-{task_id}"))
         .spawn(move || {
@@ -533,7 +531,7 @@ pub(super) fn start_reward_claim_task(
     snapshot: &mut UiSnapshot,
     capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
-    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    cv_ocr: &Arc<CvOcrServices>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
     active_pathing: &mut Option<ActiveTask>,
     next_task_id: &mut u64,

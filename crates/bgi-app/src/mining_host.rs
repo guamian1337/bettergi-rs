@@ -9,7 +9,7 @@
 //! 路径都会松开中键、左键并 `release_all_keys`。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bgi_capture::{CapturedFrame, FrameBufferPool};
@@ -321,7 +321,7 @@ pub(crate) struct MiningIoAdapter<'a> {
     pub cancel: &'a AtomicBool,
     pub capturer: &'a CaptureService,
     pub pool: &'a FrameBufferPool,
-    pub cv_ocr: &'a Mutex<CvOcrServices>,
+    pub cv_ocr: &'a CvOcrServices,
     pub pauses: &'a PauseController,
     pub log: Box<dyn FnMut(LogLevel, String) + 'a>,
     started: Instant,
@@ -336,7 +336,7 @@ impl<'a> MiningIoAdapter<'a> {
         cancel: &'a AtomicBool,
         capturer: &'a CaptureService,
         pool: &'a FrameBufferPool,
-        cv_ocr: &'a Mutex<CvOcrServices>,
+        cv_ocr: &'a CvOcrServices,
         pauses: &'a PauseController,
         log: Box<dyn FnMut(LogLevel, String) + 'a>,
     ) -> Self {
@@ -447,7 +447,7 @@ impl MiningIo for MiningIoAdapter<'_> {
             let Some(frame) = self.capture()? else {
                 continue;
             };
-            let mut guard = self.cv_ocr.lock().unwrap();
+            let guard = &self.cv_ocr;
             let observation = guard
                 .detect_mining_observation(
                     frame.data.as_slice(),
@@ -491,7 +491,7 @@ pub(crate) struct MiningHost {
     pub cancel: Arc<AtomicBool>,
     pub capturer: CaptureService,
     pub pool: Arc<FrameBufferPool>,
-    pub cv_ocr: Arc<Mutex<CvOcrServices>>,
+    pub cv_ocr: Arc<CvOcrServices>,
     pub events_tx: mpsc::UnboundedSender<PathingEvent>,
     pub pauses: PauseController,
 }

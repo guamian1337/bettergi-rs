@@ -257,7 +257,7 @@ pub(crate) fn run_auto_music_game(
                 host.key_down(*vk);
             }
         }
-        std::thread::sleep(Duration::from_millis(5));
+        host.sleep_ms(5);
     }
 
     for (idx, (vk, _)) in MUSIC_KEYS.iter().enumerate() {
@@ -829,6 +829,189 @@ pub(crate) fn run_builtin_step(
     }
 }
 
+const MAX_SCRIPT_GROUP_DEPTH: usize = 4;
+
+fn run_one_dragon_shell(folder_name: &str, name: &str) -> Result<(), String> {
+    let program = if folder_name.trim().is_empty() {
+        name.trim()
+    } else {
+        folder_name.trim()
+    };
+    if program.is_empty() {
+        return Err("Shell 项目命令为空".to_string());
+    }
+    let extra_arg = if folder_name.trim().is_empty() {
+        ""
+    } else {
+        name.trim()
+    };
+    let reject_meta = |s: &str| {
+        s.chars()
+            .any(|c| matches!(c, '&' | '|' | ';' | '>' | '<' | '`' | '\r' | '\n'))
+    };
+    if reject_meta(program) || reject_meta(extra_arg) {
+        return Err(format!("Shell 项目包含不安全控制字符: {program} {extra_arg}"));
+    }
+    let prog_path = Path::new(program);
+    let is_batch = prog_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"));
+    let mut cmd = if is_batch {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/D", "/C", program]);
+        if !extra_arg.is_empty() {
+            c.arg(extra_arg);
+        }
+        c
+    } else {
+        let mut c = std::process::Command::new(program);
+        if !extra_arg.is_empty() {
+            c.arg(extra_arg);
+        }
+        c
+    };
+    let status = cmd
+        .status()
+        .map_err(|e| format!("Shell 执行失败 ({program}): {e}"))?;
+    if !status.success() {
+        return Err(format!("Shell 返回非零状态: {status}"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_one_dragon_script_group(
+    host: &mut CorePathingHost,
+    assets_dir: &Path,
+    user_dir: &Path,
+    group_name: &str,
+    domain_cfg: &AutoDomainConfig,
+    boss_cfg: &AutoBossConfig,
+    stygian_cfg: &AutoStygianConfig,
+    ley_line_cfg: &AutoLeyLineConfig,
+    guild_country: &str,
+    log_pub: &LogPublisher,
+    depth: usize,
+) -> Result<u32, String> {
+    if depth >= MAX_SCRIPT_GROUP_DEPTH {
+        return Err(format!(
+            "配置组「{group_name}」嵌套层级超过上限 ({MAX_SCRIPT_GROUP_DEPTH})"
+        ));
+    }
+    let path = user_dir.join("ScriptGroup").join(format!("{group_name}.json"));
+    host.on_log(
+        LogLevel::Info,
+        format!("OneDragon: 运行配置组 {group_name} ({})", path.display()),
+    );
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("读取配置组「{group_name}」失败 ({}): {e}", path.display()))?;
+    let group = serde_json::from_str::<ScriptGroup>(&raw)
+        .map_err(|e| format!("解析配置组「{group_name}」JSON 失败 ({}): {e}", path.display()))?;
+
+    let mut sub_executed = 0u32;
+    for proj in group.projects {
+        if host.is_cancelled() {
+            return Err("一条龙已取消".to_string());
+        }
+        if !proj.is_enabled() {
+            continue;
+        }
+        match proj.project_type {
+            ProjectType::Pathing => {
+                let p = user_dir
+                    .join("AutoPathing")
+                    .join(&proj.folder_name)
+                    .join(&proj.name);
+                let (_, ps) = bgi_pathing::load_path_file(&p).map_err(|e| {
+                    format!("加载路径「{}」失败 ({}): {e}", proj.name, p.display())
+                })?;
+                PathExecutor::run(host, &p.display().to_string(), &ps).map_err(|e| {
+                    format!("执行路径「{}」失败: {e}", proj.name)
+                })?;
+                sub_executed += 1;
+            }
+            ProjectType::KeyMouse => {
+                let p = user_dir.join("KeyMouseScript").join(&proj.name);
+                let km = std::fs::read_to_string(&p).map_err(|e| {
+                    format!("读取键鼠脚本「{}」失败 ({}): {e}", proj.name, p.display())
+                })?;
+                crate::script_host::play_key_mouse_standalone(host.hwnd, &host.cancel, &km)?;
+                sub_executed += 1;
+            }
+            ProjectType::Shell => {
+                if !proj.folder_name.trim().is_empty() || !proj.name.trim().is_empty() {
+                    run_one_dragon_shell(&proj.folder_name, &proj.name)?;
+                    sub_executed += 1;
+                }
+            }
+            ProjectType::Builtin => {
+                let Some(kind) = OneDragonStepKind::from_builtin_key(&proj.folder_name) else {
+                    host.on_log(
+                        LogLevel::Warn,
+                        format!(
+                            "OneDragon: 跳过未知内置步骤 {} (key={})",
+                            proj.name, proj.folder_name
+                        ),
+                    );
+                    continue;
+                };
+                run_builtin_step(
+                    host,
+                    assets_dir,
+                    &kind,
+                    domain_cfg,
+                    boss_cfg,
+                    stygian_cfg,
+                    ley_line_cfg,
+                    guild_country,
+                    log_pub,
+                )?;
+                sub_executed += 1;
+            }
+            ProjectType::ScriptGroup => {
+                let nested_name = if proj.name.trim().is_empty() {
+                    proj.folder_name.trim()
+                } else {
+                    proj.name.trim()
+                };
+                sub_executed += run_one_dragon_script_group(
+                    host,
+                    assets_dir,
+                    user_dir,
+                    nested_name,
+                    domain_cfg,
+                    boss_cfg,
+                    stygian_cfg,
+                    ley_line_cfg,
+                    guild_country,
+                    log_pub,
+                    depth + 1,
+                )?;
+            }
+            ProjectType::Javascript => {
+                host.on_log(
+                    LogLevel::Warn,
+                    format!(
+                        "OneDragon: 暂不在一条龙内直接执行 JS 项目「{}」，请前往配置组页串联运行",
+                        proj.name
+                    ),
+                );
+            }
+            ProjectType::Unknown(ref kind) => {
+                host.on_log(
+                    LogLevel::Warn,
+                    format!(
+                        "OneDragon: 跳过未知类型项目「{}」(type={kind})",
+                        proj.name
+                    ),
+                );
+            }
+        }
+    }
+    Ok(sub_executed)
+}
+
 /// 一条龙有序调度入口（对齐 C# `OneDragonFlowViewModel.OnOneKeyExecute`）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_one_dragon(
@@ -866,106 +1049,46 @@ pub(crate) fn run_one_dragon(
             continue;
         }
         host.on_log(LogLevel::Info, format!("OneDragon: 执行步骤 [{}]", step.name));
-        match &step.kind {
-            OneDragonStepKind::ClaimMail => step_claim_mail(host)?,
-            OneDragonStepKind::CraftCondensedResin => step_craft_condensed_resin(host)?,
-            OneDragonStepKind::Expedition => step_expedition(host, assets_dir, "蒙德")?,
-            OneDragonStepKind::AutoDomain => {
-                let _ = run_auto_domain(host, assets_dir, domain_cfg)?;
+        let step_ran = match &step.kind {
+            OneDragonStepKind::ScriptGroup(group_name) => {
+                let sub = run_one_dragon_script_group(
+                    host,
+                    assets_dir,
+                    user_dir,
+                    group_name,
+                    domain_cfg,
+                    boss_cfg,
+                    stygian_cfg,
+                    ley_line_cfg,
+                    "蒙德",
+                    log_pub,
+                    0,
+                )?;
+                sub > 0
             }
-            OneDragonStepKind::AutoBoss => {
-                let _ = run_auto_boss(host, assets_dir, boss_cfg)?;
-            }
-            OneDragonStepKind::AutoStygian => {
-                let _ = run_auto_stygian(host, stygian_cfg)?;
-            }
-            OneDragonStepKind::AutoLeyLine => {
-                let _ = run_auto_ley_line(host, assets_dir, ley_line_cfg)?;
-            }
-            OneDragonStepKind::ClaimDailyRewards => {
-                step_claim_daily_rewards(host, assets_dir, "蒙德")?
-            }
-            OneDragonStepKind::SereniteaPot => {
-                crate::quick_tasks::run_quick_serenitea_pot(
-                    host.hwnd,
-                    host.mode,
-                    &host.capturer,
-                    &host.pool,
-                    &host.cv_ocr,
-                    &host.cancel,
+            builtin_kind => {
+                run_builtin_step(
+                    host,
+                    assets_dir,
+                    builtin_kind,
+                    domain_cfg,
+                    boss_cfg,
+                    stygian_cfg,
+                    ley_line_cfg,
+                    "蒙德",
                     log_pub,
                 )?;
+                true
             }
-            OneDragonStepKind::ScriptGroup(group_name) => {
-                let path = user_dir.join("ScriptGroup").join(format!("{group_name}.json"));
-                host.on_log(
-                    LogLevel::Info,
-                    format!("OneDragon: 运行配置组 {} ({})", group_name, path.display()),
-                );
-                if let Ok(raw) = std::fs::read_to_string(&path)
-                    && let Ok(group) = serde_json::from_str::<ScriptGroup>(&raw)
-                {
-                    for proj in group.projects {
-                        if host.is_cancelled() {
-                            return Err("一条龙已取消".to_string());
-                        }
-                        if !proj.is_enabled() {
-                            continue;
-                        }
-                        match proj.project_type {
-                            ProjectType::Pathing => {
-                                let p = user_dir
-                                    .join("AutoPathing")
-                                    .join(&proj.folder_name)
-                                    .join(&proj.name);
-                                if let Ok((_, ps)) = bgi_pathing::load_path_file(&p) {
-                                    let _ = PathExecutor::run(host, &p.display().to_string(), &ps);
-                                }
-                            }
-                            ProjectType::KeyMouse => {
-                                let p = user_dir.join("KeyMouseScript").join(&proj.name);
-                                if let Ok(km) = std::fs::read_to_string(&p) {
-                                    crate::script_host::play_key_mouse_standalone(
-                                        host.hwnd,
-                                        &host.cancel,
-                                        &km,
-                                    )?;
-                                }
-                            }
-                            ProjectType::Shell => {
-                                if !proj.folder_name.is_empty() || !proj.name.is_empty() {
-                                    let cmd = if proj.folder_name.is_empty() {
-                                        proj.name.clone()
-                                    } else {
-                                        format!("{} {}", proj.folder_name, proj.name)
-                                    };
-                                    let status = std::process::Command::new("cmd")
-                                        .args(["/C", &cmd])
-                                        .status()
-                                        .map_err(|e| format!("Shell 执行失败: {e}"))?;
-                                    if !status.success() {
-                                        return Err(format!("Shell 返回非零状态: {status}"));
-                                    }
-                                }
-                            }
-                            ProjectType::Javascript
-                            | ProjectType::Builtin
-                            | ProjectType::ScriptGroup
-                            | ProjectType::Unknown(_) => {
-                                host.on_log(
-                                    LogLevel::Info,
-                                    format!(
-                                        "OneDragon: JS 配置组项目 {} 可直接在配置组页串联运行",
-                                        proj.name
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+        };
+        if step_ran {
+            executed += 1;
+        } else {
+            host.on_log(
+                LogLevel::Warn,
+                format!("OneDragon: 步骤 [{}] 未执行任何有效子项，未计入完成数", step.name),
+            );
         }
-        executed += 1;
         host.sleep_ms(600);
     }
 
@@ -1000,5 +1123,13 @@ mod tests {
         let groups = supported_boss_groups();
         assert!(groups.len() >= 8);
         assert!(groups.iter().all(|(country, bosses)| !country.is_empty() && !bosses.is_empty()));
+    }
+
+    #[test]
+    fn one_dragon_shell_rejects_empty_and_control_chars() {
+        assert!(run_one_dragon_shell("", "").is_err());
+        assert!(run_one_dragon_shell("cmd.exe", "echo hi & whoami").is_err());
+        assert!(run_one_dragon_shell("foo|bar", "").is_err());
+        assert!(run_one_dragon_shell("foo\nbar", "").is_err());
     }
 }

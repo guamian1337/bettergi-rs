@@ -1,4 +1,4 @@
-﻿#[allow(unused_imports)]
+#[allow(unused_imports)]
 use super::*;
 use super::domain_entry::{adjust_camera_toward_east, wait_for_loading_to_clear, walk_until_interact_prompt_mode};
 
@@ -34,7 +34,7 @@ pub(super) fn walk_to_petrified_tree(
         }
         if let Ok(Some(frame)) = host.capture_raw_frame() {
             let angle_opt = {
-                let mut guard = host.cv_ocr.lock().unwrap();
+                let guard = &host.cv_ocr;
                 guard
                     .detect_camera_orientation_step(
                         frame.data.as_slice(),
@@ -90,7 +90,7 @@ pub(super) fn walk_to_petrified_tree(
         };
         let middle_x = (frame.width as f32) * 0.5;
         let detect_res = {
-            let mut guard = host.cv_ocr.lock().unwrap();
+            let guard = &host.cv_ocr;
             guard.detect_petrified_tree_and_camera_step(
                 frame.data.as_slice(),
                 frame.width,

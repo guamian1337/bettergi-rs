@@ -6,12 +6,12 @@ pub(super) async fn run_cv_probe<F>(
     capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     dbg_seq: &mut u64,
-    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    cv_ocr: &Arc<CvOcrServices>,
     core: &CoreEndpoint,
     op: F,
 ) -> Result<CvDebugResult, String>
 where
-    F: FnOnce(&mut CvOcrServices, &[u8], u32, u32, bool, u64) -> Result<CvDebugResult, String>
+    F: FnOnce(&CvOcrServices, &[u8], u32, u32, bool, u64) -> Result<CvDebugResult, String>
         + Send
         + 'static,
 {
@@ -28,9 +28,8 @@ where
     let seq = *dbg_seq;
     let cv = cv_ocr.clone();
     tokio::task::spawn_blocking(move || {
-        let mut guard = cv.lock().unwrap();
         op(
-            &mut guard,
+            &cv,
             frame.data.as_slice(),
             frame.width,
             frame.height,
@@ -88,7 +87,7 @@ pub(super) async fn run_weapon_probe(
     capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     dbg_seq: &mut u64,
-    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    cv_ocr: &Arc<CvOcrServices>,
     core: &CoreEndpoint,
 ) -> Result<CvDebugResult, String> {
     ensure_task_inactive(snapshot)?;
@@ -108,7 +107,7 @@ pub(super) async fn run_weapon_probe(
         attempts += 1;
         let cv = cv_ocr.clone();
         let sample = tokio::task::spawn_blocking(move || {
-            let mut guard = cv.lock().unwrap();
+            let guard = &cv;
             guard.detect_weapon_step(
                 frame.data.as_slice(),
                 frame.width,
@@ -175,7 +174,7 @@ pub(super) async fn run_talent_probe(
     capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     dbg_seq: &mut u64,
-    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    cv_ocr: &Arc<CvOcrServices>,
     core: &CoreEndpoint,
 ) -> Result<CvDebugResult, String> {
     ensure_task_inactive(snapshot)?;
@@ -195,7 +194,7 @@ pub(super) async fn run_talent_probe(
         attempts += 1;
         let cv = cv_ocr.clone();
         let sample = tokio::task::spawn_blocking(move || {
-            let mut guard = cv.lock().unwrap();
+            let guard = &cv;
             guard.detect_talent_step(
                 frame.data.as_slice(),
                 frame.width,
@@ -260,7 +259,7 @@ pub(super) async fn run_character_attribute_probe(
     capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     dbg_seq: &mut u64,
-    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    cv_ocr: &Arc<CvOcrServices>,
     core: &CoreEndpoint,
 ) -> Result<CvDebugResult, String> {
     ensure_task_inactive(snapshot)?;
@@ -280,7 +279,7 @@ pub(super) async fn run_character_attribute_probe(
         attempts += 1;
         let cv = cv_ocr.clone();
         let sample = tokio::task::spawn_blocking(move || {
-            let mut guard = cv.lock().unwrap();
+            let guard = &cv;
             guard.detect_character_attribute_step(
                 frame.data.as_slice(),
                 frame.width,
@@ -350,7 +349,7 @@ pub(super) async fn run_reward_result_probe(
     capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     dbg_seq: &mut u64,
-    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    cv_ocr: &Arc<CvOcrServices>,
     core: &CoreEndpoint,
 ) -> Result<CvDebugResult, String> {
     ensure_task_inactive(snapshot)?;
@@ -370,7 +369,7 @@ pub(super) async fn run_reward_result_probe(
         attempts += 1;
         let cv = cv_ocr.clone();
         let sample = tokio::task::spawn_blocking(move || {
-            let mut guard = cv.lock().unwrap();
+            let guard = &cv;
             guard.detect_reward_result_step(
                 frame.data.as_slice(),
                 frame.width,
@@ -432,7 +431,7 @@ pub(super) async fn run_expedition_probe(
     capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     dbg_seq: &mut u64,
-    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    cv_ocr: &Arc<CvOcrServices>,
     core: &CoreEndpoint,
 ) -> Result<CvDebugResult, String> {
     ensure_task_inactive(snapshot)?;
@@ -452,7 +451,7 @@ pub(super) async fn run_expedition_probe(
         attempts += 1;
         let cv = cv_ocr.clone();
         let sample = tokio::task::spawn_blocking(move || {
-            let mut guard = cv.lock().unwrap();
+            let guard = &cv;
             guard.detect_expedition_step(
                 frame.data.as_slice(),
                 frame.width,
@@ -537,7 +536,7 @@ pub(super) async fn run_mining_probe(
     capturer: &CaptureService,
     pool: &Arc<FrameBufferPool>,
     dbg_seq: &mut u64,
-    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    cv_ocr: &Arc<CvOcrServices>,
     core: &CoreEndpoint,
 ) -> Result<CvDebugResult, String> {
     ensure_task_inactive(snapshot)?;
@@ -557,7 +556,7 @@ pub(super) async fn run_mining_probe(
         attempts += 1;
         let cv = cv_ocr.clone();
         let sample = tokio::task::spawn_blocking(move || {
-            let mut guard = cv.lock().unwrap();
+            let guard = &cv;
             guard.detect_mining_step(
                 frame.data.as_slice(),
                 frame.width,

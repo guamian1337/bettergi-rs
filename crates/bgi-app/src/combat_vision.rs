@@ -271,9 +271,7 @@ pub(crate) fn record_combat_failure(host: &mut CorePathingHost, tag: &str, state
 pub(crate) fn prepare_combat_vision(host: &mut CorePathingHost) -> Result<(), String> {
     let load_e = host.combat_vision.enable_e_skill_classify;
     {
-        let cv_ocr = host.cv_ocr.clone();
-        let mut cv = cv_ocr.lock().unwrap();
-        cv.prepare_combat_vision(load_e)?;
+        host.cv_ocr.prepare_combat_vision(load_e)?;
     }
     if host.combat_vision.matcher.is_none() {
         let matcher = CombatTemplateMatcher::new().map_err(|error| {
@@ -424,24 +422,22 @@ fn recognize_team_once(
     }
 
     {
-        let cv_ocr = host.cv_ocr.clone();
-        let mut cv = cv_ocr.lock().unwrap();
-        cv.ensure_combat_classifier(host.combat_vision.enable_e_skill_classify)?;
+        let cv = &host.cv_ocr;
+        cv.with_combat_classifier(host.combat_vision.enable_e_skill_classify, |_| Ok(()))?;
         for (index, observation) in observations.iter_mut().enumerate() {
-            let accepted = {
-                let classifier =
-                    cv.ensure_combat_classifier(host.combat_vision.enable_e_skill_classify)?;
-                match classifier.classify_avatar(&observation.avatar_crop) {
-                    Ok(classification) => {
-                        let accepted = avatar_identity_from_label(&classification).is_ok();
-                        observation.classification = Some(classification);
-                        accepted
-                    }
-                    Err(error) => {
-                        observation.classification_error =
-                            Some(format!("slot={} error={error}", index + 1));
-                        false
-                    }
+            let accepted = match cv.with_combat_classifier(
+                host.combat_vision.enable_e_skill_classify,
+                |classifier| classifier.classify_avatar(&observation.avatar_crop).map_err(|e| e.to_string()),
+            ) {
+                Ok(classification) => {
+                    let accepted = avatar_identity_from_label(&classification).is_ok();
+                    observation.classification = Some(classification);
+                    accepted
+                }
+                Err(error) => {
+                    observation.classification_error =
+                        Some(format!("slot={} error={error}", index + 1));
+                    false
                 }
             };
             if accepted {
@@ -1022,23 +1018,13 @@ pub(crate) fn read_e_skill_state(
         }
     };
     let (classification, cd_seconds) = {
-        let cv_ocr = host.cv_ocr.clone();
-        let mut cv = cv_ocr.lock().unwrap();
-        let classifier = match cv.ensure_combat_classifier(true) {
-            Ok(classifier) => classifier,
-            Err(error) => {
-                FightIo::log(host, FightLogLevel::Error, error);
-                return Some(ESkillReadiness::unknown());
-            }
-        };
-        let classification = match classifier.classify_e(&crop) {
+        let cv = &host.cv_ocr;
+        let classification = match cv.with_combat_classifier(true, |classifier| {
+            classifier.classify_e(&crop).map_err(|error| format!("[技能就绪] skill=E 推理失败: {error}"))
+        }) {
             Ok(classification) => classification,
             Err(error) => {
-                FightIo::log(
-                    host,
-                    FightLogLevel::Error,
-                    format!("[技能就绪] skill=E 推理失败: {error}"),
-                );
+                FightIo::log(host, FightLogLevel::Error, error);
                 return Some(ESkillReadiness::unknown());
             }
         };
@@ -1170,20 +1156,16 @@ pub(crate) fn burst_state(host: &mut CorePathingHost) -> SkillCdState {
         }
     };
     let classification = {
-        let cv_ocr = host.cv_ocr.clone();
-        let mut cv = cv_ocr.lock().unwrap();
-        match cv.ensure_combat_classifier(host.combat_vision.enable_e_skill_classify) {
-            Ok(classifier) => match classifier.classify_q(&crop) {
-                Ok(classification) => Some(classification),
-                Err(error) => {
-                    FightIo::log(
-                        host,
-                        FightLogLevel::Error,
-                        format!("[技能就绪] skill=Q 推理失败: {error}"),
-                    );
-                    None
-                }
+        let cv = &host.cv_ocr;
+        match cv.with_combat_classifier(
+            host.combat_vision.enable_e_skill_classify,
+            |classifier| {
+                classifier
+                    .classify_q(&crop)
+                    .map_err(|error| format!("[技能就绪] skill=Q 推理失败: {error}"))
             },
+        ) {
+            Ok(classification) => Some(classification),
             Err(error) => {
                 FightIo::log(host, FightLogLevel::Error, error);
                 None

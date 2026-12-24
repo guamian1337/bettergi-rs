@@ -303,8 +303,9 @@ impl GpuBgr24Packer {
             let srv = srv.ok_or_else(|| CaptureError::Api("BGR24 SRV 为空".into()))?;
 
             let use_2d = (out_w & 3) == 0 && self.cs_2d.is_some();
-            let (active_cs, active_cb, params, gx, gy) = if use_2d {
-                let (c2, cb2) = self.cs_2d.as_ref().unwrap();
+            let (active_cs, active_cb, params, gx, gy) = if use_2d
+                && let Some((c2, cb2)) = self.cs_2d.as_ref()
+            {
                 let groups_per_row = out_w / 4;
                 (
                     c2.clone(),
@@ -327,14 +328,23 @@ impl GpuBgr24Packer {
                 context
                     .Map(&active_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut cb_map))
                     .map_err(|e| CaptureError::Api(format!("Map BGR24 cb 失败: {e}")))?;
-                copy_nonoverlapping(params.as_ptr() as *const u8, cb_map.pData as *mut u8, 16);
-                context.Unmap(&active_cb, 0);
+                let _cb_guard = MapGuard::buffer(context, &active_cb);
+                let dst_ptr = verify_mapped_ptr_mut(cb_map.pData, "BGR24 cb")?;
+                copy_nonoverlapping(params.as_ptr() as *const u8, dst_ptr, 16);
             }
 
             let pixel_groups = total_pixels.div_ceil(4);
-            let gpu_buf = self.pack_gpu.as_ref().unwrap();
-            let uav = self.pack_uav.as_ref().unwrap();
-            let staging_buf = self.pack_staging[slot_idx].as_ref().unwrap();
+            let gpu_buf = self
+                .pack_gpu
+                .as_ref()
+                .ok_or_else(|| CaptureError::Api("BGR24 GPU buffer 未初始化".into()))?;
+            let uav = self
+                .pack_uav
+                .as_ref()
+                .ok_or_else(|| CaptureError::Api("BGR24 UAV 未初始化".into()))?;
+            let staging_buf = self.pack_staging[slot_idx]
+                .as_ref()
+                .ok_or_else(|| CaptureError::Api("BGR24 staging buffer 未初始化".into()))?;
 
             unsafe {
                 context.CSSetShader(&active_cs, None);
@@ -378,7 +388,10 @@ impl GpuBgr24Packer {
 
         // Fallback: CopySubresourceRegion BGRA to staging texture, then Flush before closing frame.
         ensure_bgra_staging(device, &mut self.fallback_staging[slot_idx], out_w, out_h)?;
-        let staging_tex = &self.fallback_staging[slot_idx].as_ref().unwrap().2;
+        let staging_tex = &self.fallback_staging[slot_idx]
+            .as_ref()
+            .ok_or_else(|| CaptureError::Api("BGRA fallback staging 未初始化".into()))?
+            .2;
         let src_box = D3D11_BOX {
             left: crop_x,
             top: crop_y,
@@ -432,6 +445,13 @@ impl GpuBgr24Packer {
             let staging_buf = self.pack_staging[slot_idx]
                 .as_ref()
                 .ok_or_else(|| CaptureError::Api("BGR24 staging buffer 未初始化".into()))?;
+            if exact_bytes > self.pack_bytes as usize {
+                return Err(CaptureError::Api(format!(
+                    "BGR24 回读越界: need={exact_bytes}, capacity={}",
+                    self.pack_bytes
+                )));
+            }
+            dst.resize(exact_bytes, 0);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             let map_res = unsafe {
                 context.Map(staging_buf, 0, D3D11_MAP_READ, map_flags, Some(&mut mapped))
@@ -442,10 +462,10 @@ impl GpuBgr24Packer {
                 }
                 return Err(map_err_to_capture(e));
             }
-            dst.resize(exact_bytes, 0);
+            let _guard = MapGuard::buffer(context, staging_buf);
+            let src_ptr = verify_mapped_ptr(mapped.pData, "BGR24 staging")?;
             unsafe {
-                copy_nonoverlapping(mapped.pData as *const u8, dst.as_mut_ptr(), exact_bytes);
-                context.Unmap(staging_buf, 0);
+                copy_nonoverlapping(src_ptr, dst.as_mut_ptr(), exact_bytes);
             }
             return Ok(true);
         }
@@ -454,6 +474,7 @@ impl GpuBgr24Packer {
             .as_ref()
             .ok_or_else(|| CaptureError::Api("BGRA fallback staging 未初始化".into()))?
             .2;
+        dst.resize(exact_bytes, 0);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         let map_res =
             unsafe { context.Map(staging_tex, 0, D3D11_MAP_READ, map_flags, Some(&mut mapped)) };
@@ -463,14 +484,19 @@ impl GpuBgr24Packer {
             }
             return Err(map_err_to_capture(e));
         }
-        dst.resize(exact_bytes, 0);
+        let _guard = MapGuard::texture(context, staging_tex);
         let src_pitch = mapped.RowPitch as usize;
-        let src_base = mapped.pData as *const u8;
+        let min_row_src = (out_w as usize) * 4;
+        if src_pitch < min_row_src {
+            return Err(CaptureError::Api(format!(
+                "BGRA staging RowPitch 异常: pitch={src_pitch}, min={min_row_src}"
+            )));
+        }
+        let src_base = verify_mapped_ptr(mapped.pData, "BGRA fallback staging")?;
         let row_bgr_bytes = (out_w as usize) * 3;
         for y in 0..(out_h as usize) {
-            let src_row = unsafe {
-                std::slice::from_raw_parts(src_base.add(y * src_pitch), (out_w as usize) * 4)
-            };
+            let src_row =
+                unsafe { std::slice::from_raw_parts(src_base.add(y * src_pitch), min_row_src) };
             let dst_row = &mut dst[y * row_bgr_bytes..(y + 1) * row_bgr_bytes];
             for x in 0..(out_w as usize) {
                 let s = x * 4;
@@ -479,9 +505,6 @@ impl GpuBgr24Packer {
                 dst_row[d + 1] = src_row[s + 1];
                 dst_row[d + 2] = src_row[s + 2];
             }
-        }
-        unsafe {
-            context.Unmap(staging_tex, 0);
         }
         Ok(true)
     }
@@ -581,18 +604,27 @@ impl GpuBgr24Packer {
                 context
                     .Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut cb_map))
                     .map_err(|e| CaptureError::Api(format!("Map Multi-ROI cb 失败: {e}")))?;
+                let _cb_guard = MapGuard::buffer(context, &cb);
+                let dst_ptr = verify_mapped_ptr_mut(cb_map.pData, "Multi-ROI cb")?;
                 copy_nonoverlapping(
                     &cb_data as *const MultiCbData as *const u8,
-                    cb_map.pData as *mut u8,
+                    dst_ptr,
                     std::mem::size_of::<MultiCbData>(),
                 );
-                context.Unmap(&cb, 0);
             }
 
             let thread_groups = total_groups.div_ceil(64).max(1);
-            let gpu_buf = self.pack_gpu.as_ref().unwrap();
-            let uav = self.pack_uav.as_ref().unwrap();
-            let staging_buf = self.pack_staging[0].as_ref().unwrap();
+            let gpu_buf = self
+                .pack_gpu
+                .as_ref()
+                .ok_or_else(|| CaptureError::Api("Multi-ROI GPU buffer 未初始化".into()))?;
+            let uav = self
+                .pack_uav
+                .as_ref()
+                .ok_or_else(|| CaptureError::Api("Multi-ROI UAV 未初始化".into()))?;
+            let staging_buf = self.pack_staging[0]
+                .as_ref()
+                .ok_or_else(|| CaptureError::Api("Multi-ROI staging buffer 未初始化".into()))?;
 
             unsafe {
                 context.CSSetShader(&cs, None);
@@ -637,7 +669,10 @@ impl GpuBgr24Packer {
         for (i, patch) in patches.iter().enumerate() {
             let r = patch.rect;
             ensure_bgra_staging(device, &mut self.multi_fallback_staging[i], r.width, r.height)?;
-            let staging_tex = &self.multi_fallback_staging[i].as_ref().unwrap().2;
+            let staging_tex = &self.multi_fallback_staging[i]
+                .as_ref()
+                .ok_or_else(|| CaptureError::Api("Multi-ROI fallback staging 未初始化".into()))?
+                .2;
             let src_box = D3D11_BOX {
                 left: r.x,
                 top: r.y,
@@ -669,22 +704,23 @@ impl GpuBgr24Packer {
             let staging_buf = self.pack_staging[0]
                 .as_ref()
                 .ok_or_else(|| CaptureError::Api("Multi-ROI staging buffer 未初始化".into()))?;
+            if exact_bytes > self.pack_bytes as usize {
+                return Err(CaptureError::Api(format!(
+                    "Multi-ROI 回读越界: need={exact_bytes}, capacity={}",
+                    self.pack_bytes
+                )));
+            }
+            dst.resize(exact_bytes, 0);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             unsafe {
                 context
                     .Map(staging_buf, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .map_err(map_err_to_capture)?;
             }
-            dst.clear();
-            dst.reserve(exact_bytes);
+            let _guard = MapGuard::buffer(context, staging_buf);
+            let src_ptr = verify_mapped_ptr(mapped.pData, "Multi-ROI staging")?;
             unsafe {
-                copy_nonoverlapping(
-                    mapped.pData as *const u8,
-                    dst.spare_capacity_mut().as_mut_ptr() as *mut u8,
-                    exact_bytes,
-                );
-                dst.set_len(exact_bytes);
-                context.Unmap(staging_buf, 0);
+                copy_nonoverlapping(src_ptr, dst.as_mut_ptr(), exact_bytes);
             }
             return Ok(());
         }
@@ -702,16 +738,32 @@ impl GpuBgr24Packer {
                     .Map(staging_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .map_err(map_err_to_capture)?;
             }
+            let _guard = MapGuard::texture(context, staging_tex);
             let src_pitch = mapped.RowPitch as usize;
-            let src_base = mapped.pData as *const u8;
             let out_w = patch.rect.width as usize;
             let out_h = patch.rect.height as usize;
+            let min_row_src = out_w * 4;
+            if src_pitch < min_row_src {
+                return Err(CaptureError::Api(format!(
+                    "Multi-ROI fallback staging RowPitch 异常: pitch={src_pitch}, min={min_row_src}"
+                )));
+            }
+            let src_base = verify_mapped_ptr(mapped.pData, "Multi-ROI fallback staging")?;
             let row_bgr_bytes = patch.stride;
             for y in 0..out_h {
                 let src_row =
-                    unsafe { std::slice::from_raw_parts(src_base.add(y * src_pitch), out_w * 4) };
+                    unsafe { std::slice::from_raw_parts(src_base.add(y * src_pitch), min_row_src) };
                 let d_base = patch.offset + y * row_bgr_bytes;
-                let dst_row = &mut dst[d_base..d_base + row_bgr_bytes];
+                let end = d_base.checked_add(row_bgr_bytes).ok_or_else(|| {
+                    CaptureError::Api("Multi-ROI fallback 输出偏移溢出".into())
+                })?;
+                if end > dst.len() {
+                    return Err(CaptureError::Api(format!(
+                        "Multi-ROI fallback 输出越界: end={end}, len={}",
+                        dst.len()
+                    )));
+                }
+                let dst_row = &mut dst[d_base..end];
                 for x in 0..out_w {
                     let s = x * 4;
                     let d = x * 3;
@@ -719,9 +771,6 @@ impl GpuBgr24Packer {
                     dst_row[d + 1] = src_row[s + 1];
                     dst_row[d + 2] = src_row[s + 2];
                 }
-            }
-            unsafe {
-                context.Unmap(staging_tex, 0);
             }
         }
         Ok(())
@@ -757,7 +806,8 @@ impl GpuBgr24Packer {
                     .CreateBuffer(&gpu_desc, None, Some(&mut gpu_buf))
                     .map_err(|e| CaptureError::Api(format!("CreateBuffer(BGR24 GPU) 失败: {e}")))?;
             }
-            let gpu_buf = gpu_buf.unwrap();
+            let gpu_buf = gpu_buf
+                .ok_or_else(|| CaptureError::Api("CreateBuffer(BGR24 GPU) 返回空".into()))?;
 
             let uav_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_UNKNOWN,
@@ -778,9 +828,12 @@ impl GpuBgr24Packer {
                         CaptureError::Api(format!("CreateUnorderedAccessView(BGR24) 失败: {e}"))
                     })?;
             }
+            let uav = uav.ok_or_else(|| {
+                CaptureError::Api("CreateUnorderedAccessView(BGR24) 返回空".into())
+            })?;
 
             self.pack_gpu = Some(gpu_buf);
-            self.pack_uav = uav;
+            self.pack_uav = Some(uav);
             self.pack_bytes = bytes;
         }
 
@@ -802,7 +855,10 @@ impl GpuBgr24Packer {
                         CaptureError::Api(format!("CreateBuffer(BGR24 Staging{slot_idx}) 失败: {e}"))
                     })?;
             }
-            self.pack_staging[slot_idx] = staging;
+            let staging = staging.ok_or_else(|| {
+                CaptureError::Api(format!("CreateBuffer(BGR24 Staging{slot_idx}) 返回空"))
+            })?;
+            self.pack_staging[slot_idx] = Some(staging);
         }
         Ok(())
     }
@@ -839,6 +895,57 @@ fn compiled_pack_cs_bytecode() -> Result<&'static [u8], CaptureError> {
     Ok(PACK_CS_BYTECODE.get_or_init(|| compiled).as_slice())
 }
 
+enum MappedResource<'a> {
+    Buffer(&'a ID3D11Buffer),
+    Texture(&'a ID3D11Texture2D),
+}
+
+struct MapGuard<'a> {
+    context: &'a ID3D11DeviceContext,
+    resource: MappedResource<'a>,
+}
+
+impl<'a> MapGuard<'a> {
+    fn buffer(context: &'a ID3D11DeviceContext, buf: &'a ID3D11Buffer) -> Self {
+        Self {
+            context,
+            resource: MappedResource::Buffer(buf),
+        }
+    }
+
+    fn texture(context: &'a ID3D11DeviceContext, tex: &'a ID3D11Texture2D) -> Self {
+        Self {
+            context,
+            resource: MappedResource::Texture(tex),
+        }
+    }
+}
+
+impl Drop for MapGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            match self.resource {
+                MappedResource::Buffer(b) => self.context.Unmap(b, 0),
+                MappedResource::Texture(t) => self.context.Unmap(t, 0),
+            }
+        }
+    }
+}
+
+fn verify_mapped_ptr(ptr: *mut std::ffi::c_void, label: &str) -> Result<*const u8, CaptureError> {
+    if ptr.is_null() {
+        return Err(CaptureError::Api(format!("Map({label}) 返回空指针")));
+    }
+    Ok(ptr as *const u8)
+}
+
+fn verify_mapped_ptr_mut(ptr: *mut std::ffi::c_void, label: &str) -> Result<*mut u8, CaptureError> {
+    if ptr.is_null() {
+        return Err(CaptureError::Api(format!("Map({label}) 返回空指针")));
+    }
+    Ok(ptr as *mut u8)
+}
+
 fn compile_pack_cs(
     device: &ID3D11Device,
 ) -> Result<(ID3D11ComputeShader, ID3D11Buffer), CaptureError> {
@@ -864,7 +971,10 @@ fn compile_pack_cs(
             .CreateBuffer(&cb_desc, None, Some(&mut cb))
             .map_err(|e| CaptureError::Api(format!("CreateBuffer(BGR24 cb) 失败: {e}")))?;
     }
-    Ok((cs.unwrap(), cb.unwrap()))
+    Ok((
+        cs.ok_or_else(|| CaptureError::Api("CreateComputeShader(BGR24) 返回空".into()))?,
+        cb.ok_or_else(|| CaptureError::Api("CreateBuffer(BGR24 cb) 返回空".into()))?,
+    ))
 }
 
 static PACK_2D_CS_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
@@ -923,7 +1033,10 @@ fn compile_pack_2d_cs(
             .CreateBuffer(&cb_desc, None, Some(&mut cb))
             .map_err(|e| CaptureError::Api(format!("CreateBuffer(BGR24 2D cb) 失败: {e}")))?;
     }
-    Ok((cs.unwrap(), cb.unwrap()))
+    Ok((
+        cs.ok_or_else(|| CaptureError::Api("CreateComputeShader(BGR24 2D) 返回空".into()))?,
+        cb.ok_or_else(|| CaptureError::Api("CreateBuffer(BGR24 2D cb) 返回空".into()))?,
+    ))
 }
 
 static MULTI_PACK_CS_BYTECODE: OnceLock<Vec<u8>> = OnceLock::new();
@@ -983,7 +1096,10 @@ fn compile_multi_pack_cs(
             .CreateBuffer(&cb_desc, None, Some(&mut cb))
             .map_err(|e| CaptureError::Api(format!("CreateBuffer(Multi-ROI cb) 失败: {e}")))?;
     }
-    Ok((cs.unwrap(), cb.unwrap()))
+    Ok((
+        cs.ok_or_else(|| CaptureError::Api("CreateComputeShader(Multi-ROI) 返回空".into()))?,
+        cb.ok_or_else(|| CaptureError::Api("CreateBuffer(Multi-ROI cb) 返回空".into()))?,
+    ))
 }
 
 fn align_pack_bytes(total_pixels: u32) -> u32 {
@@ -1026,7 +1142,8 @@ fn ensure_bgra_staging(
             .CreateTexture2D(&desc, None, Some(&mut tex))
             .map_err(|e| CaptureError::Api(format!("CreateTexture2D(staging) 失败: {e}")))?;
     }
-    *slot = Some((aligned_w, aligned_h, tex.unwrap()));
+    let tex = tex.ok_or_else(|| CaptureError::Api("CreateTexture2D(staging) 返回空".into()))?;
+    *slot = Some((aligned_w, aligned_h, tex));
     Ok(())
 }
 

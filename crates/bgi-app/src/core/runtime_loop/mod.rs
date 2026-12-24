@@ -10,7 +10,7 @@ use super::*;
 pub(super) struct LoopCtx<'a> {
     pub snapshot: &'a mut UiSnapshot,
     pub persisted_config_path: &'a PathBuf,
-    pub cv_ocr: &'a Arc<Mutex<CvOcrServices>>,
+    pub cv_ocr: &'a Arc<CvOcrServices>,
     pub raw_hub: &'a Option<RawInputHub>,
     pub group_runner: &'a mut GroupRunner,
     pub group_task_id: &'a mut Option<u64>,
@@ -79,11 +79,11 @@ pub(super) async fn run_core_loop(
         snapshot.config.assets_dir = found.to_string_lossy().into_owned();
     }
 
-    let cv_ocr = Arc::new(Mutex::new(CvOcrServices::new(
+    let cv_ocr = Arc::new(CvOcrServices::new(
         PathBuf::from(&snapshot.config.assets_dir),
         core.log_publisher(),
-    )));
-    cv_ocr.lock().unwrap().set_ocr_backend(
+    ));
+    cv_ocr.set_ocr_backend(
         bgi_infer::paddle_ocr::OcrBackend::from_config_str(&snapshot.config.ocr_backend),
     );
 
@@ -296,7 +296,7 @@ pub(super) async fn run_core_loop(
     let mut last_trigger_enqueue = std::time::Instant::now() - Duration::from_secs(1);
     let mut frame_arrived_rx: Option<tokio::sync::watch::Receiver<u64>> = None;
     let mut last_event_capture = tokio::time::Instant::now() - Duration::from_secs(1);
-    let auto_pick_matcher_cache = cv_ocr.lock().unwrap().auto_pick_matcher_cache();
+    let auto_pick_matcher_cache = cv_ocr.auto_pick_matcher_cache();
 
     let (dialog_tx, mut dialog_rx) = mpsc::unbounded_channel::<CoreCommand>();
 
@@ -634,6 +634,9 @@ pub(super) async fn run_core_loop(
             }
             _ = metrics_interval.tick() => {
                 snapshot.runtime_metrics = metrics_snapshot(&scheduler, &pipeline);
+                if !snapshot.task_state.is_task_active() {
+                    cv_ocr.unload_idle_models(Duration::from_secs(120));
+                }
                 core.publish_snapshot(Arc::new(snapshot.clone()));
                 SelectAction::None
             }

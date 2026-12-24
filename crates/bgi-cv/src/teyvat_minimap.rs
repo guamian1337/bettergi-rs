@@ -836,14 +836,21 @@ mod tests {
         if !dir.join("mapback_info.json").exists() {
             return;
         }
+        let failed_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("release")
+            .join("log")
+            .join("failed");
         let samples = [
             (
-                r"d:\bgiprro\bettergi-rs\target\release\log\failed\20261125-102225_221-bigmap_sift_fail-4.png",
+                failed_dir.join("20261125-102225_221-bigmap_sift_fail-4.png"),
                 9685.8f32,
                 -1621.2f32,
             ),
             (
-                r"d:\bgiprro\bettergi-rs\target\release\log\failed\20261125-102148_054-bigmap_sift_fail-3.png",
+                failed_dir.join("20261125-102148_054-bigmap_sift_fail-3.png"),
                 4645.5f32,
                 3467.9f32,
             ),
@@ -851,10 +858,10 @@ mod tests {
         let mut localizer =
             TeyvatMiniMapLocalizer::new(dir, LayerLoadScope::SurfaceOnly).unwrap();
         for (path, ex, ey) in samples {
-            if !Path::new(path).exists() {
+            if !path.exists() {
                 continue;
             }
-            let full = imread(path, opencv::imgcodecs::IMREAD_COLOR).unwrap();
+            let full = imread(&*path.to_string_lossy(), opencv::imgcodecs::IMREAD_COLOR).unwrap();
             let mm = crate::matchers::extract_minimap_bgr(&full).unwrap();
             let out = localizer
                 .locate(&mm, None, 2)
@@ -924,9 +931,14 @@ mod tests {
             "expected > 100 layers with AllLayers, got {count}"
         );
 
-        let sample = Path::new(
-            r"d:\bgiprro\bettergi-rs\target\release\log\failed\20261125-102148_054-bigmap_sift_fail-3.png",
-        );
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("release")
+            .join("log")
+            .join("failed")
+            .join("20261125-102148_054-bigmap_sift_fail-3.png");
         if sample.exists() {
             let full = imread(&*sample.to_string_lossy(), IMREAD_COLOR).unwrap();
             let mm = crate::matchers::extract_minimap_bgr(&full).unwrap();

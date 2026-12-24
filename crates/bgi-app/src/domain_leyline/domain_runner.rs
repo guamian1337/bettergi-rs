@@ -280,11 +280,7 @@ fn run_auto_domain_inner(
                 cfg.salvage_max_star
             ),
         );
-        let salvage_log = host
-            .cv_ocr
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .log_publisher();
+        let salvage_log = host.cv_ocr.log_publisher();
         if let Err(err) = crate::quick_tasks::run_artifact_salvage_execute(
             host.hwnd,
             host.mode,

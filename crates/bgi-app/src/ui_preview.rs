@@ -5,7 +5,7 @@
 //!
 //! 运行方式：
 //! ```text
-//! BGI_UI_SHOTS_DIR=D:/bgiprro/bettergi-rs/target/ui-shots \
+//! BGI_UI_SHOTS_DIR=./target/ui-shots \
 //!   cargo test -p bgi-app --bin bettergi render_all_pages_offscreen -- --ignored --nocapture
 //! ```
 //! 该测试不依赖窗口句柄，使用 Slint `MinimalSoftwareWindow` 软件光栅，可在无头环境跑。

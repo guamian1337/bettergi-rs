@@ -287,8 +287,6 @@ impl CoreHostKernel {
                 let mut ocr_result = self
                     .runtime()?
                     .cv_ocr
-                    .lock()
-                    .unwrap()
                     .ocr_script_mat(&roi_mat, None)
                     .map_err(|e| HostError::Runtime("OCR".into(), e))?;
                 for item in &mut ocr_result.regions {

@@ -176,21 +176,34 @@ impl CorePathingHost {
         PathingHost::sleep_ms(self, 100);
     }
 
+    /// Zero-copy BGR24 frame view scoped to closure `f` (avoids 1080p full-frame Mat clone in hot loops).
+    pub(crate) fn with_captured_bgr<R>(&self, f: impl FnOnce(&Mat) -> R) -> Result<R, String> {
+        let frame = self
+            .capture_raw_frame()?
+            .ok_or_else(|| "当前帧尚未就绪".to_string())?;
+        bgi_cv::matchers::with_frame_bgr_view(
+            frame.data.as_slice(),
+            frame.width,
+            frame.height,
+            frame.format.is_bgr24(),
+            |mat| Ok(f(mat)),
+        )
+        .map_err(|e| e.to_string())
+    }
+
     /// 使用 `BgiWorld` YOLO 检测当前画面可拾取物品（`"drops"` / `"ore"`，对齐 `ScanPickTask.DetectPickableItems`）。
     fn scan_pick_detect_items(&mut self) -> Result<(Vec<(f32, f32, f32, f32)>, (f32, f32)), String> {
-        let frame = self.capture_bgr_frame()?;
-        let scale_x = 1920.0 / (frame.cols().max(1) as f32);
-        let scale_y = 1080.0 / (frame.rows().max(1) as f32);
-        let dets = {
-            let mut guard = self.cv_ocr.lock().unwrap();
-            guard.detect_world_items_step(&frame)?
-        };
-        let items: Vec<(f32, f32, f32, f32)> = dets
-            .into_iter()
-            .filter(|d| d.label == "drops" || d.label == "ore")
-            .map(|d| (d.x * scale_x, d.y * scale_y, d.width * scale_x, d.height * scale_y))
-            .collect();
-        Ok((items, (scale_x, scale_y)))
+        self.with_captured_bgr(|frame| {
+            let scale_x = 1920.0 / (frame.cols().max(1) as f32);
+            let scale_y = 1080.0 / (frame.rows().max(1) as f32);
+            let dets = self.cv_ocr.detect_world_items_step(frame)?;
+            let items: Vec<(f32, f32, f32, f32)> = dets
+                .into_iter()
+                .filter(|d| d.label == "drops" || d.label == "ore")
+                .map(|d| (d.x * scale_x, d.y * scale_y, d.width * scale_x, d.height * scale_y))
+                .collect();
+            Ok((items, (scale_x, scale_y)))
+        })?
     }
 
     /// 朝目标掉落物控制移动按键（对齐 C# `ScanPickTask.MoveTowardsItem`）。
@@ -256,7 +269,7 @@ impl CorePathingHost {
             .capture_raw_frame()?
             .ok_or_else(|| "当前帧尚未就绪".to_string())?;
         let position = {
-            let mut guard = self.cv_ocr.lock().unwrap();
+            let guard = &self.cv_ocr;
             guard
                 .locate_minimap_step(
                     frame.data.as_slice(),
@@ -268,7 +281,7 @@ impl CorePathingHost {
                 .ok_or_else(|| "小地图定位失败，无法确定最近七天神像".to_string())?
         };
         let assets_dir = {
-            let guard = self.cv_ocr.lock().unwrap();
+            let guard = &self.cv_ocr;
             guard.assets_root().to_path_buf()
         };
         let tp_candidates = [
@@ -456,88 +469,76 @@ impl FightIo for CorePathingHost {
     }
 
     fn is_current_avatar_low_hp(&mut self) -> bool {
-        let Ok(frame) = self.capture_bgr_frame() else {
-            return false;
-        };
-        let Ok(bytes) = frame.data_bytes() else {
-            return false;
-        };
-        let obs = self.cv_ocr.lock().unwrap().detect_auto_eat_step(
-            bytes,
-            frame.cols() as u32,
-            frame.rows() as u32,
-            true,
-        );
-        obs.low_hp
+        self.with_captured_bgr(|frame| self.cv_ocr.detect_auto_eat_from_bgr(frame).low_hp)
+            .unwrap_or(false)
     }
 
     fn read_skill_cd(&mut self, config: &bgi_task::fight::avatar::CombatAvatar) -> Option<f64> {
-        let frame = self.capture_bgr_frame().ok()?;
-        let width = frame.cols();
-        let height = frame.rows();
-        let scale = asset_scale(width, height);
-        let s = |v: i32| (v as f32 * scale).round() as i32;
-        let rect = Rect::new(
-            (width - s(E_COOLDOWN_X_FROM_RIGHT)).max(0),
-            (height - s(E_COOLDOWN_Y_FROM_BOTTOM)).max(0),
-            s(E_COOLDOWN_SIZE.0).max(1),
-            s(E_COOLDOWN_SIZE.1).max(1),
-        );
-        let mask = hsv_white_mask(&frame, rect).ok()?;
-        let mut bgr_mask = Mat::default();
-        imgproc::cvt_color(
-            &mask,
-            &mut bgr_mask,
-            imgproc::COLOR_GRAY2BGR,
-            0,
-            opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
-        )
-        .ok()?;
-        let text = {
-            let mut guard = self.cv_ocr.lock().unwrap();
-            guard.ocr_rec_only_mat(&bgr_mask).ok()?.text
-        };
+        let bgr_mask = self
+            .with_captured_bgr(|frame| {
+                let width = frame.cols();
+                let height = frame.rows();
+                let scale = asset_scale(width, height);
+                let s = |v: i32| (v as f32 * scale).round() as i32;
+                let rect = Rect::new(
+                    (width - s(E_COOLDOWN_X_FROM_RIGHT)).max(0),
+                    (height - s(E_COOLDOWN_Y_FROM_BOTTOM)).max(0),
+                    s(E_COOLDOWN_SIZE.0).max(1),
+                    s(E_COOLDOWN_SIZE.1).max(1),
+                );
+                let mask = hsv_white_mask(frame, rect).ok()?;
+                let mut bgr_mask = Mat::default();
+                imgproc::cvt_color(
+                    &mask,
+                    &mut bgr_mask,
+                    imgproc::COLOR_GRAY2BGR,
+                    0,
+                    opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
+                )
+                .ok()?;
+                Some(bgr_mask)
+            })
+            .ok()??;
+        let text = self.cv_ocr.ocr_rec_only_mat(&bgr_mask).ok()?.text;
         let cd = try_parse_double(&text)?;
         // 合法性校验（0 < cd ≤ 配置技能CD）与 C# ReadSkillCdByOcr 一致
         (cd > 0.0 && cd <= config.skill_cd).then_some(cd)
     }
 
     fn party_progress_pixels(&mut self) -> Option<[(u8, u8, u8); 2]> {
-        let frame = self.capture_bgr_frame().ok()?;
-        let scale = asset_scale(frame.cols(), frame.rows());
-        let read_px = |x: i32, y: i32| -> Option<(u8, u8, u8)> {
-            let px_x = (x as f32 * scale).round() as i32;
-            let px_y = (y as f32 * scale).round() as i32;
-            if px_x < 0 || px_y < 0 || px_x >= frame.cols() || px_y >= frame.rows() {
-                return None;
-            }
-            let px: &Vec3b = frame.at_2d(px_y, px_x).ok()?;
-            Some((px[0], px[1], px[2]))
-        };
-        Some([
-            read_px(PARTY_WHITE_TILE.0, PARTY_WHITE_TILE.1)?,
-            read_px(PARTY_PROGRESS.0, PARTY_PROGRESS.1)?,
-        ])
+        self.with_captured_bgr(|frame| {
+            let scale = asset_scale(frame.cols(), frame.rows());
+            let read_px = |x: i32, y: i32| -> Option<(u8, u8, u8)> {
+                let px_x = (x as f32 * scale).round() as i32;
+                let px_y = (y as f32 * scale).round() as i32;
+                if px_x < 0 || px_y < 0 || px_x >= frame.cols() || px_y >= frame.rows() {
+                    return None;
+                }
+                let px: &Vec3b = frame.at_2d(px_y, px_x).ok()?;
+                Some((px[0], px[1], px[2]))
+            };
+            Some([
+                read_px(PARTY_WHITE_TILE.0, PARTY_WHITE_TILE.1)?,
+                read_px(PARTY_PROGRESS.0, PARTY_PROGRESS.1)?,
+            ])
+        })
+        .ok()?
     }
 
     fn is_in_main_ui(&mut self) -> bool {
         // 派蒙图标可见（`Bv.IsInMainUi` 主判定；死亡界面由引擎的 revive 分支另行处理）
-        let Ok(frame) = self.capture_bgr_frame() else {
-            return false;
-        };
-        let mut guard = self.cv_ocr.lock().unwrap();
-        guard.detect_paimon_visible_step(&frame).unwrap_or(false)
+        self.with_captured_bgr(|frame| {
+            self.cv_ocr.detect_paimon_visible_step(frame).unwrap_or(false)
+        })
+        .unwrap_or(false)
     }
 
     fn is_in_revive_prompt(&mut self) -> bool {
         // 复苏确认弹窗（AutoFight/confirm.png + 上半屏 OCR「复苏」，严格对齐 C# BvStatus.IsInRevivePrompt）
-        let Ok(frame) = self.capture_bgr_frame() else {
-            return false;
-        };
-        let mut guard = self.cv_ocr.lock().unwrap();
-        guard
-            .detect_revive_prompt_step(&frame)
-            .unwrap_or(false)
+        self.with_captured_bgr(|frame| {
+            self.cv_ocr.detect_revive_prompt_step(frame).unwrap_or(false)
+        })
+        .unwrap_or(false)
     }
 
     fn dpi_scale(&mut self) -> f64 {
@@ -546,32 +547,31 @@ impl FightIo for CorePathingHost {
     }
 
     fn is_skill_icon_on_cd_by_white_pixels(&mut self, is_burst: bool) -> bool {
-        let Ok(frame) = self.capture_bgr_frame() else {
-            return false;
-        };
-        bgi_cv::combat_templates::is_skill_icon_on_cd_by_white_pixels(&frame, is_burst)
-            .unwrap_or(false)
+        self.with_captured_bgr(|frame| {
+            bgi_cv::combat_templates::is_skill_icon_on_cd_by_white_pixels(frame, is_burst)
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
     }
 
     fn is_background_burst_ready(&mut self, slot: usize) -> bool {
-        let Ok(frame) = self.capture_bgr_frame() else {
-            return false;
-        };
-        bgi_cv::combat_templates::is_background_burst_ready_by_hough(&frame, slot).unwrap_or(false)
+        self.with_captured_bgr(|frame| {
+            bgi_cv::combat_templates::is_background_burst_ready_by_hough(frame, slot)
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
     }
 
     fn is_sandrone_overheated(&mut self) -> bool {
-        let Ok(frame) = self.capture_bgr_frame() else {
-            return false;
-        };
-        bgi_cv::combat_templates::is_sandrone_overheated(&frame)
+        self.with_captured_bgr(bgi_cv::combat_templates::is_sandrone_overheated)
+            .unwrap_or(false)
     }
 
     fn has_raw_f_key(&mut self) -> bool {
         let Ok(Some(frame)) = self.capture_raw_frame() else {
             return false;
         };
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         guard
             .has_raw_interact_f_key(
                 frame.data.as_slice(),
@@ -583,50 +583,50 @@ impl FightIo for CorePathingHost {
     }
 
     fn swimming_confirm(&mut self) -> bool {
-        let Ok(frame) = self.capture_bgr_frame() else {
-            return false;
-        };
-        let scale = asset_scale(frame.cols(), frame.rows());
-        let s = |v: i32| (v as f32 * scale).round() as i32;
-        let rect = Rect::new(
-            s(SWIM_RECT.0),
-            s(SWIM_RECT.1),
-            s(SWIM_RECT.2).max(1),
-            s(SWIM_RECT.3).max(1),
-        );
-        rgb_in_range_mask(&frame, rect, SWIM_LO, SWIM_HI)
-            .map(|mask| connected_component_count(&mask) > 1)
-            .unwrap_or(false)
+        self.with_captured_bgr(|frame| {
+            let scale = asset_scale(frame.cols(), frame.rows());
+            let s = |v: i32| (v as f32 * scale).round() as i32;
+            let rect = Rect::new(
+                s(SWIM_RECT.0),
+                s(SWIM_RECT.1),
+                s(SWIM_RECT.2).max(1),
+                s(SWIM_RECT.3).max(1),
+            );
+            rgb_in_range_mask(frame, rect, SWIM_LO, SWIM_HI)
+                .map(|mask| connected_component_count(&mask) > 1)
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
     }
 
     fn find_blood_bars(&mut self) -> Vec<(i32, i32, i32, i32)> {
-        let Ok(frame) = self.capture_bgr_frame() else {
-            return Vec::new();
-        };
-        let scale = asset_scale(frame.cols(), frame.rows());
-        let s = |v: i32| (v as f32 * scale).round() as i32;
-        let crop_w = s(BLOOD_CROP.0).min(frame.cols()).max(1);
-        let crop_h = s(BLOOD_CROP.1).min(frame.rows()).max(1);
-        let rect = Rect::new(0, 0, crop_w, crop_h);
-        let Ok(mask) = rgb_in_range_mask(&frame, rect, BLOOD_RGB, BLOOD_RGB) else {
-            return Vec::new();
-        };
-        let count = connected_component_count(&mask);
-        let left_ui_x = (BLOOD_LEFT_UI_X as f32 * scale).round() as i32;
-        let mut bars = Vec::new();
-        let Ok(stats) = stats_of_last_cc(&mask) else {
-            return Vec::new();
-        };
-        for label in 1..count {
-            let Ok(row) = stats.at_row::<i32>(label) else {
-                continue;
+        self.with_captured_bgr(|frame| {
+            let scale = asset_scale(frame.cols(), frame.rows());
+            let s = |v: i32| (v as f32 * scale).round() as i32;
+            let crop_w = s(BLOOD_CROP.0).min(frame.cols()).max(1);
+            let crop_h = s(BLOOD_CROP.1).min(frame.rows()).max(1);
+            let rect = Rect::new(0, 0, crop_w, crop_h);
+            let Ok(mask) = rgb_in_range_mask(frame, rect, BLOOD_RGB, BLOOD_RGB) else {
+                return Vec::new();
             };
-            let (x, y, w, h) = (row[0], row[1], row[2], row[3]);
-            if x > left_ui_x {
-                bars.push((x, y, w, h));
+            let count = connected_component_count(&mask);
+            let left_ui_x = (BLOOD_LEFT_UI_X as f32 * scale).round() as i32;
+            let mut bars = Vec::new();
+            let Ok(stats) = stats_of_last_cc(&mask) else {
+                return Vec::new();
+            };
+            for label in 1..count {
+                let Ok(row) = stats.at_row::<i32>(label) else {
+                    continue;
+                };
+                let (x, y, w, h) = (row[0], row[1], row[2], row[3]);
+                if x > left_ui_x {
+                    bars.push((x, y, w, h));
+                }
             }
-        }
-        bars
+            bars
+        })
+        .unwrap_or_default()
     }
 
     fn is_domain_end(&mut self) -> bool {
@@ -634,7 +634,7 @@ impl FightIo for CorePathingHost {
             return false;
         };
         let (upper_hits, lower_hits) = {
-            let mut guard = self.cv_ocr.lock().unwrap();
+            let guard = &self.cv_ocr;
             // 对齐 C# AutoFightAssets.EndTipsUpperRect (860..1060, 243..293 @ 1080p)
             let upper = guard
                 .ocr_roi_step_with_level(

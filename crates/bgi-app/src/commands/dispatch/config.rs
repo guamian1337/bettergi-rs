@@ -207,7 +207,7 @@ pub(super) async fn try_handle(
         CoreCommand::SetAssetsDir(dir) => {
             ensure_task_inactive(snapshot)?;
             snapshot.config.assets_dir = dir.clone();
-            cv_ocr.lock().unwrap().set_assets_dir(PathBuf::from(&dir));
+            cv_ocr.set_assets_dir(PathBuf::from(&dir));
             core.emit_log(
                 LogLevel::Info,
                 "CV/OCR",
@@ -293,7 +293,7 @@ pub(super) async fn try_handle(
             let backend = bgi_infer::paddle_ocr::OcrBackend::from_config_str(&mode);
             let normalized = backend.as_config_str().to_string();
             snapshot.config.ocr_backend = normalized.clone();
-            cv_ocr.lock().unwrap().set_ocr_backend(backend);
+            cv_ocr.set_ocr_backend(backend);
             core.emit_log(
                 LogLevel::Info,
                 "OCR",

@@ -12,7 +12,7 @@ pub(super) async fn advance_group_step(
     frame_seq: &mut u64,
     dbg_seq: &mut u64,
     pace: &mut CapturePaceState,
-    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    cv_ocr: &Arc<CvOcrServices>,
     trigger_runtime: &mut TriggerRuntime,
     active_pathing: &mut Option<ActiveTask>,
     next_task_id: &mut u64,

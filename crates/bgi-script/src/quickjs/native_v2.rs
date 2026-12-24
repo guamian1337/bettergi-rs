@@ -677,21 +677,25 @@ pub(crate) async fn run_quickjs_v2(
     }
 
     let mut outcome_text: Option<String> = None;
-    while outcome_text.is_none() {
-        if run.is_cancelled() || kernel.is_cancelled() {
-            outcome_text = Some("ERR:Cancelled".into());
-            break;
-        }
-        tokio::select! {
-            msg = result_rx.recv() => {
-                if let Some(RunMessage::Finished(text)) = msg {
-                    outcome_text = Some(text);
+    {
+        let drive = rt.drive();
+        tokio::pin!(drive);
+        let mut cancel_tick = tokio::time::interval(std::time::Duration::from_millis(50));
+        cancel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while outcome_text.is_none() {
+            if run.is_cancelled() || kernel.is_cancelled() {
+                outcome_text = Some("ERR:Cancelled".into());
+                break;
+            }
+            tokio::select! {
+                msg = result_rx.recv() => {
+                    if let Some(RunMessage::Finished(text)) = msg {
+                        outcome_text = Some(text);
+                    }
                 }
+                _ = &mut drive => {}
+                _ = cancel_tick.tick() => {}
             }
-            _ = rt.idle() => {
-                tokio::task::yield_now().await;
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
         }
     }
 

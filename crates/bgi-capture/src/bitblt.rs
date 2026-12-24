@@ -214,7 +214,7 @@ impl BitBltCapturer {
         pool: &FrameBufferPool,
         rois: &[RoiRect],
     ) -> Result<FrameView, CaptureError> {
-        if rois.is_empty() || rois.len() > crate::gpu_bgr::MAX_MULTI_ROI {
+        if rois.is_empty() {
             let (w, h, data) = self.capture(pool)?;
             return Ok(FrameView::from_full_frame(
                 0,
@@ -240,23 +240,34 @@ impl BitBltCapturer {
 
         let fw = self.width as u32;
         let fh = self.height as u32;
-        let mut patches = Vec::with_capacity(rois.len());
-        let mut total_bytes = 0usize;
-        for roi in rois {
-            if let Some(clamped) = roi.clamp_to(fw, fh) {
-                let stride = (clamped.width as usize) * 4;
-                patches.push(RoiPatch {
-                    rect: clamped,
-                    offset: total_bytes,
-                    stride,
-                });
-                total_bytes = total_bytes
-                    .checked_add(stride.saturating_mul(clamped.height as usize))
-                    .ok_or_else(|| CaptureError::Api("Multi-ROI 缓冲区大小溢出".into()))?;
-            }
-        }
-        if patches.is_empty() {
+        let normalized =
+            crate::frame_view::normalize_rois(rois, fw, fh, crate::gpu_bgr::MAX_MULTI_ROI);
+        if normalized.is_empty() {
             return Err(CaptureError::Api("所有 ROI 均超出窗口范围或为空".into()));
+        }
+        if crate::frame_view::rois_exceed_full_frame_threshold(&normalized, fw, fh) {
+            let (w, h, data) = self.capture(pool)?;
+            return Ok(FrameView::from_full_frame(
+                0,
+                0,
+                w,
+                h,
+                PixelFormat::Bgra32,
+                data,
+            ));
+        }
+        let mut patches = Vec::with_capacity(normalized.len());
+        let mut total_bytes = 0usize;
+        for clamped in normalized {
+            let stride = (clamped.width as usize) * 4;
+            patches.push(RoiPatch {
+                rect: clamped,
+                offset: total_bytes,
+                stride,
+            });
+            total_bytes = total_bytes
+                .checked_add(stride.saturating_mul(clamped.height as usize))
+                .ok_or_else(|| CaptureError::Api("Multi-ROI 缓冲区大小溢出".into()))?;
         }
 
         let src_stride = (self.width as usize) * 4;

@@ -6,7 +6,11 @@ mod repo;
 #[allow(unused_imports)]
 use super::*;
 
-pub(super) fn group_command_action(cmd: &CoreCommand) -> Option<String> {
+pub(crate) fn is_group_command(cmd: &CoreCommand) -> bool {
+    group_command_action(cmd).is_some()
+}
+
+pub(crate) fn group_command_action(cmd: &CoreCommand) -> Option<String> {
     match cmd {
                     CoreCommand::RefreshScriptGroups => Some("refresh".to_string()),
                     CoreCommand::RefreshJsScripts => Some("refresh_js".to_string()),
@@ -92,7 +96,7 @@ pub(super) struct GroupCommandCtx<'a> {
     pub(super) frame_seq: &'a mut u64,
     pub(super) dbg_seq: &'a mut u64,
     pub(super) pace: &'a mut CapturePaceState,
-    pub(super) cv_ocr: &'a Arc<Mutex<CvOcrServices>>,
+    pub(super) cv_ocr: &'a Arc<CvOcrServices>,
     pub(super) trigger_runtime: &'a mut TriggerRuntime,
     pub(super) active_pathing: &'a mut Option<ActiveTask>,
     pub(super) active_script: &'a mut Option<ActiveScript>,
@@ -121,7 +125,7 @@ pub(super) async fn handle_group_command(
     frame_seq: &mut u64,
     dbg_seq: &mut u64,
     pace: &mut CapturePaceState,
-    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    cv_ocr: &Arc<CvOcrServices>,
     trigger_runtime: &mut TriggerRuntime,
     active_pathing: &mut Option<ActiveTask>,
     active_script: &mut Option<ActiveScript>,
@@ -210,6 +214,6 @@ pub(super) async fn handle_group_command(
         | CoreCommand::UnsubscribeRepoPaths { .. }
         | CoreCommand::UpdateAllSubscribedScripts
         | CoreCommand::ImportSubscriptionUri { .. } => repo::handle_repo(cmd, ctx).await,
-        _ => Ok(()),
+        other => Err(format!("分组命令未在子路由器中处理: {:?}", other)),
     }
 }

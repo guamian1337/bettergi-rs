@@ -416,13 +416,24 @@ import { runMain } from "./src/core/runner.js";
 
     #[tokio::test(flavor = "multi_thread")]
     async fn compiles_real_auto_commission_nova_module_graph_if_present() {
-        let proj = Path::new(r"D:\bgiprro\bettergi-rs\target\debug\User\JsScript\AutoCommissionNova");
+        let proj = std::env::var_os("BGI_AUTO_COMMISSION_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("..")
+                    .join("..")
+                    .join("target")
+                    .join("debug")
+                    .join("User")
+                    .join("JsScript")
+                    .join("AutoCommissionNova")
+            });
         let main_file = proj.join("main.js");
         if !main_file.is_file() {
             return;
         }
         let rt = AsyncRuntime::new().unwrap();
-        let root = std::fs::canonicalize(proj).unwrap();
+        let root = std::fs::canonicalize(&proj).unwrap();
         rt.set_loader(
             ProjectModuleResolver::new(root.clone()),
             ProjectModuleLoader::new(root.clone()),
@@ -767,6 +778,27 @@ import { evil } from "../../outside.js";
         let outcome = QuickJsEngine.run(&run, Arc::new(RouterKernel(router))).await.unwrap();
         assert!(outcome.completed, "ModuleRouter 自动绑定测试失败: {outcome:?}");
         assert_eq!(outcome.error, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dangling_promise_cancels_cleanly_without_spinning() {
+        let dir = std::env::temp_dir().join(format!("bgi-qjs-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run = make_run(&dir, "new Promise(() => {})");
+        let cancel = run.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let started = std::time::Instant::now();
+        let res = QuickJsEngine.run(&run, Arc::new(FailingKernel)).await;
+        assert!(matches!(res, Err(ScriptError::Cancelled)), "期望 Cancelled，实际 {res:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "取消应及时返回，实际耗时 {:?}",
+            started.elapsed()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

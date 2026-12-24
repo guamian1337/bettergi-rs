@@ -2,24 +2,26 @@
 use super::*;
 
 impl CvOcrServices {
-    pub(crate) fn set_last_minimap_pos(&mut self, pos: Option<(f32, f32)>) {
-        self.last_minimap_pos = pos;
+    pub(crate) fn set_last_minimap_pos(&self, pos: Option<(f32, f32)>) {
+        let mut map = self.map.lock().unwrap();
+        map.last_minimap_pos = pos;
         if pos.is_none() {
-            self.consecutive_minimap_template_misses = 0;
+            map.consecutive_minimap_template_misses = 0;
         }
     }
 
-    pub(crate) fn set_minimap_match_method(&mut self, method: Option<String>) {
-        self.minimap_match_method = method
+    pub(crate) fn set_minimap_match_method(&self, method: Option<String>) {
+        let mut map = self.map.lock().unwrap();
+        map.minimap_match_method = method
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
     }
 
     pub(crate) fn active_map_kind(&self) -> SceneMapKind {
-        self.active_map
+        self.map.lock().unwrap().active_map
     }
 
-    pub(crate) fn set_active_map(&mut self, map_name: &str) {
+    pub(crate) fn set_active_map(&self, map_name: &str) {
         let next = SceneMapKind::from_name(map_name).unwrap_or_else(|| {
             self.log_pub.emit(
                 LogLevel::Warn,
@@ -28,10 +30,11 @@ impl CvOcrServices {
             );
             SceneMapKind::Teyvat
         });
-        if self.active_map != next {
-            self.active_map = next;
-            self.last_minimap_pos = None;
-            self.consecutive_minimap_template_misses = 0;
+        let mut map = self.map.lock().unwrap();
+        if map.active_map != next {
+            map.active_map = next;
+            map.last_minimap_pos = None;
+            map.consecutive_minimap_template_misses = 0;
             self.log_pub.emit(
                 LogLevel::Info,
                 "CV",
@@ -44,18 +47,8 @@ impl CvOcrServices {
         }
     }
 
-    pub(super) fn uses_sift_minimap(&self) -> bool {
-        self.minimap_match_method
-            .as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case("SIFT"))
-    }
-
-    /// Dumps one frame under `log/failed` without throttling and without logging, so the
-    /// caller can attach the path to its own failure message instead of emitting a
-    /// second, nearly identical line.
-
     pub(crate) fn detect_bigmap_layer_buttons_step(
-        &mut self,
+        &self,
         bytes: &[u8],
         width: u32,
         height: u32,
@@ -67,11 +60,14 @@ impl CvOcrServices {
             width,
             height,
             is_bgr24,
-            |full_bgr| match self.ensure_ui_matcher() {
-                Ok(matcher) => matcher.detect_bigmap_layer_buttons(full_bgr),
-                Err(msg) => {
-                    err_msg = Some(msg);
-                    Err(bgi_cv::CvError::InvalidImage("ui_matcher".into()))
+            |full_bgr| {
+                let mut tpl = self.templates.lock().unwrap();
+                match self.ensure_ui_matcher_locked(&mut tpl) {
+                    Ok(matcher) => matcher.detect_bigmap_layer_buttons(full_bgr),
+                    Err(msg) => {
+                        err_msg = Some(msg);
+                        Err(bgi_cv::CvError::InvalidImage("ui_matcher".into()))
+                    }
                 }
             },
         );
@@ -86,7 +82,7 @@ impl CvOcrServices {
     }
 
     pub(crate) fn detect_motion_status_step(
-        &mut self,
+        &self,
         bytes: &[u8],
         width: u32,
         height: u32,
@@ -109,8 +105,8 @@ impl CvOcrServices {
         let sub_slice = bytes
             .get(start..)
             .ok_or_else(|| "Frame buffer too small for motion status ROI".to_string())?;
-        self.ensure_ui_matcher()?;
-        let matcher = self.ui_matcher.as_ref().unwrap();
+        let mut tpl = self.templates.lock().unwrap();
+        let matcher = self.ensure_ui_matcher_locked(&mut tpl)?;
         let status = with_strided_bgr_view(
             sub_slice,
             motion_rect.width,
@@ -126,7 +122,7 @@ impl CvOcrServices {
     }
 
     pub(crate) fn detect_motion_status_view(
-        &mut self,
+        &self,
         view: &bgi_capture::FrameView,
     ) -> Result<MotionStatus, String> {
         let motion_rect = motion_status_roi_rect(view.full_width, view.full_height)
@@ -134,8 +130,8 @@ impl CvOcrServices {
         let (sub_slice, stride) = view
             .subrect_view(motion_rect)
             .ok_or_else(|| "FrameView does not cover motion status ROI".to_string())?;
-        self.ensure_ui_matcher()?;
-        let matcher = self.ui_matcher.as_ref().unwrap();
+        let mut tpl = self.templates.lock().unwrap();
+        let matcher = self.ensure_ui_matcher_locked(&mut tpl)?;
         let status = with_strided_bgr_view(
             sub_slice,
             motion_rect.width,
@@ -154,9 +150,8 @@ impl CvOcrServices {
         Ok(map_motion_status(status))
     }
 
-
     pub(crate) fn locate_minimap_step(
-        &mut self,
+        &self,
         bytes: &[u8],
         width: u32,
         height: u32,
@@ -184,7 +179,7 @@ impl CvOcrServices {
     }
 
     pub(crate) fn locate_minimap_step_no_motion(
-        &mut self,
+        &self,
         bytes: &[u8],
         width: u32,
         height: u32,
@@ -209,7 +204,7 @@ impl CvOcrServices {
     }
 
     pub(crate) fn locate_minimap_step_view(
-        &mut self,
+        &self,
         view: &bgi_capture::FrameView,
         prev_override: Option<(f32, f32)>,
         include_motion: bool,
@@ -255,8 +250,8 @@ impl CvOcrServices {
             if let Some(motion_rect) = motion_status_roi_rect(view.full_width, view.full_height)
                 && let Some((motion_slice, motion_stride)) = view.subrect_view(motion_rect)
             {
-                self.ensure_ui_matcher()?;
-                let matcher = self.ui_matcher.as_ref().unwrap();
+                let mut tpl = self.templates.lock().unwrap();
+                let matcher = self.ensure_ui_matcher_locked(&mut tpl)?;
                 with_strided_bgr_view(
                     motion_slice,
                     motion_rect.width,
@@ -290,7 +285,7 @@ impl CvOcrServices {
     }
 
     pub(crate) fn locate_minimap_step_ex(
-        &mut self,
+        &self,
         full_bgr: &opencv::core::Mat,
         prev_override: Option<(f32, f32)>,
         include_motion: bool,
@@ -300,7 +295,8 @@ impl CvOcrServices {
             return Ok(None);
         };
         let motion = if include_motion {
-            self.ensure_ui_matcher()?
+            let mut tpl = self.templates.lock().unwrap();
+            self.ensure_ui_matcher_locked(&mut tpl)?
                 .detect_motion_status(full_bgr)
                 .map(map_motion_status)
                 .unwrap_or(MotionStatus::Normal)
@@ -318,38 +314,40 @@ impl CvOcrServices {
     }
 
     fn locate_minimap_from_bgr(
-        &mut self,
+        &self,
         minimap_bgr: &opencv::core::Mat,
         prev_override: Option<(f32, f32)>,
     ) -> Result<Option<bgi_cv::teyvat_minimap::MiniMapMatchOutput>, String> {
         if !TeyvatMiniMapLocalizer::has_terrain_contrast(minimap_bgr) {
             return Ok(None);
         }
-        let hint = prev_override.or(self.last_minimap_pos);
-        let mut located = if !self.active_map.is_teyvat() {
-            let kind = self.active_map;
+        let mut map = self.map.lock().unwrap();
+        let hint = prev_override.or(map.last_minimap_pos);
+        let active_map = map.active_map;
+        let use_sift = map.uses_sift_minimap();
+        let mut located = if !active_map.is_teyvat() {
             let mut hit = self
-                .ensure_submap(kind)?
+                .ensure_submap_locked(&mut map, active_map)?
                 .locate_minimap(minimap_bgr, hint)
                 .map_err(|e| e.to_string())?;
             if hit.is_none() && hint.is_some() {
                 hit = self
-                    .ensure_submap(kind)?
+                    .ensure_submap_locked(&mut map, active_map)?
                     .locate_minimap(minimap_bgr, None)
                     .map_err(|e| e.to_string())?;
             }
             hit
-        } else if self.uses_sift_minimap() {
-            self.ensure_minimap_sift()?
+        } else if use_sift {
+            self.ensure_minimap_sift_locked(&mut map)?
                 .locate(minimap_bgr, hint)
                 .map_err(|e| e.to_string())?
         } else {
-            self.ensure_minimap()?
+            self.ensure_minimap_locked(&mut map)?
                 .locate(minimap_bgr, hint, 2)
                 .map_err(|e| e.to_string())?
         };
         let mut used_global_fallback = false;
-        let global_started = if self.active_map.is_teyvat() && located.is_none() && hint.is_some() {
+        let global_started = if active_map.is_teyvat() && located.is_none() && hint.is_some() {
             used_global_fallback = true;
             self.log_pub.emit(
                 LogLevel::Debug,
@@ -357,12 +355,12 @@ impl CvOcrServices {
                 format!("[小地图] 局部提示 {hint:?} 未命中，回退全图匹配"),
             );
             let t0 = Instant::now();
-            located = if self.uses_sift_minimap() {
-                self.ensure_minimap_sift()?
+            located = if use_sift {
+                self.ensure_minimap_sift_locked(&mut map)?
                     .locate(minimap_bgr, None)
                     .map_err(|e| e.to_string())?
             } else {
-                self.ensure_minimap()?
+                self.ensure_minimap_locked(&mut map)?
                     .locate(minimap_bgr, None, 2)
                     .map_err(|e| e.to_string())?
             };
@@ -370,10 +368,10 @@ impl CvOcrServices {
         } else {
             None
         };
-        if self.active_map.is_teyvat() && located.is_none() && !self.uses_sift_minimap() {
-            self.consecutive_minimap_template_misses =
-                self.consecutive_minimap_template_misses.saturating_add(1);
-            if self.consecutive_minimap_template_misses >= 3
+        if active_map.is_teyvat() && located.is_none() && !use_sift {
+            map.consecutive_minimap_template_misses =
+                map.consecutive_minimap_template_misses.saturating_add(1);
+            if map.consecutive_minimap_template_misses >= 3
                 && hint.is_some()
                 && self
                     .teyvat_map_dir()
@@ -381,7 +379,7 @@ impl CvOcrServices {
                     .is_file()
             {
                 if let Ok(Some(sift_hit)) = self
-                    .ensure_minimap_sift()
+                    .ensure_minimap_sift_locked(&mut map)
                     .and_then(|s| s.locate(minimap_bgr, hint).map_err(|e| e.to_string()))
                 {
                     self.log_pub.emit(
@@ -389,7 +387,7 @@ impl CvOcrServices {
                         "CV",
                         format!(
                             "[小地图] 模板匹配连续未命中 ({} 次)，已自动回退 2048 SIFT 定位 pos=({:.1}, {:.1}) conf={:.3}",
-                            self.consecutive_minimap_template_misses,
+                            map.consecutive_minimap_template_misses,
                             sift_hit.game_x,
                             sift_hit.game_y,
                             sift_hit.confidence,
@@ -408,6 +406,7 @@ impl CvOcrServices {
                     .map(|t| t.elapsed().as_secs_f32() * 1000.0)
                     .unwrap_or(0.0);
                 if jump > 250.0 {
+                    drop(map);
                     use opencv::prelude::MatTraitConstManual as _;
                     let owned_contig;
                     let dump_mat = if minimap_bgr.is_continuous() {
@@ -451,8 +450,8 @@ impl CvOcrServices {
                     ),
                 );
             }
-            self.consecutive_minimap_template_misses = 0;
-            self.last_minimap_pos = Some((m.game_x, m.game_y));
+            map.consecutive_minimap_template_misses = 0;
+            map.last_minimap_pos = Some((m.game_x, m.game_y));
             Ok(Some(m))
         } else {
             Ok(None)
@@ -460,7 +459,7 @@ impl CvOcrServices {
     }
 
     pub(crate) fn locate_bigmap_step(
-        &mut self,
+        &self,
         bytes: &[u8],
         width: u32,
         height: u32,
@@ -470,7 +469,7 @@ impl CvOcrServices {
     }
 
     pub(crate) fn locate_bigmap_step_with_save(
-        &mut self,
+        &self,
         bytes: &[u8],
         width: u32,
         height: u32,
@@ -479,26 +478,33 @@ impl CvOcrServices {
     ) -> Result<Option<(bgi_pathing::BigMapProjection, usize)>, String> {
         let started = Instant::now();
         let mut setup_err = None;
-        let res = bgi_cv::matchers::with_frame_bgr_view(bytes, width, height, is_bgr24, |full_bgr| {
-            if !self.active_map.is_teyvat() {
-                let kind = self.active_map;
-                match self.ensure_submap(kind) {
-                    Ok(m) => m.locate_big_map_rect(full_bgr),
-                    Err(e) => {
-                        setup_err = Some(e);
-                        Err(bgi_cv::CvError::InvalidImage("submap".into()))
+        let res = bgi_cv::matchers::with_frame_bgr_view(
+            bytes,
+            width,
+            height,
+            is_bgr24,
+            |full_bgr| {
+                let mut map = self.map.lock().unwrap();
+                let kind = map.active_map;
+                if !kind.is_teyvat() {
+                    match self.ensure_submap_locked(&mut map, kind) {
+                        Ok(m) => m.locate_big_map_rect(full_bgr),
+                        Err(e) => {
+                            setup_err = Some(e);
+                            Err(bgi_cv::CvError::InvalidImage("submap".into()))
+                        }
+                    }
+                } else {
+                    match self.ensure_sift_locked(&mut map) {
+                        Ok(m) => m.locate_big_map_rect(full_bgr),
+                        Err(e) => {
+                            setup_err = Some(e);
+                            Err(bgi_cv::CvError::InvalidImage("sift".into()))
+                        }
                     }
                 }
-            } else {
-                match self.ensure_sift() {
-                    Ok(m) => m.locate_big_map_rect(full_bgr),
-                    Err(e) => {
-                        setup_err = Some(e);
-                        Err(bgi_cv::CvError::InvalidImage("sift".into()))
-                    }
-                }
-            }
-        });
+            },
+        );
         if let Some(msg) = setup_err {
             return Err(msg);
         }
@@ -577,24 +583,25 @@ impl CvOcrServices {
     }
 
     pub fn count_bigmap_viewport_keypoints(
-        &mut self,
+        &self,
         center_x: f32,
         center_y: f32,
         zoom: f32,
         map_scale_factor: f32,
     ) -> Option<usize> {
-        if !self.active_map.is_teyvat() {
-            let kind = self.active_map;
-            let matcher = self.ensure_submap(kind).ok()?;
+        let mut map = self.map.lock().unwrap();
+        let kind = map.active_map;
+        if !kind.is_teyvat() {
+            let matcher = self.ensure_submap_locked(&mut map, kind).ok()?;
             Some(matcher.count_viewport_keypoints(center_x, center_y, zoom, map_scale_factor))
         } else {
-            let matcher = self.ensure_sift().ok()?;
+            let matcher = self.ensure_sift_locked(&mut map).ok()?;
             Some(matcher.count_viewport_keypoints(center_x, center_y, zoom, map_scale_factor))
         }
     }
 
     pub(crate) fn probe_minimap(
-        &mut self,
+        &self,
         bytes: &[u8],
         width: u32,
         height: u32,
@@ -602,22 +609,32 @@ impl CvOcrServices {
         seq: u64,
     ) -> Result<CvDebugResult, String> {
         let started = Instant::now();
-        let full_bgr =
-            frame_to_bgr_mat(bytes, width, height, is_bgr24).map_err(|e| e.to_string())?;
-        let minimap_bgr = extract_minimap_bgr(&full_bgr).map_err(|e| e.to_string())?;
+        let (located, cam_angle, cam_conf, char_angle) =
+            with_frame_bgr_view(bytes, width, height, is_bgr24, |full_bgr| {
+                Ok((|| -> Result<(_, f32, f32, Option<i32>), String> {
+                    let minimap_bgr = extract_minimap_bgr(full_bgr).map_err(|e| e.to_string())?;
+                    let mut map = self.map.lock().unwrap();
+                    if map.orient.is_none() {
+                        map.orient = Some(MiniMapPreprocessor::new().map_err(|e| e.to_string())?);
+                    }
+                    let (cam_angle, cam_conf) = map
+                        .orient
+                        .as_mut()
+                        .unwrap()
+                        .compute_camera_orientation(&minimap_bgr)
+                        .map_err(|e| e.to_string())?;
+                    let char_angle =
+                        compute_character_orientation(&minimap_bgr).map_err(|e| e.to_string())?;
+                    let located = self
+                        .ensure_minimap_locked(&mut map)?
+                        .locate(&minimap_bgr, None, 2)
+                        .map_err(|e| e.to_string());
+                    Ok((located, cam_angle, cam_conf, char_angle))
+                })())
+            })
+            .map_err(|e| e.to_string())??;
 
-        if self.orient.is_none() {
-            self.orient = Some(MiniMapPreprocessor::new().map_err(|e| e.to_string())?);
-        }
-        let (cam_angle, cam_conf) = self
-            .orient
-            .as_mut()
-            .unwrap()
-            .compute_camera_orientation(&minimap_bgr)
-            .map_err(|e| e.to_string())?;
-        let char_angle = compute_character_orientation(&minimap_bgr).map_err(|e| e.to_string())?;
-
-        let located = match self.ensure_minimap()?.locate(&minimap_bgr, None, 2) {
+        let located = match located {
             Ok(opt) => opt,
             Err(err) => {
                 self.record_failed_capture(
@@ -629,12 +646,12 @@ impl CvOcrServices {
                     is_bgr24,
                     false,
                 );
-                return Err(err.to_string());
+                return Err(err);
             }
         };
 
         if let Some(m) = located {
-            self.last_minimap_pos = Some((m.game_x, m.game_y));
+            self.map.lock().unwrap().last_minimap_pos = Some((m.game_x, m.game_y));
             Ok(CvDebugResult {
                 updated_seq: seq,
                 source_label: "小地图模板匹配 + 朝向".to_string(),
@@ -649,7 +666,7 @@ impl CvOcrServices {
                 elapsed_ms: Some(started.elapsed().as_secs_f32() * 1000.0),
             })
         } else {
-            self.last_minimap_pos = None;
+            self.map.lock().unwrap().last_minimap_pos = None;
             self.record_failed_capture(
                 "minimap_probe_miss",
                 &format!(
@@ -678,7 +695,7 @@ impl CvOcrServices {
     }
 
     pub(crate) fn probe_bigmap_sift(
-        &mut self,
+        &self,
         bytes: &[u8],
         width: u32,
         height: u32,
@@ -687,26 +704,33 @@ impl CvOcrServices {
     ) -> Result<CvDebugResult, String> {
         let started = Instant::now();
         let mut setup_err = None;
-        let res = bgi_cv::matchers::with_frame_bgr_view(bytes, width, height, is_bgr24, |full_bgr| {
-            if !self.active_map.is_teyvat() {
-                let kind = self.active_map;
-                match self.ensure_submap(kind) {
-                    Ok(m) => m.locate_big_map_rect(full_bgr),
-                    Err(e) => {
-                        setup_err = Some(e);
-                        Err(bgi_cv::CvError::InvalidImage("submap".into()))
+        let res = bgi_cv::matchers::with_frame_bgr_view(
+            bytes,
+            width,
+            height,
+            is_bgr24,
+            |full_bgr| {
+                let mut map = self.map.lock().unwrap();
+                let kind = map.active_map;
+                if !kind.is_teyvat() {
+                    match self.ensure_submap_locked(&mut map, kind) {
+                        Ok(m) => m.locate_big_map_rect(full_bgr),
+                        Err(e) => {
+                            setup_err = Some(e);
+                            Err(bgi_cv::CvError::InvalidImage("submap".into()))
+                        }
+                    }
+                } else {
+                    match self.ensure_sift_locked(&mut map) {
+                        Ok(m) => m.locate_big_map_rect(full_bgr),
+                        Err(e) => {
+                            setup_err = Some(e);
+                            Err(bgi_cv::CvError::InvalidImage("sift".into()))
+                        }
                     }
                 }
-            } else {
-                match self.ensure_sift() {
-                    Ok(m) => m.locate_big_map_rect(full_bgr),
-                    Err(e) => {
-                        setup_err = Some(e);
-                        Err(bgi_cv::CvError::InvalidImage("sift".into()))
-                    }
-                }
-            }
-        });
+            },
+        );
         if let Some(msg) = setup_err {
             return Err(msg);
         }
@@ -773,7 +797,6 @@ impl CvOcrServices {
             elapsed_ms: Some(elapsed_ms),
         })
     }
-
 }
 
 pub(super) fn map_motion_status(s: CvMotionStatus) -> MotionStatus {

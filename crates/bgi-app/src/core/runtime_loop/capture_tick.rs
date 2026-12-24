@@ -6,7 +6,7 @@ use super::LoopCtx;
 pub(super) async fn process_raw_signal(sig: RawInputSignal, ctx: &mut LoopCtx<'_>) {
     let snapshot: &mut UiSnapshot = ctx.snapshot;
     let persisted_config_path: &PathBuf = ctx.persisted_config_path;
-    let cv_ocr: &Arc<Mutex<CvOcrServices>> = ctx.cv_ocr;
+    let cv_ocr: &Arc<CvOcrServices> = ctx.cv_ocr;
     let raw_hub: &Option<RawInputHub> = ctx.raw_hub;
     let group_runner: &mut GroupRunner = ctx.group_runner;
     let group_task_id: &mut Option<u64> = ctx.group_task_id;
@@ -143,7 +143,7 @@ pub(super) fn handle_capture_tick(
 ) {
     let snapshot: &mut UiSnapshot = ctx.snapshot;
     let persisted_config_path: &PathBuf = ctx.persisted_config_path;
-    let cv_ocr: &Arc<Mutex<CvOcrServices>> = ctx.cv_ocr;
+    let cv_ocr: &Arc<CvOcrServices> = ctx.cv_ocr;
     let raw_hub: &Option<RawInputHub> = ctx.raw_hub;
     let group_runner: &mut GroupRunner = ctx.group_runner;
     let group_task_id: &mut Option<u64> = ctx.group_task_id;
@@ -348,17 +348,15 @@ pub(super) fn handle_capture_tick(
                 && let Some(full_bytes) = view.as_full_slice()
             {
                 let log_pub = core.log_publisher();
-                if let Ok(mut cv_guard) = cv_ocr.try_lock() {
-                    game_loading.tick(
-                        win.hwnd,
-                        full_bytes,
-                        view.full_width,
-                        view.full_height,
-                        view.format.is_bgr24(),
-                        &mut cv_guard,
-                        &log_pub,
-                    );
-                }
+                game_loading.tick(
+                    win.hwnd,
+                    full_bytes,
+                    view.full_width,
+                    view.full_height,
+                    view.format.is_bgr24(),
+                    cv_ocr,
+                    &log_pub,
+                );
             }
             if should_publish_hub && trigger_runtime.is_replaying() {
                 latest_frame_hub.publish_arc_view(Arc::clone(&view));

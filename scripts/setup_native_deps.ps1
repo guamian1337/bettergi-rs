@@ -57,7 +57,7 @@ New-Item -ItemType Directory -Force -Path $cargoDir | Out-Null
 $cargoCfg = Join-Path $cargoDir "config.toml"
 
 $lines = @("[env]")
-$libclang = "C:\Program Files\LLVM\bin"
+$libclang = if (-not [string]::IsNullOrWhiteSpace($env:LIBCLANG_PATH)) { $env:LIBCLANG_PATH } else { "C:\Program Files\LLVM\bin" }
 if (Test-Path (Join-Path $libclang "libclang.dll")) {
     $lines += "LIBCLANG_PATH = `"$($libclang.Replace('\', '\\'))`""
 }

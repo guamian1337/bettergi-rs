@@ -108,5 +108,14 @@ debug = 1
 incremental = true
 strip = false
 
+# 对外发布打包配置：`cargo build --profile dist -p bgi-app`
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+debug = false
+incremental = false
+strip = "symbols"
+
 [patch.crates-io]
 opencv-binding-generator = { path = "vendor/opencv-binding-generator" }

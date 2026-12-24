@@ -340,8 +340,20 @@ impl WgcCapturer {
                 let _ = thread_handle.join();
                 return Err(e);
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 shutting_down.store(true, Ordering::Release);
+                let _ = thread_handle.join();
+                return Err(CaptureError::Api("WGC 初始化线程异常退出".into()));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                shutting_down.store(true, Ordering::Release);
+                // Detach on a background reaper so we neither leak indefinitely once
+                // `setup_wgc_session` returns nor deadlock the caller if the OS/D3D call hangs.
+                let _ = thread::Builder::new()
+                    .name("bgi-wgc-reap".to_string())
+                    .spawn(move || {
+                        let _ = thread_handle.join();
+                    });
                 return Err(CaptureError::Api("WGC 初始化超时".into()));
             }
         };
@@ -1119,7 +1131,7 @@ impl WgcCapturer {
         pool: &FrameBufferPool,
         rois: &[RoiRect],
     ) -> Result<FrameView, CaptureError> {
-        if rois.is_empty() || rois.len() > MAX_MULTI_ROI {
+        if rois.is_empty() {
             let (w, h, data, _, frame_ts, arrived_at) = self.capture_bgr_ex_meta(pool, true)?;
             return Ok(FrameView::from_full_frame_at(
                 0,
@@ -1169,6 +1181,7 @@ impl WgcCapturer {
         }
 
         let frame_ts = held.frame.SystemRelativeTime().map(|t| t.Duration).unwrap_or(0);
+        let mut fallback_full = false;
         let staged = match extract_frame_texture(&held.frame) {
             Ok(src_tex) => {
                 let mut src_desc = D3D11_TEXTURE2D_DESC::default();
@@ -1178,22 +1191,27 @@ impl WgcCapturer {
                 } else {
                     let (left, top, client_w, client_h) =
                         clamp_client_crop(self.client_offsets, src_desc.Width, src_desc.Height);
-                    let mut client_rects = Vec::with_capacity(rois.len());
-                    let mut crops = Vec::with_capacity(rois.len());
-                    for roi in rois {
-                        if let Some(clamped) = roi.clamp_to(client_w, client_h) {
-                            client_rects.push(clamped);
-                            crops.push(Bgr24Crop {
+                    let normalized =
+                        crate::frame_view::normalize_rois(rois, client_w, client_h, MAX_MULTI_ROI);
+                    if normalized.is_empty() {
+                        Err(CaptureError::Api("所有 ROI 均超出窗口范围或为空".into()))
+                    } else if crate::frame_view::rois_exceed_full_frame_threshold(
+                        &normalized,
+                        client_w,
+                        client_h,
+                    ) {
+                        fallback_full = true;
+                        Err(CaptureError::FrameNotReady)
+                    } else {
+                        let crops: Vec<Bgr24Crop> = normalized
+                            .iter()
+                            .map(|clamped| Bgr24Crop {
                                 x: left + clamped.x,
                                 y: top + clamped.y,
                                 width: clamped.width,
                                 height: clamped.height,
-                            });
-                        }
-                    }
-                    if crops.is_empty() {
-                        Err(CaptureError::Api("所有 ROI 均超出窗口范围或为空".into()))
-                    } else {
+                            })
+                            .collect();
                         let roi_packer = self
                             .roi_packer
                             .get_or_insert_with(|| GpuBgr24Packer::new(&self.d3d_device));
@@ -1206,7 +1224,7 @@ impl WgcCapturer {
                                 &crops,
                             )
                             .map(|(used_cs, mut patches, total_bytes)| {
-                                for (patch, rect) in patches.iter_mut().zip(client_rects.iter()) {
+                                for (patch, rect) in patches.iter_mut().zip(normalized.iter()) {
                                     patch.rect = *rect;
                                 }
                                 (used_cs, patches, total_bytes, client_w, client_h)
@@ -1217,6 +1235,18 @@ impl WgcCapturer {
             Err(e) => Err(e),
         };
         drop(held);
+        if fallback_full {
+            let (w, h, data, _, frame_ts, arrived_at) = self.capture_bgr_ex_meta(pool, true)?;
+            return Ok(FrameView::from_full_frame_at(
+                0,
+                frame_ts,
+                arrived_at,
+                w,
+                h,
+                PixelFormat::Bgr24,
+                data,
+            ));
+        }
 
         let (used_cs, patches, total_bytes, client_w, client_h) = staged?;
         let roi_packer = self.roi_packer.as_ref().expect("roi_packer initialized");

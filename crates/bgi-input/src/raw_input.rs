@@ -7,7 +7,7 @@ use bgi_control::{HotkeyAction, HotkeyBinding, ModifierMask, format_hotkey};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::{
-    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWKEYBOARD, RID_INPUT,
     RIDEV_INPUTSINK, RIDEV_REMOVE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -111,7 +111,8 @@ pub(crate) fn normalize_raw_vkey(vkey: u16, make_code: u16, flags: u16) -> u16 {
 struct WindowUserData {
     state: Arc<Mutex<SharedInputState>>,
     signal_cb: Arc<dyn Fn(RawInputSignal) + Send + Sync>,
-    raw_buf: Vec<u8>,
+    /// Stored in `u64` words so the buffer always satisfies `align_of::<RAWINPUT>()` (8 on x64).
+    raw_buf: Vec<u64>,
 }
 
 impl WindowUserData {
@@ -306,7 +307,7 @@ fn run_message_loop(
     let user_data = Box::new(WindowUserData {
         state,
         signal_cb,
-        raw_buf: Vec::with_capacity(64),
+        raw_buf: Vec::with_capacity(16),
     });
     let user_ptr = Box::into_raw(user_data);
 
@@ -414,31 +415,42 @@ unsafe extern "system" fn raw_wnd_proc(
         let mut size = 0u32;
         let header_size = size_of::<RAWINPUTHEADER>() as u32;
         if unsafe { GetRawInputData(hraw, RID_INPUT, None, &mut size, header_size) } == 0
-            && size > 0
+            && size as usize >= size_of::<RAWINPUTHEADER>()
         {
-            if data.raw_buf.len() < size as usize {
-                data.raw_buf.resize(size as usize, 0);
+            let words_needed = (size as usize).div_ceil(size_of::<u64>());
+            if data.raw_buf.len() < words_needed {
+                data.raw_buf.resize(words_needed, 0);
             }
+            let mut buf_bytes = (data.raw_buf.len() * size_of::<u64>()) as u32;
             let copied = unsafe {
                 GetRawInputData(
                     hraw,
                     RID_INPUT,
                     Some(data.raw_buf.as_mut_ptr() as *mut _),
-                    &mut size,
+                    &mut buf_bytes,
                     header_size,
                 )
             };
-            if copied != u32::MAX && copied as usize >= size_of::<RAWINPUT>() {
-                let raw = unsafe { &*(data.raw_buf.as_ptr() as *const RAWINPUT) };
-                if raw.header.dwType == 1 {
+            if copied != u32::MAX && copied as usize >= size_of::<RAWINPUTHEADER>() {
+                // Safety: `data.raw_buf` is `u64`-aligned (8 bytes >= align_of::<RAWINPUTHEADER>()),
+                // and we verified `copied >= size_of::<RAWINPUTHEADER>()`.
+                let byte_ptr = data.raw_buf.as_ptr() as *const u8;
+                let header = unsafe { std::ptr::read_unaligned(byte_ptr as *const RAWINPUTHEADER) };
+                if header.dwType == 1 {
                     // RIM_TYPEKEYBOARD == 1
-                    let kb = unsafe { raw.data.keyboard };
-                    data.process_raw_keyboard(
-                        raw.header.hDevice.is_invalid(),
-                        kb.VKey,
-                        kb.MakeCode,
-                        kb.Flags,
-                    );
+                    let data_offset = std::mem::offset_of!(RAWINPUT, data);
+                    let min_kb_size = data_offset + size_of::<RAWKEYBOARD>();
+                    if copied as usize >= min_kb_size {
+                        let kb = unsafe {
+                            std::ptr::read_unaligned(byte_ptr.add(data_offset) as *const RAWKEYBOARD)
+                        };
+                        data.process_raw_keyboard(
+                            header.hDevice.is_invalid(),
+                            kb.VKey,
+                            kb.MakeCode,
+                            kb.Flags,
+                        );
+                    }
                 }
             }
         }

@@ -131,17 +131,42 @@ pub(crate) fn get_or_init_ort_env(
     Ok(Arc::clone(ORT_ENV.get_or_init(|| Arc::new(env))))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CpuSessionProfile {
+    /// Fixed-shape models (YOLO, combat classifier, item icons): keep CPU arena & mem pattern enabled.
+    StaticShape,
+    /// Variable-shape models (PaddleOCR Det/Rec): disable CPU arena & mem pattern to cap RSS growth.
+    DynamicShape,
+}
+
 pub(crate) fn build_cpu_session(
     env: &Arc<Environment>,
     path: &Path,
     intra_threads: usize,
 ) -> Result<Session, ort::Error> {
+    build_cpu_session_with_profile(env, path, intra_threads, CpuSessionProfile::StaticShape)
+}
+
+pub(crate) fn build_cpu_session_with_profile(
+    env: &Arc<Environment>,
+    path: &Path,
+    intra_threads: usize,
+    profile: CpuSessionProfile,
+) -> Result<Session, ort::Error> {
     Session::builder(env).and_then(|b| {
-        b.with_optimization_level(GraphOptimizationLevel::Level3)?
+        let mut b = b
+            .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_intra_threads(intra_threads)?
             .with_inter_threads(1)?
-            .with_intra_op_spinning(false)?
-            .commit_from_file(path)
+            .with_intra_op_spinning(false)?;
+        if matches!(profile, CpuSessionProfile::DynamicShape) {
+            b = b
+                .with_memory_pattern(false)?
+                .with_execution_providers([
+                    ort::ep::CPU::default().with_arena_allocator(false).build(),
+                ])?;
+        }
+        b.commit_from_file(path)
     })
 }
 
@@ -286,11 +311,21 @@ impl PaddleOcrEngine {
         let backend = match self.backend {
             OcrBackend::Ort => {
                 let env = get_or_init_ort_env(self.paths.ort_dll_path.as_deref())?;
-                let det = build_cpu_session(&env, &self.paths.det_model_path, 2)
-                    .map_err(|e| InferError::Runtime(format!("加载 Det 模型失败: {e}")))?;
+                let det = build_cpu_session_with_profile(
+                    &env,
+                    &self.paths.det_model_path,
+                    2,
+                    CpuSessionProfile::DynamicShape,
+                )
+                .map_err(|e| InferError::Runtime(format!("加载 Det 模型失败: {e}")))?;
                 let det_input_name = det.inputs()[0].name().to_string();
-                let rec = build_cpu_session(&env, &self.paths.rec_model_path, 2)
-                    .map_err(|e| InferError::Runtime(format!("加载 Rec 模型失败: {e}")))?;
+                let rec = build_cpu_session_with_profile(
+                    &env,
+                    &self.paths.rec_model_path,
+                    2,
+                    CpuSessionProfile::DynamicShape,
+                )
+                .map_err(|e| InferError::Runtime(format!("加载 Rec 模型失败: {e}")))?;
                 let rec_input_name = rec.inputs()[0].name().to_string();
                 ModelBackend::Ort {
                     det,

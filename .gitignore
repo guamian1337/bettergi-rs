@@ -1,5 +1,6 @@
 /target/
-/vendor/
+/vendor/*
+!/vendor/opencv-binding-generator/
 /.cargo/config.toml
 *.log
 *.pdb

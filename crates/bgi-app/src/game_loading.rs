@@ -439,7 +439,7 @@ impl GameLoadingSession {
         width: u32,
         height: u32,
         is_bgr24: bool,
-        cv_ocr: &mut CvOcrServices,
+        cv_ocr: &CvOcrServices,
         log_pub: &LogPublisher,
     ) {
         if !self.active {
@@ -474,8 +474,8 @@ impl GameLoadingSession {
             return;
         }
 
-        // 2. 全屏 OCR 检测启动加载/适龄提示/开门/空月祝福
-        let hits = match cv_ocr.ocr_roi_step_with_level(
+        // 2. 全屏 OCR 检测启动加载/适龄提示/开门/空月祝福（非阻塞 try_lock，避免 OCR 繁忙时阻塞抓图循环）
+        let Some(ocr_res) = cv_ocr.try_ocr_roi_step_with_level(
             bytes,
             width,
             height,
@@ -485,7 +485,10 @@ impl GameLoadingSession {
             1.0,
             1.0,
             LogLevel::Debug,
-        ) {
+        ) else {
+            return;
+        };
+        let hits = match ocr_res {
             Ok(h) => h,
             Err(_) => return,
         };

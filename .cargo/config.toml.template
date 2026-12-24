@@ -1,8 +1,13 @@
 # Copy this file to `.cargo/config.toml` or run `scripts/setup_native_deps.ps1`
-# to configure OpenCV 4.11 + libclang for Phase 2 (`--features opencv411`).
+# to configure OpenCV 5.1.0 SDK + LLVM/libclang + Windows SDK include paths.
+
+[target.x86_64-pc-windows-msvc]
+# Optional: use lld-link for faster linking when LLVM is installed.
+# linker = "C:\\Program Files\\LLVM\\bin\\lld-link.exe"
 
 [env]
+# CLANG_PATH = "C:\\Program Files\\LLVM\\bin\\clang.exe"
 LIBCLANG_PATH = "C:\\Program Files\\LLVM\\bin"
-# OPENCV_INCLUDE_PATHS = "D:\\bgiprro\\bettergi-rs\\vendor\\opencv\\build\\include"
-# OPENCV_LINK_PATHS = "D:\\bgiprro\\bettergi-rs\\vendor\\opencv\\build\\x64\\vc16\\lib"
-# OPENCV_LINK_LIBS = "opencv_world4110"
+# OPENCV_INCLUDE_PATHS = "<repo>\\vendor\\opencv51\\opencv\\build\\include,<WinSDK>\\ucrt,<WinSDK>\\shared,<WinSDK>\\um"
+# OPENCV_LINK_PATHS = "<repo>\\vendor\\opencv51\\opencv\\build\\x64\\vc16\\lib"
+# OPENCV_LINK_LIBS = "opencv_world510"

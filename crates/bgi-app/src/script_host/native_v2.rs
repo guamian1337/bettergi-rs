@@ -456,8 +456,6 @@ impl CoreHostKernel {
                 let result = self
                     .runtime()?
                     .cv_ocr
-                    .lock()
-                    .unwrap()
                     .ocr_script_mat(&source, roi)
                     .map_err(|e| HostError::Runtime("OCR".into(), e))?;
                 Ok(Value::Array(ocr_regions_to_json(result)))
@@ -481,8 +479,6 @@ impl CoreHostKernel {
                 let roi = clamp_roi(source.cols(), source.rows(), roi_to_rect(args.roi)?)?;
                 let result = runtime
                     .cv_ocr
-                    .lock()
-                    .unwrap()
                     .ocr_script_mat(&source, roi)
                     .map_err(|e| HostError::Runtime("OCR".into(), e))?;
                 Ok(Value::Array(ocr_regions_to_json(result)))
@@ -493,8 +489,6 @@ impl CoreHostKernel {
                 let roi = clamp_roi(source.cols(), source.rows(), roi_to_rect(args.roi)?)?;
                 let result = runtime
                     .cv_ocr
-                    .lock()
-                    .unwrap()
                     .ocr_script_mat(&source, roi)
                     .map_err(|e| HostError::Runtime("OCR".into(), e))?;
                 let exact = args.exact.unwrap_or(false);
@@ -832,8 +826,6 @@ impl CoreHostKernel {
                                 clamp_roi(source.cols(), source.rows(), roi_to_rect(roi)?)?;
                             let ocr = rt_c
                                 .cv_ocr
-                                .lock()
-                                .unwrap()
                                 .ocr_script_mat(&source, clamped)
                                 .map_err(|e| HostError::Runtime("OCR".into(), e))?;
                             let hit = ocr.regions.into_iter().find(|item| {

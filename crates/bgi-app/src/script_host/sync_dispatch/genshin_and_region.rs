@@ -194,8 +194,6 @@ impl CoreHostKernel {
                 let result = self
                     .runtime()?
                     .cv_ocr
-                    .lock()
-                    .unwrap()
                     .ocr_script_mat(source, None)
                     .map_err(|e| HostError::Runtime("OCR".into(), e))?;
                 drop(guard);

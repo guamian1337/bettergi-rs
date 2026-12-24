@@ -115,7 +115,7 @@ pub(crate) struct CorePathingHost {
     pub(crate) last_minimap_hub_seq: u64,
     pub(crate) last_motion_hub_seq: u64,
     pub(crate) last_camera_move_at: Option<Instant>,
-    pub cv_ocr: Arc<Mutex<CvOcrServices>>,
+    pub cv_ocr: Arc<CvOcrServices>,
     pub events_tx: mpsc::UnboundedSender<PathingEvent>,
     pub current_index: Option<usize>,
     pub pauses: PauseController,
@@ -160,7 +160,7 @@ impl CorePathingHost {
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(false);
         };
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         guard.has_raw_interact_f_key(
             frame.data.as_slice(),
             frame.width,
@@ -181,7 +181,7 @@ impl CorePathingHost {
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(None);
         };
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         guard
             .detect_artifact_salvage_step(
                 frame.data.as_slice(),
@@ -241,7 +241,7 @@ impl CorePathingHost {
                 }
                 continue;
             };
-            let mut guard = self.cv_ocr.lock().unwrap();
+            let guard = &self.cv_ocr;
             return guard.save_failure_frame(
                 tag,
                 frame.data.as_slice(),
@@ -259,7 +259,7 @@ impl CorePathingHost {
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(None);
         };
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         guard
             .detect_auto_wood_step(
                 frame.data.as_slice(),
@@ -276,7 +276,7 @@ impl CorePathingHost {
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(None);
         };
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         guard
             .detect_expedition_observation(
                 frame.data.as_slice(),
@@ -293,7 +293,7 @@ impl CorePathingHost {
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(None);
         };
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         guard
             .detect_chest_step(
                 frame.data.as_slice(),
@@ -310,7 +310,7 @@ impl CorePathingHost {
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(None);
         };
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         guard
             .detect_rewards_step(
                 frame.data.as_slice(),
@@ -429,7 +429,7 @@ impl PathingHost for CorePathingHost {
                 let rect = crate::cv_service::minimap_roi_rect(view.full_width, view.full_height);
                 if view.covers(rect) {
                     self.last_loading_hub_seq = view.seq;
-                    let mut guard = self.cv_ocr.lock().unwrap();
+                    let guard = &self.cv_ocr;
                     return Ok(guard
                         .locate_minimap_step_view(&view, None, false)?
                         .is_none());
@@ -454,7 +454,7 @@ impl PathingHost for CorePathingHost {
                 if view.seq > self.last_loading_hub_seq {
                     self.last_loading_hub_seq = view.seq;
                 }
-                let mut guard = self.cv_ocr.lock().unwrap();
+                let guard = &self.cv_ocr;
                 return Ok(guard
                     .locate_minimap_step_view(&view, None, false)?
                     .is_none());
@@ -463,7 +463,7 @@ impl PathingHost for CorePathingHost {
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(true);
         };
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         Ok(guard
             .locate_minimap_step_no_motion(
                 frame.data.as_slice(),
@@ -498,7 +498,7 @@ impl PathingHost for CorePathingHost {
                     && motion_rect.is_none_or(|m| view.covers(m));
                 if covers_minimap {
                     self.last_minimap_hub_seq = view.seq;
-                    let mut guard = self.cv_ocr.lock().unwrap();
+                    let guard = &self.cv_ocr;
                     return guard.locate_minimap_step_view(&view, prev_pos, true);
                 }
             }
@@ -517,14 +517,14 @@ impl PathingHost for CorePathingHost {
                 return Ok(None);
             };
             if view.covers(minimap_rect) && motion_rect.is_none_or(|m| view.covers(m)) {
-                let mut guard = self.cv_ocr.lock().unwrap();
+                let guard = &self.cv_ocr;
                 return guard.locate_minimap_step_view(&view, prev_pos, true);
             }
         }
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(None);
         };
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         guard.locate_minimap_step(
             frame.data.as_slice(),
             frame.width,
@@ -559,7 +559,7 @@ impl PathingHost for CorePathingHost {
         let motion_rect =
             crate::cv_service::motion_status_roi_rect(view.full_width, view.full_height);
         let include_motion = motion_rect.is_some_and(|m| view.covers(m));
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         guard.locate_minimap_step_view(&view, None, include_motion)
     }
 
@@ -567,7 +567,7 @@ impl PathingHost for CorePathingHost {
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(None);
         };
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         guard
             .locate_bigmap_step(
                 frame.data.as_slice(),
@@ -587,7 +587,7 @@ impl PathingHost for CorePathingHost {
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(None);
         };
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         guard
             .locate_bigmap_step_with_save(
                 frame.data.as_slice(),
@@ -614,7 +614,7 @@ impl PathingHost for CorePathingHost {
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(Vec::new());
         };
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         guard.ocr_roi_step(
             frame.data.as_slice(),
             frame.width,
@@ -632,7 +632,7 @@ impl PathingHost for CorePathingHost {
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(None);
         };
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         let (observation, ocr_hits) = guard.detect_auto_pick_step(
             frame.data.as_slice(),
             frame.width,
@@ -671,32 +671,28 @@ impl PathingHost for CorePathingHost {
 
     fn set_minimap_prev_pos(&mut self, x: f32, y: f32) {
         self.cv_ocr
-            .lock()
-            .unwrap()
             .set_last_minimap_pos(Some((x, y)));
     }
 
     fn reset_minimap_prev_pos(&mut self) {
-        self.cv_ocr.lock().unwrap().set_last_minimap_pos(None);
+        self.cv_ocr.set_last_minimap_pos(None);
     }
 
     fn set_map_match_method(&mut self, method: Option<&str>) {
         self.cv_ocr
-            .lock()
-            .unwrap()
             .set_minimap_match_method(method.map(str::to_string));
     }
 
     fn active_map_name(&self) -> &str {
-        self.cv_ocr.lock().unwrap().active_map_kind().as_str()
+        self.cv_ocr.active_map_kind().as_str()
     }
 
     fn set_active_map(&mut self, map_name: &str) {
-        self.cv_ocr.lock().unwrap().set_active_map(map_name);
+        self.cv_ocr.set_active_map(map_name);
     }
 
     fn prewarm_map(&mut self) -> Result<(), String> {
-        let plan = self.cv_ocr.lock().unwrap().map_prewarm_plan();
+        let plan = self.cv_ocr.map_prewarm_plan();
         let Some((kind, use_sift, dir, assets_gen)) = plan else {
             return Ok(());
         };
@@ -716,7 +712,7 @@ impl PathingHost for CorePathingHost {
                 return Err("已取消".to_string());
             }
             let layers = matcher.loaded_layer_count();
-            self.cv_ocr.lock().unwrap().install_prewarmed_submap(assets_gen, kind, matcher);
+            self.cv_ocr.install_prewarmed_submap(assets_gen, kind, matcher);
             self.on_log(
                 LogLevel::Info,
                 format!(
@@ -735,7 +731,7 @@ impl PathingHost for CorePathingHost {
                 return Err("已取消".to_string());
             }
             let layers = localizer.loaded_layer_count();
-            self.cv_ocr.lock().unwrap().install_prewarmed_minimap_sift(assets_gen, localizer);
+            self.cv_ocr.install_prewarmed_minimap_sift(assets_gen, localizer);
             self.on_log(
                 LogLevel::Info,
                 format!(
@@ -761,7 +757,7 @@ impl PathingHost for CorePathingHost {
             }
             let layers = localizer.loaded_layer_count();
             let arena_mib = localizer.sparse_arena_bytes() as f64 / (1024.0 * 1024.0);
-            self.cv_ocr.lock().unwrap().install_prewarmed_minimap(assets_gen, localizer);
+            self.cv_ocr.install_prewarmed_minimap(assets_gen, localizer);
             self.on_log(
                 LogLevel::Info,
                 format!(
@@ -885,7 +881,7 @@ impl PathingHost for CorePathingHost {
         zoom: f32,
         map_scale_factor: f32,
     ) -> Option<usize> {
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         guard.count_bigmap_viewport_keypoints(center_x, center_y, zoom, map_scale_factor)
     }
 
@@ -906,7 +902,7 @@ impl PathingHost for CorePathingHost {
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(BigMapLayerButtons::default());
         };
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         guard.detect_bigmap_layer_buttons_step(
             frame.data.as_slice(),
             frame.width,
@@ -925,7 +921,7 @@ impl PathingHost for CorePathingHost {
                     && view.covers(motion_rect)
                 {
                     self.last_motion_hub_seq = view.seq;
-                    let mut guard = self.cv_ocr.lock().unwrap();
+                    let guard = &self.cv_ocr;
                     return guard.detect_motion_status_view(&view);
                 }
             }
@@ -952,11 +948,11 @@ impl PathingHost for CorePathingHost {
                     if view.seq > self.last_motion_hub_seq {
                         self.last_motion_hub_seq = view.seq;
                     }
-                    let mut guard = self.cv_ocr.lock().unwrap();
+                    let guard = &self.cv_ocr;
                     return guard.detect_motion_status_view(&view);
                 }
             } else if let Some(frame) = self.capture_raw_frame()? {
-                let mut guard = self.cv_ocr.lock().unwrap();
+                let guard = &self.cv_ocr;
                 return guard.detect_motion_status_step(
                     frame.data.as_slice(),
                     frame.width,
@@ -974,7 +970,7 @@ impl PathingHost for CorePathingHost {
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(None);
         };
-        let mut guard = self.cv_ocr.lock().unwrap();
+        let guard = &self.cv_ocr;
         let ui = guard.detect_cooking_ui_step(
             frame.data.as_slice(),
             frame.width,

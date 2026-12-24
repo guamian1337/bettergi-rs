@@ -202,8 +202,6 @@ fn choose_talk_option_blocking(
         let frame = runtime.capture_frame(cancel)?;
         let ocr_hits = runtime
             .cv_ocr
-            .lock()
-            .unwrap()
             .ocr_roi_step(
                 frame.data.as_slice(),
                 frame.width,
@@ -261,8 +259,6 @@ fn move_map_to_blocking(
         let frame = runtime.capture_frame(cancel)?;
         let proj = runtime
             .cv_ocr
-            .lock()
-            .unwrap()
             .locate_bigmap_step(
                 frame.data.as_slice(),
                 frame.width,
@@ -307,8 +303,6 @@ fn blessing_of_welkin_moon_blocking(
     let is_welkin_frame = |frame: &bgi_capture::CapturedFrame| -> Result<bool, HostError> {
         let hits = runtime
             .cv_ocr
-            .lock()
-            .unwrap()
             .ocr_roi_step(
                 frame.data.as_slice(),
                 frame.width,

@@ -199,6 +199,14 @@ fn prune_old_failed_images(dir: &Path, keep: usize) {
     }
 }
 
+fn log_file_name(date: &str) -> String {
+    if crate::config_store::has_custom_data_dir() {
+        format!("bettergi-{date}.log")
+    } else {
+        format!("bettergi-{date}-p{}.log", std::process::id())
+    }
+}
+
 struct RollingFileLogger {
     log_dir: PathBuf,
     current_date: String,
@@ -232,12 +240,7 @@ impl RollingFileLogger {
         }
 
         fs::create_dir_all(&self.log_dir)?;
-        let file_path = if crate::config_store::has_custom_data_dir() {
-            self.log_dir.join(format!("bettergi-{date}.log"))
-        } else {
-            self.log_dir
-                .join(format!("bettergi-{date}-p{}.log", std::process::id()))
-        };
+        let file_path = self.log_dir.join(log_file_name(date));
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -537,16 +540,18 @@ mod tests {
         names.sort();
 
         assert_eq!(names.len(), MAX_LOG_FILES);
+        let expected_first = log_file_name("2026-11-03");
+        let expected_last = log_file_name("2026-11-16");
         assert_eq!(
             names.first().map(String::as_str),
-            Some("bettergi-2026-11-03.log")
+            Some(expected_first.as_str())
         );
         assert_eq!(
             names.last().map(String::as_str),
-            Some("bettergi-2026-11-16.log")
+            Some(expected_last.as_str())
         );
 
-        let latest = fs::read_to_string(temp_dir.join("bettergi-2026-11-16.log")).unwrap();
+        let latest = fs::read_to_string(temp_dir.join(&expected_last)).unwrap();
         assert!(latest.contains("[INF][test] day 16"));
 
         let _ = fs::remove_dir_all(&temp_dir);

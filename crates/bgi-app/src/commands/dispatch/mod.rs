@@ -1,4 +1,4 @@
-﻿mod capture;
+mod capture;
 mod config;
 mod probe_cmds;
 mod tasks;
@@ -14,7 +14,7 @@ pub(super) struct DispatchCtx<'a> {
     pub frame_seq: &'a mut u64,
     pub dbg_seq: &'a mut u64,
     pub pace: &'a mut CapturePaceState,
-    pub cv_ocr: &'a Arc<Mutex<CvOcrServices>>,
+    pub cv_ocr: &'a Arc<CvOcrServices>,
     pub trigger_runtime: &'a mut crate::trigger_runtime::TriggerRuntime,
     pub active_pathing: &'a mut Option<ActiveTask>,
     pub next_task_id: &'a mut u64,
@@ -32,7 +32,7 @@ pub(crate) async fn handle_command(
     frame_seq: &mut u64,
     dbg_seq: &mut u64,
     pace: &mut CapturePaceState,
-    cv_ocr: &Arc<Mutex<CvOcrServices>>,
+    cv_ocr: &Arc<CvOcrServices>,
     trigger_runtime: &mut crate::trigger_runtime::TriggerRuntime,
     active_pathing: &mut Option<ActiveTask>,
     next_task_id: &mut u64,
@@ -69,46 +69,11 @@ pub(crate) async fn handle_command(
     };
 
     match cmd {
-        // 配置组 / JS / KeyMouse 命令由 core 主循环在调用本函数前拦截处理。
-        CoreCommand::RefreshScriptGroups
-        | CoreCommand::StartScriptGroup { .. }
-        | CoreCommand::StopScriptGroup
-        | CoreCommand::CreateScriptGroup { .. }
-        | CoreCommand::DeleteScriptGroup { .. }
-        | CoreCommand::RenameScriptGroup { .. }
-        | CoreCommand::DuplicateScriptGroup { .. }
-        | CoreCommand::AddScriptGroupProject { .. }
-        | CoreCommand::BatchAddScriptGroupProjects { .. }
-        | CoreCommand::ToggleScriptGroupProject { .. }
-        | CoreCommand::MoveScriptGroupProject { .. }
-        | CoreCommand::UpdateScriptGroupProject { .. }
-        | CoreCommand::UpdateScriptGroupOptions { .. }
-        | CoreCommand::RemoveScriptGroupProject { .. }
-        | CoreCommand::BrowsePathingDir
-        | CoreCommand::OpenPathingDir
-        | CoreCommand::BrowseImportPathingFiles
-        | CoreCommand::ImportPathingFiles { .. }
-        | CoreCommand::RefreshJsScripts
-        | CoreCommand::OpenJsScriptDir
-        | CoreCommand::BrowseImportJsScriptDir
-        | CoreCommand::ImportJsScriptDirs { .. }
-        | CoreCommand::SaveJsStandaloneSettings { .. }
-        | CoreCommand::StartJsScript { .. }
-        | CoreCommand::StopActiveScript
-        | CoreCommand::StartKeyMouseScript { .. }
-        | CoreCommand::StartKeyMouseRecording
-        | CoreCommand::StopKeyMouseRecording { .. }
-        | CoreCommand::StartOneDragon(_)
-        | CoreCommand::SetScriptRepoConfig(_)
-        | CoreCommand::UpdateScriptRepo
-        | CoreCommand::BrowseImportRepoZip
-        | CoreCommand::ImportRepoZip { .. }
-        | CoreCommand::ResetScriptRepo
-        | CoreCommand::SubscribeRepoPaths { .. }
-        | CoreCommand::UnsubscribeRepoPaths { .. }
-        | CoreCommand::UpdateAllSubscribedScripts
-        | CoreCommand::ImportSubscriptionUri { .. }
-        | CoreCommand::OpenReposDir => Ok(()),
+        // 配置组 / JS / KeyMouse 命令统一由 core::group_commands 清单作为单一事实来源。
+        // 若意外绕过 core 主循环直达本函数，显式报错而非静默返回 Ok(())。
+        other if crate::core::is_group_command(&other) => {
+            Err(format!("分组命令未经过主循环拦截处理: {:?}", other))
+        }
         other => Err(format!("未处理的 CoreCommand: {:?}", other)),
     }
 }

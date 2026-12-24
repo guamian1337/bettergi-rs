@@ -6,7 +6,7 @@ use super::LoopCtx;
 pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
     let snapshot: &mut UiSnapshot = ctx.snapshot;
     let persisted_config_path: &PathBuf = ctx.persisted_config_path;
-    let cv_ocr: &Arc<Mutex<CvOcrServices>> = ctx.cv_ocr;
+    let cv_ocr: &Arc<CvOcrServices> = ctx.cv_ocr;
     let raw_hub: &Option<RawInputHub> = ctx.raw_hub;
     let group_runner: &mut GroupRunner = ctx.group_runner;
     let group_task_id: &mut Option<u64> = ctx.group_task_id;
@@ -229,33 +229,19 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
             let join = tokio::spawn(async move {
                 tokio::task::spawn_blocking(move || {
                     let started = std::time::Instant::now();
-                    let Ok(mut guard) = cv.try_lock() else {
-                        return VisionStepOutput {
-                            ui: None,
-                            auto_eat: None,
-                            skip_option: None,
-                            skip_option_checked: false,
-                            black_screen: None,
-                            quick_tp: None,
-                            skill_cd_probe: None,
-                            skill_cd_team: None,
-                            fishing_entry: false,
-                            map_mask_proj: None,
-                            elapsed: started.elapsed(),
-                        };
-                    };
+                    let guard = &*cv;
                     let skill_cd_probe = if let Some(probe) = skill_cd_probe_req {
                         let ocr_cd = if probe.source
                             == crate::skill_cd::SkillCdProbeSource::Switch
                             && let Some(crop_data) = probe.pre_switch_e_crop
                             && let Some(crop_mat) = crop_data.to_mat()
                         {
-                            crate::skill_cd::ocr_e_cooldown_from_crop(&mut guard, &crop_mat)
+                            crate::skill_cd::ocr_e_cooldown_from_crop(guard, &crop_mat)
                         } else {
                             crate::skill_cd::extract_e_cooldown_crop_from_view(&view_for_vision)
                                 .and_then(|crop_data| crop_data.to_mat())
                                 .and_then(|crop_mat| {
-                                    crate::skill_cd::ocr_e_cooldown_from_crop(&mut guard, &crop_mat)
+                                    crate::skill_cd::ocr_e_cooldown_from_crop(guard, &crop_mat)
                                 })
                         };
                         Some((probe.slot, ocr_cd))
@@ -285,42 +271,63 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
                         || want_black_screen
                         || want_quick_tp
                         || want_map_mask;
-                    let full_bgr = if need_full_bgr {
-                        bgi_cv::matchers::frame_to_bgr_mat(data, width, height, is_bgr24).ok()
-                    } else {
-                        None
-                    };
-                    let auto_eat = want_auto_eat.then(|| {
-                        full_bgr
-                            .as_ref()
-                            .map(|bgr| guard.detect_auto_eat_from_bgr(bgr))
-                            .unwrap_or_default()
-                    });
-                    let skip_option = if want_skip_options {
-                        full_bgr.as_ref().and_then(|bgr| {
-                            guard.detect_auto_skip_option_target_from_bgr(
-                                bgr,
-                                option_mode,
-                                &custom_kws,
+                    let (auto_eat, skip_option, black_screen, quick_tp, is_big_map) =
+                        if need_full_bgr {
+                            bgi_cv::matchers::with_frame_bgr_view(
+                                data,
+                                width,
+                                height,
+                                is_bgr24,
+                                |bgr| {
+                                    let auto_eat =
+                                        want_auto_eat.then(|| guard.detect_auto_eat_from_bgr(bgr));
+                                    let skip_option = if want_skip_options {
+                                        guard.detect_auto_skip_option_target_from_bgr(
+                                            bgr,
+                                            option_mode,
+                                            &custom_kws,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    let black_screen = if want_black_screen {
+                                        guard.detect_auto_skip_black_screen_from_bgr(bgr)
+                                    } else {
+                                        None
+                                    };
+                                    let quick_tp = if want_quick_tp {
+                                        guard.detect_quick_teleport_from_bgr(bgr).ok()
+                                    } else {
+                                        None
+                                    };
+                                    let is_big_map = if want_map_mask {
+                                        quick_tp
+                                            .as_ref()
+                                            .map(|p| p.in_big_map)
+                                            .unwrap_or_else(|| {
+                                                guard
+                                                    .detect_quick_teleport_from_bgr(bgr)
+                                                    .ok()
+                                                    .is_some_and(|p| p.in_big_map)
+                                            })
+                                    } else {
+                                        false
+                                    };
+                                    Ok((auto_eat, skip_option, black_screen, quick_tp, is_big_map))
+                                },
                             )
-                        })
-                    } else {
-                        None
-                    };
-                    let black_screen = if want_black_screen {
-                        full_bgr
-                            .as_ref()
-                            .and_then(|bgr| guard.detect_auto_skip_black_screen_from_bgr(bgr))
-                    } else {
-                        None
-                    };
-                    let quick_tp = if want_quick_tp {
-                        full_bgr
-                            .as_ref()
-                            .and_then(|bgr| guard.detect_quick_teleport_from_bgr(bgr).ok())
-                    } else {
-                        None
-                    };
+                            .unwrap_or_else(|_| {
+                                (
+                                    want_auto_eat.then(Default::default),
+                                    None,
+                                    None,
+                                    None,
+                                    false,
+                                )
+                            })
+                        } else {
+                            (None, None, None, None, false)
+                        };
                     let skill_cd_team = if want_skill_cd_team {
                         guard
                             .detect_skill_cd_team_step(data, width, height, is_bgr24)
@@ -337,17 +344,6 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
                         false
                     };
                     let map_mask_proj = if want_map_mask {
-                        let is_big_map = quick_tp
-                            .as_ref()
-                            .map(|p| p.in_big_map)
-                            .unwrap_or_else(|| {
-                                full_bgr
-                                    .as_ref()
-                                    .and_then(|bgr| {
-                                        guard.detect_quick_teleport_from_bgr(bgr).ok()
-                                    })
-                                    .is_some_and(|p| p.in_big_map)
-                            });
                         if is_big_map {
                             let proj = guard
                                 .locate_bigmap_step(data, width, height, is_bgr24)
@@ -420,7 +416,7 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
                         let mut cache_guard = matcher_cache.lock().unwrap();
                         if cache_guard.is_none() {
                             let matcher =
-                                cv.lock().unwrap().clone_auto_pick_matcher()?;
+                                cv.clone_auto_pick_matcher()?;
                             *cache_guard = Some(matcher);
                         }
                         let matcher = cache_guard.as_ref().unwrap();
@@ -492,14 +488,14 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
                         let hits = if let Some(crop) = fast_crop
                             && let Some(rec_bgr) = crop.rec_only_bgr
                         {
-                            cv.lock().unwrap().ocr_rec_only_auto_pick_step(
+                            cv.ocr_rec_only_auto_pick_step(
                                 &rec_bgr,
                                 crop.center_x,
                                 crop.center_y,
                             )?
                         } else if let Some(full_bytes) = view_for_pick.as_full_slice() {
                             let roi = prompt.text_roi;
-                            cv.lock().unwrap().ocr_roi_step_with_level(
+                            cv.ocr_roi_step_with_level(
                                 full_bytes,
                                 width,
                                 height,
@@ -537,7 +533,7 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
                                     is_bgr24,
                                     |mat| {
                                         Ok::<_, bgi_cv::CvError>(
-                                            cv.lock().unwrap().ocr_script_mat(mat, None),
+                                            cv.ocr_script_mat(mat, None),
                                         )
                                     },
                                 )

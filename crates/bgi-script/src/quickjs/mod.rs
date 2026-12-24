@@ -195,24 +195,30 @@ async fn run_quickjs(
     }
 
     // 驱动引擎直到 Promise 兑现或取消。
+    // 使用 rt.drive() 而非 rt.idle()：后者在 SchedularPoll::Empty 时会立即返回 Ready(())，
+    // 若 JS 存在未挂入调度器任务的悬空 Promise（如 `new Promise(() => {})`）会引发 100% CPU 忙等；
+    // drive() 在空闲时会挂起等待 waker，同时避免每次 50ms 取消轮询都取消重建 future 并重锁运行时。
     let mut outcome_text: Option<String> = None;
-    // 默认不设超时：等待到指定时间等脚本可能合法运行数小时，由配置组取消终止。
-    while outcome_text.is_none() {
-        if run.is_cancelled() {
-            outcome_text = Some("ERR:Cancelled".into());
-            break;
-        }
-        tokio::select! {
-            msg = result_rx.recv() => {
-                if let Some(RunMessage::Finished(text)) = msg {
-                    outcome_text = Some(text);
+    {
+        let drive = rt.drive();
+        tokio::pin!(drive);
+        let mut cancel_tick = tokio::time::interval(std::time::Duration::from_millis(50));
+        cancel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // 默认不设超时：等待到指定时间等脚本可能合法运行数小时，由配置组取消终止。
+        while outcome_text.is_none() {
+            if run.is_cancelled() {
+                outcome_text = Some("ERR:Cancelled".into());
+                break;
+            }
+            tokio::select! {
+                msg = result_rx.recv() => {
+                    if let Some(RunMessage::Finished(text)) = msg {
+                        outcome_text = Some(text);
+                    }
                 }
+                _ = &mut drive => {}
+                _ = cancel_tick.tick() => {}
             }
-            _ = rt.idle() => {
-                // idle 在没有可推进的 future 时会返回；稍作让出，避免空转。
-                tokio::task::yield_now().await;
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
         }
     }
 
