@@ -153,6 +153,7 @@ fn main() {
         initial_config.gemini_tp_op_delay_scale,
         initial_config.gemini_tp_recog_delay_scale,
     );
+    pathing_host::set_live_map_zoom_wheel_interval_ms(initial_config.map_zoom_wheel_interval_ms);
     let backend_decision =
         configure_slint_backend(cli.software_ui, &initial_config.ui_render_mode);
     let initial_snapshot = UiSnapshot {

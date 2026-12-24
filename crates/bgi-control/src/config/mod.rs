@@ -143,6 +143,9 @@ pub struct CoreConfig {
     /// 基米传送识别延时倍率（范围 [0.2, 3.0]，默认 1.0）。即时生效。
     #[serde(default = "default_gemini_tp_delay_scale")]
     pub gemini_tp_recog_delay_scale: f32,
+    /// 大地图滚轮缩放每格间隔（毫秒，范围 [0, 50]，默认 15ms 对齐 C# 原版）。即时生效。
+    #[serde(default = "default_map_zoom_wheel_interval_ms")]
+    pub map_zoom_wheel_interval_ms: u64,
     #[serde(default)]
     pub enable_e_skill_classify: bool,
     #[serde(default)]
@@ -287,6 +290,10 @@ fn default_gemini_tp_delay_scale() -> f32 {
     1.0
 }
 
+fn default_map_zoom_wheel_interval_ms() -> u64 {
+    15
+}
+
 impl Default for CoreConfig {
     fn default() -> Self {
         Self {
@@ -335,6 +342,7 @@ impl Default for CoreConfig {
             teleport_mode: default_teleport_mode(),
             gemini_tp_op_delay_scale: default_gemini_tp_delay_scale(),
             gemini_tp_recog_delay_scale: default_gemini_tp_delay_scale(),
+            map_zoom_wheel_interval_ms: default_map_zoom_wheel_interval_ms(),
             enable_e_skill_classify: false,
             task_limits: TaskLimitsConfig::default(),
             fishing_dry_run: true,

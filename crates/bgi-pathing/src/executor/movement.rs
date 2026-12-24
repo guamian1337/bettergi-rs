@@ -391,8 +391,11 @@ impl PathExecutor {
                     }
                 }
                 "run" => {
-                    // 公版 PathExecutor.cs:967 为 2048 块图像坐标 distance > 20，折算世界坐标 10.0。
-                    let want = dist > 10.0 && obs.motion == MotionStatus::Normal;
+                    // 公版 PathExecutor.cs:965-979 不检查 MotionStatus：
+                    // 附身阿夏/龙魂等状态会因右下角出现 Space 提示而被误判为 Fly，
+                    // 若限定 MotionStatus::Normal 会导致疾跑/冲刺完全失效。
+                    // 距离阈值：公版 2048 块图像坐标 distance > 20，折算世界坐标 10.0。
+                    let want = dist > 10.0;
                     if want && !sprint_held {
                         host.mouse_right_down();
                         sprint_held = true;
@@ -406,10 +409,8 @@ impl PathExecutor {
                         host.mouse_right_up();
                         sprint_held = false;
                     }
-                    if dist > 6.0
-                        && obs.motion == MotionStatus::Normal
-                        && last_dash.elapsed() >= Duration::from_millis(950)
-                    {
+                    // 对齐公版 PathExecutor.cs:981-991：不依赖 MotionStatus，避免附身阿夏误判 Fly 时不冲刺。
+                    if dist > 6.0 && last_dash.elapsed() >= Duration::from_millis(950) {
                         last_dash = Instant::now();
                         host.mouse_right_click();
                     }
@@ -427,10 +428,7 @@ impl PathExecutor {
                         host.mouse_right_up();
                         sprint_held = false;
                     }
-                    if dist > 10.0
-                        && obs.motion == MotionStatus::Normal
-                        && last_dash.elapsed() >= Duration::from_millis(2500)
-                    {
+                    if dist > 10.0 && last_dash.elapsed() >= Duration::from_millis(2500) {
                         last_dash = Instant::now();
                         host.mouse_right_click();
                     }

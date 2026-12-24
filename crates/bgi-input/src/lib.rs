@@ -12,7 +12,8 @@ pub use simulator::{
     mouse_left_down, mouse_left_down_checked, mouse_left_up, mouse_left_up_checked,
     mouse_middle_down, mouse_middle_down_checked, mouse_middle_up, mouse_middle_up_checked,
     mouse_move_rel, mouse_move_rel_checked, mouse_move_to_client, mouse_right_click,
-    mouse_right_down, mouse_right_up, mouse_wheel, mouse_wheel_notch_checked, release_all_keys,
+    mouse_right_down, mouse_right_up, mouse_wheel, mouse_wheel_notch_checked,
+    mouse_wheel_with_interval, release_all_keys,
     window_client_size, window_dpi_scale,
 };
 

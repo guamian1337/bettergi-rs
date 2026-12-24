@@ -778,6 +778,24 @@ impl PathingHost for ZoomInMockHost {
         self.view_center.0 += (x2 - x1) as f64 * scale;
         self.view_center.1 += (y2 - y1) as f64 * scale;
     }
+    fn mouse_drag_client_raw(
+        &mut self,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        _steps: u32,
+        _step_delay_ms: u64,
+        _hold_before_up_ms: u64,
+    ) {
+        if x1 == x2 && x1 < 80 {
+            self.events.push(format!("slider({x1},{y1}->{x2},{y2})"));
+            let t = ((y2 as f32 - 468.0) / (612.0 - 468.0)).clamp(0.0, 1.0);
+            self.zoom = 1.0 + t * 5.0;
+        } else {
+            self.mouse_drag_client(x1, y1, x2, y2);
+        }
+    }
     fn mouse_wheel(&mut self, notches: i32) {
         self.events.push(format!("wheel({notches})"));
         self.zoom = (self.zoom - notches as f32 * BIGMAP_ZOOM_PER_NOTCH).clamp(1.0, 6.0);
@@ -814,12 +832,9 @@ fn mock_zooms_in_and_centers_before_clicking_teleport() {
     assert!(
         host.events
             .iter()
-            .any(|e| e.starts_with("move_client(960,540)"))
-    );
-    assert!(
+            .any(|e| e.starts_with("slider(48,") || (e.starts_with("wheel(") && !e.contains('-'))),
+        "expected slider zoom-in or wheel zoom-in, got {:?}",
         host.events
-            .iter()
-            .any(|e| e.starts_with("wheel(") && !e.contains('-'))
     );
 }
 
@@ -1449,5 +1464,386 @@ fn move_close_to_does_not_stop_early_at_1_5u() {
     PathExecutor::move_close_to(&mut host, 1.5, 0.0, false).unwrap();
     assert!(!host.w_down);
     assert!(host.events.iter().any(|e| e.contains("精确接近超时")));
+}
+
+#[test]
+fn asha_false_fly_motion_still_dashes_and_runs() {
+    // 复现附身阿夏时右下角出现 Space 提示而被误判为 MotionStatus::Fly 的场景：
+    // dash / run 必须像 C# PathExecutor.cs 一样照常触发右键冲刺/疾跑。
+    struct RightSprintMockHost {
+        pos: (f64, f64),
+        motion: MotionStatus,
+        w_down: bool,
+        events: Vec<String>,
+    }
+    impl PathingHost for RightSprintMockHost {
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+        fn dpi_scale(&self) -> f32 {
+            1.0
+        }
+        fn focus_game_window(&mut self) {}
+        fn capture_minimap(
+            &mut self,
+            _: Option<(f32, f32)>,
+        ) -> Result<Option<MinimapObservation>, String> {
+            let obs = MinimapObservation {
+                game_x: self.pos.0 as f32,
+                game_y: self.pos.1 as f32,
+                confidence: 0.99,
+                camera_angle: 180.0,
+                camera_confidence: 0.95,
+                motion: self.motion,
+            };
+            if self.w_down {
+                self.pos.0 += 4.0;
+            }
+            Ok(Some(obs))
+        }
+        fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+            Ok(None)
+        }
+        fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> {
+            Ok(Vec::new())
+        }
+        fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+        fn reset_minimap_prev_pos(&mut self) {}
+        fn sleep_ms(&mut self, _: u64) {}
+        fn key_down(&mut self, vk: u16) {
+            if vk == VK_W {
+                self.w_down = true;
+            }
+        }
+        fn key_up(&mut self, vk: u16) {
+            if vk == VK_W {
+                self.w_down = false;
+            }
+        }
+        fn key_tap(&mut self, _: u16, _: u64) {}
+        fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+        fn mouse_left_click(&mut self) {}
+        fn mouse_right_click(&mut self) {
+            self.events.push("right_dash".into());
+        }
+        fn mouse_right_down(&mut self) {
+            self.events.push("right_down".into());
+        }
+        fn mouse_right_up(&mut self) {
+            self.events.push("right_up".into());
+        }
+        fn mouse_left_click_client(&mut self, _: i32, _: i32) {}
+        fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+        fn mouse_wheel(&mut self, _: i32) {}
+        fn release_all_keys(&mut self) {}
+        fn on_progress(&mut self, _: usize, _: usize) {}
+        fn on_log(&mut self, _: LogLevel, _: String) {}
+    }
+
+    let task = PathingTaskFile {
+        info: PathingInfo {
+            name: "AshaSprintTest".into(),
+            ..Default::default()
+        },
+        positions: vec![
+            Waypoint {
+                x: 16.0,
+                y: 0.0,
+                waypoint_type: "path".into(),
+                move_mode: "dash".into(),
+                ..Default::default()
+            },
+            Waypoint {
+                x: 60.0,
+                y: 0.0,
+                waypoint_type: "path".into(),
+                move_mode: "run".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut host = RightSprintMockHost {
+        pos: (0.0, 0.0),
+        motion: MotionStatus::Fly,
+        w_down: false,
+        events: Vec::new(),
+    };
+    PathExecutor::run(&mut host, "AshaSprintTest", &task).unwrap();
+    assert!(host.events.iter().any(|e| e == "right_dash"), "{:?}", host.events);
+    assert!(host.events.iter().any(|e| e == "right_down"), "{:?}", host.events);
+    assert!(host.events.iter().any(|e| e == "right_up"), "{:?}", host.events);
+}
+
+#[test]
+fn mock_far_resort_zooms_out_past_5_before_dragging() {
+    // 复现 p18288.log:703 从挪德卡莱 (10416, 1658, zoom=2.53) 传送至度假村 (13617, 380)：
+    // 必须在拖拽跨海前通过 mouse_wheel_zoom 一次性缩放到 >= 5.0。
+    struct FarZoomOutHost {
+        view_center: (f64, f64),
+        zoom: f32,
+        bigmap_open: bool,
+        clicked_tp_btn: bool,
+        max_zoom_before_drag: f32,
+        saw_drag: bool,
+        zoom_wheel_calls: Vec<i32>,
+    }
+    impl PathingHost for FarZoomOutHost {
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+        fn dpi_scale(&self) -> f32 {
+            1.0
+        }
+        fn focus_game_window(&mut self) {}
+        fn capture_minimap(
+            &mut self,
+            _: Option<(f32, f32)>,
+        ) -> Result<Option<MinimapObservation>, String> {
+            Ok(Some(MinimapObservation {
+                game_x: 13616.8,
+                game_y: 380.3,
+                confidence: 0.98,
+                camera_angle: 0.0,
+                camera_confidence: 0.95,
+                motion: MotionStatus::Normal,
+            }))
+        }
+        fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+            if !self.bigmap_open {
+                return Ok(None);
+            }
+            let half_w = 960.0 * self.zoom / 2.361;
+            let half_h = 540.0 * self.zoom / 2.361;
+            Ok(Some(BigMapObservation {
+                projection: BigMapProjection {
+                    game_tl_x: self.view_center.0 as f32 + half_w,
+                    game_tl_y: self.view_center.1 as f32 + half_h,
+                    game_br_x: self.view_center.0 as f32 - half_w,
+                    game_br_y: self.view_center.1 as f32 - half_h,
+                    frame_width: 1920,
+                    frame_height: 1080,
+                },
+                inliers: 150,
+            }))
+        }
+        fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> {
+            Ok(vec![OcrHit {
+                text: "传送".into(),
+                center_x: 1691,
+                center_y: 1007,
+                confidence: 0.99,
+            }])
+        }
+        fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+        fn reset_minimap_prev_pos(&mut self) {}
+        fn sleep_ms(&mut self, _: u64) {}
+        fn key_down(&mut self, _: u16) {}
+        fn key_up(&mut self, _: u16) {}
+        fn key_tap(&mut self, vk: u16, _: u64) {
+            if vk == VK_M {
+                self.bigmap_open = true;
+            }
+        }
+        fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+        fn mouse_move_client(&mut self, _: i32, _: i32) {}
+        fn mouse_left_click(&mut self) {}
+        fn mouse_left_click_client(&mut self, x: i32, y: i32) {
+            if x > 1400 && y > 800 {
+                self.clicked_tp_btn = true;
+            }
+        }
+        fn mouse_drag_client(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) {
+            if !self.saw_drag {
+                self.saw_drag = true;
+                self.max_zoom_before_drag = self.zoom;
+            }
+            let scale = self.zoom as f64 / 2.361;
+            self.view_center.0 += (x2 - x1) as f64 * scale;
+            self.view_center.1 += (y2 - y1) as f64 * scale;
+        }
+        fn mouse_drag_client_raw(
+            &mut self,
+            x1: i32,
+            y1: i32,
+            x2: i32,
+            y2: i32,
+            _steps: u32,
+            _step_delay_ms: u64,
+            _hold_before_up_ms: u64,
+        ) {
+            if x1 == x2 && x1 < 80 {
+                self.zoom_wheel_calls.push(y2 - y1);
+                let t = ((y2 as f32 - 468.0) / (612.0 - 468.0)).clamp(0.0, 1.0);
+                self.zoom = 1.0 + t * 5.0;
+            } else {
+                self.mouse_drag_client(x1, y1, x2, y2);
+            }
+        }
+        fn mouse_wheel(&mut self, _: i32) {
+            panic!("TpTask 缩放应走 mouse_wheel_zoom 而不是 mouse_wheel");
+        }
+        fn mouse_wheel_zoom(&mut self, notches: i32) {
+            self.zoom_wheel_calls.push(notches);
+            self.zoom = (self.zoom - notches as f32 * BIGMAP_ZOOM_PER_NOTCH).clamp(1.0, 6.0);
+        }
+        fn release_all_keys(&mut self) {}
+        fn on_progress(&mut self, _: usize, _: usize) {}
+        fn on_log(&mut self, _: LogLevel, _: String) {}
+    }
+
+    let mut host = FarZoomOutHost {
+        view_center: (10416.8, 1657.9),
+        zoom: 2.53,
+        bigmap_open: false,
+        clicked_tp_btn: false,
+        max_zoom_before_drag: 0.0,
+        saw_drag: false,
+        zoom_wheel_calls: Vec::new(),
+    };
+
+    TpTask::teleport(&mut host, 13616.8, 380.3).unwrap();
+    assert!(host.saw_drag);
+    assert!(
+        host.max_zoom_before_drag >= 5.0,
+        "expected zoom >= 5.0 before dragging across ocean, got {}",
+        host.max_zoom_before_drag
+    );
+    assert!(
+        host.zoom_wheel_calls.iter().any(|&d| d > 50),
+        "expected slider zoom-out drag (dy > 50), got {:?}",
+        host.zoom_wheel_calls
+    );
+    assert!(host.clicked_tp_btn);
+}
+
+#[test]
+fn mock_far_resort_falls_back_to_wheel_when_slider_ignored() {
+    // 若左侧滑块拖拽因遮挡/动画未生效，必须自动回退 mouse_wheel_zoom 缩小到 >= 5.0。
+    struct WheelFallbackHost {
+        view_center: (f64, f64),
+        zoom: f32,
+        bigmap_open: bool,
+        saw_slider: bool,
+        wheel_calls: Vec<i32>,
+        max_zoom_before_drag: f32,
+        saw_drag: bool,
+    }
+    impl PathingHost for WheelFallbackHost {
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+        fn dpi_scale(&self) -> f32 {
+            1.0
+        }
+        fn focus_game_window(&mut self) {}
+        fn capture_minimap(
+            &mut self,
+            _: Option<(f32, f32)>,
+        ) -> Result<Option<MinimapObservation>, String> {
+            Ok(Some(MinimapObservation {
+                game_x: 13616.8,
+                game_y: 380.3,
+                confidence: 0.98,
+                camera_angle: 0.0,
+                camera_confidence: 0.95,
+                motion: MotionStatus::Normal,
+            }))
+        }
+        fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+            if !self.bigmap_open {
+                return Ok(None);
+            }
+            let half_w = 960.0 * self.zoom / 2.361;
+            let half_h = 540.0 * self.zoom / 2.361;
+            Ok(Some(BigMapObservation {
+                projection: BigMapProjection {
+                    game_tl_x: self.view_center.0 as f32 + half_w,
+                    game_tl_y: self.view_center.1 as f32 + half_h,
+                    game_br_x: self.view_center.0 as f32 - half_w,
+                    game_br_y: self.view_center.1 as f32 - half_h,
+                    frame_width: 1920,
+                    frame_height: 1080,
+                },
+                inliers: 150,
+            }))
+        }
+        fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> {
+            Ok(vec![OcrHit {
+                text: "传送".into(),
+                center_x: 1691,
+                center_y: 1007,
+                confidence: 0.99,
+            }])
+        }
+        fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+        fn reset_minimap_prev_pos(&mut self) {}
+        fn sleep_ms(&mut self, _: u64) {}
+        fn key_down(&mut self, _: u16) {}
+        fn key_up(&mut self, _: u16) {}
+        fn key_tap(&mut self, vk: u16, _: u64) {
+            if vk == VK_M {
+                self.bigmap_open = true;
+            }
+        }
+        fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+        fn mouse_move_client(&mut self, _: i32, _: i32) {}
+        fn mouse_left_click(&mut self) {}
+        fn mouse_left_click_client(&mut self, _: i32, _: i32) {}
+        fn mouse_drag_client(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) {
+            if !self.saw_drag {
+                self.saw_drag = true;
+                self.max_zoom_before_drag = self.zoom;
+            }
+            let scale = self.zoom as f64 / 2.361;
+            self.view_center.0 += (x2 - x1) as f64 * scale;
+            self.view_center.1 += (y2 - y1) as f64 * scale;
+        }
+        fn mouse_drag_client_raw(
+            &mut self,
+            x1: i32,
+            y1: i32,
+            x2: i32,
+            y2: i32,
+            _steps: u32,
+            _step_delay_ms: u64,
+            _hold_before_up_ms: u64,
+        ) {
+            if x1 == x2 && x1 < 80 {
+                self.saw_slider = true; // intentionally no zoom change
+            } else {
+                self.mouse_drag_client(x1, y1, x2, y2);
+            }
+        }
+        fn mouse_wheel(&mut self, _: i32) {
+            panic!("should use mouse_wheel_zoom");
+        }
+        fn mouse_wheel_zoom(&mut self, notches: i32) {
+            self.wheel_calls.push(notches);
+            self.zoom = (self.zoom - notches as f32 * BIGMAP_ZOOM_PER_NOTCH).clamp(1.0, 6.0);
+        }
+        fn release_all_keys(&mut self) {}
+        fn on_progress(&mut self, _: usize, _: usize) {}
+        fn on_log(&mut self, _: LogLevel, _: String) {}
+    }
+
+    let mut host = WheelFallbackHost {
+        view_center: (10416.8, 1657.9),
+        zoom: 2.53,
+        bigmap_open: false,
+        saw_slider: false,
+        wheel_calls: Vec::new(),
+        max_zoom_before_drag: 0.0,
+        saw_drag: false,
+    };
+    TpTask::teleport(&mut host, 13616.8, 380.3).unwrap();
+    assert!(host.saw_slider);
+    assert!(host.saw_drag);
+    assert!(host.max_zoom_before_drag >= 5.0);
+    assert!(
+        host.wheel_calls.iter().any(|&n| n <= -20),
+        "expected wheel fallback batch, got {:?}",
+        host.wheel_calls
+    );
 }
 

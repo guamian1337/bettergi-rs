@@ -9,8 +9,9 @@ use crate::planner::{
 };
 
 use super::{
-    BIGMAP_CLICK_MAX_ZOOM, BIGMAP_CLICK_TARGET_ZOOM, BIGMAP_ZOOM_PER_NOTCH, BigMapObservation,
-    PathingHost, VK_ESCAPE, VK_M,
+    BIGMAP_CLICK_MAX_ZOOM, BIGMAP_CLICK_TARGET_ZOOM, BIGMAP_MAX_WHEEL_BATCH,
+    BIGMAP_ZOOM_OUT_TARGET_ZOOM, BIGMAP_ZOOM_PER_NOTCH, BigMapObservation, PathingHost, VK_ESCAPE,
+    VK_M,
 };
 
 enum AreaSwitchOutcome {
@@ -89,7 +90,16 @@ impl TpTask {
         let cy = (frame_height.max(240) / 2) as i32;
         host.mouse_move_client(cx, cy);
         host.sleep_ms(20);
-        host.mouse_wheel(notches);
+        host.mouse_wheel_zoom(notches);
+    }
+
+    fn closest_country_anchor(tp_x: f64, tp_y: f64) -> Option<&'static CountryAnchor> {
+        crate::planner::TEYVAT_COUNTRY_ANCHORS
+            .iter()
+            .min_by(|a, b| {
+                distance_2d(a.x, a.y, tp_x, tp_y)
+                    .total_cmp(&distance_2d(b.x, b.y, tp_x, tp_y))
+            })
     }
 
     fn capture_bigmap_after_zoom<H: PathingHost + ?Sized>(
@@ -102,6 +112,49 @@ impl TpTask {
         Self::zoom_bigmap_centered(host, frame_width, frame_height, notches);
         host.sleep_ms(delay_ms);
         host.capture_bigmap()
+    }
+
+    /// 大跨度缩放时优先拖拽左侧缩放条，若未检测到有效变化则自动回退滚轮缩放。
+    fn capture_bigmap_after_zoom_to<H: PathingHost + ?Sized>(
+        host: &mut H,
+        frame_width: u32,
+        frame_height: u32,
+        cur_zoom: f32,
+        target_zoom: f32,
+        fallback_notches: i32,
+        delay_ms: u64,
+    ) -> Result<Option<BigMapObservation>, String> {
+        if (target_zoom - cur_zoom).abs() >= 0.8 {
+            let (x1, y1) =
+                super::gemini::MapZoomExecutor::slider_client_pos(cur_zoom, frame_width, frame_height);
+            let (x2, y2) = super::gemini::MapZoomExecutor::slider_client_pos(
+                target_zoom,
+                frame_width,
+                frame_height,
+            );
+            host.on_log(
+                LogLevel::Info,
+                format!(
+                    "TpTask: 滑块缩放 {cur_zoom:.2} -> {target_zoom:.2} ({x1},{y1})->({x2},{y2})"
+                ),
+            );
+            host.mouse_drag_client_raw(x1, y1, x2, y2, 6, 6, 30);
+            host.sleep_ms(delay_ms);
+            let after_opt = host.capture_bigmap()?;
+            if let Some(after) = &after_opt
+                && after.inliers >= 12
+                && (estimate_bigmap_zoom_level(&after.projection) - cur_zoom).abs() >= 0.15
+            {
+                return Ok(after_opt);
+            }
+            host.on_log(
+                LogLevel::Warn,
+                format!(
+                    "TpTask: 滑块缩放未生效，回退滚轮缩放 ({fallback_notches:+})"
+                ),
+            );
+        }
+        Self::capture_bigmap_after_zoom(host, frame_width, frame_height, fallback_notches, delay_ms)
     }
 
     fn select_and_confirm_teleport<H: PathingHost + ?Sized>(
@@ -173,7 +226,7 @@ impl TpTask {
                         let notches = ((est_zoom - BIGMAP_CLICK_TARGET_ZOOM)
                             / BIGMAP_ZOOM_PER_NOTCH)
                             .round()
-                            .clamp(2.0, 12.0) as i32;
+                            .clamp(2.0, BIGMAP_MAX_WHEEL_BATCH) as i32;
                         host.on_log(
                             LogLevel::Info,
                             format!(
@@ -182,7 +235,15 @@ impl TpTask {
                         );
                         zoom_ins += 1;
                         last_center = None;
-                        bigmap = match Self::capture_bigmap_after_zoom(host, w, h, notches, 240)? {
+                        bigmap = match Self::capture_bigmap_after_zoom_to(
+                            host,
+                            w,
+                            h,
+                            est_zoom,
+                            BIGMAP_CLICK_TARGET_ZOOM,
+                            notches,
+                            240,
+                        )? {
                             Some(bm) if bm.inliers >= 12 => bm,
                             _ => {
                                 zoom_ins = 4;
@@ -218,16 +279,31 @@ impl TpTask {
             }
 
             let off_dist = ((cx - w as f32 * 0.5).powi(2) + (cy - h as f32 * 0.5).powi(2)).sqrt();
-            if !in_safe_zone && zoom_outs < 2 && off_dist > (w.max(h) as f32) * 1.15 {
+            if !in_safe_zone
+                && zoom_outs < 4
+                && est_zoom < BIGMAP_ZOOM_OUT_TARGET_ZOOM - 0.15
+                && off_dist > (w.max(h) as f32) * 1.15
+            {
+                let notches = -(((BIGMAP_ZOOM_OUT_TARGET_ZOOM - est_zoom) / BIGMAP_ZOOM_PER_NOTCH)
+                    .ceil()
+                    .clamp(5.0, BIGMAP_MAX_WHEEL_BATCH) as i32);
                 zoom_outs += 1;
                 last_center = None;
                 host.on_log(
                     LogLevel::Debug,
                     format!(
-                        "TpTask: 目标偏离屏外较远 ({off_dist:.0}px)，滚轮缩小大地图 ({zoom_outs}/2)"
+                        "TpTask: 目标偏离屏外较远 ({off_dist:.0}px, zoom≈{est_zoom:.2})，缩小大地图 -> {BIGMAP_ZOOM_OUT_TARGET_ZOOM:.1} ({notches}, {zoom_outs}/4)"
                     ),
                 );
-                if let Some(bm) = Self::capture_bigmap_after_zoom(host, w, h, -5, 220)?
+                if let Some(bm) = Self::capture_bigmap_after_zoom_to(
+                    host,
+                    w,
+                    h,
+                    est_zoom,
+                    BIGMAP_ZOOM_OUT_TARGET_ZOOM,
+                    notches,
+                    240,
+                )?
                     && bm.inliers >= 12
                 {
                     bigmap = bm;
@@ -311,33 +387,30 @@ impl TpTask {
                         && bm.inliers >= 12
                     {
                         bm
-                    } else if let Some(bm) = Self::capture_bigmap_after_zoom(host, w, h, -5, 240)?
+                    } else if let Some(bm) = Self::capture_bigmap_after_zoom(host, w, h, -12, 260)?
                         && bm.inliers >= 12
                     {
                         bm
-                    } else if let Some(bm) = Self::capture_bigmap_after_zoom(host, w, h, 3, 240)?
+                    } else if let Some(bm) = Self::capture_bigmap_after_zoom(host, w, h, -12, 260)?
                         && bm.inliers >= 12
                     {
                         bm
                     } else if is_teyvat && !recovery_reanchored {
                         recovery_reanchored = true;
-                        let target_anchor = crate::tp_db::infer_teyvat_country(tp_x as f32, tp_y as f32)
-                            .and_then(|(name, _)| {
-                                crate::planner::TEYVAT_COUNTRY_ANCHORS
-                                    .iter()
-                                    .find(|a| a.name == name)
-                            })
+                        let target_anchor = Self::closest_country_anchor(tp_x, tp_y)
                             .or_else(|| should_switch_country(None, tp_x, tp_y));
                         if let Some(anchor) = target_anchor
                             && Self::switch_country_map(host, anchor, w, h)?
                         {
+                            // 重切地区后允许重新缩小视野，避免在低缩放下再次拖入空白海域。
+                            zoom_outs = 0;
                             host.sleep_ms(300);
                             if let Some(bm) = host.capture_bigmap()?
                                 && bm.inliers >= 12
                             {
                                 bm
                             } else if let Some(bm) =
-                                Self::capture_bigmap_after_zoom(host, w, h, -5, 240)?
+                                Self::capture_bigmap_after_zoom(host, w, h, -12, 260)?
                                 && bm.inliers >= 12
                             {
                                 bm
@@ -602,7 +675,7 @@ impl TpTask {
                 }
             }
 
-            host.mouse_wheel(-5);
+            host.mouse_wheel_zoom(-10);
             host.sleep_ms(850);
         }
         Err(format!(
@@ -862,4 +935,15 @@ enum ConfirmPanelOutcome {
     Confirmed,
     AddPinPopup,
     NotFound,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TpTask;
+
+    #[test]
+    fn closest_country_anchor_prefers_nod_krai_for_resort() {
+        let anchor = TpTask::closest_country_anchor(13616.8, 380.3).expect("anchor");
+        assert_eq!(anchor.name, "挪德卡莱");
+    }
 }

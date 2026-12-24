@@ -46,6 +46,16 @@ pub(super) fn delay_scale_to_idx(scale: f32) -> i32 {
     ((scale.clamp(0.2, 3.0) / 0.2).round() as i32 - 1).clamp(0, 14)
 }
 
+pub(super) fn map_zoom_wheel_speed_to_idx(interval_ms: u64) -> i32 {
+    match interval_ms {
+        0..=2 => 4,
+        3..=6 => 3,
+        7..=11 => 2,
+        12..=17 => 1,
+        _ => 0,
+    }
+}
+
 macro_rules! sync_field {
     ($prev:expr, $cond:expr, $body:block) => {
         if $prev.is_none_or(|p| $cond(p)) {
@@ -464,6 +474,16 @@ pub(super) fn hydrate_config_drafts(w: &AppWindow, cfg: &CoreConfig, prev: Optio
     );
     sync_field!(
         prev,
+        |p: &CoreConfig| p.map_zoom_wheel_interval_ms != cfg.map_zoom_wheel_interval_ms,
+        {
+            w.global::<SettingsStore>()
+                .set_map_zoom_wheel_speed_idx(map_zoom_wheel_speed_to_idx(
+                    cfg.map_zoom_wheel_interval_ms,
+                ));
+        }
+    );
+    sync_field!(
+        prev,
         |p: &CoreConfig| p.enable_e_skill_classify != cfg.enable_e_skill_classify,
         {
             w.global::<SettingsStore>().set_enable_e_skill_classify(cfg.enable_e_skill_classify);
@@ -566,6 +586,18 @@ mod tests {
                 delay_scale_to_idx(crate::callbacks::gemini_delay_scale_from_idx(idx)),
                 idx,
                 "round-trip failed for idx={idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_zoom_wheel_speed_round_trips_for_all_presets() {
+        for idx in 0..=4 {
+            let ms = crate::callbacks::map_zoom_wheel_interval_from_idx(idx);
+            assert_eq!(
+                map_zoom_wheel_speed_to_idx(ms),
+                idx,
+                "round-trip failed for idx={idx} (ms={ms})"
             );
         }
     }

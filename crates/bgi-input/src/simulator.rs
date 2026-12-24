@@ -521,10 +521,17 @@ pub fn mouse_drag_client_raw(
 }
 
 pub fn mouse_wheel(notches: i32) {
+    mouse_wheel_with_interval(notches, 20, 20);
+}
+
+/// 发送指定格数的垂直滚轮事件，支持自定义格间延迟与单批最大格数。
+pub fn mouse_wheel_with_interval(notches: i32, interval_ms: u64, max_count: i32) {
     if notches == 0 {
         return;
     }
-    let count = notches.abs().min(20);
+    let cap = max_count.clamp(1, 60);
+    let count = notches.abs().min(cap);
+    let interval_ms = interval_ms.min(50);
     let delta = if notches > 0 {
         WHEEL_DELTA_NOTCH
     } else {
@@ -532,8 +539,8 @@ pub fn mouse_wheel(notches: i32) {
     } as u32;
     for i in 0..count {
         send_mouse(MOUSEEVENTF_WHEEL, 0, 0, delta);
-        if i + 1 < count {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        if interval_ms > 0 && i + 1 < count {
+            std::thread::sleep(std::time::Duration::from_millis(interval_ms));
         }
     }
 }

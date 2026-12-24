@@ -24,6 +24,23 @@ use crate::mining_host::{
 static LIVE_TELEPORT_MODE: AtomicU8 = AtomicU8::new(0);
 static LIVE_GEMINI_TP_OP_DELAY_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static LIVE_GEMINI_TP_RECOG_DELAY_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static LIVE_MAP_ZOOM_WHEEL_INTERVAL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(15);
+
+pub(crate) fn normalize_map_zoom_wheel_interval_ms(interval_ms: u64) -> u64 {
+    interval_ms.min(50)
+}
+
+pub(crate) fn set_live_map_zoom_wheel_interval_ms(interval_ms: u64) {
+    LIVE_MAP_ZOOM_WHEEL_INTERVAL_MS.store(
+        normalize_map_zoom_wheel_interval_ms(interval_ms),
+        Ordering::Relaxed,
+    );
+}
+
+pub(crate) fn live_map_zoom_wheel_interval_ms() -> u64 {
+    LIVE_MAP_ZOOM_WHEEL_INTERVAL_MS.load(Ordering::Relaxed)
+}
 
 pub(crate) fn normalize_gemini_delay_scale(scale: f32) -> f32 {
     if !scale.is_finite() {
@@ -896,6 +913,11 @@ impl PathingHost for CorePathingHost {
     fn mouse_wheel(&mut self, notches: i32) {
         let _pause = self.pauses.pause().expect("pause owner overflow");
         bgi_input::mouse_wheel(notches);
+    }
+
+    fn mouse_wheel_zoom(&mut self, notches: i32) {
+        let _pause = self.pauses.pause().expect("pause owner overflow");
+        bgi_input::mouse_wheel_with_interval(notches, live_map_zoom_wheel_interval_ms(), 40);
     }
 
     fn detect_bigmap_layer_buttons(&mut self) -> Result<BigMapLayerButtons, String> {

@@ -142,6 +142,7 @@ pub enum CoreCommand {
         op_delay_scale: f32,
         recog_delay_scale: f32,
     },
+    SetMapZoomWheelIntervalMs(u64),
     SetEnableESkillClassify(bool),
     RefreshPaths,
     SelectPath {

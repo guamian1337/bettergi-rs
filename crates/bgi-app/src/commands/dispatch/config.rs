@@ -335,6 +335,17 @@ pub(super) async fn try_handle(
             );
             Ok(())
         }
+        CoreCommand::SetMapZoomWheelIntervalMs(interval_ms) => {
+            let clamped = crate::pathing_host::normalize_map_zoom_wheel_interval_ms(interval_ms);
+            snapshot.config.map_zoom_wheel_interval_ms = clamped;
+            crate::pathing_host::set_live_map_zoom_wheel_interval_ms(clamped);
+            core.emit_log(
+                LogLevel::Info,
+                "Config",
+                format!("大地图滚轮缩放间隔已设为: {clamped}ms/格（即时生效）"),
+            );
+            Ok(())
+        }
         CoreCommand::SetEnableESkillClassify(enabled) => {
             snapshot.config.enable_e_skill_classify = enabled;
             core.emit_log(

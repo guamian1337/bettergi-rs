@@ -84,6 +84,15 @@ pub(super) fn wire_settings(
                         },
                     );
                 }
+                let zoom_wheel_ms = map_zoom_wheel_interval_from_idx(
+                    w.global::<SettingsStore>().get_map_zoom_wheel_speed_idx(),
+                );
+                if zoom_wheel_ms != cur_cfg.map_zoom_wheel_interval_ms {
+                    st.send_cmd_silent(
+                        "设置大地图滚轮缩放速度",
+                        CoreCommand::SetMapZoomWheelIntervalMs(zoom_wheel_ms),
+                    );
+                }
                 let e_cls = w.global::<SettingsStore>().get_enable_e_skill_classify();
                 if e_cls != cur_cfg.enable_e_skill_classify {
                     st.send_cmd_silent("设置 E 技能分类", CoreCommand::SetEnableESkillClassify(e_cls));
@@ -204,6 +213,16 @@ pub(crate) fn gemini_delay_scale_from_idx(idx: i32) -> f32 {
     (scale * 10.0).round() / 10.0
 }
 
+pub(crate) fn map_zoom_wheel_interval_from_idx(idx: i32) -> u64 {
+    match idx {
+        0 => 20,
+        2 => 8,
+        3 => 4,
+        4 => 0,
+        _ => 15,
+    }
+}
+
 fn delay_scales_changed(op_scale: f32, cur_op: f32, recog_scale: f32, cur_recog: f32) -> bool {
     (op_scale - cur_op).abs() > 1e-3 || (recog_scale - cur_recog).abs() > 1e-3
 }
@@ -211,8 +230,9 @@ fn delay_scales_changed(op_scale: f32, cur_op: f32, recog_scale: f32, cur_recog:
 #[cfg(test)]
 mod tests {
     use super::{
-        delay_scales_changed, gemini_delay_scale_from_idx, ocr_backend_from_idx,
-        teleport_mode_from_idx, ui_render_mode_from_idx, wgc_readback_mode_from_idx,
+        delay_scales_changed, gemini_delay_scale_from_idx, map_zoom_wheel_interval_from_idx,
+        ocr_backend_from_idx, teleport_mode_from_idx, ui_render_mode_from_idx,
+        wgc_readback_mode_from_idx,
     };
 
     #[test]
@@ -243,6 +263,16 @@ mod tests {
         assert!(!delay_scales_changed(1.0, 1.0005, 2.0, 1.9995));
         assert!(delay_scales_changed(1.2, 1.0, 2.0, 2.0));
         assert!(delay_scales_changed(1.0, 1.0, 2.2, 2.0));
+    }
+
+    #[test]
+    fn map_zoom_wheel_interval_maps_expected_presets() {
+        assert_eq!(map_zoom_wheel_interval_from_idx(0), 20);
+        assert_eq!(map_zoom_wheel_interval_from_idx(1), 15);
+        assert_eq!(map_zoom_wheel_interval_from_idx(2), 8);
+        assert_eq!(map_zoom_wheel_interval_from_idx(3), 4);
+        assert_eq!(map_zoom_wheel_interval_from_idx(4), 0);
+        assert_eq!(map_zoom_wheel_interval_from_idx(99), 15);
     }
 }
 

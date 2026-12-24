@@ -195,6 +195,12 @@ impl<H: PathingHost> PathingHost for FaultHost<H> {
         }
     }
 
+    fn mouse_wheel_zoom(&mut self, notches: i32) {
+        if self.injector.check(FaultBoundary::Input).is_ok() {
+            self.inner.mouse_wheel_zoom(notches);
+        }
+    }
+
     fn detect_bigmap_layer_buttons(&mut self) -> Result<BigMapLayerButtons, String> {
         self.injector.check(FaultBoundary::Capture)?;
         self.inner.detect_bigmap_layer_buttons()

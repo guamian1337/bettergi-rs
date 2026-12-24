@@ -42,7 +42,9 @@ use crate::{PathingTaskFile, Waypoint};
 
 const BIGMAP_CLICK_MAX_ZOOM: f32 = 3.4;
 const BIGMAP_CLICK_TARGET_ZOOM: f32 = 2.4;
+const BIGMAP_ZOOM_OUT_TARGET_ZOOM: f32 = 5.4;
 const BIGMAP_ZOOM_PER_NOTCH: f32 = 0.085;
+const BIGMAP_MAX_WHEEL_BATCH: f32 = 36.0;
 
 /// 对齐 C# RetryException 语义（PathExecutor.cs:656/:672/:810/:897 + Avatar.cs:151/:224）：
 /// 仅「3 次卡死」「单点超时」「神像复活恢复」「战斗游泳恢复」「回血完成后重试」
@@ -241,6 +243,10 @@ pub trait PathingHost {
     fn mouse_left_click_client(&mut self, x: i32, y: i32);
     fn mouse_drag_client(&mut self, x1: i32, y1: i32, x2: i32, y2: i32);
     fn mouse_wheel(&mut self, notches: i32);
+    /// 大地图缩放专用滚轮（默认回退到 `mouse_wheel`，宿主可接入可配置的滚轮速度）。
+    fn mouse_wheel_zoom(&mut self, notches: i32) {
+        self.mouse_wheel(notches);
+    }
     fn detect_bigmap_layer_buttons(&mut self) -> Result<BigMapLayerButtons, String> {
         Ok(BigMapLayerButtons::default())
     }

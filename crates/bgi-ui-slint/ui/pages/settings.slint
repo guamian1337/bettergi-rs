@@ -314,6 +314,35 @@ export component SettingsPage inherits VerticalLayout {
                         }
                     }
 
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "大地图滚轮速度";
+                            width: 108px;
+                            font-size: Theme.font-body;
+                            font-weight: 600;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                        BgiSubTabBar {
+                            for item in [
+                                { label: "稳健 20ms", val: 0 },
+                                { label: "默认 15ms", val: 1 },
+                                { label: "较快 8ms", val: 2 },
+                                { label: "快速 4ms", val: 3 },
+                                { label: "极速 0ms", val: 4 },
+                            ] : BgiSubTab {
+                                label: item.label;
+                                active: SettingsStore.map-zoom-wheel-speed-idx == item.val;
+                                clicked => {
+                                    SettingsStore.map-zoom-wheel-speed-idx = item.val;
+                                    SettingsStore.save-general-settings();
+                                }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+
                     if SettingsStore.teleport-mode-idx == 1 : Rectangle {
                         border-radius: Theme.radius-block;
                         background: Theme.bg-card-alt;

@@ -8,9 +8,12 @@ use super::delay_profile::GeminiDelayProfile;
 use super::safe_zone::TeleportClickSafeZone;
 
 pub const DEFAULT_ZOOM_PER_NOTCH: f32 = 0.085;
-pub const SLIDER_X_1080: f32 = 62.0;
-pub const SLIDER_TOP_Y_1080: f32 = 425.0;
-pub const SLIDER_BOTTOM_Y_1080: f32 = 685.0;
+/// 1080p 实测左侧缩放滑块中心 X（菱形与 +/- 按钮均对齐 x=47.5，对齐截图实测）。
+pub const SLIDER_X_1080: f32 = 47.5;
+/// 1080p 左侧缩放轨道顶端 Y（zoom=1.0，对应茶包版 TpConfig.ZoomStartY = 468）。
+pub const SLIDER_TOP_Y_1080: f32 = 468.0;
+/// 1080p 左侧缩放轨道底端 Y（zoom=6.0，对应茶包版 TpConfig.ZoomEndY = 612）。
+pub const SLIDER_BOTTOM_Y_1080: f32 = 612.0;
 
 #[derive(Debug, Clone)]
 pub struct MapZoomExecutor {
@@ -53,6 +56,18 @@ impl MapZoomExecutor {
         SLIDER_TOP_Y_1080 + (SLIDER_BOTTOM_Y_1080 - SLIDER_TOP_Y_1080) * t
     }
 
+    /// Maps a zoom level in `[1.0, 6.0]` to client coordinates on the left-edge,
+    /// vertically centered zoom slider (handles ultrawide/non-16:9 aspect ratios).
+    pub fn slider_client_pos(zoom: f32, width: u32, height: u32) -> (i32, i32) {
+        let w = width.max(1) as f32;
+        let h = height.max(1) as f32;
+        let scale = (w / 1920.0).min(h / 1080.0);
+        let y1080 = Self::slider_y_for_zoom(zoom);
+        let x = (SLIDER_X_1080 * scale).round() as i32;
+        let y = (h * 0.5 + (y1080 - 540.0) * scale).round() as i32;
+        (x, y)
+    }
+
     /// Zooms the big map toward `target_zoom`, choosing wheel or left-side slider drag.
     pub fn zoom_to<H: PathingHost + ?Sized>(
         &mut self,
@@ -73,11 +88,9 @@ impl MapZoomExecutor {
         let notches_abs = notches_f.abs().round() as i32;
 
         if delta.abs() > 1.1 || notches_abs > 10 {
-            // Large zoom jump: drag left-side vertical slider at x1080 = 62.0.
-            let y1_1080 = Self::slider_y_for_zoom(cur_zoom);
-            let y2_1080 = Self::slider_y_for_zoom(target_zoom);
-            let (x1, y1) = TeleportClickSafeZone::scale_1080_to_client(SLIDER_X_1080, y1_1080, w, h);
-            let (x2, y2) = TeleportClickSafeZone::scale_1080_to_client(SLIDER_X_1080, y2_1080, w, h);
+            // Large zoom jump: drag left-side vertical slider (calibrated center x1080 = 47.5, y = 468..612).
+            let (x1, y1) = Self::slider_client_pos(cur_zoom, w, h);
+            let (x2, y2) = Self::slider_client_pos(target_zoom, w, h);
             host.on_log(
                 LogLevel::Info,
                 format!(
@@ -89,12 +102,25 @@ impl MapZoomExecutor {
                 y1,
                 x2,
                 y2,
-                10,
+                8,
                 profile.drag_step_delay_ms(),
                 profile.drag_hold_before_up_ms(),
             );
             host.sleep_ms(profile.after_zoom_settle_ms());
-            return host.capture_bigmap();
+            let after_opt = host.capture_bigmap()?;
+            if let Some(after) = &after_opt
+                && after.inliers >= 12
+                && (TeleportClickSafeZone::get_effective_zoom(&after.projection) - cur_zoom).abs()
+                    >= 0.15
+            {
+                return Ok(after_opt);
+            }
+            host.on_log(
+                LogLevel::Warn,
+                format!(
+                    "GeminiZoom: 滑块缩放未检测到有效变化，回退滚轮缩放 ({cur_zoom:.2} -> {target_zoom:.2})"
+                ),
+            );
         }
 
         let notches = notches_f.round().clamp(-10.0, 10.0) as i32;
@@ -112,7 +138,7 @@ impl MapZoomExecutor {
         );
         host.mouse_move_client(cx, cy);
         host.sleep_ms(20);
-        host.mouse_wheel(notches);
+        host.mouse_wheel_zoom(notches);
         host.sleep_ms(profile.after_zoom_settle_ms());
 
         let after_opt = host.capture_bigmap()?;
@@ -140,5 +166,22 @@ mod tests {
         let before = z.zoom_per_notch;
         z.calibrate(1, 5.0);
         assert_eq!(z.zoom_per_notch, before);
+    }
+
+    #[test]
+    fn slider_client_pos_matches_1080p_and_ultrawide_calibration() {
+        assert_eq!(MapZoomExecutor::slider_client_pos(1.0, 1920, 1080), (48, 468));
+        assert_eq!(MapZoomExecutor::slider_client_pos(6.0, 1920, 1080), (48, 612));
+        // 实测 screenshot: z=3.37 -> y≈534.6, z=5.13 -> y≈584.7
+        let (_, y337) = MapZoomExecutor::slider_client_pos(3.37, 1920, 1080);
+        let (_, y513) = MapZoomExecutor::slider_client_pos(5.13, 1920, 1080);
+        assert!((y337 - 535).abs() <= 2, "got {y337}");
+        assert!((y513 - 585).abs() <= 2, "got {y513}");
+        // 超宽屏 2560x1080：按左边缘垂直居中 anchors，scale=1.0
+        assert_eq!(MapZoomExecutor::slider_client_pos(1.0, 2560, 1080), (48, 468));
+        // 2K 2560x1440：scale = 4/3
+        let (x2k, y2k) = MapZoomExecutor::slider_client_pos(1.0, 2560, 1440);
+        assert_eq!(x2k, 63);
+        assert_eq!(y2k, 624);
     }
 }

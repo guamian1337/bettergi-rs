@@ -302,7 +302,7 @@ impl GeminiTpTask {
         for notches in [-5, 3] {
             host.mouse_move_client(cx, cy);
             host.sleep_ms(20);
-            host.mouse_wheel(notches);
+            host.mouse_wheel_zoom(notches);
             host.sleep_ms(profile.after_zoom_settle_ms());
             if let Ok(layers) = host.detect_bigmap_layer_buttons()
                 && let Some((gx, gy)) = layers.to_ground
@@ -391,7 +391,7 @@ impl GeminiTpTask {
                     continue;
                 }
             }
-            host.mouse_wheel(-5);
+            host.mouse_wheel_zoom(-10);
             host.sleep_ms(profile.after_zoom_settle_ms());
         }
         Err(format!(
