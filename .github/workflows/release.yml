@@ -1,0 +1,274 @@
+name: Release Build
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: '创建/更新 GitHub Release（仅建议正式发版时勾选）'
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: '标记为 Prerelease'
+        required: false
+        type: boolean
+        default: false
+      include_vc_redist:
+        description: '附带 vc_redist.x64.exe（需 runner 上存在 VS Redist）'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  OPENCV_VERSION: '5.1.0'
+  OPENCV_URL: 'https://github.com/opencv/opencv/releases/download/5.1.0/opencv-5.1.0-windows.exe'
+  OPENCV_SHA256: '7f3365154dcc3543eb75855e9dd1e144e94c7f666be16ed2e563faa5d93b0b7b'
+  ORT_VERSION: '1.32.0'
+  ORT_URL: 'https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip'
+  ORT_SHA256: 'aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127'
+  GAMETASK_REPO: 'https://github.com/babalae/better-genshin-impact.git'
+
+jobs:
+  build-windows-x64:
+    name: Build & Package (windows-x64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate version
+        id: meta
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content -LiteralPath "Cargo.toml" -Raw -Encoding UTF8
+          if ($cargoToml -notmatch '(?ms)^\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+            throw "无法从 Cargo.toml 解析 [workspace.package].version"
+          }
+          $cargoVersion = $Matches[1]
+          $isTag = "${{ github.event_name }}" -eq "push" -and "${{ github.ref }}" -like "refs/tags/v*"
+          if ($isTag) {
+            $tagName = "${{ github.ref_name }}"
+            $tagVersion = $tagName.TrimStart('v')
+            if ($tagVersion -ne $cargoVersion) {
+              throw "Tag 版本 ($tagVersion) 与 Cargo.toml workspace version ($cargoVersion) 不一致！"
+            }
+            $releaseTag = $tagName
+            $version = $tagVersion
+          } else {
+            $version = $cargoVersion
+            $releaseTag = "v$cargoVersion"
+          }
+          $zipName = "bettergi-rs-v$version-windows-x64.zip"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$releaseTag" >> $env:GITHUB_OUTPUT
+          "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+          "is_tag=$($isTag.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          Write-Host "[OK] Version=$version, Tag=$releaseTag, Zip=$zipName, IsTag=$isTag"
+
+      - name: Ensure LLVM / libclang
+        id: llvm
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "libclang.dll") -PathType Leaf)) {
+            Write-Host "libclang.dll not found at $llvmBin, installing LLVM via Chocolatey..."
+            choco install llvm -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "安装 LLVM 失败 (exit=$LASTEXITCODE)"
+            }
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "libclang.dll") -PathType Leaf)) {
+            throw "仍未找到 libclang.dll: $llvmBin"
+          }
+          "LIBCLANG_PATH=$llvmBin" >> $env:GITHUB_ENV
+          Write-Host "[OK] libclang.dll ready at $llvmBin"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-dist-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-dist-${{ runner.os }}-
+
+      - name: Cache native deps (OpenCV & ONNX Runtime)
+        id: cache-native
+        uses: actions/cache@v4
+        with:
+          path: |
+            vendor/opencv51/opencv/build/include
+            vendor/opencv51/opencv/build/x64/vc16
+            vendor/opencv51/opencv/build/etc/licenses
+            vendor/opencv51/opencv/LICENSE.txt
+            vendor/ort/onnxruntime.dll
+          key: native-deps-opencv-${{ env.OPENCV_VERSION }}-ort-${{ env.ORT_VERSION }}
+
+      - name: Download & extract OpenCV 5.1.0 and ONNX Runtime 1.32.0
+        if: steps.cache-native.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tmpDir = Join-Path $env:RUNNER_TEMP "bgi-native-dl"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+
+          # OpenCV 5.1.0 Windows SDK
+          $cvExe = Join-Path $tmpDir "opencv-$($env:OPENCV_VERSION)-windows.exe"
+          Write-Host "[DOWNLOAD] OpenCV $($env:OPENCV_VERSION) <- $($env:OPENCV_URL)"
+          curl.exe -fsSL -o $cvExe "$($env:OPENCV_URL)"
+          if ($LASTEXITCODE -ne 0) { throw "下载 OpenCV 失败" }
+          $cvHash = (Get-FileHash -LiteralPath $cvExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($cvHash -ne "$($env:OPENCV_SHA256)".ToLowerInvariant()) {
+            throw "OpenCV SHA256 校验失败: got=$cvHash expected=$($env:OPENCV_SHA256)"
+          }
+          New-Item -ItemType Directory -Force -Path "vendor\opencv51" | Out-Null
+          7z x $cvExe -ovendor\opencv51 -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "解压 OpenCV 失败" }
+          if (-not (Test-Path "vendor\opencv51\opencv\build\x64\vc16\lib\opencv_world510.lib")) {
+            throw "OpenCV SDK 布局不符合预期：未找到 vendor\opencv51\opencv\build\x64\vc16\lib\opencv_world510.lib"
+          }
+          if (-not (Test-Path "vendor\opencv51\opencv\build\x64\vc16\bin\opencv_world510.dll")) {
+            throw "OpenCV SDK 布局不符合预期：未找到 vendor\opencv51\opencv\build\x64\vc16\bin\opencv_world510.dll"
+          }
+
+          # ONNX Runtime 1.32.0
+          $ortZip = Join-Path $tmpDir "onnxruntime-win-x64-$($env:ORT_VERSION).zip"
+          Write-Host "[DOWNLOAD] ONNX Runtime $($env:ORT_VERSION) <- $($env:ORT_URL)"
+          curl.exe -fsSL -o $ortZip "$($env:ORT_URL)"
+          if ($LASTEXITCODE -ne 0) { throw "下载 ONNX Runtime 失败" }
+          $ortHash = (Get-FileHash -LiteralPath $ortZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($ortHash -ne "$($env:ORT_SHA256)".ToLowerInvariant()) {
+            throw "ONNX Runtime SHA256 校验失败: got=$ortHash expected=$($env:ORT_SHA256)"
+          }
+          $ortExtract = Join-Path $tmpDir "ort-extract"
+          Expand-Archive -LiteralPath $ortZip -DestinationPath $ortExtract -Force
+          $ortDll = Get-ChildItem -LiteralPath $ortExtract -Recurse -Filter "onnxruntime.dll" -File | Select-Object -First 1
+          if (-not $ortDll) { throw "ONNX Runtime 压缩包中未找到 onnxruntime.dll" }
+          New-Item -ItemType Directory -Force -Path "vendor\ort" | Out-Null
+          Copy-Item -LiteralPath $ortDll.FullName -Destination "vendor\ort\onnxruntime.dll" -Force
+
+          Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host "[OK] Native dependencies verified and extracted."
+
+      - name: Cache NuGet asset packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-assets-${{ hashFiles('scripts/setup_nuget_assets.ps1') }}
+
+      - name: Sync NuGet assets & upstream GameTask subset
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $csTmp = Join-Path $env:RUNNER_TEMP "bgi-cs-gametask"
+          if (Test-Path -LiteralPath $csTmp) {
+            Remove-Item -LiteralPath $csTmp -Recurse -Force
+          }
+          Write-Host "[CLONE] Sparse GameTask subset from $($env:GAMETASK_REPO)"
+          git clone --depth 1 --filter=blob:none --sparse "$($env:GAMETASK_REPO)" $csTmp
+          if ($LASTEXITCODE -ne 0) { throw "克隆上游 GameTask 失败" }
+          git -C $csTmp sparse-checkout set `
+            BetterGenshinImpact/GameTask/AutoBoss/Assets `
+            BetterGenshinImpact/GameTask/AutoLeyLineOutcrop/Assets `
+            BetterGenshinImpact/GameTask/AutoTrackPath/Assets `
+            BetterGenshinImpact/GameTask/Common/Element/Assets/Json
+          if ($LASTEXITCODE -ne 0) { throw "sparse-checkout GameTask 失败" }
+
+          .\scripts\setup_nuget_assets.ps1 -GameTaskSourceDir (Join-Path $csTmp "BetterGenshinImpact\GameTask")
+          Remove-Item -LiteralPath $csTmp -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Generate .cargo/config.toml
+        shell: pwsh
+        run: |
+          .\scripts\setup_native_deps.ps1
+
+      - name: Build release binary (--profile dist)
+        shell: pwsh
+        run: |
+          cargo build --profile dist -p bgi-app --locked
+
+      - name: Package distribution bundle & checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgDir = "dist\package"
+          $pkgParams = @{
+            Profile          = "dist"
+            OutputDir        = $pkgDir
+            AllowCleanOutput = $true
+            SkipUnusedModels = $true
+          }
+          if ("${{ inputs.include_vc_redist }}" -eq "true") {
+            $pkgParams.IncludeVcRedist = $true
+          }
+          .\scripts\package_dist.ps1 @pkgParams
+
+          $zipPath = "dist\${{ steps.meta.outputs.zip_name }}"
+          if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+          7z a -tzip -mx=5 $zipPath ".\$pkgDir\*" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "压缩分发包失败" }
+
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = "$zipPath.sha256"
+          [System.IO.File]::WriteAllText($shaPath, "$hash  ${{ steps.meta.outputs.zip_name }}`n", (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host "[OK] Created $zipPath (SHA256=$hash)"
+
+      - name: Upload PDB symbols artifact (internal)
+        uses: actions/upload-artifact@v4
+        with:
+          name: bettergi-rs-v${{ steps.meta.outputs.version }}-windows-x64-pdb
+          path: target/dist/bettergi.pdb
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload release zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bettergi-rs-v${{ steps.meta.outputs.version }}-windows-x64
+          path: |
+            dist/${{ steps.meta.outputs.zip_name }}
+            dist/${{ steps.meta.outputs.zip_name }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create or update GitHub Release
+        if: steps.meta.outputs.is_tag == 'true' || inputs.create_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: BetterGI-RS ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ inputs.prerelease == true }}
+          generate_release_notes: true
+          files: |
+            dist/${{ steps.meta.outputs.zip_name }}
+            dist/${{ steps.meta.outputs.zip_name }}.sha256
+          body: |
+            ### 运行前置条件（Windows 10/11 x64）
+            - **Microsoft Visual C++ 2015–2022 Redistributable (x64)**
+            - **Media Feature Pack**（仅 Windows 10/11 N/KN 版需要）
+            - **Microsoft Edge WebView2 Runtime**（仅启用 `HtmlMask` 时需要）
+            - 无 GPU / 虚拟机 / 驱动异常可使用 `--software-ui` 强制 CPU 渲染
+
+            > 说明：CI 包使用公开 NuGet 包 `BetterGI.Assets.Model 1.0.41`（内置 `PP-OCRv6_small_*`），运行时会自动回退使用 `small` 模型。
