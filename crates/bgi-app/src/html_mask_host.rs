@@ -315,6 +315,27 @@ pub(crate) fn close_window(id: &str) -> bool {
     }
 }
 
+pub(crate) fn close_all_and_wait(timeout: Duration) {
+    let states: Vec<Arc<HtmlWindowState>> = {
+        let mut guard = registry().lock().unwrap();
+        guard.drain().map(|(_, s)| s).collect()
+    };
+    for state in &states {
+        state.cleanup_pending();
+        state.post_thread(WM_APP_CLOSE);
+    }
+    if states.is_empty() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if states.iter().all(|s| !s.alive.load(Ordering::Acquire)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub(crate) fn set_click_through(id: &str, enabled: bool) -> Result<(), String> {
     let state = registry()
         .lock()
@@ -556,10 +577,7 @@ fn run_webview_thread(
     };
     state.win_hwnd.store(hwnd.0 as isize, Ordering::Release);
 
-    let data_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("User").join("WebView2Data")))
-        .unwrap_or_else(|| std::env::temp_dir().join("bgi_webview2_data"));
+    let data_dir = crate::config_store::user_dir().join("WebView2Data");
     let _ = std::fs::create_dir_all(&data_dir);
     let mut web_ctx = WebContext::new(Some(data_dir));
 

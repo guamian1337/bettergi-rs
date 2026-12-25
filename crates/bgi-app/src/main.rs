@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod capture_host;
 mod capture_service;
 mod combat_vision;
@@ -34,20 +36,24 @@ mod ui_host;
 mod ui_preview;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use bgi_control::{CoreCommand, UiSnapshot, create_control_bus};
 #[cfg(not(feature = "sys-alloc"))]
 use mimalloc::MiMalloc;
-use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, WPARAM,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, GetSystemMetrics, KillTimer, MSG, PM_REMOVE, PeekMessageW,
-    PostThreadMessageW, SM_REMOTESESSION, SetTimer, TranslateMessage, WM_QUIT, WM_TIMER,
+    DispatchMessageW, GetMessageW, GetSystemMetrics, KillTimer, MB_ICONINFORMATION, MB_OK, MSG,
+    MessageBoxW, PM_REMOVE, PeekMessageW, PostThreadMessageW, SM_REMOTESESSION, SetTimer,
+    TranslateMessage, WM_QUIT, WM_TIMER,
 };
+use windows::core::{PCWSTR, w};
 
 use crate::core::spawn_core_actor;
 use crate::tray::{TrayHost, WM_APP_CAPTURE_ONCE, WM_APP_EMERGENCY_STOP, WM_APP_OPEN_UI};
@@ -62,6 +68,41 @@ static GLOBAL: MiMalloc = MiMalloc;
 static GLOBAL: std::alloc::System = std::alloc::System;
 
 const OVERLAY_SYNC_TIMER_ID: usize = 9001;
+const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\BetterGI_RS_SingleInstance";
+
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+enum SingleInstanceResult {
+    Acquired(SingleInstanceGuard),
+    AlreadyExists,
+    Error(String),
+}
+
+fn acquire_single_instance_mutex(name: &str) -> SingleInstanceResult {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = match unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) } {
+        Ok(h) => h,
+        Err(err) => return SingleInstanceResult::Error(err.to_string()),
+    };
+    let last_err = unsafe { GetLastError() };
+    if last_err == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return SingleInstanceResult::AlreadyExists;
+    }
+    SingleInstanceResult::Acquired(SingleInstanceGuard(handle))
+}
 
 struct CliArgs {
     start_minimized: bool,
@@ -164,6 +205,25 @@ fn main() {
 
     let cli = parse_cli_args();
     config_store::init_data_dir(cli.profile.as_deref(), cli.data_dir.as_deref());
+    let (_single_instance, single_instance_err) = if !config_store::has_custom_data_dir() {
+        match acquire_single_instance_mutex(SINGLE_INSTANCE_MUTEX_NAME) {
+            SingleInstanceResult::Acquired(guard) => (Some(guard), None),
+            SingleInstanceResult::AlreadyExists => {
+                unsafe {
+                    let _ = MessageBoxW(
+                        None,
+                        w!("BetterGI-RS 已在运行中，请查看系统托盘图标。\n如需多开，请传入 --profile 或 --data-dir 参数。"),
+                        w!("BetterGI-RS"),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+                return;
+            }
+            SingleInstanceResult::Error(err) => (None, Some(err)),
+        }
+    } else {
+        (None, None)
+    };
     config_store::ensure_app_directories_and_migrate();
     let persisted_config_path = config_store::config_path();
     let (initial_config, config_load_error) =
@@ -178,6 +238,9 @@ fn main() {
     };
     let (client, dispatcher, core_endpoint) = create_control_bus(initial_snapshot.clone());
     let _log_guard = logging::init_logging(core_endpoint.log_publisher());
+    if let Some(err) = single_instance_err {
+        tracing::warn!("创建单实例互斥体失败（继续运行）: {err}");
+    }
     match &backend_decision {
         SlintBackendDecision::EnvOverride(val) => {
             tracing::info!("检测到环境变量 SLINT_BACKEND={val}，已优先使用（忽略 ui_render_mode 配置）");
@@ -211,7 +274,9 @@ fn main() {
         );
     }
     tracing::info!(
-        "BetterGI 启动 (PID={}, 数据目录: {}, 日志目录: {})",
+        "BetterGI v{} ({}) 启动 (PID={}, 数据目录: {}, 日志目录: {})",
+        env!("CARGO_PKG_VERSION"),
+        if cfg!(debug_assertions) { "debug" } else { "release" },
         std::process::id(),
         config_store::data_root().display(),
         logging::log_dir_path().display()
@@ -221,6 +286,8 @@ fn main() {
 
     let start_minimized = cli.start_minimized;
     let hicon_raw = Arc::new(AtomicIsize::new(0));
+    let tray_available = Arc::new(AtomicBool::new(false));
+    let tray_available_bg = tray_available.clone();
     let mut overlay_reader = client.overlay_reader();
     let tray_reader = client.overlay_reader();
     let dispatcher_bg = dispatcher.clone();
@@ -233,10 +300,11 @@ fn main() {
         .name("bgi-tray-overlay".to_string())
         .spawn(move || {
             let tid = unsafe { GetCurrentThreadId() };
-            let tray = match TrayHost::create(tray_reader, dispatcher_tray) {
+            let tray = match TrayHost::create(tray_reader, dispatcher_tray, tray_available_bg.clone()) {
                 Ok(t) => t,
                 Err(err) => {
-                    tracing::error!("创建系统托盘失败: {err}");
+                    tray_available_bg.store(false, Ordering::Release);
+                    tracing::error!("创建系统托盘失败（关闭主窗口将直接退出）: {err}");
                     let _ = tid_tx.send(tid);
                     return;
                 }
@@ -327,6 +395,7 @@ fn main() {
         client,
         dispatcher.clone(),
         hicon_raw,
+        tray_available,
         Box::new(|| {
             let _ = slint::quit_event_loop();
         }),
@@ -830,6 +899,25 @@ mod mask_hud_tests {
         }
         let img = image::RgbaImage::from_raw(w, h, out_rgba).unwrap();
         img.save(&out_path).unwrap();
+    }
+
+    #[test]
+    fn single_instance_mutex_detects_duplicate_and_releases_on_drop() {
+        let name = format!("Local\\BetterGI_RS_Test_Mutex_{}", std::process::id());
+        let first = match acquire_single_instance_mutex(&name) {
+            SingleInstanceResult::Acquired(g) => g,
+            SingleInstanceResult::AlreadyExists => panic!("expected first acquire to succeed"),
+            SingleInstanceResult::Error(e) => panic!("unexpected mutex error: {e}"),
+        };
+        assert!(matches!(
+            acquire_single_instance_mutex(&name),
+            SingleInstanceResult::AlreadyExists
+        ));
+        drop(first);
+        assert!(matches!(
+            acquire_single_instance_mutex(&name),
+            SingleInstanceResult::Acquired(_)
+        ));
     }
 }
 mod script_host;

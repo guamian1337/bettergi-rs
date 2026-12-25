@@ -509,11 +509,24 @@ impl CameraOrientationCalculator {
 
         let src_stride = src.mat_step()[0];
         let mask_stride = if has_mask { mask.mat_step()[0] } else { 0 };
-        let src_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(src.data(), src_stride * (src.rows() as usize))
-        };
+        let src_rows = src.rows() as usize;
+        let src_cols = src.cols() as usize;
+        let src_min_row = src_cols * channels;
+        let src_ptr = src.data();
+        if src_ptr.is_null() || src_stride < src_min_row {
+            return Ok((0.0, 0.0));
+        }
+        let src_valid_len = (src_rows - 1) * src_stride + src_min_row;
+        let src_bytes: &[u8] = unsafe { std::slice::from_raw_parts(src_ptr, src_valid_len) };
         let mask_bytes: &[u8] = if has_mask {
-            unsafe { std::slice::from_raw_parts(mask.data(), mask_stride * (mask.rows() as usize)) }
+            let mask_rows = mask.rows() as usize;
+            let mask_cols = mask.cols() as usize;
+            let mask_ptr = mask.data();
+            if mask_ptr.is_null() || mask_stride < mask_cols {
+                return Ok((0.0, 0.0));
+            }
+            let mask_valid_len = (mask_rows - 1) * mask_stride + mask_cols;
+            unsafe { std::slice::from_raw_parts(mask_ptr, mask_valid_len) }
         } else {
             &[]
         };
@@ -528,6 +541,18 @@ impl CameraOrientationCalculator {
 
         let lut = &self.exp_lut;
         let lut_scale_div3 = LUT_SCALE / 3.0;
+
+#[derive(Clone, Copy)]
+struct InnerVote {
+    theta_bin: u16,
+    b_out: u8,
+    b_in: u8,
+    inner_weight: f32,
+}
+
+thread_local! {
+    static INNER_VOTES_SCRATCH: std::cell::RefCell<Vec<InnerVote>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
         #[inline(always)]
         #[allow(clippy::too_many_arguments)]
@@ -548,8 +573,11 @@ impl CameraOrientationCalculator {
             gen_ray: &mut [f32; THETA_LENGTH],
             hist_out: &mut [f32; GRAY_BINS],
             hist_in: &mut [f32; GRAY_BINS],
+            inner_votes: &mut Vec<InnerVote>,
         ) {
-            // Pass 1: 物理下界违背度 + 1D 逆 Alpha 直方图 + 切向边缘梯度打分
+            inner_votes.clear();
+            inner_votes.reserve(samples.len());
+            // Pass 1: 物理下界违背度 + 1D 逆 Alpha 直方图 + 切向边缘梯度打分（同时缓存 Pass 2 所需的有效内圈投票）
             for s in samples {
                 let bin = s.theta_bin as usize;
                 let sy = s.y as usize;
@@ -576,10 +604,24 @@ impl CameraOrientationCalculator {
 
                     let b_out = ((v_out * (1.0 / 8.0)) as usize).min(GRAY_BINS - 1);
                     hist_out[b_out] += s.inner_weight_norm;
-                    if v_in >= 0.0 {
+                    let cached_b_in = if v_in >= 0.0 {
                         let b_in = ((v_in * (1.0 / 8.0)) as usize).min(GRAY_BINS - 1);
                         hist_in[b_in] += s.inner_weight_norm;
-                    }
+                        b_in as u8
+                    } else {
+                        u8::MAX
+                    };
+                    let cached_b_out = if v_out > 250.0 {
+                        u8::MAX
+                    } else {
+                        b_out as u8
+                    };
+                    inner_votes.push(InnerVote {
+                        theta_bin: s.theta_bin,
+                        b_out: cached_b_out,
+                        b_in: cached_b_in,
+                        inner_weight: s.inner_weight_norm,
+                    });
                 }
 
                 let ym = s.ym as usize;
@@ -662,96 +704,85 @@ impl CameraOrientationCalculator {
                 }
             }
 
-            // Pass 2: 1D 32-bin 逆 Alpha 区域生成一致性投票
-            for s in samples {
-                if s.inner_weight_norm <= 0.0 {
-                    continue;
-                }
-                let sy = s.y as usize;
-                let sx = s.x as usize;
-                if has_mask && mask_bytes[sy * mask_stride + sx] != 0 {
-                    continue;
-                }
-                let center_off = sy * src_stride + sx * channels;
-                let gray_raw = 0.114 * (src_bytes[center_off] as f32)
-                    + 0.587 * (src_bytes[center_off + 1] as f32)
-                    + 0.299 * (src_bytes[center_off + 2] as f32);
-                let v_out = (gray_raw * s.alpha1_inv_scale).clamp(0.0, 255.0);
-                let v_in = (gray_raw - s.white_alpha) * s.inv_one_minus_alpha_scaled;
-
-                let vote = if v_in < 0.0 {
+            // Pass 2: 顺序消费 Pass 1 缓存的 1D 32-bin 逆 Alpha 投票（零图像/掩膜访存）
+            for v in inner_votes.iter() {
+                let vote = if v.b_in == u8::MAX {
                     -1.0
-                } else if v_out > 250.0 {
+                } else if v.b_out == u8::MAX {
                     0.5
                 } else {
-                    let b_out = ((v_out * (1.0 / 8.0)) as usize).min(GRAY_BINS - 1);
-                    let b_in = ((v_in * (1.0 / 8.0)) as usize).min(GRAY_BINS - 1);
-                    let p_out = hist_out[b_out];
-                    let p_in = hist_in[b_in];
+                    let p_out = hist_out[v.b_out as usize];
+                    let p_in = hist_in[v.b_in as usize];
                     (p_in - p_out) / (p_in + p_out + 1e-3)
                 };
-                gen_ray[s.theta_bin as usize] += vote * s.inner_weight_norm;
+                gen_ray[v.theta_bin as usize] += vote * v.inner_weight;
             }
         }
 
-        if channels == 3 {
-            accumulate_passes(
-                &self.samples,
-                lut,
-                lut_scale_div3,
-                src_bytes,
-                src_stride,
-                3,
-                mask_bytes,
-                mask_stride,
-                has_mask,
-                &mut score_l,
-                &mut score_r,
-                &mut valid_weights,
-                &mut viol,
-                &mut gen_ray,
-                &mut hist_out,
-                &mut hist_in,
-            );
-        } else if channels == 4 {
-            accumulate_passes(
-                &self.samples,
-                lut,
-                lut_scale_div3,
-                src_bytes,
-                src_stride,
-                4,
-                mask_bytes,
-                mask_stride,
-                has_mask,
-                &mut score_l,
-                &mut score_r,
-                &mut valid_weights,
-                &mut viol,
-                &mut gen_ray,
-                &mut hist_out,
-                &mut hist_in,
-            );
-        } else {
-            accumulate_passes(
-                &self.samples,
-                lut,
-                lut_scale_div3,
-                src_bytes,
-                src_stride,
-                channels,
-                mask_bytes,
-                mask_stride,
-                has_mask,
-                &mut score_l,
-                &mut score_r,
-                &mut valid_weights,
-                &mut viol,
-                &mut gen_ray,
-                &mut hist_out,
-                &mut hist_in,
-            );
-        }
+        INNER_VOTES_SCRATCH.with(|cell| {
+            let mut inner_votes = cell.borrow_mut();
+            if channels == 3 {
+                accumulate_passes(
+                    &self.samples,
+                    lut,
+                    lut_scale_div3,
+                    src_bytes,
+                    src_stride,
+                    3,
+                    mask_bytes,
+                    mask_stride,
+                    has_mask,
+                    &mut score_l,
+                    &mut score_r,
+                    &mut valid_weights,
+                    &mut viol,
+                    &mut gen_ray,
+                    &mut hist_out,
+                    &mut hist_in,
+                    &mut inner_votes,
+                );
+            } else if channels == 4 {
+                accumulate_passes(
+                    &self.samples,
+                    lut,
+                    lut_scale_div3,
+                    src_bytes,
+                    src_stride,
+                    4,
+                    mask_bytes,
+                    mask_stride,
+                    has_mask,
+                    &mut score_l,
+                    &mut score_r,
+                    &mut valid_weights,
+                    &mut viol,
+                    &mut gen_ray,
+                    &mut hist_out,
+                    &mut hist_in,
+                    &mut inner_votes,
+                );
+            } else {
+                accumulate_passes(
+                    &self.samples,
+                    lut,
+                    lut_scale_div3,
+                    src_bytes,
+                    src_stride,
+                    channels,
+                    mask_bytes,
+                    mask_stride,
+                    has_mask,
+                    &mut score_l,
+                    &mut score_r,
+                    &mut valid_weights,
+                    &mut viol,
+                    &mut gen_ray,
+                    &mut hist_out,
+                    &mut hist_in,
+                    &mut inner_votes,
+                );
+            }
+        });
 
         if has_mask {
             for t in 0..THETA_LENGTH {
@@ -1123,5 +1154,48 @@ impl MiniMapPreprocessor {
         let (raw_angle, conf) = self.co_calc.predict_rotation(&src, &mask)?;
         let (out_mat, out_mask) = self.mask_calc.process2(raw_angle)?;
         Ok((out_mat, out_mask, raw_angle, conf))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn predict_rotation_handles_bottom_edge_non_continuous_roi() {
+        let calc = CameraOrientationCalculator::new().expect("calc init");
+        let rows = MINIMAP_SIZE as usize;
+        let cols = MINIMAP_SIZE as usize;
+        let src_row_bytes = cols * 3;
+        let src_stride = src_row_bytes + 64;
+        // Exact tight allocation for a bottom-edge ROI: trailing padding after the last row does NOT exist.
+        let src_buf = vec![110u8; (rows - 1) * src_stride + src_row_bytes];
+        let mask_stride = cols + 32;
+        let mask_buf = vec![0u8; (rows - 1) * mask_stride + cols];
+        let src_roi = unsafe {
+            Mat::new_rows_cols_with_data_unsafe(
+                MINIMAP_SIZE,
+                MINIMAP_SIZE,
+                core::CV_8UC3,
+                src_buf.as_ptr() as *mut std::ffi::c_void,
+                src_stride,
+            )
+            .unwrap()
+        };
+        let mask_roi = unsafe {
+            Mat::new_rows_cols_with_data_unsafe(
+                MINIMAP_SIZE,
+                MINIMAP_SIZE,
+                CV_8UC1,
+                mask_buf.as_ptr() as *mut std::ffi::c_void,
+                mask_stride,
+            )
+            .unwrap()
+        };
+        assert!(!src_roi.is_continuous());
+        assert!(!mask_roi.is_continuous());
+        let (angle, conf) = calc.predict_rotation(&src_roi, &mask_roi).unwrap();
+        assert!(angle.is_finite());
+        assert!(conf.is_finite());
     }
 }

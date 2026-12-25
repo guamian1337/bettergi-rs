@@ -171,6 +171,8 @@ impl CoreHostKernel {
 
     pub(super) fn create_recognition(&self, method: &str, args: &[Value]) -> Result<HostValue, HostError> {
         let name = canonical_method(method);
+        // 注意：C# `RecognitionObject.OcrMatch(x, y, w, h, params string[] matchTexts)` 附带匹配词表，
+        // 当前 Rust 侧仅保留 OCR 类型与 ROI（compat-shim.js 也暂未导出 ocrMatch），后续如需完整语义需扩展 RecognitionKind。
         if name.eq_ignore_ascii_case("recognitionObject.ocr")
             || name.eq_ignore_ascii_case("recognitionObject.ocrMatch")
         {

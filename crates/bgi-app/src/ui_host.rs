@@ -40,6 +40,8 @@ struct MainUiRuntime {
     icon_applied: bool,
     cached_hwnd: Option<HWND>,
     hicon_raw: Arc<AtomicIsize>,
+    tray_available: Arc<AtomicBool>,
+    on_quit: Box<dyn Fn()>,
 }
 
 thread_local! {
@@ -57,6 +59,7 @@ impl UiHost {
         client: ControlClient,
         dispatcher: CommandDispatcher,
         hicon_raw: Arc<AtomicIsize>,
+        tray_available: Arc<AtomicBool>,
         on_quit: Box<dyn Fn()>,
     ) -> Result<Self, String> {
         let window = AppWindow::new().map_err(|e| format!("创建 Slint 主窗口失败: {e}"))?;
@@ -77,25 +80,35 @@ impl UiHost {
             }
         })));
 
-        let controller = Rc::new(BgiSlintController::attach(&window, client, on_quit));
+        let controller = Rc::new(BgiSlintController::attach(&window, client, Box::new(|| {
+            let _ = slint::quit_event_loop();
+        })));
         controller.set_on_theme_changed(|dark| {
             on_theme_changed(dark);
         });
 
-        // 点右上角关闭按钮时先保存窗口几何，再隐藏到系统托盘，不销毁事件循环
+        // 点右上角关闭按钮时先保存窗口几何；托盘可用则隐藏到托盘，不可用则直接退出避免失联
         window.window().on_close_requested(|| {
-            MAIN_UI_RUNTIME.with(|slot| {
+            let should_quit = MAIN_UI_RUNTIME.with(|slot| {
                 let Ok(mut guard) = slot.try_borrow_mut() else {
                     tracing::warn!("on_close_requested 检测到 MAIN_UI_RUNTIME 重入借用，跳过几何保存");
-                    return;
+                    return false;
                 };
                 if let Some(rt) = guard.as_mut() {
                     if let Some(win) = rt.window.upgrade() {
                         save_window_geometry_if_normal(&win, rt);
                     }
                     rt.preview_gate.set_preview_consumer_active(false);
+                    if !rt.tray_available.load(Ordering::Acquire) {
+                        (rt.on_quit)();
+                        return true;
+                    }
                 }
+                false
             });
+            if should_quit {
+                tracing::warn!("系统托盘不可用，关闭主窗口直接退出 BetterGI-RS");
+            }
             CloseRequestResponse::HideWindow
         });
 
@@ -117,6 +130,8 @@ impl UiHost {
                 icon_applied: false,
                 cached_hwnd: None,
                 hicon_raw,
+                tray_available,
+                on_quit,
             });
         });
 

@@ -6,6 +6,52 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
+
+const USER_AGENT: &str = concat!("BetterGI-Rust/", env!("CARGO_PKG_VERSION"));
+
+fn apply_timeouts(session: *mut c_void, timeout_ms: u32) {
+    let timeout_bytes = timeout_ms.to_ne_bytes();
+    unsafe {
+        for (name, opt) in [
+            ("connect", WINHTTP_OPTION_CONNECT_TIMEOUT),
+            ("send", WINHTTP_OPTION_SEND_TIMEOUT),
+            ("receive", WINHTTP_OPTION_RECEIVE_TIMEOUT),
+        ] {
+            if let Err(err) = WinHttpSetOption(Some(session), opt, Some(&timeout_bytes)) {
+                tracing::warn!("设置 WinHTTP {name} 超时 ({timeout_ms}ms) 失败: {err}");
+            }
+        }
+    }
+}
+
+fn format_headers(headers: &BTreeMap<String, String>, has_body: bool) -> Result<String, String> {
+    let mut has_content_type = false;
+    let mut header_block = String::new();
+    for (k, v) in headers {
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let val = v.trim();
+        if key.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+            || val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(format!("HTTP 请求头包含非法控制字符 (CRLF/NUL): {key}"));
+        }
+        if key.eq_ignore_ascii_case("content-type") {
+            has_content_type = true;
+        }
+        header_block.push_str(key);
+        header_block.push_str(": ");
+        header_block.push_str(val);
+        header_block.push_str("\r\n");
+    }
+    if has_body && !has_content_type {
+        header_block.push_str("Content-Type: application/json; charset=utf-8\r\n");
+    }
+    Ok(header_block)
+}
 
 use windows::Win32::Networking::WinHttp::{
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
@@ -127,7 +173,7 @@ pub fn send_request(
         return Err("HTTP method 不能为空".to_string());
     }
 
-    let ua_wide = to_wide_null("BetterGI-Rust/0.67");
+    let ua_wide = to_wide_null(USER_AGENT);
     let session = WinHttpHandle::new(
         unsafe {
             WinHttpOpen(
@@ -141,24 +187,8 @@ pub fn send_request(
         "WinHttpOpen",
     )?;
 
-    let timeout_bytes = timeout_ms.to_ne_bytes();
-    unsafe {
-        let _ = WinHttpSetOption(
-            Some(session.0),
-            WINHTTP_OPTION_CONNECT_TIMEOUT,
-            Some(&timeout_bytes),
-        );
-        let _ = WinHttpSetOption(
-            Some(session.0),
-            WINHTTP_OPTION_SEND_TIMEOUT,
-            Some(&timeout_bytes),
-        );
-        let _ = WinHttpSetOption(
-            Some(session.0),
-            WINHTTP_OPTION_RECEIVE_TIMEOUT,
-            Some(&timeout_bytes),
-        );
-    }
+    let deadline = (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
+    apply_timeouts(session.0, timeout_ms);
 
     let host_wide = to_wide_null(&parsed.host);
     let connect = WinHttpHandle::new(
@@ -188,24 +218,7 @@ pub fn send_request(
         "WinHttpOpenRequest",
     )?;
 
-    let mut has_content_type = false;
-    let mut header_block = String::new();
-    for (k, v) in headers {
-        let key = k.trim();
-        if key.is_empty() {
-            continue;
-        }
-        if key.eq_ignore_ascii_case("content-type") {
-            has_content_type = true;
-        }
-        header_block.push_str(key);
-        header_block.push_str(": ");
-        header_block.push_str(v.trim());
-        header_block.push_str("\r\n");
-    }
-    if body.is_some() && !has_content_type {
-        header_block.push_str("Content-Type: application/json; charset=utf-8\r\n");
-    }
+    let header_block = format_headers(headers, body.is_some())?;
     if !header_block.is_empty() {
         let header_wide = to_wide_null(&header_block);
         unsafe {
@@ -241,7 +254,7 @@ pub fn send_request(
 
     let status_code = query_status_code(request.0)?;
     let resp_headers = query_raw_headers(request.0);
-    let resp_body = read_response_body(request.0)?;
+    let resp_body = read_response_body(request.0, deadline)?;
 
     Ok(HttpResponse {
         status_code,
@@ -317,7 +330,7 @@ fn query_raw_headers(request: *mut c_void) -> BTreeMap<String, String> {
 
 pub fn http_get_bytes(url: &str, timeout_ms: u32) -> Result<Vec<u8>, String> {
     let parsed = crack_url(url)?;
-    let ua_wide = to_wide_null("BetterGI-Rust/0.67");
+    let ua_wide = to_wide_null(USER_AGENT);
     let session = WinHttpHandle::new(
         unsafe {
             WinHttpOpen(
@@ -330,19 +343,8 @@ pub fn http_get_bytes(url: &str, timeout_ms: u32) -> Result<Vec<u8>, String> {
         },
         "WinHttpOpen",
     )?;
-    let timeout_bytes = timeout_ms.to_ne_bytes();
-    unsafe {
-        let _ = WinHttpSetOption(
-            Some(session.0),
-            WINHTTP_OPTION_CONNECT_TIMEOUT,
-            Some(&timeout_bytes),
-        );
-        let _ = WinHttpSetOption(
-            Some(session.0),
-            WINHTTP_OPTION_RECEIVE_TIMEOUT,
-            Some(&timeout_bytes),
-        );
-    }
+    let deadline = (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
+    apply_timeouts(session.0, timeout_ms);
     let host_wide = to_wide_null(&parsed.host);
     let connect = WinHttpHandle::new(
         unsafe { WinHttpConnect(session.0, PCWSTR(host_wide.as_ptr()), parsed.port, 0) },
@@ -379,12 +381,21 @@ pub fn http_get_bytes(url: &str, timeout_ms: u32) -> Result<Vec<u8>, String> {
     if !(200..300).contains(&status) {
         return Err(format!("HTTP 下载失败 (status={status}): {url}"));
     }
-    read_response_bytes(request.0, 256 * 1024 * 1024)
+    read_response_bytes(request.0, 256 * 1024 * 1024, deadline)
 }
 
-fn read_response_bytes(request: *mut c_void, max_bytes: usize) -> Result<Vec<u8>, String> {
+fn read_response_bytes(
+    request: *mut c_void,
+    max_bytes: usize,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            return Err("HTTP 响应读取总超时".to_string());
+        }
         let mut avail = 0u32;
         unsafe {
             WinHttpQueryDataAvailable(request, &mut avail)
@@ -415,8 +426,8 @@ fn read_response_bytes(request: *mut c_void, max_bytes: usize) -> Result<Vec<u8>
     Ok(out)
 }
 
-fn read_response_body(request: *mut c_void) -> Result<String, String> {
-    let out = read_response_bytes(request, 16 * 1024 * 1024)?;
+fn read_response_body(request: *mut c_void, deadline: Option<Instant>) -> Result<String, String> {
+    let out = read_response_bytes(request, 16 * 1024 * 1024, deadline)?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
@@ -577,5 +588,31 @@ mod tests {
     #[test]
     fn url_encode_escapes_reserved_characters() {
         assert_eq!(url_encode("a+b/c=d 1"), "a%2Bb%2Fc%3Dd%201");
+    }
+
+    #[test]
+    fn user_agent_tracks_package_version() {
+        assert!(USER_AGENT.ends_with(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn format_headers_rejects_crlf_and_nul() {
+        let mut bad_val = BTreeMap::new();
+        bad_val.insert("X-Test".to_string(), "ok\r\nInjected: 1".to_string());
+        assert!(format_headers(&bad_val, false).is_err());
+
+        let mut bad_key = BTreeMap::new();
+        bad_key.insert("X-Bad\nName".to_string(), "val".to_string());
+        assert!(format_headers(&bad_key, false).is_err());
+
+        let mut bad_nul = BTreeMap::new();
+        bad_nul.insert("X-Nul".to_string(), "a\0b".to_string());
+        assert!(format_headers(&bad_nul, false).is_err());
+
+        let mut ok = BTreeMap::new();
+        ok.insert("X-Ok".to_string(), "value".to_string());
+        let formatted = format_headers(&ok, true).expect("valid header");
+        assert!(formatted.contains("X-Ok: value\r\n"));
+        assert!(formatted.contains("Content-Type: application/json; charset=utf-8\r\n"));
     }
 }

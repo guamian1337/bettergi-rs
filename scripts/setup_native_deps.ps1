@@ -32,16 +32,31 @@ if (-not [string]::IsNullOrWhiteSpace($OrtSourceDir)) {
     Write-Warning "onnxruntime.dll not found in $OrtVendorDir (pass -OrtSourceDir <path> to copy it)"
 }
 
-# Also place copies beside debug/release targets if target dir exists
-foreach ($profile in @("debug", "release")) {
+# Also place copies beside debug/release/dist targets if target dir exists
+function Copy-DllIfChanged([string]$Src, [string]$Dst) {
+    if (Test-Path -LiteralPath $Dst -PathType Leaf) {
+        $srcItem = Get-Item -LiteralPath $Src
+        $dstItem = Get-Item -LiteralPath $Dst
+        if ($srcItem.Length -eq $dstItem.Length) {
+            $srcHash = (Get-FileHash -LiteralPath $Src -Algorithm SHA256).Hash
+            $dstHash = (Get-FileHash -LiteralPath $Dst -Algorithm SHA256).Hash
+            if ($srcHash -eq $dstHash) {
+                return
+            }
+        }
+    }
+    Copy-Item -LiteralPath $Src -Destination $Dst -Force
+}
+
+foreach ($profile in @("debug", "release", "dist")) {
     $targetOut = Join-Path $RepoRoot "target\$profile"
     if (Test-Path $targetOut) {
         Get-ChildItem $OrtVendorDir -Filter "*.dll" | ForEach-Object {
-            Copy-Item $_.FullName (Join-Path $targetOut $_.Name) -Force
+            Copy-DllIfChanged -Src $_.FullName -Dst (Join-Path $targetOut $_.Name)
         }
         $cvBin = Join-Path $OpenCvVendorDir "build\x64\vc16\bin\opencv_world510.dll"
         if (Test-Path $cvBin) {
-            Copy-Item $cvBin (Join-Path $targetOut "opencv_world510.dll") -Force
+            Copy-DllIfChanged -Src $cvBin -Dst (Join-Path $targetOut "opencv_world510.dll")
         }
     }
 }
@@ -51,12 +66,33 @@ if ($DownloadOpenCv) {
     Write-Warning "Auto-download for OpenCV 4.11.0 has been removed. Place OpenCV 5.1.0 SDK under $OpenCvVendorDir."
 }
 
-# 3. Generate .cargo/config.toml if libclang or opencv is present
+# 3. Generate .cargo/config.toml (UTF-8 without BOM) while preserving existing linker / CLANG_PATH settings
 $cargoDir = Join-Path $RepoRoot ".cargo"
 New-Item -ItemType Directory -Force -Path $cargoDir | Out-Null
 $cargoCfg = Join-Path $cargoDir "config.toml"
 
-$lines = @("[env]")
+$existingLinkerLine = $null
+$existingClangLine = $null
+if (Test-Path -LiteralPath $cargoCfg -PathType Leaf) {
+    foreach ($line in (Get-Content -LiteralPath $cargoCfg -Encoding UTF8)) {
+        if ($line -match '^\s*linker\s*=') {
+            $existingLinkerLine = $line.Trim()
+        } elseif ($line -match '^\s*CLANG_PATH\s*=') {
+            $existingClangLine = $line.Trim()
+        }
+    }
+}
+
+$lines = @()
+if ($existingLinkerLine) {
+    $lines += "[target.x86_64-pc-windows-msvc]"
+    $lines += $existingLinkerLine
+    $lines += ""
+}
+$lines += "[env]"
+if ($existingClangLine) {
+    $lines += $existingClangLine
+}
 $libclang = if (-not [string]::IsNullOrWhiteSpace($env:LIBCLANG_PATH)) { $env:LIBCLANG_PATH } else { "C:\Program Files\LLVM\bin" }
 if (Test-Path (Join-Path $libclang "libclang.dll")) {
     $lines += "LIBCLANG_PATH = `"$($libclang.Replace('\', '\\'))`""
@@ -85,8 +121,9 @@ if ((Test-Path $cvInclude) -and (Test-Path (Join-Path $cvLib "opencv_world510.li
     Write-Host "[WARN] OpenCV 5.1.0 SDK not found at $OpenCvVendorDir"
 }
 
-$lines -join "`r`n" | Set-Content -Path $cargoCfg -Encoding UTF8
-Write-Host "[OK] Wrote $cargoCfg"
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($cargoCfg, (($lines -join "`r`n") + "`r`n"), $utf8NoBom)
+Write-Host "[OK] Wrote $cargoCfg (UTF-8 without BOM)"
 
 if ($SyncNuGetAssets) {
     $nugetAssetsScript = Join-Path $PSScriptRoot "setup_nuget_assets.ps1"

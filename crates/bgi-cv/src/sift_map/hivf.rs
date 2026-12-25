@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::LazyLock;
 use std::thread;
 
 pub const SIFT_DIM: usize = 128;
@@ -70,57 +71,72 @@ pub fn make_u7_lut() -> [u8; 256] {
     lut
 }
 
+static U7_LUT: LazyLock<[u8; 256]> = LazyLock::new(make_u7_lut);
+
 /// 将扁平 `N × 128` 原始 `u8` 描述子量化为 `u7` 向量及其 L2 平方模长。
 pub fn quantize_u8_rows_to_u7(raw: &[u8]) -> (Vec<[u8; SIFT_DIM]>, Vec<u32>) {
-    let lut = make_u7_lut();
+    let lut = &*U7_LUT;
     let n = raw.len() / SIFT_DIM;
-    let mut out = vec![[0u8; SIFT_DIM]; n];
-    let mut norms = vec![0u32; n];
-    for (i, src) in raw.chunks_exact(SIFT_DIM).enumerate() {
-        let dst = &mut out[i];
+    let mut out = Vec::with_capacity(n);
+    let mut norms = Vec::with_capacity(n);
+    for src in raw.chunks_exact(SIFT_DIM) {
+        let mut row = [0u8; SIFT_DIM];
         let mut s = 0u32;
-        for j in 0..SIFT_DIM {
-            let v = lut[src[j] as usize];
-            dst[j] = v;
+        for (dst, &b) in row.iter_mut().zip(src.iter()) {
+            let v = lut[b as usize];
+            *dst = v;
             s += (v as u32) * (v as u32);
         }
-        norms[i] = s;
+        out.push(row);
+        norms.push(s);
     }
     (out, norms)
+}
+
+/// 将 OpenCV `SIFT::detect_and_compute` 输出的 `f32` 描述子 (`0..=255`) 量化到复用缓冲中。
+pub fn quantize_f32_rows_to_u7_into(
+    raw: &[f32],
+    out: &mut Vec<[u8; SIFT_DIM]>,
+    norms: &mut Vec<u32>,
+) {
+    let lut = &*U7_LUT;
+    let n = raw.len() / SIFT_DIM;
+    out.clear();
+    norms.clear();
+    out.reserve(n);
+    norms.reserve(n);
+    for src in raw.chunks_exact(SIFT_DIM) {
+        let mut row = [0u8; SIFT_DIM];
+        let mut s = 0u32;
+        for (dst, &f) in row.iter_mut().zip(src.iter()) {
+            let clamped = f.clamp(0.0, 255.0).round() as usize;
+            let v = lut[clamped];
+            *dst = v;
+            s += (v as u32) * (v as u32);
+        }
+        out.push(row);
+        norms.push(s);
+    }
 }
 
 /// 将 OpenCV `SIFT::detect_and_compute` 输出的 `f32` 描述子 (`0..=255`) 量化为 `u7` 向量与平方模长。
 pub fn quantize_f32_rows_to_u7(raw: &[f32]) -> (Vec<[u8; SIFT_DIM]>, Vec<u32>) {
-    let lut = make_u7_lut();
-    let n = raw.len() / SIFT_DIM;
-    let mut out = vec![[0u8; SIFT_DIM]; n];
-    let mut norms = vec![0u32; n];
-    for (i, src) in raw.chunks_exact(SIFT_DIM).enumerate() {
-        let dst = &mut out[i];
-        let mut s = 0u32;
-        for j in 0..SIFT_DIM {
-            let clamped = src[j].clamp(0.0, 255.0).round() as usize;
-            let v = lut[clamped];
-            dst[j] = v;
-            s += (v as u32) * (v as u32);
-        }
-        norms[i] = s;
-    }
+    let mut out = Vec::new();
+    let mut norms = Vec::new();
+    quantize_f32_rows_to_u7_into(raw, &mut out, &mut norms);
     (out, norms)
 }
 
-/// 128 维 `u7` 点积核：按 16 字节分块以触发 LLVM 稳定自动向量化且避免 AVX2 寄存器溢出。
+/// 128 维 `u7` 点积核：使用独立 8 路 `u32` 累加器消除循环内反复水平归约，仅在结尾归约一次。
 #[inline(always)]
 pub fn dot_128_u32(a: &[u8; SIFT_DIM], b: &[u8; SIFT_DIM]) -> u32 {
-    let mut total = 0u32;
-    for (ac, bc) in a.chunks_exact(16).zip(b.chunks_exact(16)) {
-        let mut s = 0u32;
-        for j in 0..16 {
-            s += (ac[j] as u32) * (bc[j] as u32);
+    let mut acc = [0u32; 8];
+    for (ac, bc) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+        for j in 0..8 {
+            acc[j] += (ac[j] as u32) * (bc[j] as u32);
         }
-        total += s;
     }
-    total
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
 }
 
 fn kmeans_small(
@@ -227,6 +243,10 @@ impl HIvfIndex {
         assert_eq!(norms.len(), n);
         let k1 = k1.max(1).min(n.max(1));
         let k2 = k2.max(1);
+        assert!(
+            k1 <= u16::MAX as usize && k1.checked_mul(k2).is_some_and(|t| t <= u16::MAX as usize),
+            "HIvfIndex label count k1*k2 must fit in u16 (k1={k1}, k2={k2})"
+        );
         let threads = thread::available_parallelism()
             .map(|p| p.get().clamp(1, 4))
             .unwrap_or(2);
@@ -359,7 +379,7 @@ impl HIvfIndex {
             }
         }
 
-        // 4. 按细桶重排为连续数组
+        // 4. 按细桶重排为连续数组，并在每个细桶内按方向角升序排列以便查询时二分裁剪角度区间
         let mut offsets = vec![0usize; total_fine + 1];
         for &l in &fine_labels {
             offsets[l as usize + 1] += 1;
@@ -368,18 +388,30 @@ impl HIvfIndex {
             offsets[c + 1] += offsets[c];
         }
         let mut cur = offsets[..total_fine].to_vec();
-        let mut perm_pts = vec![[0.0f32; 2]; n];
-        let mut perm_ang = vec![0u8; n];
-        let mut perm_desc = vec![[0u8; SIFT_DIM]; n];
-        let mut perm_norms = vec![0u32; n];
+        let mut bucket_order = vec![0u32; n];
         for i in 0..n {
             let c = fine_labels[i] as usize;
             let dst = cur[c];
             cur[c] += 1;
-            perm_pts[dst] = pts[i];
-            perm_ang[dst] = angles[i];
-            perm_desc[dst] = desc[i];
-            perm_norms[dst] = norms[i];
+            bucket_order[dst] = i as u32;
+        }
+        for c in 0..total_fine {
+            let s = offsets[c];
+            let e = offsets[c + 1];
+            if e - s > 1 {
+                bucket_order[s..e].sort_unstable_by_key(|&gi| angles[gi as usize]);
+            }
+        }
+        let mut perm_pts = Vec::with_capacity(n);
+        let mut perm_ang = Vec::with_capacity(n);
+        let mut perm_desc = Vec::with_capacity(n);
+        let mut perm_norms = Vec::with_capacity(n);
+        for gi in bucket_order {
+            let i = gi as usize;
+            perm_pts.push(pts[i]);
+            perm_ang.push(angles[i]);
+            perm_desc.push(desc[i]);
+            perm_norms.push(norms[i]);
         }
 
         Self {
@@ -446,20 +478,96 @@ impl HIvfIndex {
         }
 
         let use_angle = max_angle_diff_u8 < 128;
+        let lo = q_ang.wrapping_sub(max_angle_diff_u8);
+        let hi = q_ang.wrapping_add(max_angle_diff_u8);
         let mut top2 = Top2::default();
         for &(_, fc) in &c2_buf[..np2] {
             let s = self.offsets[fc];
             let e = self.offsets[fc + 1];
-            for idx in s..e {
-                if use_angle && circ_dist_u8(q_ang, self.perm_ang[idx]) > max_angle_diff_u8 {
-                    continue;
+            let len = e - s;
+            if !use_angle {
+                Self::scan_no_angle(
+                    q,
+                    qn,
+                    s,
+                    &self.perm_desc[s..e],
+                    &self.perm_norms[s..e],
+                    &mut top2,
+                );
+            } else if len < 16 {
+                let angs = &self.perm_ang[s..e];
+                let descs = &self.perm_desc[s..e];
+                let norms = &self.perm_norms[s..e];
+                for ((k, &ang), (desc, &norm)) in
+                    angs.iter().enumerate().zip(descs.iter().zip(norms.iter()))
+                {
+                    if circ_dist_u8(q_ang, ang) > max_angle_diff_u8 {
+                        continue;
+                    }
+                    let d = (qn + norm).saturating_sub(dot_128_u32(q, desc) << 1);
+                    top2.push(d, (s + k) as u32);
                 }
-                let d = (qn + self.perm_norms[idx])
-                    .saturating_sub(dot_128_u32(q, &self.perm_desc[idx]) << 1);
-                top2.push(d, idx as u32);
+            } else {
+                let angs = &self.perm_ang[s..e];
+                if lo <= hi {
+                    let r0 = angs.partition_point(|&a| a < lo);
+                    let r1 = r0 + angs[r0..].partition_point(|&a| a <= hi);
+                    if r0 < r1 {
+                        let base = s + r0;
+                        let end = s + r1;
+                        Self::scan_no_angle(
+                            q,
+                            qn,
+                            base,
+                            &self.perm_desc[base..end],
+                            &self.perm_norms[base..end],
+                            &mut top2,
+                        );
+                    }
+                } else {
+                    let r_hi = angs.partition_point(|&a| a <= hi);
+                    if r_hi > 0 {
+                        let end = s + r_hi;
+                        Self::scan_no_angle(
+                            q,
+                            qn,
+                            s,
+                            &self.perm_desc[s..end],
+                            &self.perm_norms[s..end],
+                            &mut top2,
+                        );
+                    }
+                    let r_lo = r_hi + angs[r_hi..].partition_point(|&a| a < lo);
+                    if r_lo < len {
+                        let base = s + r_lo;
+                        Self::scan_no_angle(
+                            q,
+                            qn,
+                            base,
+                            &self.perm_desc[base..e],
+                            &self.perm_norms[base..e],
+                            &mut top2,
+                        );
+                    }
+                }
             }
         }
         top2
+    }
+
+    #[inline(always)]
+    fn scan_no_angle(
+        q: &[u8; SIFT_DIM],
+        qn: u32,
+        base_idx: usize,
+        descs: &[[u8; SIFT_DIM]],
+        norms: &[u32],
+        top2: &mut Top2,
+    ) {
+        for (k, (desc, &norm)) in descs.iter().zip(norms.iter()).enumerate() {
+            let d = (qn + norm).saturating_sub(dot_128_u32(q, desc) << 1);
+            top2.push(d, (base_idx + k) as u32);
+        }
     }
 
     /// 批量执行 Lowe's Ratio Test（`d0^2 * ratio_den < d1^2 * ratio_num`，默认 `0.75^2 = 9/16`），
@@ -478,6 +586,9 @@ impl HIvfIndex {
         out_src: &mut Vec<(f64, f64)>,
         out_dst: &mut Vec<(f64, f64)>,
     ) {
+        assert_eq!(query_pts.len(), query_u7.len());
+        assert_eq!(query_angles.len(), query_u7.len());
+        assert_eq!(query_norms.len(), query_u7.len());
         out_src.clear();
         out_dst.clear();
         let mut c1_buf = Vec::with_capacity(self.k1);
@@ -605,6 +716,55 @@ mod tests {
         assert!(src.len() >= 18, "expected >=18/20 matches, got {}", src.len());
         for (s, d) in src.iter().zip(dst.iter()) {
             assert!((s.0 - d.0).abs() < 1e-3 && (s.1 - d.1).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn angle_sorted_search_matches_linear_scan_with_wraparound() {
+        let n = 1024usize;
+        let mut pts = Vec::with_capacity(n);
+        let mut angles = Vec::with_capacity(n);
+        let mut raw = vec![0u8; n * SIFT_DIM];
+        let mut rng: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+        for i in 0..n {
+            pts.push([i as f32, (i * 2) as f32]);
+            angles.push(((i * 37) % 256) as u8);
+            for d in 0..SIFT_DIM {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                raw[i * SIFT_DIM + d] = (rng & 0xFF) as u8;
+            }
+        }
+        let idx = HIvfIndex::build(&pts, &angles, &raw, 4, 4);
+        let (u7, norms) = quantize_u8_rows_to_u7(&raw);
+        let mut c1_buf = Vec::new();
+        let mut c2_buf = Vec::new();
+
+        for &q_ang in &[0u8, 1, 10, 22, 127, 128, 240, 255] {
+            for &tol in &[0u8, 5, 22, 64, 127, 128] {
+                let got = idx.search_one(
+                    &u7[7],
+                    norms[7],
+                    q_ang,
+                    4,
+                    16,
+                    tol,
+                    &mut c1_buf,
+                    &mut c2_buf,
+                );
+                let mut expected = Top2::default();
+                for i in 0..idx.len() {
+                    if tol < 128 && circ_dist_u8(q_ang, idx.perm_ang[i]) > tol {
+                        continue;
+                    }
+                    let d = (norms[7] + idx.perm_norms[i])
+                        .saturating_sub(dot_128_u32(&u7[7], &idx.perm_desc[i]) << 1);
+                    expected.push(d, i as u32);
+                }
+                assert_eq!(got.d0, expected.d0, "q_ang={q_ang} tol={tol}");
+                assert_eq!(got.d1, expected.d1, "q_ang={q_ang} tol={tol}");
+            }
         }
     }
 }

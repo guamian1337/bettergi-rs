@@ -103,6 +103,13 @@ fn copy_dir_if_missing(src: &Path, dst: &Path) {
     }
 }
 
+/// 将旧版 `<user_dir>/log/ExecutionRecords/` 无损复制至 `<log_dir>/execution_records/`（不覆盖已存在文件）。
+pub(crate) fn migrate_legacy_execution_records(user_dir: &Path, log_dir: &Path) {
+    let legacy_dir = user_dir.join("log").join("ExecutionRecords");
+    let unified_dir = log_dir.join("execution_records");
+    copy_dir_if_missing(&legacy_dir, &unified_dir);
+}
+
 pub fn ensure_app_directories_and_migrate() {
     let root = app_root();
     let udir = user_dir();
@@ -119,6 +126,7 @@ pub fn ensure_app_directories_and_migrate() {
         let _ = fs::create_dir_all(udir.join(sub));
     }
     let _ = fs::create_dir_all(&rdir);
+    migrate_legacy_execution_records(&udir, &data_root().join("log"));
 
     // 首次从旧的 <exe_dir>/User（如 target/debug/User）无损迁移用户配置组与脚本
     if !has_custom_data_dir()
@@ -340,5 +348,63 @@ mod tests {
             defaults.mining_total_timeout_ms
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn migrate_legacy_execution_records_preserves_existing_and_unblocks_recent() {
+        let root = test_dir("exec_records_migrate");
+        let udir = root.join("User");
+        let legacy_dir = udir.join("log").join("ExecutionRecords");
+        let log_dir = root.join("log");
+        let unified_dir = log_dir.join("execution_records");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let sample = r#"[
+  {
+    "guid": "legacy-1",
+    "group_name": "daily",
+    "project_name": "route.json",
+    "folder_name": "dir",
+    "type": "Pathing",
+    "server_start_time": null,
+    "start_time": "2026-12-24 10:00:00",
+    "server_end_time": null,
+    "end_time": "2026-12-24 10:01:00",
+    "is_successful": true
+  }
+]"#;
+        fs::write(legacy_dir.join("20261224.json"), sample).unwrap();
+        let existing_today = r#"[
+  {
+    "guid": "new-today",
+    "group_name": "daily",
+    "project_name": "today.json",
+    "folder_name": "dir",
+    "type": "Pathing",
+    "server_start_time": null,
+    "start_time": "2026-12-25 10:00:00",
+    "server_end_time": null,
+    "end_time": "2026-12-25 10:01:00",
+    "is_successful": true
+  }
+]"#;
+        fs::create_dir_all(&unified_dir).unwrap();
+        fs::write(legacy_dir.join("20261225.json"), sample).unwrap();
+        fs::write(unified_dir.join("20261225.json"), existing_today).unwrap();
+
+        let store = crate::script_group::GroupStore::new(&udir);
+        assert_eq!(store.recent_records(7).len(), 1);
+        assert_eq!(store.recent_records(7)[0].guid, "new-today");
+
+        migrate_legacy_execution_records(&udir, &log_dir);
+
+        let records = store.recent_records(7);
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().any(|r| r.guid == "legacy-1"));
+        assert!(records.iter().any(|r| r.guid == "new-today"));
+        assert_eq!(
+            fs::read_to_string(unified_dir.join("20261225.json")).unwrap(),
+            existing_today
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

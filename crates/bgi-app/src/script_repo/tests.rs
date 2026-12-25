@@ -324,3 +324,54 @@ fn git2_checkout_and_zip_import_preserve_utf8_chinese_filenames() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+#[ignore = "requires network access to cnb.cool"]
+fn real_https_cnb_remote_list_succeeds() {
+    let mut remote = git2::Remote::create_detached(super::CHANNEL_CNB_URL)
+        .expect("create_detached should succeed");
+    let conn = remote.connect_auth(git2::Direction::Fetch, None, None);
+    let result = conn
+        .and_then(|c| c.list().map(|list| list.len()))
+        .map_err(|e| format!("code={:?} class={:?} msg={}", e.code(), e.class(), e.message()));
+    assert!(
+        result.is_ok(),
+        "real HTTPS git2 remote list failed: {:?}",
+        result.err()
+    );
+    let head_count = result.unwrap();
+    println!("CNB HTTPS remote list succeeded with {head_count} refs");
+    assert!(head_count > 0);
+}
+
+#[test]
+fn import_local_repo_zip_rejects_oversized_entry() {
+    use std::io::Write;
+
+    let root = temp_dir("zip_bomb");
+    let repos_dir = root.join("Repos");
+    std::fs::create_dir_all(&repos_dir).unwrap();
+    let zip_path = root.join("oversized.zip");
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file("pkg/repo.json", opts).unwrap();
+        writer
+            .write_all(br#"{"time":"2026","indexes":[]}"#)
+            .unwrap();
+        writer.start_file("pkg/repo/big.bin", opts).unwrap();
+        let chunk = vec![0u8; 1024 * 1024]; // 1 MiB zeroes compresses to ~1 KiB
+        for _ in 0..66 {
+            writer.write_all(&chunk).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let res = super::updater::import_local_repo_zip(&repos_dir, &zip_path);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        res.is_err(),
+        "expected oversized zip entry (66 MiB) to be rejected, but got Ok({res:?})"
+    );
+}

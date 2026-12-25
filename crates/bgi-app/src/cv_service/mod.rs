@@ -818,10 +818,6 @@ impl CvOcrServices {
                         .join("bgi_tree.onnx");
                     p.is_file().then_some(p)
                 })
-                .or_else(|| {
-                    let p = PathBuf::from("assets/Model/Domain/bgi_tree.onnx");
-                    p.is_file().then_some(p)
-                })
                 .ok_or_else(|| "石化古树 YOLO 模型 Model/Domain/bgi_tree.onnx 不存在".to_string())?;
             let started = Instant::now();
             let detector = MiningDetector::from_paths_with_confidence(&model_path, None, 0.35)

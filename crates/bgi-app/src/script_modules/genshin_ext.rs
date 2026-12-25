@@ -352,6 +352,38 @@ fn blessing_of_welkin_moon_blocking(
     Ok(())
 }
 
+fn resolve_adventurers_guild_path(
+    assets_dir: &std::path::Path,
+    pathing_dir: &std::path::Path,
+    country: &str,
+) -> Option<std::path::PathBuf> {
+    let candidates = [
+        assets_dir
+            .join("GameTask")
+            .join("Common")
+            .join("Element")
+            .join("Assets")
+            .join("Json")
+            .join(format!("冒险家协会_{country}.json")),
+        assets_dir
+            .join("AutoPathing")
+            .join("冒险家协会")
+            .join(format!("{country}.json")),
+        assets_dir
+            .join("AutoPathing")
+            .join(format!("冒险家协会-{country}.json")),
+        pathing_dir
+            .join("冒险家协会")
+            .join(format!("{country}.json")),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn parse_guild_task_json(text: &str) -> Result<PathingTaskFile, serde_json::Error> {
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
+    serde_json::from_str(trimmed)
+}
+
 /// 对齐 C# `GoToAdventurersGuildTask`：查找内置冒险家协会寻路 JSON 并通过 `PathExecutor` 执行。
 fn go_to_adventurers_guild_blocking(
     runtime: &ScriptHostRuntime,
@@ -359,22 +391,9 @@ fn go_to_adventurers_guild_blocking(
     task_id: u64,
     country: &str,
 ) -> Result<(), HostError> {
-    let candidates = [
-        runtime
-            .assets_dir
-            .join("AutoPathing")
-            .join("冒险家协会")
-            .join(format!("{country}.json")),
-        runtime
-            .assets_dir
-            .join("AutoPathing")
-            .join(format!("冒险家协会-{country}.json")),
-        runtime
-            .pathing_dir
-            .join("冒险家协会")
-            .join(format!("{country}.json")),
-    ];
-    let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+    let Some(path) =
+        resolve_adventurers_guild_path(&runtime.assets_dir, &runtime.pathing_dir, country)
+    else {
         return Err(HostError::Runtime(
             "genshin.goToAdventurersGuild".into(),
             format!("未找到「{country}」冒险家协会寻路路线文件"),
@@ -382,11 +401,36 @@ fn go_to_adventurers_guild_blocking(
     };
     let text = std::fs::read_to_string(&path)
         .map_err(|e| HostError::Io(format!("读取冒险家协会路线失败: {e}")))?;
-    let task: PathingTaskFile = serde_json::from_str(&text)
+    let task: PathingTaskFile = parse_guild_task_json(&text)
         .map_err(|e| HostError::Runtime("genshin.goToAdventurersGuild".into(), e.to_string()))?;
     let mut host = runtime.pathing_host(task_id, cancel);
     let result = PathExecutor::run(&mut host, &format!("冒险家协会-{country}"), &task);
     bgi_input::release_all_keys();
     result.map_err(|e| HostError::Runtime("genshin.goToAdventurersGuild".into(), e))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_adventurers_guild_path_finds_and_parses_builtin_assets() {
+        let ws_assets = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets");
+        if !ws_assets.join("GameTask").join("Common").join("Element").join("Assets").join("Json").is_dir() {
+            return;
+        }
+        let empty_pathing = std::path::Path::new("nonexistent-pathing-dir");
+        for country in ["蒙德", "璃月", "稻妻", "须弥", "枫丹", "挪德卡莱"] {
+            let path = resolve_adventurers_guild_path(&ws_assets, empty_pathing, country)
+                .unwrap_or_else(|| panic!("missing adventurers guild json for {country}"));
+            let text = std::fs::read_to_string(&path).unwrap();
+            let parsed: PathingTaskFile = parse_guild_task_json(&text)
+                .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
+            assert!(!parsed.positions.is_empty(), "empty route in {}", path.display());
+        }
+    }
 }

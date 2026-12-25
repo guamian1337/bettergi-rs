@@ -162,10 +162,7 @@ pub(crate) fn load_auto_pick_config_with_options(
     )
     .map_err(|e| format!("解析默认拾取白名单失败: {e}"))?;
     let mut blacklist: Vec<String> = Vec::new();
-    let user_dir = assets
-        .parent()
-        .map(|path| path.join("User"))
-        .unwrap_or_else(|| PathBuf::from("User"));
+    let user_dir = crate::config_store::user_dir();
     for (file_name, target_black, remove) in [
         ("pick_whitelist_mode_pick_lists.txt", false, false),
         ("pick_whitelist_mode_do_not_pick_lists.txt", false, true),

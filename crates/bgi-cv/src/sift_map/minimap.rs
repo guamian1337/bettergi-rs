@@ -15,7 +15,7 @@ use super::coord::{
 };
 use super::hivf::{
     DEFAULT_ANGLE_TOL_U8, HIvfIndex, SIFT_DIM, angle_deg_to_u8, match_ratio_brute_u7,
-    quantize_f32_rows_to_u7, quantize_u8_rows_to_u7,
+    quantize_f32_rows_to_u7, quantize_f32_rows_to_u7_into, quantize_u8_rows_to_u7,
 };
 use super::{
     detect_png_dimensions, fit_translation_scale_ransac, load_descriptors_png_u8,
@@ -29,13 +29,15 @@ const BLOCK_HIVF_THRESHOLD: usize = 1024;
 const RATIO_SQ_NUM: u64 = 9;
 const RATIO_SQ_DEN: u64 = 16;
 
-/// 将 OpenCV `SIFT::detect_and_compute` 输出的关键点与 `f32` 描述子转换为 `u7` 量化数组与方向角。
-pub(super) fn extract_query_u7_and_angles(
+/// 将 OpenCV `SIFT::detect_and_compute` 输出的关键点与 `f32` 描述子转换为 `u7` 量化数组与方向角（复用缓冲）。
+pub(super) fn extract_query_u7_and_angles_into(
     query_kps: &Vector<KeyPoint>,
     query_desc: &Mat,
     out_pts: &mut Vec<[f32; 2]>,
     out_angles: &mut Vec<u8>,
-) -> Result<(Vec<[u8; SIFT_DIM]>, Vec<u32>), CvError> {
+    out_u7: &mut Vec<[u8; SIFT_DIM]>,
+    out_norms: &mut Vec<u32>,
+) -> Result<(), CvError> {
     let desc_contig;
     let desc_mat = if query_desc.is_continuous() {
         query_desc
@@ -44,7 +46,7 @@ pub(super) fn extract_query_u7_and_angles(
         &desc_contig
     };
     let desc_f32 = desc_mat.data_typed::<f32>()?;
-    let (q_u7, q_norms) = quantize_f32_rows_to_u7(desc_f32);
+    quantize_f32_rows_to_u7_into(desc_f32, out_u7, out_norms);
     out_pts.clear();
     out_angles.clear();
     out_pts.reserve(query_kps.len());
@@ -54,6 +56,26 @@ pub(super) fn extract_query_u7_and_angles(
         out_pts.push([p.x, p.y]);
         out_angles.push(angle_deg_to_u8(kp.angle()));
     }
+    Ok(())
+}
+
+/// 将 OpenCV `SIFT::detect_and_compute` 输出的关键点与 `f32` 描述子转换为 `u7` 量化数组与方向角。
+pub(super) fn extract_query_u7_and_angles(
+    query_kps: &Vector<KeyPoint>,
+    query_desc: &Mat,
+    out_pts: &mut Vec<[f32; 2]>,
+    out_angles: &mut Vec<u8>,
+) -> Result<(Vec<[u8; SIFT_DIM]>, Vec<u32>), CvError> {
+    let mut q_u7 = Vec::new();
+    let mut q_norms = Vec::new();
+    extract_query_u7_and_angles_into(
+        query_kps,
+        query_desc,
+        out_pts,
+        out_angles,
+        &mut q_u7,
+        &mut q_norms,
+    )?;
     Ok((q_u7, q_norms))
 }
 
@@ -595,6 +617,8 @@ pub struct MiniMapSiftLocalizer {
     query_desc_buf: Mat,
     q_pts_buf: Vec<[f32; 2]>,
     q_ang_buf: Vec<u8>,
+    q_u7_buf: Vec<[u8; SIFT_DIM]>,
+    q_norms_buf: Vec<u32>,
     src_pts_buf: Vec<(f64, f64)>,
     dst_pts_buf: Vec<(f64, f64)>,
 }
@@ -617,6 +641,8 @@ impl MiniMapSiftLocalizer {
             query_desc_buf: Mat::default(),
             q_pts_buf: Vec::new(),
             q_ang_buf: Vec::new(),
+            q_u7_buf: Vec::new(),
+            q_norms_buf: Vec::new(),
             src_pts_buf: Vec::new(),
             dst_pts_buf: Vec::new(),
         })
@@ -789,11 +815,13 @@ impl MiniMapSiftLocalizer {
             );
             return Ok(None);
         }
-        let (q_u7, q_norms) = extract_query_u7_and_angles(
+        extract_query_u7_and_angles_into(
             &self.query_kps_buf,
             &self.query_desc_buf,
             &mut self.q_pts_buf,
             &mut self.q_ang_buf,
+            &mut self.q_u7_buf,
+            &mut self.q_norms_buf,
         )?;
 
         let order: Vec<usize> = match (prev_game_pos, self.prev_layer_idx) {
@@ -812,8 +840,8 @@ impl MiniMapSiftLocalizer {
                     img_y,
                     &self.q_pts_buf,
                     &self.q_ang_buf,
-                    &q_u7,
-                    &q_norms,
+                    &self.q_u7_buf,
+                    &self.q_norms_buf,
                     &mut self.src_pts_buf,
                     &mut self.dst_pts_buf,
                 );
@@ -833,8 +861,8 @@ impl MiniMapSiftLocalizer {
                 self.layers[layer_idx].match_global_ratio(
                     &self.q_pts_buf,
                     &self.q_ang_buf,
-                    &q_u7,
-                    &q_norms,
+                    &self.q_u7_buf,
+                    &self.q_norms_buf,
                     &mut self.src_pts_buf,
                     &mut self.dst_pts_buf,
                 );

@@ -9,7 +9,7 @@
 //!    [`CaptureService::wait_for_view_after_action`]），禁止散落魔法延时或只看 `seq`。
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -70,7 +70,10 @@ struct LeaseRegistry {
 impl LeaseRegistry {
     fn acquire(self: &Arc<Self>, demand: LeaseDemand) -> CaptureLease {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        self.active.lock().unwrap().insert(id, demand);
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, demand);
         CaptureLease {
             id,
             registry: Arc::clone(self),
@@ -78,7 +81,7 @@ impl LeaseRegistry {
     }
 
     fn summary(&self) -> LeaseSummary {
-        let guard = self.active.lock().unwrap();
+        let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = LeaseSummary {
             active_count: guard.len(),
             ..Default::default()
@@ -103,7 +106,11 @@ pub(crate) struct CaptureLease {
 
 impl Drop for CaptureLease {
     fn drop(&mut self) {
-        self.registry.active.lock().unwrap().remove(&self.id);
+        self.registry
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
     }
 }
 
@@ -118,18 +125,12 @@ impl std::fmt::Debug for CaptureLease {
 pub(crate) enum ActionSettle {
     /// 相机视角 / 小地图箭头响应（约 1~3 帧 @ 60fps）。
     CameraTurn,
-    /// UI 点击 / 切人 / 弹窗动画。
-    UiClick,
-    /// 大地图缩放 / 拖拽动画。
-    MapMove,
 }
 
 impl ActionSettle {
     pub(crate) fn duration(self) -> Duration {
         match self {
             Self::CameraTurn => Duration::from_millis(45),
-            Self::UiClick => Duration::from_millis(80),
-            Self::MapMove => Duration::from_millis(120),
         }
     }
 }
@@ -216,11 +217,13 @@ struct CaptureServiceInner {
     hub: Arc<LatestFrameHub>,
     pool: Arc<FrameBufferPool>,
     leases: Arc<LeaseRegistry>,
+    shutdown_requested: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for CaptureServiceInner {
     fn drop(&mut self) {
+        self.shutdown_requested.store(true, Ordering::Release);
         let _ = self.tx.send(CaptureCmd::Shutdown);
         if let Ok(mut guard) = self.thread.lock()
             && let Some(handle) = guard.take()
@@ -249,9 +252,11 @@ impl CaptureService {
     ) -> Self {
         let (tx, rx) = mpsc::channel::<CaptureCmd>();
         let hub_thread = Arc::clone(&hub);
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let shutdown_thread = Arc::clone(&shutdown_requested);
         let handle = thread::Builder::new()
             .name("bgi-capture-owner".to_string())
-            .spawn(move || run_owner_loop(rx, hub_thread, logger))
+            .spawn(move || run_owner_loop(rx, hub_thread, logger, shutdown_thread))
             .expect("spawn bgi-capture-owner failed");
         Self {
             inner: Arc::new(CaptureServiceInner {
@@ -259,6 +264,7 @@ impl CaptureService {
                 hub,
                 pool,
                 leases: Arc::new(LeaseRegistry::default()),
+                shutdown_requested,
                 thread: Mutex::new(Some(handle)),
             }),
         }
@@ -288,6 +294,7 @@ impl CaptureService {
     }
 
     pub(crate) fn shutdown(&self) {
+        self.inner.shutdown_requested.store(true, Ordering::Release);
         let _ = self.inner.tx.send(CaptureCmd::Shutdown);
         if let Ok(mut guard) = self.inner.thread.lock()
             && let Some(handle) = guard.take()
@@ -543,10 +550,37 @@ fn ensure_open<'a>(
     Ok(&mut active.as_mut().unwrap().2)
 }
 
+const WAIT_SLICE: Duration = Duration::from_millis(25);
+
+fn wait_arrival_interruptible<E: ToString>(
+    timeout: Duration,
+    shutdown_requested: &AtomicBool,
+    mut wait_once: impl FnMut(Duration) -> Result<bool, E>,
+) -> Result<bool, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if shutdown_requested.load(Ordering::Acquire) {
+            return Err("抓图服务已关闭".to_string());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let slice = remaining.min(WAIT_SLICE);
+        match wait_once(slice) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
 fn run_owner_loop(
     rx: mpsc::Receiver<CaptureCmd>,
     hub: Arc<LatestFrameHub>,
     logger: Option<LogCallback>,
+    shutdown_requested: Arc<AtomicBool>,
 ) {
     let mut active: Option<(isize, CaptureMode, CapturerBackend)> = None;
     let mut stream_seq: u64 = 0;
@@ -670,11 +704,14 @@ fn run_owner_loop(
             } => {
                 let res = match ensure_open(&mut active, target, logger.as_ref()) {
                     Ok(backend) => {
-                        if let Err(e) = backend.wait_arrival_after(action_at, settle, timeout) {
-                            let _ = close_active(&mut active, logger.as_ref());
-                            Err(e.to_string())
-                        } else {
-                            match backend.capture_rois(&pool, &rois) {
+                        match wait_arrival_interruptible(timeout, &shutdown_requested, |slice| {
+                            backend.wait_arrival_after(action_at, settle, slice)
+                        }) {
+                            Err(msg) => {
+                                let _ = close_active(&mut active, logger.as_ref());
+                                Err(msg)
+                            }
+                            Ok(_) => match backend.capture_rois(&pool, &rois) {
                                 Ok(mut view) => {
                                     stream_seq = stream_seq.saturating_add(1);
                                     view.seq = stream_seq;
@@ -685,7 +722,7 @@ fn run_owner_loop(
                                     let _ = close_active(&mut active, logger.as_ref());
                                     Err(e.to_string())
                                 }
-                            }
+                            },
                         }
                     }
                     Err(e) => Err(e),
@@ -794,5 +831,27 @@ mod tests {
         drop(fast);
         assert_eq!(registry.summary().active_count, 0);
         assert_eq!(registry.summary().min_interval_ms, None);
+    }
+
+    #[test]
+    fn wait_arrival_interruptible_aborts_promptly_on_shutdown() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            stop_bg.store(true, Ordering::Release);
+        });
+        let start = Instant::now();
+        let res = wait_arrival_interruptible(Duration::from_secs(2), &stop, |slice| {
+            thread::sleep(slice);
+            Ok::<bool, &str>(false)
+        });
+        let elapsed = start.elapsed();
+        t.join().unwrap();
+        assert!(res.is_err());
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected prompt abort on shutdown, took {elapsed:?}"
+        );
     }
 }

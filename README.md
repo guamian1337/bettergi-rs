@@ -38,16 +38,38 @@ BetterGI Rust 原生重构仓库（独立 Cargo Workspace，解耦控制面 + Sl
 # 1. 生成 .cargo/config.toml 并复制 ONNX Runtime / OpenCV 运行库
 .\scripts\setup_native_deps.ps1 -OrtSourceDir "<path-to-onnxruntime-dir>"
 
-# 2. 同步 NuGet 地图/模型/通用资产（或给上一步加 -SyncNuGetAssets）
+# 2. 同步 NuGet 地图/模型/通用资产与 GameTask 必需子集（或给上一步加 -SyncNuGetAssets）
 .\scripts\setup_nuget_assets.ps1
-# 如需同步战斗识别资产：
-.\scripts\setup_combat_assets.ps1
+# 若仓库不在 better-genshin-impact 同级目录，可显式指定 GameTask 来源：
+.\scripts\setup_nuget_assets.ps1 -GameTaskSourceDir "<path-to-BetterGenshinImpact\GameTask>"
+# 注：BetterGI.Assets.Model 1.0.41 已包含战斗模型（avatar_side_classify_sim.onnx、e_classify_sim.onnx、q_classify_sim.onnx），
+# 仅在需要重新校验 SHA256 或手动替换模型时运行 .\scripts\setup_combat_assets.ps1。
+# 另注：BetterGI.Assets.Model 1.0.41 仅含 PP-OCRv6_small_*；assets/index.json 默认优先 PP-OCRv6_tiny_*（更省内存），
+# 缺失时运行时会自动回退到 PP-OCRv6_small_*。
 
 # 3. 编译、测试与运行
 cargo build --workspace
 cargo test --workspace
 cargo run -p bgi-app
 
-# 4. 对外发布构建（启用 thin LTO、关闭调试符号与增量编译）
+# 4. 对外发布构建与白名单打包（启用 thin LTO、关闭调试符号与增量编译）
 cargo build --profile dist -p bgi-app
+.\scripts\setup_native_deps.ps1
+.\scripts\package_dist.ps1 -Profile dist -AllowCleanOutput
+# 可选：加 -SkipUnusedModels 裁剪未引用模型，加 -IncludeVcRedist 附带 vc_redist.x64.exe
 ```
+
+## 干净用户机器运行前置条件
+
+- Windows 10/11 x64
+- **Microsoft Visual C++ 2015–2022 Redistributable (x64)**（提供 `MSVCP140.dll`、`MSVCP140_1.dll`、`VCRUNTIME140.dll`、`VCRUNTIME140_1.dll`、`CONCRT140.dll`）
+- **Media Feature Pack**（仅 Windows 10/11 N/KN 版需要，供 `opencv_world510.dll` 加载 `MFPlat.DLL` / `MF.dll` / `MFReadWrite.dll`）
+- **Microsoft Edge WebView2 Runtime**（仅在启用 `HtmlMask` 悬浮窗时需要）
+- **中文字体**（Slint UI 使用系统 `Microsoft YaHei UI` 与 `Consolas`）
+- 无 GPU / 驱动异常或虚拟机环境可通过 `--software-ui` 强制启用 CPU 渲染
+
+发布目录必须同时包含：`bettergi.exe`、`opencv_world510.dll`、`onnxruntime.dll`、`assets/`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 及 `licenses/`。
+
+## 许可
+
+本项目采用 **GPL-3.0-only** 许可证，详见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

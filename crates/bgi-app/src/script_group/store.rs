@@ -103,12 +103,19 @@ impl ExecutionRecordStore for JsonExecutionRecordStore {
                 Ok(parsed) => parsed,
                 Err(err) => {
                     let backup = self.dir.join(format!("{stamp}.corrupt.json"));
-                    let _ = fs::rename(&path, &backup);
-                    tracing::warn!(
-                        "执行记录 {} 损坏 ({err})，已备份至 {} 并重建",
-                        path.display(),
-                        backup.display()
-                    );
+                    if let Err(rename_err) = fs::rename(&path, &backup) {
+                        tracing::warn!(
+                            "执行记录 {} 损坏 ({err})，备份至 {} 失败: {rename_err}",
+                            path.display(),
+                            backup.display()
+                        );
+                    } else {
+                        tracing::warn!(
+                            "执行记录 {} 损坏 ({err})，已备份至 {} 并重建",
+                            path.display(),
+                            backup.display()
+                        );
+                    }
                     Vec::new()
                 }
             }
@@ -156,9 +163,11 @@ impl ExecutionRecordStore for JsonExecutionRecordStore {
                 .filter_map(Result::ok)
                 .map(|e| e.path())
                 .filter(|p| {
-                    p.file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|n| n.len() == 13 && n.ends_with(".json"))
+                    p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                        n.len() == 13
+                            && n.ends_with(".json")
+                            && n[..8].chars().all(|c| c.is_ascii_digit())
+                    })
                 })
                 .collect();
             files.sort();

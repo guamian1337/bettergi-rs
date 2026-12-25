@@ -1,5 +1,7 @@
 use std::cell::RefCell;
 use std::num::NonZeroIsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use bgi_control::{CommandDispatcher, CoreCommand, OverlayReader};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -16,9 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, GetCursorPos, HICON, ICONINFO,
     IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -37,9 +39,28 @@ const CMD_QUIT: usize = 1004;
 const CMD_TOGGLE_AUTO_PICK: usize = 1005;
 const CMD_TOGGLE_AUTO_SKIP: usize = 1006;
 
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
 struct TrayContext {
     reader: OverlayReader,
     dispatcher: CommandDispatcher,
+    hicon: HICON,
+    last_tip: String,
+    available: Arc<AtomicBool>,
+}
+
+fn add_tray_icon(hwnd: HWND, hicon: HICON, tip: &str) -> bool {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: hicon,
+        ..Default::default()
+    };
+    write_nid_tip(&mut nid, tip);
+    unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() }
 }
 
 thread_local! {
@@ -80,9 +101,12 @@ impl TrayHost {
     pub fn create(
         overlay_reader: OverlayReader,
         dispatcher: CommandDispatcher,
+        tray_available: Arc<AtomicBool>,
     ) -> windows::core::Result<Self> {
         let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }?.into();
         let class_name: PCWSTR = w!("BetterGI_RS_TrayHost");
+        let tb_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        TASKBAR_CREATED_MSG.store(tb_msg, Ordering::Release);
 
         let (hicon, owns_icon) = create_logo_hicon()
             .map(|h| (h, true))
@@ -118,29 +142,22 @@ impl TrayHost {
             )
         }?;
 
+        let initial_tip = format!("BetterGI-RS [PID:{}] 待命中", std::process::id());
+        let added = add_tray_icon(hwnd, hicon, &initial_tip);
+        tray_available.store(added, Ordering::Release);
+        if !added {
+            tracing::warn!("Shell_NotifyIconW(NIM_ADD) 失败，关闭主窗口将直接退出（等待 TaskbarCreated 恢复）");
+        }
+
         TRAY_CONTEXT.with(|slot| {
             *slot.borrow_mut() = Some(TrayContext {
                 reader: overlay_reader,
                 dispatcher,
+                hicon,
+                last_tip: initial_tip.clone(),
+                available: tray_available,
             });
         });
-
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: WM_APP_TRAY,
-            hIcon: hicon,
-            ..Default::default()
-        };
-
-        let initial_tip = format!("BetterGI-RS [PID:{}] 待命中", std::process::id());
-        write_nid_tip(&mut nid, &initial_tip);
-
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-        }
 
         Ok(Self {
             hwnd,
@@ -178,6 +195,11 @@ impl TrayHost {
             return;
         }
         *self.last_tooltip.borrow_mut() = tip.clone();
+        TRAY_CONTEXT.with(|slot| {
+            if let Some(ctx) = slot.borrow_mut().as_mut() {
+                ctx.last_tip = tip.clone();
+            }
+        });
 
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -222,6 +244,19 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let tb_created = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+    if tb_created != 0 && msg == tb_created {
+        TRAY_CONTEXT.with(|slot| {
+            if let Some(ctx) = slot.borrow().as_ref() {
+                let restored = add_tray_icon(hwnd, ctx.hicon, &ctx.last_tip);
+                ctx.available.store(restored, Ordering::Release);
+                if restored {
+                    tracing::info!("检测到资源管理器重启，已重建系统托盘图标");
+                }
+            }
+        });
+        return LRESULT(0);
+    }
     match msg {
         WM_APP_TRAY => {
             let event = (lparam.0 & 0xFFFF) as u32;

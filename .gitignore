@@ -16,6 +16,11 @@
 /Repos/
 /log/
 
+# 性能分析与本地辅助目录（不提交）
+*.etl
+profile*.json.gz
+.workbuddy/
+
 # egui_kittest 快照产物：基线要提交，失败产物不提交
 **/tests/snapshots/**/*.diff.png
 **/tests/snapshots/**/*.new.png

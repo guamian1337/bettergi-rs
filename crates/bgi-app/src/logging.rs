@@ -23,6 +23,12 @@ const MAX_LOG_AGE_DAYS: i64 = 14;
 const MAX_LOG_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_FAILED_IMAGES: usize = 50;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+const OPEN_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+
+fn write_stderr_lossy(line: &str) {
+    let mut err = io::stderr();
+    let _ = writeln!(err, "{line}");
+}
 
 static FAILED_IMG_SEQ: AtomicU64 = AtomicU64::new(0);
 static LOCAL_OFFSET_SECS: OnceLock<i64> = OnceLock::new();
@@ -269,9 +275,12 @@ struct RollingFileLogger {
     current_date: String,
     writer: Option<BufWriter<File>>,
     last_flush: Instant,
+    retry_after: Option<Instant>,
     /// write_entry 已写入但尚未 flush 的标记；空闲进程靠后台线程据此刷盘。
     dirty: bool,
     failed_writes: Arc<AtomicU64>,
+    #[cfg(test)]
+    open_attempts: u64,
 }
 
 impl RollingFileLogger {
@@ -281,8 +290,11 @@ impl RollingFileLogger {
             current_date: String::new(),
             writer: None,
             last_flush: Instant::now(),
+            retry_after: None,
             dirty: false,
             failed_writes,
+            #[cfg(test)]
+            open_attempts: 0,
         };
         let (date, _) = local_date_and_time();
         if let Err(err) = logger.ensure_writer(&date) {
@@ -294,13 +306,18 @@ impl RollingFileLogger {
     fn record_io_error(&self, op: &str, err: &io::Error) {
         let count = self.failed_writes.fetch_add(1, Ordering::Relaxed) + 1;
         if count == 1 || count.is_multiple_of(100) {
-            eprintln!("[LogSink] 日志文件 {op} 失败 (累计 {count} 次): {err}");
+            write_stderr_lossy(&format!("[LogSink] 日志文件 {op} 失败 (累计 {count} 次): {err}"));
         }
     }
 
     fn ensure_writer(&mut self, date: &str) -> io::Result<()> {
         if self.writer.is_some() && self.current_date == date {
             return Ok(());
+        }
+        if let Some(until) = self.retry_after
+            && Instant::now() < until
+        {
+            return Err(io::Error::other("日志文件打开失败退避中"));
         }
 
         if let Some(mut old) = self.writer.take()
@@ -309,12 +326,28 @@ impl RollingFileLogger {
             self.record_io_error("flush_old", &err);
         }
 
-        fs::create_dir_all(&self.log_dir)?;
-        let file_path = self.log_dir.join(log_file_name(date));
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(file_path)?;
+        #[cfg(test)]
+        {
+            self.open_attempts += 1;
+        }
+        let open_res = (|| -> io::Result<File> {
+            fs::create_dir_all(&self.log_dir)?;
+            let file_path = self.log_dir.join(log_file_name(date));
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file_path)
+        })();
+        let file = match open_res {
+            Ok(f) => {
+                self.retry_after = None;
+                f
+            }
+            Err(err) => {
+                self.retry_after = Some(Instant::now() + OPEN_RETRY_COOLDOWN);
+                return Err(err);
+            }
+        };
 
         self.current_date = date.to_owned();
         self.writer = Some(BufWriter::new(file));
@@ -377,6 +410,7 @@ impl RollingFileLogger {
 
 /// Pluggable rolling-file + stderr [`LogSink`] backend.
 pub struct RollingFileLogSink {
+    log_dir: PathBuf,
     logger: Arc<Mutex<RollingFileLogger>>,
     failed_writes: Arc<AtomicU64>,
 }
@@ -385,10 +419,11 @@ impl RollingFileLogSink {
     pub fn new(log_dir: PathBuf) -> Self {
         let failed_writes = Arc::new(AtomicU64::new(0));
         let logger = Arc::new(Mutex::new(RollingFileLogger::new(
-            log_dir,
+            log_dir.clone(),
             failed_writes.clone(),
         )));
         Self {
+            log_dir,
             logger,
             failed_writes,
         }
@@ -397,6 +432,35 @@ impl RollingFileLogSink {
     pub fn flush_if_dirty(&self) {
         let mut guard = self.logger.lock().unwrap_or_else(|err| err.into_inner());
         guard.flush_if_dirty();
+    }
+
+    /// 供 panic hook 调用：优先 `try_lock()` 避免同线程持锁重入死锁；
+    /// 若锁已被占用则直接无锁追加写入 `log_dir/panic.log`。
+    pub fn write_panic(&self, date: &str, line: &str) {
+        write_stderr_lossy(line);
+        match self.logger.try_lock() {
+            Ok(mut guard) => {
+                guard.write_entry(date, line, true);
+                guard.flush();
+            }
+            Err(std::sync::TryLockError::Poisoned(err)) => {
+                let mut guard = err.into_inner();
+                guard.write_entry(date, line, true);
+                guard.flush();
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let _ = fs::create_dir_all(&self.log_dir);
+                let panic_path = self.log_dir.join("panic.log");
+                if let Ok(mut file) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(panic_path)
+                {
+                    let _ = writeln!(file, "{line}");
+                    let _ = file.flush();
+                }
+            }
+        }
     }
 }
 
@@ -409,7 +473,8 @@ impl LogSink for RollingFileLogSink {
             (d, if entry.timestamp.is_empty() { t } else { entry.timestamp.clone() })
         };
         let line = format_log_line(&date, &time, entry);
-        eprintln!("{line}");
+        #[cfg(debug_assertions)]
+        write_stderr_lossy(&line);
         let force_flush = matches!(entry.level, LogLevel::Warn | LogLevel::Error);
         let mut guard = self.logger.lock().unwrap_or_else(|err| err.into_inner());
         guard.write_entry(&date, &line, force_flush);
@@ -672,13 +737,12 @@ fn install_panic_hook(
             .unwrap_or_else(|| "<unknown location>".to_owned());
 
         let backtrace = std::backtrace::Backtrace::force_capture();
-        publisher.emit(
-            LogLevel::Error,
-            "panic",
-            format!("thread panicked at {location}: {payload}\n{backtrace}"),
-        );
-        log_sink.flush();
-        telemetry_store.flush();
+        let (date, time) = local_date_and_time();
+        let message = format!("thread panicked at {location}: {payload}\n{backtrace}");
+        let line = format!("[{date} {time}][ERR][panic] {message}");
+        log_sink.write_panic(&date, &line);
+        telemetry_store.try_flush();
+        let _ = &publisher;
 
         prev_hook(panic_info);
     }));
@@ -803,5 +867,53 @@ mod tests {
         assert_eq!(png_count, MAX_FAILED_IMAGES);
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn write_panic_avoids_same_thread_mutex_deadlock_and_writes_fallback_file() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("bettergi-panic-reentry-{unique}"));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let sink = RollingFileLogSink::new(temp_dir.clone());
+        let held_guard = sink.logger.lock().unwrap();
+        sink.write_panic("2026-12-25", "[2026-12-25 12:00:00.000][ERR][panic] simulated reentry");
+        drop(held_guard);
+
+        let panic_file = temp_dir.join("panic.log");
+        let content = fs::read_to_string(&panic_file).expect("fallback panic.log created");
+        assert!(content.contains("simulated reentry"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn rolling_file_logger_backs_off_when_log_dir_unwritable() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let blocker = std::env::temp_dir().join(format!("bettergi-log-blocker-{unique}"));
+        fs::write(&blocker, "not a directory").unwrap();
+
+        let failed = Arc::new(AtomicU64::new(0));
+        let mut logger = RollingFileLogger::new(blocker.clone(), failed.clone());
+        assert_eq!(logger.open_attempts, 1);
+        assert!(logger.retry_after.is_some());
+
+        for _ in 0..5 {
+            logger.write_entry("2026-12-25", "line", false);
+        }
+        assert_eq!(
+            logger.open_attempts, 1,
+            "cooldown must prevent retrying open on every log line"
+        );
+        assert!(failed.load(Ordering::Relaxed) >= 1);
+
+        let _ = fs::remove_file(&blocker);
     }
 }

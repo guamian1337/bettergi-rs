@@ -99,9 +99,6 @@ opt-level = 0
 debug = false
 codegen-units = 256
 
-[profile.release.package.bgi-ui-slint]
-codegen-units = 16
-
 [profile.release]
 codegen-units = 16
 debug = 1

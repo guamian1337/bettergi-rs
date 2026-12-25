@@ -1,10 +1,12 @@
-param(
+﻿param(
     [string]$DestinationDir = "",
     [string]$CsprojPath = "",
     [string]$MapVersion = "",
     [string]$ModelVersion = "",
     [string]$OtherVersion = "",
     [string]$NuGetFeed = "https://api.nuget.org/v3-flatcontainer",
+    [string]$GameTaskSourceDir = "",
+    [switch]$SkipGameTask,
     [switch]$NoDownload,
     [switch]$Force
 )
@@ -93,7 +95,7 @@ $packages = @(
     },
     [ordered]@{
         id      = "BetterGI.Assets.Other"
-        version = if (-not [string]::IsNullOrWhiteSpace($OtherVersion)) { $OtherVersion } elseif ($csprojVersions["bettergi.assets.other"]) { $csprojVersions["bettergi.assets.other"] } else { "1.0.31" }
+        version = if (-not [string]::IsNullOrWhiteSpace($OtherVersion)) { $OtherVersion } elseif ($csprojVersions["bettergi.assets.other"]) { $csprojVersions["bettergi.assets.other"] } else { "1.0.32" }
     }
 )
 
@@ -128,10 +130,100 @@ if ($null -ne $existingManifest -and $null -ne $existingManifest.packages) {
     }
 }
 
+function Test-GameTaskComplete([string]$AssetsRoot) {
+    $required = @(
+        "GameTask\AutoTrackPath\Assets\tp.json",
+        "GameTask\AutoLeyLineOutcrop\Assets\config.json",
+        "GameTask\AutoLeyLineOutcrop\Assets\pathing",
+        "GameTask\AutoBoss\Assets\Pathing",
+        "GameTask\Common\Element\Assets\Json\冒险家协会_蒙德.json"
+    )
+    foreach ($rel in $required) {
+        if (-not (Test-Path -LiteralPath (Join-Path $AssetsRoot $rel))) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Sync-GameTaskSubset {
+    param(
+        [string]$SourceRoot,
+        [string]$DestAssetsRoot,
+        [bool]$ForceCopy
+    )
+    if (-not $ForceCopy -and (Test-GameTaskComplete -AssetsRoot $DestAssetsRoot)) {
+        Write-Host "[OK] GameTask assets already present under $(Join-Path $DestAssetsRoot 'GameTask')"
+        return
+    }
+    if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
+        $defaultSource = Join-Path (Split-Path -Parent $RepoRoot) "better-genshin-impact\BetterGenshinImpact\GameTask"
+        if (Test-Path -LiteralPath $defaultSource -PathType Container) {
+            $SourceRoot = $defaultSource
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($SourceRoot) -or -not (Test-Path -LiteralPath $SourceRoot -PathType Container)) {
+        Write-Warning "assets/GameTask 不完整且未找到来源目录（可传 -GameTaskSourceDir <BetterGenshinImpact/GameTask>）。缺失将导致 AutoDomain/AutoLeyLine/AutoBoss/冒险家协会/MapMask 不可用或秘境列表为空。"
+        return
+    }
+
+    $copied = 0
+    foreach ($subDir in @("AutoBoss\Assets", "AutoLeyLineOutcrop\Assets")) {
+        $src = Join-Path $SourceRoot $subDir
+        if (Test-Path -LiteralPath $src -PathType Container) {
+            foreach ($file in (Get-ChildItem -LiteralPath $src -Recurse -File)) {
+                $rel = $file.FullName.Substring($SourceRoot.Length).TrimStart('\', '/')
+                $destFile = Join-Path (Join-Path $DestAssetsRoot "GameTask") $rel
+                $destParent = Split-Path -Parent $destFile
+                if (-not (Test-Path -LiteralPath $destParent -PathType Container)) {
+                    New-Item -ItemType Directory -Force -Path $destParent | Out-Null
+                }
+                Copy-Item -LiteralPath $file.FullName -Destination $destFile -Force
+                $copied++
+            }
+        }
+    }
+
+    $tpSrc = Join-Path $SourceRoot "AutoTrackPath\Assets\tp.json"
+    if (Test-Path -LiteralPath $tpSrc -PathType Leaf) {
+        $tpDest = Join-Path $DestAssetsRoot "GameTask\AutoTrackPath\Assets\tp.json"
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $tpDest) | Out-Null
+        Copy-Item -LiteralPath $tpSrc -Destination $tpDest -Force
+        $copied++
+    }
+
+    $guildSrcDir = Join-Path $SourceRoot "Common\Element\Assets\Json"
+    if (Test-Path -LiteralPath $guildSrcDir -PathType Container) {
+        $guildDestDir = Join-Path $DestAssetsRoot "GameTask\Common\Element\Assets\Json"
+        New-Item -ItemType Directory -Force -Path $guildDestDir | Out-Null
+        foreach ($file in (Get-ChildItem -LiteralPath $guildSrcDir -Filter "冒险家协会_*.json" -File)) {
+            Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $guildDestDir $file.Name) -Force
+            $copied++
+        }
+    }
+
+    Write-Host "[OK] Synced GameTask subset ($copied files) <- $SourceRoot"
+    if (-not (Test-GameTaskComplete -AssetsRoot $DestAssetsRoot)) {
+        Write-Warning "GameTask 同步后仍缺少关键文件，请检查来源目录: $SourceRoot"
+    }
+}
+
+function Warn-OcrTinyPresence([string]$AssetsRoot) {
+    $tinyDet = Join-Path $AssetsRoot "Model\PaddleOCR\Det\V6\PP-OCRv6_tiny_det_infer\slim.onnx"
+    $tinyRec = Join-Path $AssetsRoot "Model\PaddleOCR\Rec\V6\PP-OCRv6_tiny_rec_infer\slim.onnx"
+    if (-not (Test-Path -LiteralPath $tinyDet -PathType Leaf) -or -not (Test-Path -LiteralPath $tinyRec -PathType Leaf)) {
+        Write-Warning "assets/index.json 默认优先 PP-OCRv6_tiny_*，但 BetterGI.Assets.Model 1.0.41 仅包含 PP-OCRv6_small_*。运行时将自动回退到 PP-OCRv6_small（体积更大、内存更高）。如需 tiny 模型请手动放置到 Model\PaddleOCR\{Det,Rec}\V6\。"
+    }
+}
+
 if ($manifestMatches) {
     Write-Host "[OK] NuGet assets in $DestinationDir already match target versions:"
     foreach ($pkg in $packages) {
         Write-Host "  - $($pkg.id) $($pkg.version)"
+    }
+    Warn-OcrTinyPresence -AssetsRoot $DestinationDir
+    if (-not $SkipGameTask) {
+        Sync-GameTaskSubset -SourceRoot $GameTaskSourceDir -DestAssetsRoot $DestinationDir -ForceCopy $Force.IsPresent
     }
     return
 }
@@ -168,5 +260,11 @@ $manifestObj = [ordered]@{
     nuget_cache = $cacheRoot
     packages    = $synced
 }
-$manifestObj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($manifestPath, (($manifestObj | ConvertTo-Json -Depth 4) + "`r`n"), $utf8NoBom)
 Write-Host "[OK] Wrote manifest $manifestPath"
+
+Warn-OcrTinyPresence -AssetsRoot $DestinationDir
+if (-not $SkipGameTask) {
+    Sync-GameTaskSubset -SourceRoot $GameTaskSourceDir -DestAssetsRoot $DestinationDir -ForceCopy $Force.IsPresent
+}

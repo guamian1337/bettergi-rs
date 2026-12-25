@@ -8,7 +8,7 @@ use opencv::prelude::{CLAHETrait, KeyPointTraitConst, MatTrait};
 use crate::CvError;
 use super::coord::{BIGMAP_256_SCALE_TO_2048, TeyvatCoordTransform};
 use super::hivf::{
-    DEFAULT_ANGLE_TOL_U8, HIvfIndex, SIFT_DIM, angle_deg_to_u8, quantize_f32_rows_to_u7,
+    DEFAULT_ANGLE_TOL_U8, HIvfIndex, SIFT_DIM, angle_deg_to_u8, quantize_f32_rows_to_u7_into,
 };
 use super::{
     fit_translation_scale_ransac, infer_teyvat_coord_transform, load_descriptors_png_u8,
@@ -37,6 +37,63 @@ pub struct BigMapSiftMatcher {
     #[cfg(test)]
     pub(super) train_desc: Mat,
     coord: TeyvatCoordTransform,
+    gray_buf: Mat,
+    resized_buf: Mat,
+    scaled_mask_buf: Mat,
+    clahe_buf: Mat,
+    query_kps_buf: Vector<KeyPoint>,
+    query_desc_buf: Mat,
+    desc_contig_buf: Mat,
+    q_pts_buf: Vec<[f32; 2]>,
+    q_ang_buf: Vec<u8>,
+    q_u7_buf: Vec<[u8; SIFT_DIM]>,
+    q_norms_buf: Vec<u32>,
+    src_pts_buf: Vec<(f64, f64)>,
+    dst_pts_buf: Vec<(f64, f64)>,
+}
+
+struct MatchScratch<'a> {
+    query_kps: &'a mut Vector<KeyPoint>,
+    query_desc: &'a mut Mat,
+    desc_contig: &'a mut Mat,
+    q_pts: &'a mut Vec<[f32; 2]>,
+    q_ang: &'a mut Vec<u8>,
+    q_u7: &'a mut Vec<[u8; SIFT_DIM]>,
+    q_norms: &'a mut Vec<u32>,
+    src_pts: &'a mut Vec<(f64, f64)>,
+    dst_pts: &'a mut Vec<(f64, f64)>,
+}
+
+fn to_gray_for_bigmap<'a>(
+    frame_bgr_or_gray: &'a Mat,
+    gray_buf: &'a mut Mat,
+) -> Result<&'a Mat, CvError> {
+    match frame_bgr_or_gray.channels() {
+        1 => Ok(frame_bgr_or_gray),
+        3 => {
+            imgproc::cvt_color(
+                frame_bgr_or_gray,
+                gray_buf,
+                imgproc::COLOR_BGR2GRAY,
+                0,
+                core::AlgorithmHint::ALGO_HINT_DEFAULT,
+            )?;
+            Ok(gray_buf)
+        }
+        4 => {
+            imgproc::cvt_color(
+                frame_bgr_or_gray,
+                gray_buf,
+                imgproc::COLOR_BGRA2GRAY,
+                0,
+                core::AlgorithmHint::ALGO_HINT_DEFAULT,
+            )?;
+            Ok(gray_buf)
+        }
+        ch => Err(CvError::InvalidImage(format!(
+            "大地图定位不支持 {ch} 通道图像"
+        ))),
+    }
 }
 
 impl BigMapSiftMatcher {
@@ -90,6 +147,19 @@ impl BigMapSiftMatcher {
             #[cfg(test)]
             train_desc: train_desc_u8,
             coord,
+            gray_buf: Mat::default(),
+            resized_buf: Mat::default(),
+            scaled_mask_buf: Mat::default(),
+            clahe_buf: Mat::default(),
+            query_kps_buf: Vector::new(),
+            query_desc_buf: Mat::default(),
+            desc_contig_buf: Mat::default(),
+            q_pts_buf: Vec::new(),
+            q_ang_buf: Vec::new(),
+            q_u7_buf: Vec::new(),
+            q_norms_buf: Vec::new(),
+            src_pts_buf: Vec::new(),
+            dst_pts_buf: Vec::new(),
         })
     }
 
@@ -186,87 +256,92 @@ impl BigMapSiftMatcher {
         mask: Option<&Mat>,
         frame_width: u32,
         frame_height: u32,
+        scratch: &mut MatchScratch<'_>,
     ) -> Result<BigMapRectMatch, CvError> {
         let res_w = input_gray.cols();
         let res_h = input_gray.rows();
-        let mut query_kps = Vector::<KeyPoint>::new();
-        let mut query_desc = Mat::default();
+        scratch.query_kps.clear();
         if let Some(m) = mask {
-            sift.detect_and_compute(input_gray, m, &mut query_kps, &mut query_desc, false)?;
+            sift.detect_and_compute(
+                input_gray,
+                m,
+                scratch.query_kps,
+                scratch.query_desc,
+                false,
+            )?;
         } else {
             sift.detect_and_compute(
                 input_gray,
                 &core::no_array(),
-                &mut query_kps,
-                &mut query_desc,
+                scratch.query_kps,
+                scratch.query_desc,
                 false,
             )?;
         }
 
-        let kp_count = query_kps.len();
-        if kp_count == 0 || query_desc.empty() {
+        let kp_count = scratch.query_kps.len();
+        if kp_count == 0 || scratch.query_desc.empty() {
             return Err(CvError::MatchFailed(format!(
                 "大地图未提取到 SIFT 特征点 (src={frame_width}x{frame_height}, resized={res_w}x{res_h})"
             )));
         }
 
-        let desc_contig;
-        let desc_mat = if query_desc.is_continuous() {
-            &query_desc
+        let desc_mat = if scratch.query_desc.is_continuous() {
+            &*scratch.query_desc
         } else {
-            desc_contig = query_desc.try_clone()?;
-            &desc_contig
+            scratch.query_desc.copy_to(scratch.desc_contig)?;
+            &*scratch.desc_contig
         };
         let desc_f32 = desc_mat.data_typed::<f32>()?;
-        let (q_u7, q_norms) = quantize_f32_rows_to_u7(desc_f32);
-        let mut q_pts = Vec::with_capacity(kp_count);
-        let mut q_ang = Vec::with_capacity(kp_count);
-        for kp in query_kps.iter() {
+        quantize_f32_rows_to_u7_into(desc_f32, scratch.q_u7, scratch.q_norms);
+        scratch.q_pts.clear();
+        scratch.q_ang.clear();
+        scratch.q_pts.reserve(kp_count);
+        scratch.q_ang.reserve(kp_count);
+        for kp in scratch.query_kps.iter() {
             let p = kp.pt();
-            q_pts.push([p.x, p.y]);
-            q_ang.push(angle_deg_to_u8(kp.angle()));
+            scratch.q_pts.push([p.x, p.y]);
+            scratch.q_ang.push(angle_deg_to_u8(kp.angle()));
         }
 
-        let mut src_pts: Vec<(f64, f64)> = Vec::with_capacity(kp_count / 2);
-        let mut dst_pts: Vec<(f64, f64)> = Vec::with_capacity(kp_count / 2);
         hivf.match_ratio(
-            &q_pts,
-            &q_ang,
-            &q_u7,
-            &q_norms,
+            scratch.q_pts,
+            scratch.q_ang,
+            scratch.q_u7,
+            scratch.q_norms,
             BIGMAP_HIVF_NPROBE1,
             BIGMAP_HIVF_NPROBE2,
             DEFAULT_ANGLE_TOL_U8,
             RATIO_SQ_NUM,
             RATIO_SQ_DEN,
-            &mut src_pts,
-            &mut dst_pts,
+            scratch.src_pts,
+            scratch.dst_pts,
         );
         // 若正北角过滤后候选不足，放宽至全角度 (±180°) 重试一次
-        if src_pts.len() < 7 {
+        if scratch.src_pts.len() < 7 {
             hivf.match_ratio(
-                &q_pts,
-                &q_ang,
-                &q_u7,
-                &q_norms,
+                scratch.q_pts,
+                scratch.q_ang,
+                scratch.q_u7,
+                scratch.q_norms,
                 BIGMAP_HIVF_NPROBE1,
                 BIGMAP_HIVF_NPROBE2,
                 128,
                 RATIO_SQ_NUM,
                 RATIO_SQ_DEN,
-                &mut src_pts,
-                &mut dst_pts,
+                scratch.src_pts,
+                scratch.dst_pts,
             );
         }
 
-        let good_count = src_pts.len();
+        let good_count = scratch.src_pts.len();
         if good_count < 7 {
             return Err(CvError::MatchFailed(format!(
                 "有效 SIFT 匹配点不足 ({good_count} < 7, query_kps={kp_count}, src={frame_width}x{frame_height}, resized={res_w}x{res_h})"
             )));
         }
 
-        let Some(fit) = fit_translation_scale_ransac(&src_pts, &dst_pts, 3.0) else {
+        let Some(fit) = fit_translation_scale_ransac(scratch.src_pts, scratch.dst_pts, 3.0) else {
             return Err(CvError::MatchFailed(format!(
                 "RANSAC 平移缩放拟合失败 (good={good_count}, query_kps={kp_count}, src={frame_width}x{frame_height})"
             )));
@@ -340,21 +415,7 @@ impl BigMapSiftMatcher {
         let frame_width = frame_bgr_or_gray.cols().max(1) as u32;
         let frame_height = frame_bgr_or_gray.rows().max(1) as u32;
 
-        let gray_buf;
-        let gray: &Mat = if frame_bgr_or_gray.channels() == 3 {
-            let mut m = Mat::default();
-            imgproc::cvt_color(
-                frame_bgr_or_gray,
-                &mut m,
-                imgproc::COLOR_BGR2GRAY,
-                0,
-                core::AlgorithmHint::ALGO_HINT_DEFAULT,
-            )?;
-            gray_buf = m;
-            &gray_buf
-        } else {
-            frame_bgr_or_gray
-        };
+        let gray = to_gray_for_bigmap(frame_bgr_or_gray, &mut self.gray_buf)?;
 
         // 保留先转灰度再缩放的顺序（实测比先缩 BGR 再转灰度快 ~1.8ms）
         let resize_scale = if frame_height >= 720 {
@@ -362,45 +423,53 @@ impl BigMapSiftMatcher {
         } else {
             0.25
         };
-        let mut resized = Mat::default();
         imgproc::resize(
             gray,
-            &mut resized,
+            &mut self.resized_buf,
             Size::new(0, 0),
             resize_scale,
             resize_scale,
             INTER_AREA,
         )?;
-        let res_w = resized.cols();
-        let res_h = resized.rows();
+        let res_w = self.resized_buf.cols();
+        let res_h = self.resized_buf.rows();
 
         // 仅在 16:9 完整游戏视口启用静态 UI 掩膜（1080p 下为精确 480x270，零额外缩放分配）
-        let scaled_mask_buf;
         let active_mask: Option<&Mat> = if res_w == 480 && res_h == 270 {
             Some(&self.ui_mask_480x270)
         } else if res_w >= 320
             && res_h >= 180
             && ((res_w as f32 / res_h as f32) - 16.0 / 9.0).abs() <= 0.12
         {
-            let mut m = Mat::default();
             imgproc::resize(
                 &self.ui_mask_480x270,
-                &mut m,
+                &mut self.scaled_mask_buf,
                 Size::new(res_w, res_h),
                 0.0,
                 0.0,
                 imgproc::INTER_NEAREST,
             )?;
-            scaled_mask_buf = m;
-            Some(&scaled_mask_buf)
+            Some(&self.scaled_mask_buf)
         } else {
             None
         };
 
-        let mean_luma = core::mean(&resized, &core::no_array())
+        let mean_luma = core::mean(&self.resized_buf, &core::no_array())
             .map(|s| s[0])
             .unwrap_or(128.0);
         let is_dark_frame = mean_luma < DARK_BIGMAP_MEAN_THRESH;
+
+        let mut scratch = MatchScratch {
+            query_kps: &mut self.query_kps_buf,
+            query_desc: &mut self.query_desc_buf,
+            desc_contig: &mut self.desc_contig_buf,
+            q_pts: &mut self.q_pts_buf,
+            q_ang: &mut self.q_ang_buf,
+            q_u7: &mut self.q_u7_buf,
+            q_norms: &mut self.q_norms_buf,
+            src_pts: &mut self.src_pts_buf,
+            dst_pts: &mut self.dst_pts_buf,
+        };
 
         let primary = if is_dark_frame {
             None
@@ -409,10 +478,11 @@ impl BigMapSiftMatcher {
                 &mut self.sift,
                 &self.hivf,
                 self.coord,
-                &resized,
+                &self.resized_buf,
                 active_mask,
                 frame_width,
                 frame_height,
+                &mut scratch,
             ))
         };
 
@@ -428,16 +498,16 @@ impl BigMapSiftMatcher {
 
         // 条件触发 CLAHE(3.0, 8x8) + contrastThreshold=0.03 回退：
         // 实测将分层压暗大地图从 0~3 内点救援至 144~337 内点，海面边界低内点帧翻倍至 9~16 内点。
-        let mut clahe_buf = Mat::default();
-        self.clahe.apply(&resized, &mut clahe_buf)?;
+        self.clahe.apply(&self.resized_buf, &mut self.clahe_buf)?;
         let rescued = Self::run_sift_match_pass(
             &mut self.sift_clahe,
             &self.hivf,
             self.coord,
-            &clahe_buf,
+            &self.clahe_buf,
             active_mask,
             frame_width,
             frame_height,
+            &mut scratch,
         );
 
         match (primary, rescued) {
@@ -489,4 +559,35 @@ pub struct BigMapRectMatch {
     pub inliers: usize,
     pub query_kps: usize,
     pub good_matches: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_gray_for_bigmap_converts_bgr_and_bgra_and_rejects_invalid_channels() {
+        let mut buf = Mat::default();
+        let gray = Mat::new_rows_cols_with_default(8, 8, core::CV_8UC1, core::Scalar::all(42.0))
+            .unwrap();
+        assert_eq!(to_gray_for_bigmap(&gray, &mut buf).unwrap().channels(), 1);
+
+        let bgr = Mat::new_rows_cols_with_default(
+            8,
+            8,
+            core::CV_8UC3,
+            core::Scalar::new(50.0, 100.0, 150.0, 0.0),
+        )
+        .unwrap();
+        assert_eq!(to_gray_for_bigmap(&bgr, &mut buf).unwrap().channels(), 1);
+
+        let bgra = Mat::new_rows_cols_with_default(
+            8,
+            8,
+            core::CV_8UC4,
+            core::Scalar::new(50.0, 100.0, 150.0, 255.0),
+        )
+        .unwrap();
+        assert_eq!(to_gray_for_bigmap(&bgra, &mut buf).unwrap().channels(), 1);
+    }
 }

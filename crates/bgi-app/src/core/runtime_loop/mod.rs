@@ -721,12 +721,38 @@ pub(super) async fn run_core_loop(
         }
     }
 
+    if let Some(active) = active_script.take() {
+        active.cancel.store(true, std::sync::atomic::Ordering::Release);
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < wait_deadline {
+            let remaining = wait_deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, script_rx.recv()).await {
+                Ok(Some(finished)) if finished.id == active.id => break,
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => {
+                    core.emit_log(
+                        LogLevel::Warn,
+                        "Core",
+                        "退出时等待 JS 脚本结束超时或通道关闭",
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(job) = pending_auto_pick.take() {
+        job.join.abort();
+    }
+    if let Some(job) = pending_vision.take() {
+        job.join.abort();
+    }
     if let Some(mut active) = active_pathing.take() {
         active.request_stop();
         if let Some(join) = active.take_join() {
             let _ = join.join();
         }
     }
+    crate::html_mask_host::close_all_and_wait(Duration::from_millis(1500));
     if let Err(err) = trigger_runtime.stop_recording() {
         core.emit_log(LogLevel::Warn, "Replay", format!("保存帧录制失败: {err}"));
     }

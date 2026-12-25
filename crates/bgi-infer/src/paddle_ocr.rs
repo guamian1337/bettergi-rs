@@ -107,14 +107,17 @@ pub(crate) fn find_ort_dll(preferred: Option<&Path>) -> Option<PathBuf> {
             }
         }
     }
-    let manifest_vendor = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("vendor")
-        .join("ort")
-        .join("onnxruntime.dll");
-    if manifest_vendor.exists() {
-        return Some(manifest_vendor);
+    #[cfg(test)]
+    {
+        let manifest_vendor = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("vendor")
+            .join("ort")
+            .join("onnxruntime.dll");
+        if manifest_vendor.exists() {
+            return Some(manifest_vendor);
+        }
     }
     None
 }

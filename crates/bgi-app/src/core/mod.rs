@@ -258,6 +258,28 @@ fn is_complete_assets_dir(dir: &Path) -> bool {
         && dir.join("Map").join("Teyvat").is_dir()
 }
 
+fn has_game_task_assets(dir: &Path) -> bool {
+    dir.join("GameTask")
+        .join("AutoTrackPath")
+        .join("Assets")
+        .join("tp.json")
+        .is_file()
+        && dir
+            .join("GameTask")
+            .join("AutoLeyLineOutcrop")
+            .join("Assets")
+            .join("config.json")
+            .is_file()
+        && dir
+            .join("GameTask")
+            .join("Common")
+            .join("Element")
+            .join("Assets")
+            .join("Json")
+            .join("冒险家协会_蒙德.json")
+            .is_file()
+}
+
 fn resolve_default_assets_dir() -> Option<PathBuf> {
     let mut candidates = vec![crate::config_store::app_root().join("assets")];
     if let Ok(exe) = std::env::current_exe()
@@ -269,12 +291,25 @@ fn resolve_default_assets_dir() -> Option<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("assets"));
     }
+    let mut fallback = None;
     for candidate in candidates {
         if is_complete_assets_dir(&candidate) {
-            return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+            if has_game_task_assets(&candidate) {
+                return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+            }
+            if fallback.is_none() {
+                fallback = Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+            }
         }
     }
-    None
+    if let Some(ref dir) = fallback {
+        tracing::warn!(
+            target: "bgi::core",
+            dir = %dir.display(),
+            "assets 目录缺少 GameTask 关键文件（tp.json / AutoLeyLineOutcrop / 冒险家协会），部分任务将不可用"
+        );
+    }
+    fallback
 }
 
 fn resolve_default_pathing_dir(user_dir: &Path) -> Option<PathBuf> {
@@ -285,7 +320,7 @@ fn resolve_default_pathing_dir(user_dir: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_complete_assets_dir;
+    use super::{has_game_task_assets, is_complete_assets_dir};
 
     #[test]
     fn complete_assets_dir_requires_templates_and_all_nuget_subdirs() {
@@ -301,6 +336,43 @@ mod tests {
 
         std::fs::create_dir_all(root.join("Map").join("Teyvat")).unwrap();
         assert!(is_complete_assets_dir(&root));
+        assert!(!has_game_task_assets(&root));
+
+        std::fs::create_dir_all(root.join("GameTask").join("AutoTrackPath").join("Assets")).unwrap();
+        std::fs::write(
+            root.join("GameTask").join("AutoTrackPath").join("Assets").join("tp.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("GameTask").join("AutoLeyLineOutcrop").join("Assets"))
+            .unwrap();
+        std::fs::write(
+            root.join("GameTask")
+                .join("AutoLeyLineOutcrop")
+                .join("Assets")
+                .join("config.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::create_dir_all(
+            root.join("GameTask")
+                .join("Common")
+                .join("Element")
+                .join("Assets")
+                .join("Json"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("GameTask")
+                .join("Common")
+                .join("Element")
+                .join("Assets")
+                .join("Json")
+                .join("冒险家协会_蒙德.json"),
+            "{}",
+        )
+        .unwrap();
+        assert!(has_game_task_assets(&root));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

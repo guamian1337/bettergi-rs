@@ -32,6 +32,12 @@ const MAX_TRACE_FILES: usize = 14;
 const MAX_FAILURE_DUMPS: usize = 30;
 const MAX_RING_RECORDS: usize = 4096;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+const OPEN_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+
+fn write_stderr_lossy(line: &str) {
+    let mut err = io::stderr();
+    let _ = writeln!(err, "{line}");
+}
 
 fn jsonl_recording_enabled_from_env() -> bool {
     std::env::var("BGI_TRACE_JSONL")
@@ -284,6 +290,7 @@ fn trace_file_name(date: &str) -> String {
 pub trait TelemetrySink: Send + Sync + 'static {
     fn write(&self, date: &str, record: &CausalRecord, force_flush: bool);
     fn flush(&self) {}
+    fn try_flush(&self) {}
     fn flush_if_dirty(&self) {
         self.flush();
     }
@@ -297,6 +304,7 @@ struct RollingTraceWriter {
     current_date: String,
     writer: Option<BufWriter<File>>,
     last_flush: Instant,
+    retry_after: Option<Instant>,
     dirty: bool,
     failed_writes: Arc<AtomicU64>,
 }
@@ -308,6 +316,7 @@ impl RollingTraceWriter {
             current_date: String::new(),
             writer: None,
             last_flush: Instant::now(),
+            retry_after: None,
             dirty: false,
             failed_writes,
         }
@@ -316,7 +325,7 @@ impl RollingTraceWriter {
     fn record_io_error(&self, op: &str, err: &dyn std::fmt::Display) {
         let count = self.failed_writes.fetch_add(1, Ordering::Relaxed) + 1;
         if count == 1 || count.is_multiple_of(100) {
-            eprintln!("[Telemetry] JSONL {op} 失败 (累计 {count} 次): {err}");
+            write_stderr_lossy(&format!("[Telemetry] JSONL {op} 失败 (累计 {count} 次): {err}"));
         }
     }
 
@@ -324,14 +333,31 @@ impl RollingTraceWriter {
         if self.writer.is_some() && self.current_date == date {
             return Ok(());
         }
+        if let Some(until) = self.retry_after
+            && Instant::now() < until
+        {
+            return Err(io::Error::other("遥测文件打开失败退避中"));
+        }
         if let Some(mut old) = self.writer.take()
             && let Err(err) = old.flush()
         {
             self.record_io_error("flush_old", &err);
         }
-        fs::create_dir_all(&self.dir)?;
-        let path = self.dir.join(trace_file_name(date));
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let open_res = (|| -> io::Result<File> {
+            fs::create_dir_all(&self.dir)?;
+            let path = self.dir.join(trace_file_name(date));
+            OpenOptions::new().create(true).append(true).open(path)
+        })();
+        let file = match open_res {
+            Ok(f) => {
+                self.retry_after = None;
+                f
+            }
+            Err(err) => {
+                self.retry_after = Some(Instant::now() + OPEN_RETRY_COOLDOWN);
+                return Err(err);
+            }
+        };
         self.current_date = date.to_owned();
         self.writer = Some(BufWriter::new(file));
         self.last_flush = Instant::now();
@@ -412,6 +438,14 @@ impl TelemetrySink for RollingTraceSink {
     fn flush(&self) {
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         guard.flush();
+    }
+
+    fn try_flush(&self) {
+        match self.writer.try_lock() {
+            Ok(mut guard) => guard.flush(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().flush(),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
     }
 
     fn flush_if_dirty(&self) {
@@ -542,6 +576,17 @@ impl TelemetryStore {
         let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(sink) = sink {
             sink.flush();
+        }
+    }
+
+    pub fn try_flush(&self) {
+        let sink = match self.sink.try_lock() {
+            Ok(guard) => guard.clone(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().clone(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        if let Some(sink) = sink {
+            sink.try_flush();
         }
     }
 
@@ -1015,7 +1060,7 @@ where
                             Some(trace_id),
                         );
                     } else {
-                        eprintln!("[Telemetry] {msg}");
+                        write_stderr_lossy(&format!("[Telemetry] {msg}"));
                     }
                 }
                 Ok(None) => {}
@@ -1030,7 +1075,7 @@ where
                             Some(trace_id),
                         );
                     } else {
-                        eprintln!("[Telemetry] {msg}");
+                        write_stderr_lossy(&format!("[Telemetry] {msg}"));
                     }
                 }
             }

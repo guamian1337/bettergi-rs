@@ -1,6 +1,10 @@
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+const MAX_ZIP_ENTRIES: usize = 50_000;
+const MAX_ZIP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
 use git2::{Direction, FetchOptions, ProxyOptions, RemoteCallbacks, Repository};
 
@@ -29,14 +33,28 @@ fn extract_zip_utf8(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
         File::open(zip_path).map_err(|e| format!("打开压缩包失败 ({}): {e}", zip_path.display()))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("解析压缩包失败: {e}"))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "压缩包条目数超出安全上限 ({} > {MAX_ZIP_ENTRIES})",
+            archive.len()
+        ));
+    }
 
+    let mut total_written: u64 = 0;
     for i in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(i)
             .map_err(|e| format!("读取压缩包条目 #{i} 失败: {e}"))?;
         let Some(rel_path) = entry.enclosed_name() else {
             continue;
         };
+        if entry.size() > MAX_ZIP_ENTRY_BYTES {
+            return Err(format!(
+                "压缩包条目超出单文件大小上限 ({} > {MAX_ZIP_ENTRY_BYTES} 字节): {}",
+                entry.size(),
+                rel_path.display()
+            ));
+        }
         let out_path = dest_dir.join(rel_path);
         if entry.is_dir() {
             std::fs::create_dir_all(&out_path)
@@ -46,10 +64,27 @@ fn extract_zip_utf8(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("创建解压父目录失败 ({}): {e}", parent.display()))?;
             }
+            let remaining = MAX_ZIP_TOTAL_BYTES.saturating_sub(total_written);
+            let entry_cap = MAX_ZIP_ENTRY_BYTES.min(remaining);
+            let mut limited = entry.take(entry_cap.saturating_add(1));
             let mut out_file = File::create(&out_path)
                 .map_err(|e| format!("创建解压文件失败 ({}): {e}", out_path.display()))?;
-            io::copy(&mut entry, &mut out_file)
+            let written = io::copy(&mut limited, &mut out_file)
                 .map_err(|e| format!("写入解压文件失败 ({}): {e}", out_path.display()))?;
+            if written > entry_cap {
+                drop(out_file);
+                let _ = std::fs::remove_file(&out_path);
+                if written > MAX_ZIP_ENTRY_BYTES {
+                    return Err(format!(
+                        "压缩包条目实际解压大小超出单文件上限 ({MAX_ZIP_ENTRY_BYTES} 字节): {}",
+                        out_path.display()
+                    ));
+                }
+                return Err(format!(
+                    "压缩包总解压大小超出安全上限 ({MAX_ZIP_TOTAL_BYTES} 字节)"
+                ));
+            }
+            total_written = total_written.saturating_add(written);
         }
     }
     Ok(())
