@@ -38,7 +38,7 @@ env:
   ORT_URL: 'https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip'
   ORT_SHA256: 'aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127'
   GAMETASK_REPO: 'https://github.com/babalae/better-genshin-impact.git'
-  OPENCV_CLANG_ARGS: '-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH'
+  LLVM_VERSION: '22.1.8'
 
 jobs:
   build-windows-x64:
@@ -82,22 +82,39 @@ jobs:
           "is_prerelease=$($isPrerelease.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           Write-Host "[OK] Version=$version, Tag=$releaseTag, Zip=$zipName, IsTag=$isTag, IsPrerelease=$isPrerelease"
 
-      - name: Ensure LLVM / libclang
+      - name: Ensure LLVM / libclang >= 22
         id: llvm
         shell: pwsh
         run: |
           $llvmBin = "C:\Program Files\LLVM\bin"
-          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "libclang.dll") -PathType Leaf)) {
-            Write-Host "libclang.dll not found at $llvmBin, installing LLVM via Chocolatey..."
-            choco install llvm -y --no-progress
-            if ($LASTEXITCODE -ne 0) {
-              throw "安装 LLVM 失败 (exit=$LASTEXITCODE)"
+          $clangExe = Join-Path $llvmBin "clang.exe"
+          $needInstall = $true
+          if ((Test-Path -LiteralPath (Join-Path $llvmBin "libclang.dll") -PathType Leaf) -and (Test-Path -LiteralPath $clangExe -PathType Leaf)) {
+            $verText = (& $clangExe --version | Select-Object -First 1)
+            Write-Host "Detected: $verText"
+            if ($verText -match 'clang version (\d+)\.') {
+              if ([int]$Matches[1] -ge 22) {
+                $needInstall = $false
+              }
+            }
+          }
+          if ($needInstall) {
+            $llvmExe = Join-Path $env:RUNNER_TEMP "LLVM-${{ env.LLVM_VERSION }}-win64.exe"
+            $llvmUrl = "https://github.com/llvm/llvm-project/releases/download/llvmorg-${{ env.LLVM_VERSION }}/LLVM-${{ env.LLVM_VERSION }}-win64.exe"
+            Write-Host "Installing LLVM ${{ env.LLVM_VERSION }} from $llvmUrl..."
+            Invoke-WebRequest -Uri $llvmUrl -OutFile $llvmExe -UseBasicParsing
+            $proc = Start-Process -FilePath $llvmExe -ArgumentList "/S" -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+              throw "安装 LLVM ${{ env.LLVM_VERSION }} 失败 (exit=$($proc.ExitCode))"
             }
           }
           if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "libclang.dll") -PathType Leaf)) {
             throw "仍未找到 libclang.dll: $llvmBin"
           }
+          & $clangExe --version | Select-Object -First 1
+          "CLANG_PATH=$clangExe" >> $env:GITHUB_ENV
           "LIBCLANG_PATH=$llvmBin" >> $env:GITHUB_ENV
+          $llvmBin >> $env:GITHUB_PATH
           Write-Host "[OK] libclang.dll ready at $llvmBin"
 
       - name: Install Rust toolchain
