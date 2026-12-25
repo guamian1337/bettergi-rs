@@ -3,9 +3,10 @@ use std::time::{Duration, Instant};
 use bgi_control::LogLevel;
 
 use crate::planner::{
-    CountryAnchor, compute_bigmap_drag, distance_2d, estimate_bigmap_zoom_level,
-    is_bigmap_click_in_safe_zone, is_teyvat_map, normalize_region_ocr_text,
-    predict_post_zoom_click, project_bigmap_click, should_switch_country, submap_switch_aliases,
+    CountryAnchor, compute_bigmap_drag_avoiding_icons, distance_2d, estimate_bigmap_zoom_level,
+    evaluate_country_switch, is_bigmap_click_in_safe_zone, is_teyvat_map,
+    normalize_region_ocr_text, predict_post_zoom_click, project_bigmap_click,
+    should_switch_country, submap_switch_aliases,
 };
 
 use super::{
@@ -13,6 +14,26 @@ use super::{
     BIGMAP_ZOOM_OUT_TARGET_ZOOM, BIGMAP_ZOOM_PER_NOTCH, BigMapObservation, PathingHost, VK_ESCAPE,
     VK_M,
 };
+
+/// 1080p 实测左侧缩放滑块中心 X（菱形与 +/- 按钮均对齐 x=47.5，对齐截图实测）。
+const SLIDER_X_1080: f32 = 47.5;
+/// 1080p 左侧缩放轨道顶端 Y（zoom=1.0，对应茶包版 TpConfig.ZoomStartY = 468）。
+const SLIDER_TOP_Y_1080: f32 = 468.0;
+/// 1080p 左侧缩放轨道底端 Y（zoom=6.0，对应茶包版 TpConfig.ZoomEndY = 612）。
+const SLIDER_BOTTOM_Y_1080: f32 = 612.0;
+
+/// Maps a zoom level in `[1.0, 6.0]` to client coordinates on the left-edge,
+/// vertically centered zoom slider (handles ultrawide/non-16:9 aspect ratios).
+fn slider_client_pos(zoom: f32, width: u32, height: u32) -> (i32, i32) {
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+    let scale = (w / 1920.0).min(h / 1080.0);
+    let t = ((zoom - 1.0) / 5.0).clamp(0.0, 1.0);
+    let y1080 = SLIDER_TOP_Y_1080 + (SLIDER_BOTTOM_Y_1080 - SLIDER_TOP_Y_1080) * t;
+    let x = (SLIDER_X_1080 * scale).round() as i32;
+    let y = (h * 0.5 + (y1080 - 540.0) * scale).round() as i32;
+    (x, y)
+}
 
 enum AreaSwitchOutcome {
     Switched,
@@ -28,18 +49,24 @@ impl TpTask {
         tp_x: f64,
         tp_y: f64,
     ) -> Result<(), String> {
+        let total_started = Instant::now();
         host.on_log(
             LogLevel::Info,
             format!("TpTask: 开始传送至 ({tp_x:.1}, {tp_y:.1})"),
         );
         host.focus_game_window();
 
+        let open_started = Instant::now();
         let bigmap = Self::ensure_bigmap_open(host, tp_x, tp_y)?;
+        let open_ms = open_started.elapsed().as_millis();
+
+        let nav_started = Instant::now();
         if let Err(err) = Self::select_and_confirm_teleport(host, bigmap, tp_x, tp_y) {
             host.key_tap(VK_ESCAPE, 40);
             host.sleep_ms(300);
             return Err(err);
         }
+        let nav_ms = nav_started.elapsed().as_millis();
 
         // Wait briefly for the teleport transition/loading screen to begin so we do not
         // mistake the pre-teleport world or early fade frame for arrival.
@@ -56,10 +83,12 @@ impl TpTask {
                 if obs.confidence >= 0.72 && arrived_dist <= 160.0 {
                     host.set_minimap_prev_pos(obs.game_x, obs.game_y);
                     host.sleep_ms(600);
+                    let load_ms = started.elapsed().as_millis();
+                    let total_ms = total_started.elapsed().as_millis();
                     host.on_log(
                         LogLevel::Info,
                         format!(
-                            "TpTask: 传送完成 pos=({:.1}, {:.1}) -> target=({tp_x:.1}, {tp_y:.1})",
+                            "TpTask: 传送完成 pos=({:.1}, {:.1}) -> target=({tp_x:.1}, {tp_y:.1}) 耗时={total_ms}ms (开图={open_ms}ms 寻点确认={nav_ms}ms 加载={load_ms}ms)",
                             obs.game_x, obs.game_y
                         ),
                     );
@@ -125,13 +154,8 @@ impl TpTask {
         delay_ms: u64,
     ) -> Result<Option<BigMapObservation>, String> {
         if (target_zoom - cur_zoom).abs() >= 0.8 {
-            let (x1, y1) =
-                super::gemini::MapZoomExecutor::slider_client_pos(cur_zoom, frame_width, frame_height);
-            let (x2, y2) = super::gemini::MapZoomExecutor::slider_client_pos(
-                target_zoom,
-                frame_width,
-                frame_height,
-            );
+            let (x1, y1) = slider_client_pos(cur_zoom, frame_width, frame_height);
+            let (x2, y2) = slider_client_pos(target_zoom, frame_width, frame_height);
             host.on_log(
                 LogLevel::Info,
                 format!(
@@ -165,35 +189,66 @@ impl TpTask {
     ) -> Result<(), String> {
         let cur_x = ((bigmap.projection.game_tl_x + bigmap.projection.game_br_x) * 0.5) as f64;
         let cur_y = ((bigmap.projection.game_tl_y + bigmap.projection.game_br_y) * 0.5) as f64;
+        let cur_zoom = estimate_bigmap_zoom_level(&bigmap.projection);
         let is_teyvat = is_teyvat_map(host.active_map_name());
-        if is_teyvat
-            && let Some(anchor) = should_switch_country(Some((cur_x, cur_y)), tp_x, tp_y)
-        {
-            let w = bigmap.projection.frame_width;
-            let h = bigmap.projection.frame_height;
+        let already_visible = project_bigmap_click(&bigmap.projection, tp_x, tp_y)
+            .is_some_and(|(cx, cy)| {
+                is_bigmap_click_in_safe_zone(
+                    cx,
+                    cy,
+                    bigmap.projection.frame_width,
+                    bigmap.projection.frame_height,
+                )
+            });
+        if already_visible {
             host.on_log(
-                LogLevel::Info,
+                LogLevel::Debug,
                 format!(
-                    "TpTask: 当前中心 ({cur_x:.0}, {cur_y:.0}) 距目标 ({tp_x:.0}, {tp_y:.0}) 较远，尝试切换地区 -> {}",
-                    anchor.name
+                    "TpTask: 目标点 ({tp_x:.0}, {tp_y:.0}) 已在当前大地图安全区内，跳过切换地区"
                 ),
             );
-            if Self::switch_country_map(host, anchor, w, h)? {
-                bigmap = match host.capture_bigmap()? {
-                    Some(bm) if bm.inliers >= 12 => bm,
-                    _ => match Self::capture_bigmap_after_zoom(host, w, h, -5, 220)? {
+        } else if is_teyvat
+            && let Some(est) = evaluate_country_switch(cur_x, cur_y, cur_zoom, tp_x, tp_y)
+        {
+            if est.should_switch {
+                let anchor = est.anchor;
+                let w = bigmap.projection.frame_width;
+                let h = bigmap.projection.frame_height;
+                host.on_log(
+                    LogLevel::Info,
+                    format!(
+                        "TpTask: 切地区更优 -> {} (直拖估算={:.0}ms, 切区含后续拖拽={:.0}ms, cur_zoom≈{cur_zoom:.2})",
+                        anchor.name, est.stay_cost_ms, est.switch_cost_ms
+                    ),
+                );
+                if Self::switch_country_map(host, anchor, w, h)? {
+                    bigmap = match host.capture_bigmap()? {
                         Some(bm) if bm.inliers >= 12 => bm,
-                        _ => match Self::capture_bigmap_after_zoom(host, w, h, 3, 220)? {
+                        _ => match Self::capture_bigmap_after_zoom(host, w, h, -5, 220)? {
                             Some(bm) if bm.inliers >= 12 => bm,
-                            _ => {
-                                return Err(format!(
-                                    "切换地区 [{}] 后大地图 SIFT 定位失败，请检查 Teyvat 地图资源版本",
-                                    anchor.name
-                                ));
-                            }
+                            _ => match Self::capture_bigmap_after_zoom(host, w, h, 3, 220)? {
+                                Some(bm) if bm.inliers >= 12 => bm,
+                                _ => match Self::capture_bigmap_after_zoom(host, w, h, -12, 260)? {
+                                    Some(bm) if bm.inliers >= 12 => bm,
+                                    _ => {
+                                        return Err(format!(
+                                            "切换地区 [{}] 后大地图 SIFT 定位失败，请检查 Teyvat 地图资源版本",
+                                            anchor.name
+                                        ));
+                                    }
+                                },
+                            },
                         },
-                    },
-                };
+                    };
+                }
+            } else {
+                host.on_log(
+                    LogLevel::Debug,
+                    format!(
+                        "TpTask: 原地拖拽更优，跳过切地区 [{}] (直拖估算={:.0}ms, 切区含后续拖拽={:.0}ms, cur_zoom≈{cur_zoom:.2})",
+                        est.anchor.name, est.stay_cost_ms, est.switch_cost_ms
+                    ),
+                );
             }
         }
 
@@ -202,6 +257,8 @@ impl TpTask {
         let mut zoom_ins = 0usize;
         let mut stall_count = 0usize;
         let mut last_center: Option<(f64, f64)> = None;
+        let mut last_drag_start: Option<(f32, f32)> = None;
+        let mut failed_drag_starts: Vec<(f32, f32)> = Vec::new();
         let mut recovery_reanchored = false;
 
         for step in 0..22 {
@@ -279,11 +336,12 @@ impl TpTask {
             }
 
             let off_dist = ((cx - w as f32 * 0.5).powi(2) + (cy - h as f32 * 0.5).powi(2)).sqrt();
-            if !in_safe_zone
+            let max_dim = w.max(h) as f32;
+            let should_zoom_out_for_pan = !in_safe_zone
                 && zoom_outs < 4
                 && est_zoom < BIGMAP_ZOOM_OUT_TARGET_ZOOM - 0.15
-                && off_dist > (w.max(h) as f32) * 1.15
-            {
+                && (off_dist > max_dim * 1.15 || (est_zoom < 3.6 && off_dist > max_dim * 0.65));
+            if should_zoom_out_for_pan {
                 let notches = -(((BIGMAP_ZOOM_OUT_TARGET_ZOOM - est_zoom) / BIGMAP_ZOOM_PER_NOTCH)
                     .ceil()
                     .clamp(5.0, BIGMAP_MAX_WHEEL_BATCH) as i32);
@@ -317,21 +375,24 @@ impl TpTask {
                 let moved = distance_2d(px, py, cur_x, cur_y);
                 if moved < 25.0 {
                     stall_count += 1;
+                    if let Some(prev_start) = last_drag_start.take() {
+                        failed_drag_starts.push(prev_start);
+                    }
                     host.on_log(
                         LogLevel::Warn,
                         format!(
-                            "TpTask: 上次拖拽位移过小 ({moved:.1})，第 {stall_count} 次自动偏移拖拽区域"
+                            "TpTask: 上次拖拽位移过小 ({moved:.1})，第 {stall_count} 次自动偏移拖拽区域（已避开 {} 个卡住起点）",
+                            failed_drag_starts.len()
                         ),
                     );
                 } else {
                     stall_count = 0;
+                    failed_drag_starts.clear();
                 }
             }
             last_center = Some((cur_x, cur_y));
 
-            let (mut x1, mut y1, mut x2, mut y2) = compute_bigmap_drag(cx, cy, w, h);
-            if stall_count > 0 {
-                let scale = ((w as f32 / 1920.0).min(h as f32 / 1080.0)).max(0.5);
+            let stall_offset = if stall_count > 0 {
                 let offsets: &[(f32, f32)] = &[
                     (180.0, 0.0),
                     (-180.0, 0.0),
@@ -340,31 +401,28 @@ impl TpTask {
                     (220.0, 120.0),
                     (-220.0, -120.0),
                 ];
-                let (ox, oy) = offsets[(stall_count - 1) % offsets.len()];
-                let ox_i = (ox * scale).round() as i32;
-                let oy_i = (oy * scale).round() as i32;
-                let pad_x = (140.0 * scale).round() as i32;
-                let pad_y = (120.0 * scale).round() as i32;
-                let max_x = ((w as i32) - pad_x).max(pad_x);
-                let max_y = ((h as i32) - pad_y).max(pad_y);
-                let min_shift_x = (pad_x - x1.min(x2)).max(pad_x - x1.max(x2));
-                let max_shift_x = (max_x - x1.max(x2)).min(max_x - x1.min(x2));
-                let clamped_ox = if min_shift_x <= max_shift_x {
-                    ox_i.clamp(min_shift_x, max_shift_x)
-                } else {
-                    0
-                };
-                let min_shift_y = (pad_y - y1.min(y2)).max(pad_y - y1.max(y2));
-                let max_shift_y = (max_y - y1.max(y2)).min(max_y - y1.min(y2));
-                let clamped_oy = if min_shift_y <= max_shift_y {
-                    oy_i.clamp(min_shift_y, max_shift_y)
-                } else {
-                    0
-                };
-                x1 = (x1 + clamped_ox).clamp(pad_x, max_x);
-                x2 = (x2 + clamped_ox).clamp(pad_x, max_x);
-                y1 = (y1 + clamped_oy).clamp(pad_y, max_y);
-                y2 = (y2 + clamped_oy).clamp(pad_y, max_y);
+                offsets[(stall_count - 1) % offsets.len()]
+            } else {
+                (0.0, 0.0)
+            };
+            let drag = compute_bigmap_drag_avoiding_icons(
+                cx,
+                cy,
+                &bigmap.projection,
+                is_teyvat,
+                stall_offset,
+                &failed_drag_starts,
+            );
+            let (x1, y1, x2, y2) = (drag.x1, drag.y1, drag.x2, drag.y2);
+            last_drag_start = Some((x1 as f32, y1 as f32));
+            if drag.avoided_icon {
+                host.on_log(
+                    LogLevel::Debug,
+                    format!(
+                        "TpTask: 拖动起点已避开地图图标 -> ({x1},{y1}) (距最近传送图标 {:.0}px)",
+                        drag.min_icon_clearance_px
+                    ),
+                );
             }
 
             host.on_log(
@@ -404,11 +462,30 @@ impl TpTask {
                         {
                             // 重切地区后允许重新缩小视野，避免在低缩放下再次拖入空白海域。
                             zoom_outs = 0;
+                            failed_drag_starts.clear();
+                            last_drag_start = None;
                             host.sleep_ms(300);
                             if let Some(bm) = host.capture_bigmap()?
                                 && bm.inliers >= 12
                             {
-                                bm
+                                // 重切地区后若仍处于较近缩放，先拉远视野避免再次拖入空白海域。
+                                let rz = estimate_bigmap_zoom_level(&bm.projection);
+                                if rz < 3.8
+                                    && let Some(zoomed) = Self::capture_bigmap_after_zoom_to(
+                                        host,
+                                        w,
+                                        h,
+                                        rz,
+                                        BIGMAP_ZOOM_OUT_TARGET_ZOOM,
+                                        -12,
+                                        260,
+                                    )?
+                                    && zoomed.inliers >= 12
+                                {
+                                    zoomed
+                                } else {
+                                    bm
+                                }
                             } else if let Some(bm) =
                                 Self::capture_bigmap_after_zoom(host, w, h, -12, 260)?
                                 && bm.inliers >= 12
@@ -824,14 +901,24 @@ impl TpTask {
     fn confirm_teleport_panel<H: PathingHost + ?Sized>(
         host: &mut H,
     ) -> Result<ConfirmPanelOutcome, String> {
+        // First pass scans only the bottom-right "传送" button box (~3% of screen vs ~32% full panel).
+        // On miss, immediately widen to the full right panel to catch overlapping lists or AddPinPopup.
+        const NARROW_ROI: (f32, f32, f32, f32) = (0.76, 0.85, 0.99, 0.98);
+        const FULL_ROI: (f32, f32, f32, f32) = (0.55, 0.25, 0.99, 0.98);
+
         let mut clicked_candidates: Vec<(String, i32, i32)> = Vec::new();
         let mut last_hits: Vec<String> = Vec::new();
+        let mut ocr_ms: u128 = 0;
 
         for attempt in 0..5 {
             if host.is_cancelled() {
                 return Err("已取消".to_string());
             }
-            let hits = host.capture_ocr_roi(0.55, 0.25, 0.99, 0.98)?;
+            let roi = if attempt == 0 { NARROW_ROI } else { FULL_ROI };
+            let roi_label = if attempt == 0 { "btn" } else { "full" };
+            let ocr_started = Instant::now();
+            let hits = host.capture_ocr_roi(roi.0, roi.1, roi.2, roi.3)?;
+            ocr_ms += ocr_started.elapsed().as_millis();
             last_hits = hits.iter().map(|h| format!("'{}'@({},{})", h.text, h.center_x, h.center_y)).collect();
 
             // Prioritize exact "传送" / "teleport", picking the bottom-most hit.
@@ -858,7 +945,7 @@ impl TpTask {
                 host.on_log(
                     LogLevel::Info,
                     format!(
-                        "TpTask: 确认传送按钮 '{}' @ ({},{}) (第 {} 次)",
+                        "TpTask: 确认传送按钮 '{}' @ ({},{}) (第 {} 次, roi={roi_label}, ocr={ocr_ms}ms)",
                         tp_btn.text,
                         tp_btn.center_x,
                         tp_btn.center_y,
@@ -868,6 +955,11 @@ impl TpTask {
                 host.mouse_left_click_client(tp_btn.center_x, tp_btn.center_y);
                 host.sleep_ms(200);
                 return Ok(ConfirmPanelOutcome::Confirmed);
+            }
+
+            // On narrow-ROI miss, immediately retry with full right panel without sleeping.
+            if attempt == 0 {
+                continue;
             }
 
             let is_add_pin_popup = hits.iter().any(|h| {
@@ -881,7 +973,7 @@ impl TpTask {
                 host.on_log(
                     LogLevel::Warn,
                     format!(
-                        "TpTask: 检测到自定义标记面板（非传送按钮），跳过剩余重试 OCR: {last_hits:?}"
+                        "TpTask: 检测到自定义标记面板（非传送按钮），跳过剩余重试 OCR (ocr={ocr_ms}ms): {last_hits:?}"
                     ),
                 );
                 return Ok(ConfirmPanelOutcome::AddPinPopup);
@@ -924,7 +1016,7 @@ impl TpTask {
 
         host.on_log(
             LogLevel::Warn,
-            format!("TpTask: 未识别到「传送」确认按钮，末次 OCR 命中: {last_hits:?}"),
+            format!("TpTask: 未识别到「传送」确认按钮 (ocr={ocr_ms}ms)，末次 OCR 命中: {last_hits:?}"),
         );
         Ok(ConfirmPanelOutcome::NotFound)
     }
@@ -939,11 +1031,76 @@ enum ConfirmPanelOutcome {
 
 #[cfg(test)]
 mod tests {
-    use super::TpTask;
+    use super::{ConfirmPanelOutcome, TpTask, slider_client_pos};
+    use crate::executor::{BigMapObservation, MinimapObservation, OcrHit, PathingHost};
+    use bgi_control::LogLevel;
+    use std::time::Instant;
 
     #[test]
     fn closest_country_anchor_prefers_nod_krai_for_resort() {
         let anchor = TpTask::closest_country_anchor(13616.8, 380.3).expect("anchor");
         assert_eq!(anchor.name, "挪德卡莱");
+    }
+
+    #[test]
+    fn slider_client_pos_matches_1080p_and_ultrawide_calibration() {
+        assert_eq!(slider_client_pos(1.0, 1920, 1080), (48, 468));
+        assert_eq!(slider_client_pos(6.0, 1920, 1080), (48, 612));
+        // 实测 screenshot: z=3.37 -> y≈534.6, z=5.13 -> y≈584.7
+        let (_, y337) = slider_client_pos(3.37, 1920, 1080);
+        let (_, y513) = slider_client_pos(5.13, 1920, 1080);
+        assert!((y337 - 535).abs() <= 2, "got {y337}");
+        assert!((y513 - 585).abs() <= 2, "got {y513}");
+        // 超宽屏 2560x1080：按左边缘垂直居中 anchors，scale=1.0
+        assert_eq!(slider_client_pos(1.0, 2560, 1080), (48, 468));
+        // 2K 2560x1440：scale = 4/3
+        let (x2k, y2k) = slider_client_pos(1.0, 2560, 1440);
+        assert_eq!(x2k, 63);
+        assert_eq!(y2k, 624);
+    }
+
+    #[test]
+    fn confirm_teleport_panel_scans_narrow_roi_first_then_widens() {
+        struct RoiRecorderHost {
+            rois: Vec<(f32, f32, f32, f32)>,
+            sleeps: Vec<u64>,
+        }
+        impl PathingHost for RoiRecorderHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> { Ok(None) }
+            fn capture_ocr_roi(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) -> Result<Vec<OcrHit>, String> {
+                self.rois.push((x0, y0, x1, y1));
+                if x0 < 0.70 {
+                    Ok(vec![OcrHit { text: "总标记".into(), center_x: 1500, center_y: 400, confidence: 1.0 }])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, ms: u64) { self.sleeps.push(ms); }
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, _: u16, _: u64) {}
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, _: i32, _: i32) {}
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn mouse_wheel(&mut self, _: i32) {}
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+        let mut host = RoiRecorderHost { rois: Vec::new(), sleeps: Vec::new() };
+        let outcome = TpTask::confirm_teleport_panel(&mut host).unwrap();
+        assert_eq!(outcome, ConfirmPanelOutcome::AddPinPopup);
+        assert_eq!(host.rois.len(), 2);
+        assert_eq!(host.rois[0], (0.76, 0.85, 0.99, 0.98));
+        assert_eq!(host.rois[1], (0.55, 0.25, 0.99, 0.98));
+        assert!(host.sleeps.is_empty(), "must widen immediately without sleeping");
     }
 }

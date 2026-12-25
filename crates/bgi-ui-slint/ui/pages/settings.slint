@@ -295,23 +295,7 @@ export component SettingsPage inherits VerticalLayout {
                     accessible-role: groupbox;
                     accessible-label: "传送设置";
                     title: "传送设置";
-                    subtitle: "寻路或任务需要大地图传送时使用的定位方式，切换后即时生效。";
-
-                    HorizontalLayout {
-                        spacing: 10px;
-                        PresetCard {
-                            title: "默认传送（推荐）";
-                            subtitle: "标准大地图拖动与锚点识别，稳定性高，适合绝大多数机器与路线。";
-                            active: SettingsStore.teleport-mode-idx == 0;
-                            clicked => { SettingsStore.teleport-mode-idx = 0; SettingsStore.save-general-settings(); }
-                        }
-                        PresetCard {
-                            title: "高速传送（低延迟）";
-                            subtitle: "高速大地图定位算法，跨国与长距离传送更快，支持按帧率微调延时。";
-                            active: SettingsStore.teleport-mode-idx == 1;
-                            clicked => { SettingsStore.teleport-mode-idx = 1; SettingsStore.save-general-settings(); }
-                        }
-                    }
+                    subtitle: "寻路或任务需要大地图传送时的滚轮缩放间隔，切换后即时生效。";
 
                     HorizontalLayout {
                         spacing: 8px;
@@ -340,74 +324,6 @@ export component SettingsPage inherits VerticalLayout {
                             }
                         }
                         Rectangle { horizontal-stretch: 1; }
-                    }
-
-                    if SettingsStore.teleport-mode-idx == 1 : Rectangle {
-                        border-radius: Theme.radius-block;
-                        background: Theme.bg-card-alt;
-                        border-width: 1px;
-                        border-color: Theme.border-subtle;
-                        VerticalLayout {
-                            padding: 10px;
-                            spacing: 8px;
-                            HorizontalLayout {
-                                spacing: 8px;
-                                Text {
-                                    text: "延时预设";
-                                    width: 92px;
-                                    font-size: Theme.font-body;
-                                    font-weight: 600;
-                                    color: Theme.text-secondary;
-                                    vertical-alignment: center;
-                                }
-                                BgiSubTabBar {
-                                    for item in [
-                                        { label: "极速 0.6×", val: 2 },
-                                        { label: "默认 1.0×", val: 4 },
-                                        { label: "稳健 1.4×", val: 6 },
-                                        { label: "低帧 2.0×", val: 9 },
-                                    ] : BgiSubTab {
-                                        label: item.label;
-                                        active: SettingsStore.gemini-tp-op-delay-idx == item.val && SettingsStore.gemini-tp-recog-delay-idx == item.val;
-                                        clicked => {
-                                            SettingsStore.gemini-tp-op-delay-idx = item.val;
-                                            SettingsStore.gemini-tp-recog-delay-idx = item.val;
-                                            SettingsStore.save-general-settings();
-                                        }
-                                    }
-                                }
-                                Rectangle { horizontal-stretch: 1; }
-                            }
-                            HorizontalLayout {
-                                spacing: 14px;
-                                HorizontalLayout {
-                                    horizontal-stretch: 1;
-                                    spacing: 8px;
-                                    Text { text: "操作间隔倍率"; width: 92px; font-size: Theme.font-body; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; }
-                                    BgiComboBox {
-                                        horizontal-stretch: 1;
-                                        min-width: 120px;
-                                        height: 30px;
-                                        model: ["0.2× (极快)", "0.4×", "0.6× (较快)", "0.8×", "1.0× (默认)", "1.2×", "1.4× (稳健)", "1.6×", "1.8×", "2.0× (低帧/高延迟)", "2.2×", "2.4×", "2.6×", "2.8×", "3.0× (极慢)"];
-                                        current-index <=> SettingsStore.gemini-tp-op-delay-idx;
-                                        selected(_) => { SettingsStore.save-general-settings(); }
-                                    }
-                                }
-                                HorizontalLayout {
-                                    horizontal-stretch: 1;
-                                    spacing: 8px;
-                                    Text { text: "识别等待倍率"; width: 92px; font-size: Theme.font-body; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; }
-                                    BgiComboBox {
-                                        horizontal-stretch: 1;
-                                        min-width: 120px;
-                                        height: 30px;
-                                        model: ["0.2× (极快)", "0.4×", "0.6× (较快)", "0.8×", "1.0× (默认)", "1.2×", "1.4× (稳健)", "1.6×", "1.8×", "2.0× (低帧/高延迟)", "2.2×", "2.4×", "2.6×", "2.8×", "3.0× (极慢)"];
-                                        current-index <=> SettingsStore.gemini-tp-recog-delay-idx;
-                                        selected(_) => { SettingsStore.save-general-settings(); }
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
 

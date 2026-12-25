@@ -6,9 +6,7 @@ mod script_group;
 mod scripts;
 mod settings;
 #[cfg(test)]
-pub(crate) use settings::{
-    gemini_delay_scale_from_idx, map_zoom_wheel_interval_from_idx, opencv_threads_from_idx,
-};
+pub(crate) use settings::{map_zoom_wheel_interval_from_idx, opencv_threads_from_idx};
 mod shell;
 mod tasks;
 mod triggers;

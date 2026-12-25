@@ -488,6 +488,8 @@ struct CrossRegionMockHost {
     checked_input_error: Option<String>,
     pos: (f32, f32),
     view_center: (f32, f32),
+    half_x: f32,
+    half_y: f32,
     bigmap_open: bool,
     region_drawer_open: bool,
     clicked_tp_btn: bool,
@@ -526,10 +528,10 @@ impl PathingHost for CrossRegionMockHost {
         }
         Ok(Some(BigMapObservation {
             projection: BigMapProjection {
-                game_tl_x: self.view_center.0 + 400.0,
-                game_tl_y: self.view_center.1 + 225.0,
-                game_br_x: self.view_center.0 - 400.0,
-                game_br_y: self.view_center.1 - 225.0,
+                game_tl_x: self.view_center.0 + self.half_x,
+                game_tl_y: self.view_center.1 + self.half_y,
+                game_br_x: self.view_center.0 - self.half_x,
+                game_br_y: self.view_center.1 - self.half_y,
                 frame_width: 1920,
                 frame_height: 1080,
             },
@@ -616,8 +618,18 @@ impl PathingHost for CrossRegionMockHost {
     }
     fn mouse_drag_client(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) {
         self.events.push(format!("drag({x1},{y1}->{x2},{y2})"));
+        let dx_world = (x2 - x1) as f32 * (2.0 * self.half_x) / 1920.0;
+        let dy_world = (y2 - y1) as f32 * (2.0 * self.half_y) / 1080.0;
+        // Dragging content right shifts view center toward +x (game_tl_x > game_br_x).
+        self.view_center.0 += dx_world;
+        self.view_center.1 += dy_world;
     }
-    fn mouse_wheel(&mut self, _: i32) {}
+    fn mouse_wheel(&mut self, notches: i32) {
+        if notches > 0 && self.half_x > 1000.0 {
+            self.half_x = 1200.0;
+            self.half_y = 675.0;
+        }
+    }
     fn release_all_keys(&mut self) {}
     fn on_progress(&mut self, _: usize, _: usize) {}
     fn on_log(&mut self, _: LogLevel, msg: String) {
@@ -632,6 +644,8 @@ fn mock_cross_region_teleport_switches_country_before_panning() {
         checked_input_error: None,
         pos: (270.0, -666.0),
         view_center: (270.0, -666.0),
+        half_x: 400.0,
+        half_y: 225.0,
         bigmap_open: false,
         region_drawer_open: false,
         clicked_tp_btn: false,
@@ -642,6 +656,42 @@ fn mock_cross_region_teleport_switches_country_before_panning() {
     assert!(host.events.iter().any(|e| e == "switched_to_inazuma"));
     assert!((host.pos.0 - (-4350.0)).abs() < 1.0);
     assert!((host.pos.1 - (-3010.0)).abs() < 1.0);
+}
+
+#[test]
+fn mock_cross_region_teleport_skips_country_switch_when_target_visible() {
+    // Target (2877.0, -374.0) is the 须弥 anchor and cur_dist = 977 > 900, so
+    // `should_switch_country` would trigger, yet at zoom≈5.0 it is already inside
+    // the visible safe zone — TpTask must skip switching and finish by dragging/clicking.
+    assert!(
+        crate::planner::should_switch_country(Some((1900.0, -374.0)), 2877.0, -374.0).is_some()
+    );
+    let mut host = CrossRegionMockHost {
+        auto_pick_frame: None,
+        checked_input_error: None,
+        pos: (1900.0, -374.0),
+        view_center: (1900.0, -374.0),
+        half_x: 2033.0,
+        half_y: 1143.0,
+        bigmap_open: true,
+        region_drawer_open: false,
+        clicked_tp_btn: false,
+        events: Vec::new(),
+    };
+
+    TpTask::teleport(&mut host, 2877.0, -374.0).unwrap();
+    assert!(
+        !host.events.iter().any(|e| e == "switched_to_inazuma"),
+        "should not switch country when target is already in safe zone, events={:?}",
+        host.events
+    );
+    assert!(
+        !host.events.iter().any(|e| e.starts_with("click(17") || e.starts_with("click(18")),
+        "should not click bottom-right region switcher, events={:?}",
+        host.events
+    );
+    assert!((host.pos.0 - 2877.0).abs() < 1.0);
+    assert!((host.pos.1 - (-374.0)).abs() < 1.0);
 }
 
 struct ZoomInMockHost {

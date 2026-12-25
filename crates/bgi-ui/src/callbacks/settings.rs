@@ -65,33 +65,6 @@ pub(super) fn wire_settings(
                         CoreCommand::SetOpenCvThreads(opencv_threads),
                     );
                 }
-                let teleport_mode =
-                    teleport_mode_from_idx(w.global::<SettingsStore>().get_teleport_mode_idx());
-                let cur_teleport_mode = cur_cfg.teleport_mode.trim().to_ascii_lowercase();
-                if teleport_mode != cur_teleport_mode {
-                    st.send_cmd_silent(
-                        "设置传送引擎",
-                        CoreCommand::SetTeleportMode(teleport_mode.to_string()),
-                    );
-                }
-                let op_scale =
-                    gemini_delay_scale_from_idx(w.global::<SettingsStore>().get_gemini_tp_op_delay_idx());
-                let recog_scale =
-                    gemini_delay_scale_from_idx(w.global::<SettingsStore>().get_gemini_tp_recog_delay_idx());
-                if delay_scales_changed(
-                    op_scale,
-                    cur_cfg.gemini_tp_op_delay_scale,
-                    recog_scale,
-                    cur_cfg.gemini_tp_recog_delay_scale,
-                ) {
-                    st.send_cmd_silent(
-                        "设置基米传送延时倍率",
-                        CoreCommand::SetGeminiTeleportDelayScales {
-                            op_delay_scale: op_scale,
-                            recog_delay_scale: recog_scale,
-                        },
-                    );
-                }
                 let zoom_wheel_ms = map_zoom_wheel_interval_from_idx(
                     w.global::<SettingsStore>().get_map_zoom_wheel_speed_idx(),
                 );
@@ -217,19 +190,6 @@ pub(crate) fn opencv_threads_from_idx(idx: i32) -> i32 {
     }
 }
 
-fn teleport_mode_from_idx(idx: i32) -> &'static str {
-    match idx {
-        1 => "gemini",
-        _ => "legacy",
-    }
-}
-
-pub(crate) fn gemini_delay_scale_from_idx(idx: i32) -> f32 {
-    let clamped = idx.clamp(0, 14) as usize;
-    let scale = ((clamped + 1) as f32) * 0.2;
-    (scale * 10.0).round() / 10.0
-}
-
 pub(crate) fn map_zoom_wheel_interval_from_idx(idx: i32) -> u64 {
     match idx {
         0 => 20,
@@ -240,15 +200,10 @@ pub(crate) fn map_zoom_wheel_interval_from_idx(idx: i32) -> u64 {
     }
 }
 
-fn delay_scales_changed(op_scale: f32, cur_op: f32, recog_scale: f32, cur_recog: f32) -> bool {
-    (op_scale - cur_op).abs() > 1e-3 || (recog_scale - cur_recog).abs() > 1e-3
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        delay_scales_changed, gemini_delay_scale_from_idx, map_zoom_wheel_interval_from_idx,
-        ocr_backend_from_idx, opencv_threads_from_idx, teleport_mode_from_idx,
+        map_zoom_wheel_interval_from_idx, ocr_backend_from_idx, opencv_threads_from_idx,
         ui_render_mode_from_idx, wgc_readback_mode_from_idx,
     };
 
@@ -262,24 +217,6 @@ mod tests {
         assert_eq!(wgc_readback_mode_from_idx(-1), "auto");
         assert_eq!(ocr_backend_from_idx(1), "opencv_dnn");
         assert_eq!(ocr_backend_from_idx(0), "ort");
-        assert_eq!(teleport_mode_from_idx(1), "gemini");
-        assert_eq!(teleport_mode_from_idx(0), "legacy");
-    }
-
-    #[test]
-    fn gemini_delay_scale_from_idx_clamps_bounds_and_rounds_tenths() {
-        assert_eq!(gemini_delay_scale_from_idx(-5), 0.2);
-        assert_eq!(gemini_delay_scale_from_idx(0), 0.2);
-        assert_eq!(gemini_delay_scale_from_idx(4), 1.0);
-        assert_eq!(gemini_delay_scale_from_idx(14), 3.0);
-        assert_eq!(gemini_delay_scale_from_idx(99), 3.0);
-    }
-
-    #[test]
-    fn delay_scales_changed_respects_epsilon_threshold() {
-        assert!(!delay_scales_changed(1.0, 1.0005, 2.0, 1.9995));
-        assert!(delay_scales_changed(1.2, 1.0, 2.0, 2.0));
-        assert!(delay_scales_changed(1.0, 1.0, 2.2, 2.0));
     }
 
     #[test]

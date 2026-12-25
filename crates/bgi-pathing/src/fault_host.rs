@@ -162,33 +162,6 @@ impl<H: PathingHost> PathingHost for FaultHost<H> {
         }
     }
 
-    fn count_bigmap_viewport_keypoints(
-        &mut self,
-        center_x: f32,
-        center_y: f32,
-        zoom: f32,
-        map_scale_factor: f32,
-    ) -> Option<usize> {
-        if self.injector.check(FaultBoundary::Capture).is_ok() {
-            self.inner.count_bigmap_viewport_keypoints(
-                center_x,
-                center_y,
-                zoom,
-                map_scale_factor,
-            )
-        } else {
-            None
-        }
-    }
-
-    fn teleport_mode(&self) -> crate::TeleportMode {
-        self.inner.teleport_mode()
-    }
-
-    fn gemini_teleport_delay_scales(&self) -> (f32, f32) {
-        self.inner.gemini_teleport_delay_scales()
-    }
-
     fn mouse_wheel(&mut self, notches: i32) {
         if self.injector.check(FaultBoundary::Input).is_ok() {
             self.inner.mouse_wheel(notches);

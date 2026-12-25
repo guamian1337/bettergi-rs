@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,11 +19,6 @@ use crate::mining_host::{
     MiningActionLimits, MiningIoAdapter, MiningRunConfig, aim_params_for_window, run_mining_loop,
 };
 
-/// 实时传送引擎配置（无锁原子存储，设置修改后即时对运行中的任务生效）。
-/// 0 = Legacy，1 = Gemini。
-static LIVE_TELEPORT_MODE: AtomicU8 = AtomicU8::new(0);
-static LIVE_GEMINI_TP_OP_DELAY_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
-static LIVE_GEMINI_TP_RECOG_DELAY_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static LIVE_MAP_ZOOM_WHEEL_INTERVAL_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(15);
 
@@ -40,44 +35,6 @@ pub(crate) fn set_live_map_zoom_wheel_interval_ms(interval_ms: u64) {
 
 pub(crate) fn live_map_zoom_wheel_interval_ms() -> u64 {
     LIVE_MAP_ZOOM_WHEEL_INTERVAL_MS.load(Ordering::Relaxed)
-}
-
-pub(crate) fn normalize_gemini_delay_scale(scale: f32) -> f32 {
-    if !scale.is_finite() {
-        return 1.0;
-    }
-    let clamped = scale.clamp(0.2, 3.0);
-    // 按 0.2 步进对齐并消除浮点尾差
-    let stepped = (clamped / 0.2).round() * 0.2;
-    (stepped * 10.0).round() / 10.0
-}
-
-pub(crate) fn set_live_teleport_mode(mode: &str) {
-    let encoded = match bgi_pathing::TeleportMode::from_str_lossy(mode) {
-        bgi_pathing::TeleportMode::Legacy => 0,
-        bgi_pathing::TeleportMode::Gemini => 1,
-    };
-    LIVE_TELEPORT_MODE.store(encoded, Ordering::Relaxed);
-}
-
-pub(crate) fn live_teleport_mode() -> bgi_pathing::TeleportMode {
-    match LIVE_TELEPORT_MODE.load(Ordering::Relaxed) {
-        1 => bgi_pathing::TeleportMode::Gemini,
-        _ => bgi_pathing::TeleportMode::Legacy,
-    }
-}
-
-pub(crate) fn set_live_gemini_delay_scales(op_delay_scale: f32, recog_delay_scale: f32) {
-    let op = normalize_gemini_delay_scale(op_delay_scale);
-    let recog = normalize_gemini_delay_scale(recog_delay_scale);
-    LIVE_GEMINI_TP_OP_DELAY_SCALE.store(op.to_bits(), Ordering::Relaxed);
-    LIVE_GEMINI_TP_RECOG_DELAY_SCALE.store(recog.to_bits(), Ordering::Relaxed);
-}
-
-pub(crate) fn live_gemini_delay_scales() -> (f32, f32) {
-    let op = f32::from_bits(LIVE_GEMINI_TP_OP_DELAY_SCALE.load(Ordering::Relaxed));
-    let recog = f32::from_bits(LIVE_GEMINI_TP_RECOG_DELAY_SCALE.load(Ordering::Relaxed));
-    (op, recog)
 }
 
 static LIVE_FRAME_HUB: std::sync::OnceLock<Mutex<Option<Arc<bgi_capture::LatestFrameHub>>>> =
@@ -889,25 +846,6 @@ impl PathingHost for CorePathingHost {
             step_delay_ms,
             hold_before_up_ms,
         );
-    }
-
-    fn count_bigmap_viewport_keypoints(
-        &mut self,
-        center_x: f32,
-        center_y: f32,
-        zoom: f32,
-        map_scale_factor: f32,
-    ) -> Option<usize> {
-        let guard = &self.cv_ocr;
-        guard.count_bigmap_viewport_keypoints(center_x, center_y, zoom, map_scale_factor)
-    }
-
-    fn teleport_mode(&self) -> bgi_pathing::TeleportMode {
-        live_teleport_mode()
-    }
-
-    fn gemini_teleport_delay_scales(&self) -> (f32, f32) {
-        live_gemini_delay_scales()
     }
 
     fn mouse_wheel(&mut self, notches: i32) {

@@ -136,11 +136,6 @@ pub enum CoreCommand {
     SetUiRenderMode(String),
     SetWgcReadbackMode(String),
     SetOcrBackend(String),
-    SetTeleportMode(String),
-    SetGeminiTeleportDelayScales {
-        op_delay_scale: f32,
-        recog_delay_scale: f32,
-    },
     SetMapZoomWheelIntervalMs(u64),
     SetOpenCvThreads(i32),
     SetEnableESkillClassify(bool),

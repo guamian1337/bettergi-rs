@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 pub use auto_pick::{AutoPickFrame, pick_once};
 use bgi_control::PathSummary;
 pub use executor::{
-    BigMapLayerButtons, BigMapObservation, CookingObservation, GeminiTpTask, MinimapObservation,
-    MotionStatus, OcrHit, PathExecutor, PathingCheckpoint, PathingHost, TeleportMode, TpTask,
+    BigMapLayerButtons, BigMapObservation, CookingObservation, MinimapObservation,
+    MotionStatus, OcrHit, PathExecutor, PathingCheckpoint, PathingHost, TpTask,
 };
 pub use planner::BigMapProjection;
 pub use recorder::PathRecorder;

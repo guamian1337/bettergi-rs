@@ -44,17 +44,6 @@ pub(super) fn opencv_threads_to_idx(threads: i32) -> i32 {
     }
 }
 
-pub(super) fn teleport_mode_to_idx(mode: &str) -> i32 {
-    match mode.trim().to_ascii_lowercase().as_str() {
-        "gemini" => 1,
-        _ => 0,
-    }
-}
-
-pub(super) fn delay_scale_to_idx(scale: f32) -> i32 {
-    ((scale.clamp(0.2, 3.0) / 0.2).round() as i32 - 1).clamp(0, 14)
-}
-
 pub(super) fn map_zoom_wheel_speed_to_idx(interval_ms: u64) -> i32 {
     match interval_ms {
         0..=2 => 4,
@@ -467,24 +456,6 @@ pub(super) fn hydrate_config_drafts(w: &AppWindow, cfg: &CoreConfig, prev: Optio
         w.global::<SettingsStore>()
             .set_opencv_threads_idx(opencv_threads_to_idx(cfg.opencv_threads));
     });
-    sync_field!(prev, |p: &CoreConfig| p.teleport_mode != cfg.teleport_mode, {
-        w.global::<SettingsStore>().set_teleport_mode_idx(teleport_mode_to_idx(&cfg.teleport_mode));
-    });
-    sync_field!(
-        prev,
-        |p: &CoreConfig| (p.gemini_tp_op_delay_scale - cfg.gemini_tp_op_delay_scale).abs() > 1e-3,
-        {
-            w.global::<SettingsStore>().set_gemini_tp_op_delay_idx(delay_scale_to_idx(cfg.gemini_tp_op_delay_scale));
-        }
-    );
-    sync_field!(
-        prev,
-        |p: &CoreConfig| (p.gemini_tp_recog_delay_scale - cfg.gemini_tp_recog_delay_scale).abs()
-            > 1e-3,
-        {
-            w.global::<SettingsStore>().set_gemini_tp_recog_delay_idx(delay_scale_to_idx(cfg.gemini_tp_recog_delay_scale));
-        }
-    );
     sync_field!(
         prev,
         |p: &CoreConfig| p.map_zoom_wheel_interval_ms != cfg.map_zoom_wheel_interval_ms,
@@ -578,29 +549,6 @@ mod tests {
         assert_eq!(ocr_backend_to_idx("opencv-dnn"), 1);
         assert_eq!(ocr_backend_to_idx("DNN"), 1);
         assert_eq!(ocr_backend_to_idx("ort"), 0);
-
-        assert_eq!(teleport_mode_to_idx(" Gemini "), 1);
-        assert_eq!(teleport_mode_to_idx("legacy"), 0);
-    }
-
-    #[test]
-    fn delay_scale_to_idx_clamps_and_rounds_properly() {
-        assert_eq!(delay_scale_to_idx(0.0), 0);
-        assert_eq!(delay_scale_to_idx(0.2), 0);
-        assert_eq!(delay_scale_to_idx(1.0), 4);
-        assert_eq!(delay_scale_to_idx(3.0), 14);
-        assert_eq!(delay_scale_to_idx(9.5), 14);
-    }
-
-    #[test]
-    fn delay_scale_round_trips_for_all_valid_indices() {
-        for idx in 0..=14 {
-            assert_eq!(
-                delay_scale_to_idx(crate::callbacks::gemini_delay_scale_from_idx(idx)),
-                idx,
-                "round-trip failed for idx={idx}"
-            );
-        }
     }
 
     #[test]

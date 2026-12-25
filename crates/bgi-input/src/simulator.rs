@@ -469,7 +469,7 @@ pub fn mouse_drag_client(hwnd: isize, x1: i32, y1: i32, x2: i32, y2: i32) {
     std::thread::sleep(std::time::Duration::from_millis(50));
 }
 
-/// Cosine-eased client drag matching GeminiTeleport's drag curve (`w[i] = cos(i * PI / (2 * steps))`).
+/// Cosine-eased client drag (`w[i] = cos(i * PI / (2 * steps))`).
 pub fn mouse_drag_client_raw(
     hwnd: isize,
     x1: i32,

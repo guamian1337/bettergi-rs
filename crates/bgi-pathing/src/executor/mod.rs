@@ -1,34 +1,9 @@
-pub mod gemini;
 mod movement;
 mod teleport;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use gemini::GeminiTpTask;
 pub use teleport::TpTask;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TeleportMode {
-    #[default]
-    Legacy,
-    Gemini,
-}
-
-impl TeleportMode {
-    pub fn from_str_lossy(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "gemini" | "geminiteleport" | "gemini_teleport" | "v2" => Self::Gemini,
-            _ => Self::Legacy,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Legacy => "legacy",
-            Self::Gemini => "gemini",
-        }
-    }
-}
 
 use std::time::Instant;
 
@@ -334,16 +309,6 @@ pub trait PathingHost {
     fn viewport_size(&self) -> (u32, u32) {
         (1920, 1080)
     }
-    /// 估算指定中心与缩放下大地图视口内的特征点数量（用于 Gemini 传送避开低特征区）。
-    fn count_bigmap_viewport_keypoints(
-        &mut self,
-        _center_x: f32,
-        _center_y: f32,
-        _zoom: f32,
-        _map_scale_factor: f32,
-    ) -> Option<usize> {
-        None
-    }
     /// 支持自定义步数、步间延迟与抬起前停顿的客户区拖拽（默认回退到 mouse_drag_client）。
     #[allow(clippy::too_many_arguments)]
     fn mouse_drag_client_raw(
@@ -357,14 +322,6 @@ pub trait PathingHost {
         _hold_before_up_ms: u64,
     ) {
         self.mouse_drag_client(x1, y1, x2, y2);
-    }
-    /// 当前启用的传送实现模式（Legacy 或 Gemini）。
-    fn teleport_mode(&self) -> TeleportMode {
-        TeleportMode::Legacy
-    }
-    /// Gemini 传送的 (操作延迟倍率, 识别延迟倍率)。
-    fn gemini_teleport_delay_scales(&self) -> (f32, f32) {
-        (1.0, 1.0)
     }
 }
 
@@ -595,10 +552,7 @@ impl PathExecutor {
                 LogLevel::Info,
                 format!("[{idx1}/{total}] 传送点 ({:.1}, {:.1})", wp.x, wp.y),
             );
-            return match host.teleport_mode() {
-                TeleportMode::Legacy => TpTask::teleport(host, wp.x, wp.y),
-                TeleportMode::Gemini => gemini::GeminiTpTask::teleport(host, wp.x, wp.y),
-            };
+            return TpTask::teleport(host, wp.x, wp.y);
         }
 
         let is_orientation = wp.waypoint_type == "orientation";

@@ -131,15 +131,6 @@ pub struct CoreConfig {
     /// OCR 推理后端："ort"（ONNX Runtime，默认）或 "opencv_dnn"（OpenCV 5.1 DNN CPU 图引擎）。即时生效。
     #[serde(default = "default_ocr_backend")]
     pub ocr_backend: String,
-    /// 传送引擎："legacy"（默认传送，已修复）或 "gemini"（基米传送 / GeminiTeleport）。即时生效。
-    #[serde(default = "default_teleport_mode")]
-    pub teleport_mode: String,
-    /// 基米传送操作延时倍率（范围 [0.2, 3.0]，默认 1.0）。即时生效。
-    #[serde(default = "default_gemini_tp_delay_scale")]
-    pub gemini_tp_op_delay_scale: f32,
-    /// 基米传送识别延时倍率（范围 [0.2, 3.0]，默认 1.0）。即时生效。
-    #[serde(default = "default_gemini_tp_delay_scale")]
-    pub gemini_tp_recog_delay_scale: f32,
     /// 大地图滚轮缩放每格间隔（毫秒，范围 [0, 50]，默认 15ms 对齐 C# 原版）。即时生效。
     #[serde(default = "default_map_zoom_wheel_interval_ms")]
     pub map_zoom_wheel_interval_ms: u64,
@@ -279,14 +270,6 @@ fn default_ocr_backend() -> String {
     "ort".to_string()
 }
 
-fn default_teleport_mode() -> String {
-    "legacy".to_string()
-}
-
-fn default_gemini_tp_delay_scale() -> f32 {
-    1.0
-}
-
 fn default_map_zoom_wheel_interval_ms() -> u64 {
     15
 }
@@ -335,9 +318,6 @@ impl Default for CoreConfig {
             wgc_readback_mode: "auto".to_string(),
             capture_delivery_mode: default_capture_delivery_mode(),
             ocr_backend: default_ocr_backend(),
-            teleport_mode: default_teleport_mode(),
-            gemini_tp_op_delay_scale: default_gemini_tp_delay_scale(),
-            gemini_tp_recog_delay_scale: default_gemini_tp_delay_scale(),
             map_zoom_wheel_interval_ms: default_map_zoom_wheel_interval_ms(),
             opencv_threads: 0,
             enable_e_skill_classify: false,

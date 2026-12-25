@@ -205,6 +205,237 @@ pub fn compute_bigmap_drag(
     )
 }
 
+#[derive(Debug, Clone, Copy)]
+enum UiAnchor {
+    TopLeft,
+    LeftCenter,
+    BottomLeft,
+    TopRight,
+    BottomRight,
+    RightCenter,
+    BottomCenter,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UiDangerRect {
+    anchor: UiAnchor,
+    /// Offset from the anchor edge/center in 1080p pixels (for right/bottom anchors,
+    /// this is the distance from that edge to the rect's left/top edge).
+    ox: f32,
+    oy: f32,
+    w: f32,
+    h: f32,
+}
+
+/// 1080p UI danger rectangles anchored to real HUD edges so ultrawide (21:9) and tall
+/// aspect ratios stay aligned instead of stretching from top-left.
+const BIGMAP_UI_DANGER_1080: &[UiDangerRect] = &[
+    // Top-left title/filter (0..420, 0..220)
+    UiDangerRect { anchor: UiAnchor::TopLeft, ox: 0.0, oy: 0.0, w: 420.0, h: 220.0 },
+    // Left vertically centered zoom slider (0..130, 300..820)
+    UiDangerRect { anchor: UiAnchor::LeftCenter, ox: 0.0, oy: -240.0, w: 130.0, h: 520.0 },
+    // Bottom-left underground layer switch (0..300, 820..1080)
+    UiDangerRect { anchor: UiAnchor::BottomLeft, ox: 0.0, oy: 260.0, w: 300.0, h: 260.0 },
+    // Top-right close/resources (1460..1920, 0..160)
+    UiDangerRect { anchor: UiAnchor::TopRight, ox: 460.0, oy: 0.0, w: 460.0, h: 160.0 },
+    // Bottom-right region switcher (1520..1920, 920..1080)
+    UiDangerRect { anchor: UiAnchor::BottomRight, ox: 400.0, oy: 160.0, w: 400.0, h: 160.0 },
+    // Right vertically centered edge buttons (1780..1920, 160..920)
+    UiDangerRect { anchor: UiAnchor::RightCenter, ox: 140.0, oy: -380.0, w: 140.0, h: 760.0 },
+    // Bottom-center tab bar (799..1128, 984..1072)
+    UiDangerRect { anchor: UiAnchor::BottomCenter, ox: -161.0, oy: 96.0, w: 329.0, h: 88.0 },
+];
+
+fn hits_bigmap_ui_danger(x: f32, y: f32, width: f32, height: f32) -> bool {
+    let scale = (width / 1920.0).min(height / 1080.0).max(0.25);
+    let pad = 10.0 * scale;
+    BIGMAP_UI_DANGER_1080.iter().any(|r| {
+        let (rx, ry) = match r.anchor {
+            UiAnchor::TopLeft => (r.ox * scale, r.oy * scale),
+            UiAnchor::LeftCenter => (r.ox * scale, height * 0.5 + r.oy * scale),
+            UiAnchor::BottomLeft => (r.ox * scale, height - r.oy * scale),
+            UiAnchor::TopRight => (width - r.ox * scale, r.oy * scale),
+            UiAnchor::BottomRight => (width - r.ox * scale, height - r.oy * scale),
+            UiAnchor::RightCenter => (width - r.ox * scale, height * 0.5 + r.oy * scale),
+            UiAnchor::BottomCenter => (width * 0.5 + r.ox * scale, height - r.oy * scale),
+        };
+        let rw = r.w * scale;
+        let rh = r.h * scale;
+        x >= rx - pad && x <= rx + rw + pad && y >= ry - pad && y <= ry + rh + pad
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BigMapDragPlan {
+    pub x1: i32,
+    pub y1: i32,
+    pub x2: i32,
+    pub y2: i32,
+    pub avoided_icon: bool,
+    pub min_icon_clearance_px: f32,
+}
+
+/// Computes a big-map drag that pulls `(click_x, click_y)` toward screen center while
+/// shifting the mouse-down start point `(x1, y1)` clear of static UI bars, known
+/// Teyvat teleport icons (`TEYVAT_TP_POINTS`), and any previously stalled drag starts
+/// (unknown domains/bosses/custom pins). The drag end `(x2, y2)` is allowed over UI bars
+/// because releasing after a drag does not trigger a click in Genshin.
+pub fn compute_bigmap_drag_avoiding_icons(
+    click_x: f32,
+    click_y: f32,
+    proj: &BigMapProjection,
+    is_teyvat: bool,
+    base_offset_1080: (f32, f32),
+    extra_avoid_starts: &[(f32, f32)],
+) -> BigMapDragPlan {
+    let (bx1, by1, bx2, by2) = compute_bigmap_drag(click_x, click_y, proj.frame_width, proj.frame_height);
+    let w = (proj.frame_width.max(320)) as f32;
+    let h = (proj.frame_height.max(240)) as f32;
+    let scale = (w / 1920.0).min(h / 1080.0).max(0.5);
+    let pad_x = (130.0 * scale).clamp(40.0, w * 0.25);
+    let pad_y = (115.0 * scale).clamp(36.0, h * 0.25);
+    let max_x = (w - pad_x).max(pad_x);
+    let max_y = (h - pad_y).max(pad_y);
+    let end_margin = (16.0 * scale).clamp(8.0, 32.0);
+    let icon_r = 34.0 * scale;
+
+    // Project all visible Teyvat teleport waypoints once (842 points, ~µs),
+    // plus any previously stalled drag starts (unknown icons/pins).
+    let mut visible_icons: Vec<(f32, f32)> = extra_avoid_starts.to_vec();
+    if is_teyvat {
+        let min_gx = proj.game_tl_x.min(proj.game_br_x) - 60.0;
+        let max_gx = proj.game_tl_x.max(proj.game_br_x) + 60.0;
+        let min_gy = proj.game_tl_y.min(proj.game_br_y) - 60.0;
+        let max_gy = proj.game_tl_y.max(proj.game_br_y) + 60.0;
+        for &(tx, ty, _) in crate::tp_db::TEYVAT_TP_POINTS {
+            if tx < min_gx || tx > max_gx || ty < min_gy || ty > max_gy {
+                continue;
+            }
+            if let Some((sx, sy)) = project_bigmap_click(proj, tx as f64, ty as f64)
+                && sx >= -icon_r
+                && sx <= w + icon_r
+                && sy >= -icon_r
+                && sy <= h + icon_r
+            {
+                visible_icons.push((sx, sy));
+            }
+        }
+    }
+
+    let min_clearance = |x: f32, y: f32| -> f32 {
+        if visible_icons.is_empty() {
+            return f32::INFINITY;
+        }
+        visible_icons
+            .iter()
+            .map(|&(ix, iy)| (x - ix).hypot(y - iy))
+            .fold(f32::INFINITY, f32::min)
+    };
+
+    const RING_OFFSETS: &[(f32, f32)] = &[
+        (0.0, 0.0),
+        (64.0, 0.0),
+        (-64.0, 0.0),
+        (0.0, 64.0),
+        (0.0, -64.0),
+        (64.0, 64.0),
+        (-64.0, 64.0),
+        (64.0, -64.0),
+        (-64.0, -64.0),
+        (120.0, 0.0),
+        (-120.0, 0.0),
+        (0.0, 110.0),
+        (0.0, -110.0),
+        (120.0, 90.0),
+        (-120.0, 90.0),
+        (120.0, -90.0),
+        (-120.0, -90.0),
+        (185.0, 0.0),
+        (-185.0, 0.0),
+        (0.0, 165.0),
+        (0.0, -165.0),
+        (185.0, 120.0),
+        (-185.0, 120.0),
+        (185.0, -120.0),
+        (-185.0, -120.0),
+    ];
+
+    let bx1_f = bx1 as f32;
+    let by1_f = by1 as f32;
+    let bx2_f = bx2 as f32;
+    let by2_f = by2 as f32;
+    let base_clearance = min_clearance(
+        bx1_f + base_offset_1080.0 * scale,
+        by1_f + base_offset_1080.1 * scale,
+    );
+
+    let mut best: Option<(BigMapDragPlan, f32)> = None;
+    for &(rx, ry) in RING_OFFSETS {
+        let ox = (base_offset_1080.0 + rx) * scale;
+        let oy = (base_offset_1080.1 + ry) * scale;
+        // Constrain start strictly to draggable safe interior; end only needs to stay on-screen.
+        let min_sx = (pad_x - bx1_f).max(end_margin - bx2_f);
+        let max_sx = (max_x - bx1_f).min(w - end_margin - bx2_f);
+        let min_sy = (pad_y - by1_f).max(end_margin - by2_f);
+        let max_sy = (max_y - by1_f).min(h - end_margin - by2_f);
+        let cx = if min_sx <= max_sx {
+            ox.clamp(min_sx, max_sx)
+        } else {
+            0.0
+        };
+        let cy = if min_sy <= max_sy {
+            oy.clamp(min_sy, max_sy)
+        } else {
+            0.0
+        };
+        let x1 = (bx1_f + cx).clamp(pad_x, max_x);
+        let y1 = (by1_f + cy).clamp(pad_y, max_y);
+        let x2 = (bx2_f + cx).clamp(end_margin, w - end_margin);
+        let y2 = (by2_f + cy).clamp(end_margin, h - end_margin);
+        // Only the mouse-down start point triggers UI buttons or map icons.
+        if hits_bigmap_ui_danger(x1, y1, w, h) {
+            continue;
+        }
+        let clearance = min_clearance(x1, y1);
+        if clearance >= icon_r {
+            return BigMapDragPlan {
+                x1: x1.round() as i32,
+                y1: y1.round() as i32,
+                x2: x2.round() as i32,
+                y2: y2.round() as i32,
+                avoided_icon: base_clearance < icon_r && (rx != 0.0 || ry != 0.0),
+                min_icon_clearance_px: clearance,
+            };
+        }
+        let replace = match &best {
+            None => true,
+            Some((_, best_c)) => clearance > *best_c,
+        };
+        if replace {
+            best = Some((
+                BigMapDragPlan {
+                    x1: x1.round() as i32,
+                    y1: y1.round() as i32,
+                    x2: x2.round() as i32,
+                    y2: y2.round() as i32,
+                    avoided_icon: rx != 0.0 || ry != 0.0,
+                    min_icon_clearance_px: clearance,
+                },
+                clearance,
+            ));
+        }
+    }
+
+    best.map(|(p, _)| p).unwrap_or(BigMapDragPlan {
+        x1: bx1,
+        y1: by1,
+        x2: bx2,
+        y2: by2,
+        avoided_icon: false,
+        min_icon_clearance_px: min_clearance(bx1_f, by1_f),
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CountryAnchor {
     pub name: &'static str,
@@ -298,6 +529,105 @@ pub fn submap_switch_aliases(map_name: &str) -> Option<(&'static str, &'static [
             _ => None,
         },
     }
+}
+
+fn estimate_drag_steps_1080(world_dist: f64, zoom: f32) -> u32 {
+    let z = zoom.clamp(1.0, 6.0) as f64;
+    // 1080p baseline: ~2.361 px/unit at zoom=1.0, max drag = 1080 * 0.45 = 486 px,
+    // target enters safe zone once within ~280 px of screen center.
+    let px_dist = world_dist * 2.361 / z;
+    let px_needed = (px_dist - 280.0).max(0.0);
+    (px_needed / 486.0).ceil() as u32
+}
+
+fn estimate_pan_cost_ms(world_dist: f64, start_zoom: f32) -> (f64, u32) {
+    const DRAG_STEP_MS: f64 = 650.0;
+    const ZOOM_OUT_MS: f64 = 550.0;
+    const ZOOM_IN_MS: f64 = 450.0;
+    const CLICK_MAX_ZOOM: f32 = 3.4;
+    const Z_DRAG: f32 = 5.4;
+
+    let direct_steps = estimate_drag_steps_1080(world_dist, start_zoom);
+    let direct_zoom_in = if start_zoom > CLICK_MAX_ZOOM { ZOOM_IN_MS } else { 0.0 };
+    let direct_cost = direct_steps as f64 * DRAG_STEP_MS + direct_zoom_in;
+    if start_zoom >= Z_DRAG - 0.3 {
+        return (direct_cost, direct_steps);
+    }
+    let far_steps = estimate_drag_steps_1080(world_dist, Z_DRAG);
+    let zoom_out_cost = ZOOM_OUT_MS + far_steps as f64 * DRAG_STEP_MS + ZOOM_IN_MS;
+    if zoom_out_cost < direct_cost {
+        (zoom_out_cost, far_steps)
+    } else {
+        (direct_cost, direct_steps)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CountrySwitchEstimate {
+    pub anchor: &'static CountryAnchor,
+    pub stay_cost_ms: f64,
+    pub switch_cost_ms: f64,
+    pub should_switch: bool,
+}
+
+/// Evaluates staying and panning from `(cur_x, cur_y)` at `cur_zoom` versus
+/// switching to ANY of the 8 Teyvat country anchors (even a neighboring country
+/// when closer than the target's own inferred country anchor) and panning from there.
+pub fn evaluate_country_switch(
+    cur_x: f64,
+    cur_y: f64,
+    cur_zoom: f32,
+    target_x: f64,
+    target_y: f64,
+) -> Option<CountrySwitchEstimate> {
+    const SWITCH_FIXED_MS: f64 = 1400.0;
+    const SWITCH_LAND_ZOOM: f32 = 2.5;
+    const OCEAN_CROSSING_PENALTY_MS: f64 = 1800.0;
+    const HYSTERESIS_MS: f64 = 250.0;
+
+    let target_country = crate::tp_db::infer_teyvat_country(target_x as f32, target_y as f32)
+        .filter(|&(_, dist)| dist <= 2500.0)
+        .map(|(name, _)| name);
+    let cur_country =
+        crate::tp_db::infer_teyvat_country(cur_x as f32, cur_y as f32).map(|(name, _)| name);
+
+    let cur_dist = distance_2d(cur_x, cur_y, target_x, target_y);
+    let (mut stay_cost_ms, stay_steps) = estimate_pan_cost_ms(cur_dist, cur_zoom);
+    // Only add the ocean-crossing penalty when dragging takes multiple steps across Inazuma sea
+    // (1-step zoomed-out drags already keep both shorelines/islands in view).
+    let stay_crosses_inazuma = (target_country == Some("稻妻")) != (cur_country == Some("稻妻"))
+        && cur_dist > 1400.0
+        && stay_steps > 1;
+    if stay_crosses_inazuma {
+        stay_cost_ms += OCEAN_CROSSING_PENALTY_MS;
+    }
+
+    let (best_anchor, best_switch_cost) = TEYVAT_COUNTRY_ANCHORS
+        .iter()
+        .map(|anchor| {
+            let anchor_dist = distance_2d(anchor.x, anchor.y, target_x, target_y);
+            let (pan_cost, pan_steps) = estimate_pan_cost_ms(anchor_dist, SWITCH_LAND_ZOOM);
+            let anchor_crosses_inazuma =
+                (target_country == Some("稻妻")) != (anchor.name == "稻妻")
+                    && anchor_dist > 1400.0
+                    && pan_steps > 1;
+            let ocean_penalty = if anchor_crosses_inazuma {
+                OCEAN_CROSSING_PENALTY_MS
+            } else {
+                0.0
+            };
+            (anchor, SWITCH_FIXED_MS + pan_cost + ocean_penalty)
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+
+    let should_switch = best_switch_cost + HYSTERESIS_MS < stay_cost_ms;
+
+    Some(CountrySwitchEstimate {
+        anchor: best_anchor,
+        stay_cost_ms,
+        switch_cost_ms: best_switch_cost,
+        should_switch,
+    })
 }
 
 pub fn should_switch_country(
@@ -523,6 +853,111 @@ mod tests {
         // Traditional OCR variant normalization works cleanly.
         assert_eq!(normalize_region_ocr_text(" 須 彌 "), "须弥");
         assert_eq!(normalize_region_ocr_text("楓丹"), "枫丹");
+    }
+
+    #[test]
+    fn evaluate_country_switch_accounts_for_zoom_and_post_switch_drag() {
+        // Far cross-continent (Mondstadt -> Sumeru anchor): switching beats multi-step pan.
+        let far = evaluate_country_switch(-876.0, 2278.0, 2.5, 2877.0, -374.0).unwrap();
+        assert_eq!(far.anchor.name, "须弥");
+        assert!(far.should_switch, "expected switch, est={far:?}");
+
+        // Nearby across Liyue/Sumeru border at zoomed-out view: direct pan beats switch + post-switch drag.
+        let border = evaluate_country_switch(1800.0, -300.0, 5.0, 2500.0, -800.0).unwrap();
+        assert!(!border.should_switch, "expected stay & drag, est={border:?}");
+
+        // Same pair at zoom=2.4 is still cheaper to pan directly than switch + pan from anchor.
+        let border_in = evaluate_country_switch(1800.0, -300.0, 2.4, 2500.0, -800.0).unwrap();
+        assert!(!border_in.should_switch, "expected stay & drag, est={border_in:?}");
+
+        // Crossing Inazuma sea from Liyue to Inazuma city strongly prefers switching.
+        let inazuma = evaluate_country_switch(270.0, -666.0, 2.4, -4350.0, -3010.0).unwrap();
+        assert_eq!(inazuma.anchor.name, "稻妻");
+        assert!(inazuma.should_switch, "expected switch to 稻妻, est={inazuma:?}");
+
+        // Target far from its own country anchor includes post-switch drag cost:
+        // compare cur_dist=1100 vs anchor_dist=2000 (switch must lose cleanly).
+        let remote_same = evaluate_country_switch(5600.0, 3631.0, 4.5, 6500.0, 3631.0).unwrap();
+        assert!(!remote_same.should_switch, "post-switch drag should prevent switch, est={remote_same:?}");
+    }
+
+    #[test]
+    fn bigmap_drag_avoiding_icons_shifts_start_off_waypoint() {
+        // Construct a projection whose base drag start `(bx1, by1)` lands directly on
+        // a known Teyvat teleport waypoint (270.1, -665.7).
+        let (bx1, by1, _, _) = compute_bigmap_drag(2800.0, 540.0, 1920, 1080);
+        // Scale: 1 world unit == 1 px at 1080p, center (cx_w, cy_w) chosen so (bx1, by1) == (270.1, -665.7).
+        let half_w = 960.0f32;
+        let half_h = 540.0f32;
+        let offset_x = (bx1 as f32) - half_w;
+        let offset_y = (by1 as f32) - half_h;
+        let center_x = 270.1 + offset_x;
+        let center_y = -665.7 + offset_y;
+        let proj = BigMapProjection {
+            game_tl_x: center_x + half_w,
+            game_tl_y: center_y + half_h,
+            game_br_x: center_x - half_w,
+            game_br_y: center_y - half_h,
+            frame_width: 1920,
+            frame_height: 1080,
+        };
+        let plan = compute_bigmap_drag_avoiding_icons(2800.0, 540.0, &proj, true, (0.0, 0.0), &[]);
+        assert!(plan.x2 < plan.x1, "must preserve drag direction, got {plan:?}");
+        assert!(
+            plan.min_icon_clearance_px >= 34.0,
+            "start point must clear TP icon radius, got {plan:?}"
+        );
+        assert!(plan.avoided_icon, "expected shift off waypoint, got {plan:?}");
+    }
+
+    #[test]
+    fn bigmap_drag_avoids_failed_starts_and_ultrawide_right_edge_ui() {
+        // Ultrawide 2560x1080: right-edge region switcher stays anchored to x=2160..2560,
+        // NOT stretched near x=1520..1920.
+        assert!(!hits_bigmap_ui_danger(1650.0, 1000.0, 2560.0, 1080.0));
+        assert!(hits_bigmap_ui_danger(2350.0, 1000.0, 2560.0, 1080.0));
+
+        // Previously stalled drag start `(bx1, by1)` is treated as an unknown icon exclusion zone.
+        let (bx1, by1, _, _) = compute_bigmap_drag(2800.0, 540.0, 1920, 1080);
+        let proj = BigMapProjection {
+            game_tl_x: 960.0,
+            game_tl_y: 540.0,
+            game_br_x: -960.0,
+            game_br_y: -540.0,
+            frame_width: 1920,
+            frame_height: 1080,
+        };
+        let plan = compute_bigmap_drag_avoiding_icons(
+            2800.0,
+            540.0,
+            &proj,
+            false,
+            (0.0, 0.0),
+            &[(bx1 as f32, by1 as f32)],
+        );
+        let dist_from_failed = ((plan.x1 - bx1) as f32).hypot((plan.y1 - by1) as f32);
+        assert!(
+            dist_from_failed >= 34.0,
+            "must move away from stalled start ({bx1},{by1}), got {plan:?} dist={dist_from_failed}"
+        );
+    }
+
+    #[test]
+    fn evaluate_country_switch_picks_closer_neighboring_anchor() {
+        // Target (2200, -400) is far from Mondstadt (-876, 2278), and closer to 须弥 anchor
+        // (2877, -374, dist=677) than 璃月 anchor (270, -666, dist=1948) even though it sits
+        // near the Liyue/Sumeru border.
+        let est = evaluate_country_switch(-876.0, 2278.0, 2.4, 2200.0, -400.0).unwrap();
+        assert!(est.should_switch, "expected switch, est={est:?}");
+        assert_eq!(est.anchor.name, "须弥", "should pick closest anchor across all 8 countries");
+    }
+
+    #[test]
+    fn evaluate_country_switch_skips_inazuma_penalty_when_one_step_zoomed_out() {
+        // At zoom=5.4, distance ~1500 is a single drag step (1 drag), so it must not add
+        // the ocean penalty and force a switch back to Inazuma city (dist ~3766).
+        let est = evaluate_country_switch(-755.6, -2500.0, 5.4, -755.6, -4001.1).unwrap();
+        assert!(!est.should_switch, "1-step zoomed-out pan should beat switching, est={est:?}");
     }
 
     #[test]
