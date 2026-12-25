@@ -38,6 +38,7 @@ env:
   ORT_URL: 'https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip'
   ORT_SHA256: 'aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127'
   GAMETASK_REPO: 'https://github.com/babalae/better-genshin-impact.git'
+  OPENCV_CLANG_ARGS: '-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH'
 
 jobs:
   build-windows-x64:
