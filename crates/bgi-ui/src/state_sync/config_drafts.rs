@@ -4,11 +4,11 @@ use slint::{ComponentHandle, SharedString};
 use crate::{AppWindow, HomeStore, PathingStore, RepoStore, CaptureStore, SettingsStore, TasksStore, TriggersStore};
 
 pub(super) fn repo_channel_to_idx(channel: &str) -> i32 {
-    match channel {
+    match channel.trim() {
         "CNB" => 0,
         "GitHub" => 1,
-        "Gitee" => 2,
-        _ => 3,
+        "Custom" | "自定义" => 2,
+        _ => 2,
     }
 }
 
@@ -383,6 +383,14 @@ pub(super) fn hydrate_config_drafts(w: &AppWindow, cfg: &CoreConfig, prev: Optio
         w.global::<RepoStore>().set_repo_channel_idx(ch_idx);
         w.global::<RepoStore>().set_repo_custom_url(SharedString::from(cfg.script_repo.custom_repo_url.as_str()));
     });
+    sync_field!(
+        prev,
+        |p: &CoreConfig| p.repo_delete_local_on_unsub != cfg.repo_delete_local_on_unsub,
+        {
+            w.global::<RepoStore>()
+                .set_repo_delete_local_on_unsub(cfg.repo_delete_local_on_unsub);
+        }
+    );
 
     // Pathing
     sync_field!(prev, |p: &CoreConfig| p.pathing_dir != cfg.pathing_dir, {
@@ -534,8 +542,8 @@ mod tests {
     fn channel_and_mode_index_mappings_match_aliases_and_defaults() {
         assert_eq!(repo_channel_to_idx("CNB"), 0);
         assert_eq!(repo_channel_to_idx("GitHub"), 1);
-        assert_eq!(repo_channel_to_idx("Gitee"), 2);
-        assert_eq!(repo_channel_to_idx("Custom"), 3);
+        assert_eq!(repo_channel_to_idx("Custom"), 2);
+        assert_eq!(repo_channel_to_idx("自定义"), 2);
 
         assert_eq!(ui_render_mode_to_idx(" GPU "), 1);
         assert_eq!(ui_render_mode_to_idx("cpu"), 2);

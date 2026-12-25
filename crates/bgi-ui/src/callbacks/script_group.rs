@@ -29,6 +29,7 @@ pub(super) fn wire_script_group(
             let mut st = super::try_borrow_state!(st, "script_group.select_group");
             st.selected_group_name = name.to_string();
             if let Some(w) = w_weak.upgrade() {
+                w.global::<crate::PathingStore>().set_path_target_group(name);
                 let snap = st.last_snapshot.clone();
                 sync_script_groups_to_window(&w, &mut st, &snap);
             }
@@ -198,24 +199,24 @@ pub(super) fn wire_script_group(
         window.global::<ScriptGroupStore>().on_set_all_projects_enabled(move |group, enabled| {
             let mut st = super::try_borrow_state!(st, "script_group.set_all_projects_enabled");
             let group_name = group.to_string();
-            let indices: Vec<usize> = st
+            let changed = st
                 .last_snapshot
                 .script_groups
                 .iter()
                 .find(|g| g.name == group_name)
-                .map(|g| collect_toggle_indices(g.projects.iter().map(|p| p.enabled), enabled))
-                .unwrap_or_default();
-            let changed = indices.len();
-            for idx in indices {
-                st.send_cmd_silent(
-                    "批量切换合集项目",
-                    CoreCommand::ToggleScriptGroupProject {
-                        group: group_name.clone(),
-                        index: idx as i32,
-                        enabled,
-                    },
-                );
+                .map(|g| g.projects.iter().filter(|p| p.enabled != enabled).count())
+                .unwrap_or(0);
+            if changed == 0 {
+                st.set_toast(format_batch_toggle_toast(&group_name, enabled, 0), false);
+                return;
             }
+            st.send_cmd_silent(
+                "批量切换合集项目",
+                CoreCommand::SetAllScriptGroupProjectsEnabled {
+                    group: group_name.clone(),
+                    enabled,
+                },
+            );
             st.set_toast(format_batch_toggle_toast(&group_name, enabled, changed), false);
         });
     }
@@ -224,15 +225,14 @@ pub(super) fn wire_script_group(
         window.global::<ScriptGroupStore>().on_remove_project(move |group, index| {
             let mut st = super::try_borrow_state!(st, "script_group.remove_project");
             let group_name = group.to_string();
-            let idx = index.max(0) as usize;
             let item_name = st
                 .last_snapshot
                 .script_groups
                 .iter()
                 .find(|g| g.name == group_name)
-                .and_then(|g| g.projects.get(idx))
+                .and_then(|g| g.projects.iter().find(|p| p.index == index))
                 .map(|p| p.name.clone())
-                .unwrap_or_else(|| format!("第 {} 项", idx + 1));
+                .unwrap_or_else(|| format!("第 {index} 项"));
             st.send_cmd_silent(
                 "移除合集项目",
                 CoreCommand::RemoveScriptGroupProject {
@@ -244,6 +244,95 @@ pub(super) fn wire_script_group(
                 format!("已从「{group_name}」移除「{item_name}」（本地文件未删除）"),
                 false,
             );
+        });
+    }
+    {
+        let st = state.clone();
+        window.global::<ScriptGroupStore>().on_move_project_to_top(move |group, index| {
+            let mut st = super::try_borrow_state!(st, "script_group.move_project_to_top");
+            st.send_cmd(
+                "置顶项目",
+                CoreCommand::MoveScriptGroupProject {
+                    group: group.to_string(),
+                    index,
+                    target_index: 1,
+                },
+            );
+        });
+    }
+    {
+        let st = state.clone();
+        window.global::<ScriptGroupStore>().on_move_project_to_bottom(move |group, index| {
+            let mut st = super::try_borrow_state!(st, "script_group.move_project_to_bottom");
+            let group_name = group.to_string();
+            let target_index = st
+                .last_snapshot
+                .script_groups
+                .iter()
+                .find(|g| g.name == group_name)
+                .map(|g| g.project_count.max(1) as i32)
+                .unwrap_or(1);
+            st.send_cmd(
+                "置底项目",
+                CoreCommand::MoveScriptGroupProject {
+                    group: group_name,
+                    index,
+                    target_index,
+                },
+            );
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<ScriptGroupStore>().on_open_project_logs(move |task_id| {
+            if let Some(w) = w_weak.upgrade() {
+                let mut st = super::try_borrow_state!(st, "script_group.open_project_logs");
+                w.set_active_tab(crate::NavTab::Logs.index());
+                let logs = w.global::<crate::LogsStore>();
+                logs.set_log_min_level_idx(0);
+                logs.set_log_filter_text(task_id);
+                st.log_filter_due_at = None;
+                crate::state_sync::sync_logs_to_window(&w, &mut st, true);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<crate::ModalStore>().on_submit_group_name_modal(move |mode, target, draft| {
+            let Some(trimmed) = normalize_group_name(&draft) else {
+                let mut st = super::try_borrow_state!(st, "script_group.submit_group_name_modal");
+                st.set_toast("请输入任务合集名称", true);
+                return;
+            };
+            let mut st = super::try_borrow_state!(st, "script_group.submit_group_name_modal");
+            match mode.as_str() {
+                "rename" => st.send_cmd(
+                    "重命名任务合集",
+                    CoreCommand::RenameScriptGroup {
+                        old_name: target.to_string(),
+                        new_name: trimmed,
+                    },
+                ),
+                "duplicate" => st.send_cmd(
+                    "复制任务合集",
+                    CoreCommand::DuplicateScriptGroup {
+                        source_name: target.to_string(),
+                        new_name: trimmed,
+                    },
+                ),
+                _ => {
+                    st.selected_group_name = trimmed.clone();
+                    st.send_cmd(
+                        "新建任务合集",
+                        CoreCommand::CreateScriptGroup { name: trimmed },
+                    );
+                }
+            }
+            if let Some(w) = w_weak.upgrade() {
+                w.global::<crate::ModalStore>().set_group_name_modal_open(false);
+            }
         });
     }
 
@@ -263,18 +352,6 @@ fn format_delete_group_confirm_msg(group_name: &str) -> String {
     format!("即将删除任务合集「{group_name}」，此操作不可撤销。确定继续吗？")
 }
 
-fn collect_toggle_indices(
-    enabled_states: impl IntoIterator<Item = bool>,
-    target_enabled: bool,
-) -> Vec<usize> {
-    enabled_states
-        .into_iter()
-        .enumerate()
-        .filter(|(_, current)| *current != target_enabled)
-        .map(|(i, _)| i)
-        .collect()
-}
-
 fn format_batch_toggle_toast(group_name: &str, enabled: bool, changed: usize) -> String {
     let verb = if enabled { "启用" } else { "禁用" };
     if changed > 0 {
@@ -287,8 +364,8 @@ fn format_batch_toggle_toast(group_name: &str, enabled: bool, changed: usize) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_toggle_indices, format_batch_toggle_toast, format_delete_group_confirm_msg,
-        normalize_group_name, normalize_start_index,
+        format_batch_toggle_toast, format_delete_group_confirm_msg, normalize_group_name,
+        normalize_start_index,
     };
 
     #[test]
@@ -310,14 +387,11 @@ mod tests {
     }
 
     #[test]
-    fn collect_toggle_indices_and_toasts_handle_changes_and_noop() {
-        let indices = collect_toggle_indices([true, false, true, false], true);
-        assert_eq!(indices, vec![1, 3]);
+    fn format_batch_toggle_toast_handles_changes_and_noop() {
         assert_eq!(
-            format_batch_toggle_toast("日常", true, indices.len()),
+            format_batch_toggle_toast("日常", true, 2),
             "已全部启用「日常」的 2 个项目"
         );
-        assert!(collect_toggle_indices([false, false], false).is_empty());
         assert_eq!(
             format_batch_toggle_toast("日常", false, 0),
             "「日常」所有项目均已禁用"

@@ -1,6 +1,7 @@
 import {
-    Theme, RepoItem, ScriptGroupItem, GroupProjectItem, JsScriptItem, PathItem, LogItem,
-    LeaseItem, OneDragonStepRow, HotkeyItem, CommandPaletteItem, JsSettingField,
+    Theme, RepoItem, ScriptGroupItem, GroupProjectItem, JsScriptItem, KeyMouseScriptItem,
+    AddProjectCandidateItem, PathItem, LogItem, LeaseItem, OneDragonStepRow, HotkeyItem,
+    CommandPaletteItem, JsSettingField,
 } from "theme.slint";
 
 export global HomeStore {
@@ -29,6 +30,8 @@ export global RepoStore {
     in-out property <int> repo-channel-idx: 0;
     in-out property <string> repo-custom-url: "";
     in-out property <int> repo-category-filter: 0;
+    in-out property <int> repo-status-filter: 0; // 0=全部, 1=已订阅, 2=未订阅, 3=可更新
+    in-out property <int> repo-selected-count: 0;
     in-out property <[string]> repo-group-options: ["全部大类"];
     in-out property <int> repo-group-idx: 0;
     in-out property <[string]> repo-folder-options: ["全部目录"];
@@ -51,6 +54,11 @@ export global RepoStore {
     callback subscribe-entry(string);
     callback subscribe-entry-to-group(string, string);
     callback unsubscribe-entry(string);
+    callback toggle-repo-item-selected(string, bool);
+    callback clear-repo-selection();
+    callback batch-subscribe-selected(bool); // bool = also add to target group
+    callback request-unsubscribe(string, string); // (rel-path, display-name)
+    callback confirm-unsubscribe(string, bool); // (rel-path, delete-local)
 }
 
 export global ScriptGroupStore {
@@ -76,8 +84,11 @@ export global ScriptGroupStore {
     callback toggle-project(string, int, bool);
     callback set-all-projects-enabled(string, bool);
     callback move-project(string, int, int);
+    callback move-project-to-top(string, int);
+    callback move-project-to-bottom(string, int);
     callback edit-project(string, int);
     callback remove-project(string, int);
+    callback open-project-logs(string); // task-id
 }
 
 export global ScriptsStore {
@@ -87,6 +98,8 @@ export global ScriptsStore {
     in-out property <bool> js-only-unadded: false;
     in-out property <bool> js-only-has-settings: false;
     in-out property <[string]> key-mouse-scripts: [];
+    in-out property <[KeyMouseScriptItem]> key-mouse-items: [];
+    in-out property <string> km-search-filter: "";
     in-out property <string> active-script-name: "";
     in-out property <bool> key-mouse-recording: false;
     in-out property <string> recording-save-name: "";
@@ -103,6 +116,10 @@ export global ScriptsStore {
     callback start-key-mouse-script(string);
     callback start-key-mouse-recording();
     callback stop-key-mouse-recording(string);
+    callback km-filter-changed();
+    callback add-km-to-group(string);
+    callback rename-km-script(string, string);
+    callback delete-km-script(string);
 }
 
 export global PathingStore {
@@ -368,12 +385,46 @@ export global ModalStore {
     in property <string> settings-modal-title: "";
     in property <bool> settings-modal-show-run-num: false;
     in-out property <string> settings-modal-run-num: "1";
+    in property <bool> settings-modal-missing-script: false;
+    in property <string> settings-modal-missing-hint: "";
     in property <[JsSettingField]> settings-modal-fields: [];
     callback update-modal-field-str(int, string);
     callback update-modal-field-bool(int, bool);
     callback update-modal-field-opt(int, int);
     callback save-settings-modal();
     callback cancel-settings-modal();
+    callback repair-missing-script();
+
+    // New / Rename / Duplicate ScriptGroup Modal
+    in-out property <bool> group-name-modal-open: false;
+    in property <string> group-name-modal-mode: "create"; // "create" | "rename" | "duplicate"
+    in property <string> group-name-modal-title: "新建任务合集";
+    in property <string> group-name-modal-target: "";
+    in-out property <string> group-name-modal-draft: "";
+    callback submit-group-name-modal(string, string, string); // (mode, target, new-name)
+
+    // Rename KeyMouse Script Modal
+    in-out property <bool> km-rename-modal-open: false;
+    in property <string> km-rename-modal-target: "";
+    in-out property <string> km-rename-modal-draft: "";
+    callback submit-km-rename-modal(string, string);
+
+    // Unsubscribe Confirm Modal (with persistent delete-local checkbox)
+    in-out property <bool> unsub-modal-open: false;
+    in property <string> unsub-modal-rel-path: "";
+    in property <string> unsub-modal-name: "";
+    in-out property <bool> unsub-modal-delete-local: false;
+
+    // In-Group "+ 添加项目" Multi-Select Picker Modal
+    in-out property <bool> add-project-modal-open: false;
+    in-out property <int> add-project-modal-tab: 0; // 0=采集路线, 1=自动化脚本, 2=键鼠宏
+    in-out property <string> add-project-modal-search: "";
+    in-out property <int> add-project-modal-selected-count: 0;
+    in property <[AddProjectCandidateItem]> add-project-modal-items: [];
+    callback open-add-project-modal();
+    callback add-project-modal-filter-changed();
+    callback toggle-add-project-item(string, bool);
+    callback submit-add-project-modal();
 
     // ConfirmDialog
     in property <bool> confirm-dialog-open: false;

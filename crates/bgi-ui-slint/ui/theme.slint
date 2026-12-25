@@ -113,6 +113,12 @@ export global Theme {
     out property <length> radius-card: 10px;
     out property <length> radius-block: 6px;
 
+    // Unified responsive breakpoints
+    out property <length> bp-compact: 820px;
+    out property <length> bp-medium: 900px;
+    out property <length> bp-wide: 1020px;
+    out property <length> bp-xl: 1080px;
+
     out property <duration> anim-fast: 120ms;
     out property <duration> anim-base: 180ms;
 }
@@ -152,6 +158,23 @@ export struct GroupProjectItem {
     folder-name: string,
     enabled: bool,
     run-num: int,
+    running: bool,
+    failed: bool,
+    task-id: string,
+}
+
+export struct KeyMouseScriptItem {
+    name: string,
+    in-target-group: bool,
+}
+
+export struct AddProjectCandidateItem {
+    id: string,
+    name: string,
+    subtitle: string,
+    category: string,
+    selected: bool,
+    already-added: bool,
 }
 
 export struct JsScriptItem {
@@ -175,6 +198,7 @@ export struct RepoItem {
     has-update: bool,
     subscribed: bool,
     pending: bool,
+    selected: bool,
 }
 
 export struct HotkeyItem {

@@ -1,0 +1,113 @@
+import { Theme, ButtonVariant } from "../theme.slint";
+import { ScriptsStore, RepoStore } from "../stores.slint";
+import { BgiButton, BgiBadge, BgiSubTab, BgiSubTabBar } from "../components.slint";
+import { RepoPage } from "repo.slint";
+import { PathingPage } from "pathing.slint";
+import { ScriptsPage } from "scripts.slint";
+
+export component ResourcesPage inherits VerticalLayout {
+    // 0=在线仓库, 1=采集路线, 2=自动化脚本, 3=键鼠宏
+    in-out property <int> sub-tab: 0;
+    in property <string> current-group-name: "";
+
+    callback select-sub-tab(int);
+    callback open-uri-modal();
+    callback open-category-tab(string);
+    callback open-groups-tab(string);
+
+    padding-left: 14px;
+    padding-right: 14px;
+    padding-top: 10px;
+    padding-bottom: 12px;
+    spacing: 8px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        BgiSubTabBar {
+            y: (parent.height - self.height) / 2;
+            BgiSubTab {
+                label: RepoStore.repo-updatable-count > 0 ? ("在线仓库 (" + RepoStore.repo-updatable-count + ")") : "在线仓库";
+                active: root.sub-tab == 0;
+                clicked => { root.select-sub-tab(0); }
+            }
+            BgiSubTab {
+                label: "采集路线";
+                active: root.sub-tab == 1;
+                clicked => { root.select-sub-tab(1); }
+            }
+            BgiSubTab {
+                label: "自动化脚本";
+                active: root.sub-tab == 2;
+                clicked => { root.select-sub-tab(2); }
+            }
+            BgiSubTab {
+                label: "键鼠宏";
+                active: root.sub-tab == 3;
+                clicked => { root.select-sub-tab(3); }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        if root.current-group-name != "" && root.width >= Theme.bp-compact : BgiBadge {
+            label: "加入目标：" + root.current-group-name;
+            text-color: Theme.text-secondary;
+            bg-color: Theme.bg-card-alt;
+            max-width: 220px;
+            y: (parent.height - self.height) / 2;
+        }
+        if ScriptsStore.key-mouse-recording && root.sub-tab != 3 : BgiBadge {
+            label: "键鼠录制中...";
+            text-color: Theme.text-red;
+            bg-color: Theme.soft-red;
+            y: (parent.height - self.height) / 2;
+        }
+        if ScriptsStore.active-script-name != "" && root.sub-tab != 2 : HorizontalLayout {
+            spacing: 6px;
+            BgiBadge {
+                label: "运行中: " + ScriptsStore.active-script-name;
+                max-width: 190px;
+                text-color: Theme.text-green;
+                bg-color: Theme.soft-green;
+                y: (parent.height - self.height) / 2;
+            }
+            BgiButton {
+                label: "停止脚本";
+                variant: ButtonVariant.danger;
+                compact: true;
+                y: (parent.height - self.height) / 2;
+                clicked => { ScriptsStore.stop-active-script(); }
+            }
+        }
+    }
+
+    if root.sub-tab == 0 : RepoPage {
+        vertical-stretch: 1;
+        embedded: true;
+        target-group-name: root.current-group-name;
+        open-uri-modal => { root.open-uri-modal(); }
+        open-category-tab(cat) => { root.open-category-tab(cat); }
+        open-groups-tab(g) => { root.open-groups-tab(g); }
+    }
+
+    if root.sub-tab == 1 : PathingPage {
+        vertical-stretch: 1;
+        embedded: true;
+        open-repo-tab => { root.select-sub-tab(0); }
+        open-groups-tab(g) => { root.open-groups-tab(g); }
+    }
+
+    if root.sub-tab == 2 : ScriptsPage {
+        vertical-stretch: 1;
+        embedded: true;
+        sub-tab: 0;
+        open-groups-tab(g) => { root.open-groups-tab(g); }
+        open-repo-tab => { root.select-sub-tab(0); }
+    }
+
+    if root.sub-tab == 3 : ScriptsPage {
+        vertical-stretch: 1;
+        embedded: true;
+        sub-tab: 1;
+        open-groups-tab(g) => { root.open-groups-tab(g); }
+        open-repo-tab => { root.select-sub-tab(0); }
+    }
+}

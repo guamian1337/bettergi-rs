@@ -29,8 +29,9 @@ use slint::{Color, SharedString};
 use crate::LogItem;
 
 pub(crate) use lists::{
-    sync_js_scripts_to_window, sync_paths_to_window, sync_script_groups_to_window,
-    JsFilterKey, PathFoldersKey, PathsFilterKey, ScriptGroupsKey,
+    sync_js_scripts_to_window, sync_key_mouse_scripts_to_window, sync_paths_to_window,
+    sync_script_groups_to_window, JsFilterKey, KmFilterKey, PathFoldersKey, PathsFilterKey,
+    ScriptGroupsKey,
 };
 pub(crate) use logs::{sync_logs_to_window, sync_raw_keys_to_window, LogFilterKey, LogsFilterKey};
 pub(crate) use repo_model::{
@@ -330,13 +331,14 @@ pub(super) fn to_log_item(e: LogEntry) -> LogItem {
 pub(super) fn compute_task_progress(snap: &UiSnapshot) -> (f32, String) {
     if let Some(prog) = &snap.script_group_progress {
         let total = prog.project_total.max(1);
-        let ratio = (prog.project_index as f32 / total as f32).clamp(0.0, 1.0);
+        let completed_before = prog.project_index.saturating_sub(1);
+        let ratio = (completed_before as f32 / total as f32).clamp(0.0, 1.0);
         return (
             ratio,
             format!(
                 "任务合集「{}」 {}/{} · {} (第 {} 次)",
                 prog.group_name,
-                prog.project_index + 1,
+                prog.project_index,
                 prog.project_total,
                 prog.project_name,
                 prog.run_num
@@ -399,7 +401,7 @@ pub(super) fn format_status_summary(snap: &UiSnapshot) -> (String, Color) {
             format!(
                 "任务合集 · {} [{}/{}]",
                 prog.group_name,
-                prog.project_index + 1,
+                prog.project_index,
                 prog.project_total
             ),
             Color::from_rgb_u8(56, 189, 248),
@@ -430,7 +432,7 @@ pub(super) fn format_task_label(snap: &UiSnapshot) -> String {
         return format!(
             "{} ({}/{})",
             prog.project_name,
-            prog.project_index + 1,
+            prog.project_index,
             prog.project_total
         );
     }

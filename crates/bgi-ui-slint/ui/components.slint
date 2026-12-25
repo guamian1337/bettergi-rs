@@ -1041,3 +1041,43 @@ export component BgiDropIndicator inherits Rectangle {
         background: Theme.accent-blue;
     }
 }
+
+export component BgiCheckbox inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <string> a11y-label: "";
+    callback toggled(bool);
+
+    width: 18px;
+    height: 18px;
+    border-radius: Theme.radius-sm;
+    background: !root.enabled ? Theme.bg-input-disabled :
+                root.checked ? Theme.accent-blue :
+                (touch.has-hover ? Theme.bg-hover : Theme.bg-input);
+    border-width: 1px;
+    border-color: !root.enabled ? Theme.border-disabled :
+                  root.checked ? Theme.accent-blue :
+                  (touch.has-hover ? Theme.border-strong : Theme.border-subtle);
+    animate background { duration: Theme.anim-fast; }
+
+    accessible-role: checkbox;
+    accessible-label: root.a11y-label;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+
+    if root.checked : BgiIcon {
+        name: IconName.check;
+        size: 12px;
+        tint: root.enabled ? Theme.text-on-accent : Theme.text-disabled;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        enabled: root.enabled;
+        clicked => {
+            root.toggled(!root.checked);
+        }
+    }
+}

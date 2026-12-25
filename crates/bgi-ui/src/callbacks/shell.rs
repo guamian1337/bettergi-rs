@@ -339,6 +339,11 @@ fn handle_confirm_dialog_accept(
                 }
             }
         }
+        PendingConfirmAction::DeleteKeyMouseScript { name } => {
+            let mut st =
+                super::try_borrow_state!(st, "shell.confirm_dialog_accept.delete_km");
+            st.send_cmd("删除键鼠宏", CoreCommand::DeleteKeyMouseScript { name });
+        }
         PendingConfirmAction::ResetAllHotkeys => {
             let mut st = super::try_borrow_state!(
                 st,

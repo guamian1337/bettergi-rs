@@ -13,8 +13,8 @@ use crate::{AppWindow, HomeStore, HotkeyItem, LeaseItem, OneDragonStepRow, Pathi
 use super::{
     avg_ms, compute_task_progress, format_compact_timestamp, format_mask_overlay_status,
     format_status_summary, format_task_label, hotkey_action_id, hydrate_config_drafts,
-    sync_js_scripts_to_window, sync_paths_to_window, sync_repo_entries_to_window,
-    sync_script_groups_to_window,
+    sync_js_scripts_to_window, sync_key_mouse_scripts_to_window, sync_paths_to_window,
+    sync_repo_entries_to_window, sync_script_groups_to_window,
 };
 
 fn format_window_title(selected: Option<&WindowCandidate>) -> String {
@@ -482,6 +482,11 @@ fn apply_groups_paths_and_scripts_snapshot(
             .collect();
         w.global::<ScriptsStore>().set_key_mouse_scripts(ModelRc::from(Rc::new(VecModel::from(km_items))));
     }
+    if prev.is_none_or(|p| {
+        p.key_mouse_scripts != snap.key_mouse_scripts || p.script_groups != snap.script_groups
+    }) {
+        sync_key_mouse_scripts_to_window(w, st, snap, prev.is_none());
+    }
 
     // Pathing (cached + folder filter + count text)
     set_str_if_changed!(&w.global::<PathingStore>(), get_active_path_file, set_active_path_file,
@@ -736,11 +741,11 @@ mod tests {
             ("脚本 · AutoDomain".to_string(), Color::from_rgb_u8(34, 197, 94))
         );
 
-        // 任务合集进度优先级最高
+        // 任务合集进度优先级最高（project_index 为 1-based）
         snap.script_group_progress = Some(ScriptGroupProgress {
             group_name: "每日一条龙".to_string(),
             project_name: "清心采集".to_string(),
-            project_index: 1,
+            project_index: 2,
             project_total: 4,
             run_num: 2,
         });
@@ -787,11 +792,11 @@ mod tests {
         assert!((ratio - 0.25).abs() < 1e-6);
         assert_eq!(detail, "璃月路线 (2/8)");
 
-        // script_group_progress 中 project_total == 0 安全保护
+        // script_group_progress 中 project_total == 0 安全保护（1-based）
         snap.script_group_progress = Some(ScriptGroupProgress {
             group_name: "合集A".to_string(),
             project_name: "脚本1".to_string(),
-            project_index: 0,
+            project_index: 1,
             project_total: 0,
             run_num: 1,
         });
@@ -800,11 +805,11 @@ mod tests {
             (0.0, "任务合集「合集A」 1/0 · 脚本1 (第 1 次)".to_string())
         );
 
-        // script_group_progress 正常进度
+        // script_group_progress 正常进度（1-based：第 2/4 项）
         snap.script_group_progress = Some(ScriptGroupProgress {
             group_name: "合集A".to_string(),
             project_name: "脚本2".to_string(),
-            project_index: 1,
+            project_index: 2,
             project_total: 4,
             run_num: 3,
         });

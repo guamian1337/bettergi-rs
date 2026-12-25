@@ -1,16 +1,16 @@
 import { Theme, ButtonVariant, IconName } from "../theme.slint";
 import { PathingStore } from "../stores.slint";
-import { BgiButton, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiBadge, BgiEmptyState, BgiSearchInput, BgiComboBox } from "../components.slint";
-import { LineEdit, ListView } from "std-widgets.slint";
+import { BgiButton, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiBadge, BgiEmptyState, BgiSearchInput, BgiComboBox } from "../components.slint";
+import { ListView } from "std-widgets.slint";
 
 export component PathingPage inherits VerticalLayout {
-    in property <[string]> target-group-options: [];
+    in property <bool> embedded: false;
 
     callback open-repo-tab();
     callback open-groups-tab(string);
 
-    padding: 14px;
-    spacing: 10px;
+    padding: root.embedded ? 0px : 14px;
+    spacing: 8px;
 
     BgiCollapsibleCard {
         title: "路线目录与寻路选项";
@@ -44,23 +44,22 @@ export component PathingPage inherits VerticalLayout {
             BgiInputRow { width: 186px; label: "间隔 (毫秒)"; label-width: 82px; input-width: 96px; text <=> PathingStore.pathing-loop-delay-ms; edited(_) => { PathingStore.save-pathing-options(); } accepted(_) => { PathingStore.save-pathing-options(); } }
             Rectangle { horizontal-stretch: 1; }
         }
-        HorizontalLayout {
-            spacing: 12px;
+        // Stack toggle rows cleanly without competing horizontal-stretch spacers
+        VerticalLayout {
+            spacing: 4px;
+            max-width: 560px;
             BgiToggleRow {
-                horizontal-stretch: 1;
                 title: "传送后等待加载画面";
                 description: "传送锚点后自动等待白屏读条结束再开始移动";
                 checked <=> PathingStore.pathing-wait-loading;
                 toggled(_) => { PathingStore.save-pathing-options(); }
             }
             BgiToggleRow {
-                horizontal-stretch: 1;
                 title: "寻路时启用自动拾取";
                 description: "跑图途经采集物与掉落物时自动触发拾取";
                 checked <=> PathingStore.pathing-auto-pick;
                 toggled(_) => { PathingStore.save-pathing-options(); }
             }
-            Rectangle { horizontal-stretch: 1; }
         }
     }
 
@@ -87,107 +86,76 @@ export component PathingPage inherits VerticalLayout {
         }
     }
 
-    // Filter + 2-level folder + target group toolbar (wraps on < 880px)
-    VerticalLayout {
-        spacing: 6px;
-        HorizontalLayout {
-            spacing: 8px;
-            if PathingStore.path-group-options.length > 2 : BgiComboBox {
-                min-width: 100px;
-                max-width: 145px;
-                horizontal-stretch: 0;
-                height: 30px;
-                model: PathingStore.path-group-options;
-                current-index <=> PathingStore.path-group-idx;
-                selected(_) => {
-                    PathingStore.path-folder-idx = 0;
-                    PathingStore.path-filter-changed();
-                }
+    // Compact filter bar (no repeated target-group chrome)
+    HorizontalLayout {
+        spacing: 8px;
+        BgiSearchInput {
+            horizontal-stretch: 1;
+            min-width: 120px;
+            text <=> PathingStore.path-search-filter;
+            placeholder: "按路线名或目录筛选（支持空格多词）...";
+            edited(_) => { PathingStore.path-filter-changed(); }
+            cleared => { PathingStore.path-filter-changed(); }
+        }
+        if PathingStore.path-group-options.length > 2 : BgiComboBox {
+            min-width: 100px;
+            max-width: 145px;
+            horizontal-stretch: 0;
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            model: PathingStore.path-group-options;
+            current-index <=> PathingStore.path-group-idx;
+            selected(_) => {
+                PathingStore.path-folder-idx = 0;
+                PathingStore.path-filter-changed();
             }
-            BgiComboBox {
-                min-width: 110px;
-                max-width: 190px;
-                horizontal-stretch: 0;
-                height: 30px;
-                model: PathingStore.path-folder-options;
-                current-index <=> PathingStore.path-folder-idx;
-                selected(_) => { PathingStore.path-filter-changed(); }
+        }
+        if root.width >= Theme.bp-compact : BgiComboBox {
+            min-width: 110px;
+            max-width: 190px;
+            horizontal-stretch: 0;
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            model: PathingStore.path-folder-options;
+            current-index <=> PathingStore.path-folder-idx;
+            selected(_) => { PathingStore.path-filter-changed(); }
+        }
+        BgiButton {
+            label: "未加入合集";
+            variant: PathingStore.path-only-unadded ? ButtonVariant.soft-blue : ButtonVariant.subtle;
+            compact: true;
+            y: (parent.height - self.height) / 2;
+            clicked => {
+                PathingStore.path-only-unadded = !PathingStore.path-only-unadded;
+                PathingStore.path-filter-changed();
             }
-            BgiSearchInput {
-                horizontal-stretch: 1;
-                min-width: 100px;
-                text <=> PathingStore.path-search-filter;
-                placeholder: "按路线名或目录筛选（支持空格多词）...";
-                edited(_) => { PathingStore.path-filter-changed(); }
-                cleared => { PathingStore.path-filter-changed(); }
-            }
-            BgiButton {
-                label: "未加入合集";
-                variant: PathingStore.path-only-unadded ? ButtonVariant.soft-blue : ButtonVariant.subtle;
-                compact: true;
-                y: (parent.height - self.height) / 2;
-                clicked => {
-                    PathingStore.path-only-unadded = !PathingStore.path-only-unadded;
-                    PathingStore.path-filter-changed();
-                }
-            }
-            if root.width >= 1080px : Text {
-                text: "目标合集";
-                font-size: Theme.font-body;
-                color: Theme.text-secondary;
-                vertical-alignment: center;
-            }
-            if root.width >= 1080px && root.target-group-options.length > 0 : BgiComboBox {
-                min-width: 115px;
-                max-width: 185px;
-                height: 30px;
-                model: root.target-group-options;
-                current-value <=> PathingStore.path-target-group;
-                selected(_) => { PathingStore.path-filter-changed(); }
-            }
-            if root.width >= 1080px && root.target-group-options.length == 0 : LineEdit {
-                min-width: 115px;
-                max-width: 185px;
-                height: 30px;
-                text <=> PathingStore.path-target-group;
-                placeholder-text: "默认合集（留空自动创建）";
-                edited(_) => { PathingStore.path-filter-changed(); }
-                accepted(_) => { PathingStore.path-filter-changed(); }
-            }
-            if root.width >= 1080px : BgiButton {
-                label: PathingStore.path-target-group != "" ? "去运行" : "管理合集";
-                variant: ButtonVariant.soft-blue;
-                compact: true;
-                y: (parent.height - self.height) / 2;
-                clicked => { root.open-groups-tab(PathingStore.path-target-group); }
-            }
-            if PathingStore.path-search-filter != "" || PathingStore.path-group-idx != 0 || PathingStore.path-folder-idx != 0 || PathingStore.path-only-unadded : BgiButton {
-                label: "清空筛选";
-                variant: ButtonVariant.ghost;
-                compact: true;
-                y: (parent.height - self.height) / 2;
-                clicked => {
-                    PathingStore.path-group-idx = 0;
-                    PathingStore.path-folder-idx = 0;
-                    PathingStore.path-only-unadded = false;
-                    PathingStore.path-search-filter = "";
-                    PathingStore.path-filter-changed();
-                }
+        }
+        if PathingStore.path-search-filter != "" || PathingStore.path-group-idx != 0 || PathingStore.path-folder-idx != 0 || PathingStore.path-only-unadded : BgiButton {
+            label: "清空";
+            variant: ButtonVariant.ghost;
+            compact: true;
+            y: (parent.height - self.height) / 2;
+            clicked => {
+                PathingStore.path-group-idx = 0;
+                PathingStore.path-folder-idx = 0;
+                PathingStore.path-only-unadded = false;
+                PathingStore.path-search-filter = "";
+                PathingStore.path-filter-changed();
             }
         }
     }
 
-    if PathingStore.path-items.length > 0 || root.width < 1080px : HorizontalLayout {
+    if PathingStore.path-items.length > 0 : HorizontalLayout {
         padding-left: 4px;
         padding-right: 4px;
         spacing: 8px;
-        if PathingStore.path-items.length > 0 : Text {
+        Text {
             text: PathingStore.path-count-text != "" ? PathingStore.path-count-text : ("共 " + PathingStore.path-items.length + " 条路线");
             font-size: Theme.font-caption;
             color: Theme.text-muted;
             vertical-alignment: center;
         }
-        if PathingStore.path-items.length > 0 : BgiButton {
+        BgiButton {
             label: "全部加入合集";
             variant: ButtonVariant.subtle;
             compact: true;
@@ -195,45 +163,13 @@ export component PathingPage inherits VerticalLayout {
             clicked => { PathingStore.add-all-filtered-paths-to-group(); }
         }
         Rectangle { horizontal-stretch: 1; }
-        if root.width < 1080px : Text {
-            text: "目标合集";
-            font-size: Theme.font-body;
-            color: Theme.text-secondary;
-            vertical-alignment: center;
-        }
-        if root.width < 1080px && root.target-group-options.length > 0 : BgiComboBox {
-            min-width: 140px;
-            max-width: 220px;
-            horizontal-stretch: 0;
-            height: 30px;
-            model: root.target-group-options;
-            current-value <=> PathingStore.path-target-group;
-            selected(_) => { PathingStore.path-filter-changed(); }
-        }
-        if root.width < 1080px && root.target-group-options.length == 0 : LineEdit {
-            min-width: 140px;
-            max-width: 220px;
-            horizontal-stretch: 0;
-            height: 30px;
-            text <=> PathingStore.path-target-group;
-            placeholder-text: "默认合集（留空自动创建）";
-            edited(_) => { PathingStore.path-filter-changed(); }
-            accepted(_) => { PathingStore.path-filter-changed(); }
-        }
-        if root.width < 1080px : BgiButton {
-            label: PathingStore.path-target-group != "" ? "去运行" : "管理合集";
-            variant: ButtonVariant.soft-blue;
-            compact: true;
-            y: (parent.height - self.height) / 2;
-            clicked => { root.open-groups-tab(PathingStore.path-target-group); }
-        }
     }
 
-    // Virtualized ListView (fixed 58px row height)
+    // Virtualized ListView (fixed 56px row height)
     if PathingStore.path-items.length > 0 : ListView {
         vertical-stretch: 1;
         for item in PathingStore.path-items : Rectangle {
-            height: 58px;
+            height: 56px;
             background: transparent;
 
             Rectangle {
@@ -320,9 +256,9 @@ export component PathingPage inherits VerticalLayout {
     if PathingStore.path-items.length == 0 : BgiEmptyState {
         vertical-stretch: 1;
         title: (PathingStore.path-search-filter != "" || PathingStore.path-group-idx != 0 || PathingStore.path-folder-idx != 0 || PathingStore.path-only-unadded) ? "未找到匹配的采集路线" : "还没有采集路线";
-        description: (PathingStore.path-search-filter != "" || PathingStore.path-group-idx != 0 || PathingStore.path-folder-idx != 0 || PathingStore.path-only-unadded) ? "尝试清空搜索词或调整大类、目录与筛选条件。" : "去「资源仓库」一键下载社区路线，或点击上方「导入路线」添加本地文件。";
+        description: (PathingStore.path-search-filter != "" || PathingStore.path-group-idx != 0 || PathingStore.path-folder-idx != 0 || PathingStore.path-only-unadded) ? "尝试清空搜索词或调整大类、目录与筛选条件。" : "去「在线仓库」一键下载社区路线，或展开上方选项导入本地文件。";
         icon-name: (PathingStore.path-search-filter != "" || PathingStore.path-group-idx != 0 || PathingStore.path-folder-idx != 0 || PathingStore.path-only-unadded) ? IconName.search : IconName.folder;
-        action-label: (PathingStore.path-search-filter != "" || PathingStore.path-group-idx != 0 || PathingStore.path-folder-idx != 0 || PathingStore.path-only-unadded) ? "清除筛选" : "去资源仓库下载";
+        action-label: (PathingStore.path-search-filter != "" || PathingStore.path-group-idx != 0 || PathingStore.path-folder-idx != 0 || PathingStore.path-only-unadded) ? "清除筛选" : "去在线仓库下载";
         action-clicked => {
             if PathingStore.path-search-filter != "" || PathingStore.path-group-idx != 0 || PathingStore.path-folder-idx != 0 || PathingStore.path-only-unadded {
                 PathingStore.path-search-filter = "";

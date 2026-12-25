@@ -7,8 +7,8 @@ use bgi_control::{JsScriptSummary, UiSnapshot};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{
-    AppWindow, GroupProjectItem, JsScriptItem, PathItem, PathingStore, ScriptGroupItem,
-    ScriptGroupStore, ScriptsStore, UiState,
+    AppWindow, GroupProjectItem, JsScriptItem, KeyMouseScriptItem, PathItem, PathingStore,
+    ScriptGroupItem, ScriptGroupStore, ScriptsStore, UiState,
 };
 use super::{
     format_js_display_and_desc, format_repo_display_name, matches_all_tokens, path_parent_dir,
@@ -36,6 +36,10 @@ pub(crate) fn sync_script_groups_to_window(w: &AppWindow, st: &mut UiState, snap
         js.name.hash(&mut sg_hasher);
         js.description.hash(&mut sg_hasher);
     }
+    if let Some(prog) = &snap.script_group_progress {
+        prog.group_name.hash(&mut sg_hasher);
+        prog.project_index.hash(&mut sg_hasher);
+    }
     let sg_key = ScriptGroupsKey { hash: sg_hasher.finish(), selected_group_name: st.selected_group_name.clone() };
     let sg_models_changed = st.last_script_groups_key.as_ref() != Some(&sg_key);
     if sg_models_changed {
@@ -58,15 +62,15 @@ pub(crate) fn sync_script_groups_to_window(w: &AppWindow, st: &mut UiState, snap
         .collect();
     let cur_target = w.global::<PathingStore>().get_path_target_group().to_string();
     if !group_names.is_empty()
+        && !st.selected_group_name.is_empty()
+        && group_names.iter().any(|g| g.as_str() == st.selected_group_name)
+        && cur_target != st.selected_group_name
+    {
+        w.global::<PathingStore>().set_path_target_group(SharedString::from(st.selected_group_name.as_str()));
+    } else if !group_names.is_empty()
         && (cur_target.is_empty() || !group_names.iter().any(|g| g.as_str() == cur_target))
     {
-        let fallback = if !st.selected_group_name.is_empty()
-            && group_names.iter().any(|g| g.as_str() == st.selected_group_name)
-        {
-            st.selected_group_name.as_str()
-        } else {
-            group_names[0].as_str()
-        };
+        let fallback = group_names[0].as_str();
         w.global::<PathingStore>().set_path_target_group(SharedString::from(fallback));
     } else if group_names.is_empty() && !cur_target.is_empty() {
         w.global::<PathingStore>().set_path_target_group(SharedString::new());
@@ -105,6 +109,9 @@ pub(crate) fn sync_script_groups_to_window(w: &AppWindow, st: &mut UiState, snap
                 } else {
                     format_repo_display_name(p.name.as_str()).to_string()
                 };
+                let running = snap.script_group_progress.as_ref().is_some_and(|prog| {
+                    prog.group_name == sel.name && prog.project_index == p.index as usize
+                });
                 GroupProjectItem {
                     index: p.index,
                     name: SharedString::from(display_name),
@@ -112,6 +119,9 @@ pub(crate) fn sync_script_groups_to_window(w: &AppWindow, st: &mut UiState, snap
                     folder_name: SharedString::from(p.folder_name.as_str()),
                     enabled: p.enabled,
                     run_num: p.run_num,
+                    running,
+                    failed: false,
+                    task_id: SharedString::new(),
                 }
             })
             .collect();
@@ -127,7 +137,7 @@ pub(crate) fn sync_script_groups_to_window(w: &AppWindow, st: &mut UiState, snap
             format!(
                 "正在运行任务合集「{}」 [{}/{}] · {} (第 {} 次)",
                 prog.group_name,
-                prog.project_index + 1,
+                prog.project_index,
                 prog.project_total,
                 prog.project_name,
                 prog.run_num
@@ -275,6 +285,85 @@ pub(crate) fn sync_js_scripts_to_window(
         snap.js_scripts.len()
     )));
     w.global::<ScriptsStore>().set_js_scripts(ModelRc::from(Rc::new(VecModel::from(js_items))));
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KmFilterKey {
+    pub content_hash: u64,
+    pub target_group: String,
+    pub query: String,
+}
+
+pub(crate) fn sync_key_mouse_scripts_to_window(
+    w: &AppWindow,
+    st: &mut UiState,
+    snap: &UiSnapshot,
+    force: bool,
+) {
+    let query = w
+        .global::<ScriptsStore>()
+        .get_km_search_filter()
+        .to_lowercase();
+    let target_group_name = w
+        .global::<PathingStore>()
+        .get_path_target_group()
+        .to_string();
+    let target_group = snap
+        .script_groups
+        .iter()
+        .find(|g| g.name == target_group_name);
+    let mut hasher = DefaultHasher::new();
+    for name in &snap.key_mouse_scripts {
+        name.hash(&mut hasher);
+    }
+    if let Some(g) = target_group {
+        for p in &g.projects {
+            if ProjectKind::parse(&p.project_type) == ProjectKind::KeyMouse {
+                p.name.hash(&mut hasher);
+            }
+        }
+    }
+    let key = KmFilterKey {
+        content_hash: hasher.finish(),
+        target_group: target_group_name,
+        query: query.clone(),
+    };
+    if !force && st.last_km_key.as_ref() == Some(&key) {
+        return;
+    }
+    st.last_km_key = Some(key);
+
+    let mut in_group_set = HashSet::new();
+    if let Some(g) = target_group {
+        for p in &g.projects {
+            if ProjectKind::parse(&p.project_type) == ProjectKind::KeyMouse {
+                in_group_set.insert(p.name.as_str());
+                if let Some(stem) = p.name.strip_suffix(".json") {
+                    in_group_set.insert(stem);
+                }
+            }
+        }
+    }
+
+    let items: Vec<KeyMouseScriptItem> = snap
+        .key_mouse_scripts
+        .iter()
+        .filter_map(|name| {
+            if !query.is_empty() && !matches_all_tokens(name, &query) {
+                return None;
+            }
+            let in_group = in_group_set.contains(name.as_str())
+                || name
+                    .strip_suffix(".json")
+                    .is_some_and(|stem| in_group_set.contains(stem));
+            Some(KeyMouseScriptItem {
+                name: SharedString::from(name.as_str()),
+                in_target_group: in_group,
+            })
+        })
+        .collect();
+    w.global::<ScriptsStore>()
+        .set_key_mouse_items(ModelRc::from(Rc::new(VecModel::from(items))));
 }
 
 pub(crate) fn sync_paths_to_window(

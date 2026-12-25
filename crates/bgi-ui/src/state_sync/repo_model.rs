@@ -20,6 +20,7 @@ struct RepoModelInner {
     snapshot: Arc<UiSnapshot>,
     indices: Vec<usize>,
     pending_paths: HashSet<String>,
+    selected_paths: HashSet<String>,
 }
 
 pub(crate) struct RepoFilteredModel {
@@ -32,6 +33,7 @@ impl RepoFilteredModel {
         &self,
         snapshot: Arc<UiSnapshot>,
         pending_paths: HashSet<String>,
+        selected_paths: HashSet<String>,
         notify_rows_only: bool,
     ) {
         let Ok(mut inner) = self.inner.try_borrow_mut() else {
@@ -39,12 +41,15 @@ impl RepoFilteredModel {
             return;
         };
         let old_pending = std::mem::replace(&mut inner.pending_paths, pending_paths);
+        let old_selected = std::mem::replace(&mut inner.selected_paths, selected_paths);
         inner.snapshot = snapshot;
         if notify_rows_only {
             let mut changed_rows = Vec::new();
             for (row, &idx) in inner.indices.iter().enumerate() {
                 if let Some(e) = inner.snapshot.repo_catalog.entries.get(idx)
-                    && old_pending.contains(&e.rel_path) != inner.pending_paths.contains(&e.rel_path)
+                    && (old_pending.contains(&e.rel_path) != inner.pending_paths.contains(&e.rel_path)
+                        || old_selected.contains(&e.rel_path)
+                            != inner.selected_paths.contains(&e.rel_path))
                 {
                     changed_rows.push(row);
                 }
@@ -64,6 +69,7 @@ impl RepoFilteredModel {
         snapshot: Arc<UiSnapshot>,
         indices: Vec<usize>,
         pending_paths: HashSet<String>,
+        selected_paths: HashSet<String>,
     ) {
         {
             let Ok(mut inner) = self.inner.try_borrow_mut() else {
@@ -73,6 +79,7 @@ impl RepoFilteredModel {
             inner.snapshot = snapshot;
             inner.indices = indices;
             inner.pending_paths = pending_paths;
+            inner.selected_paths = selected_paths;
         }
         self.notify.reset();
     }
@@ -132,6 +139,7 @@ impl Model for RepoFilteredModel {
             has_update: e.has_update,
             subscribed: e.subscribed,
             pending: inner.pending_paths.contains(&e.rel_path),
+            selected: inner.selected_paths.contains(&e.rel_path),
         })
     }
 
@@ -165,10 +173,20 @@ pub(super) fn build_repo_search_index(entries: &[RepoEntrySummary]) -> Vec<Strin
         .collect()
 }
 
+pub(super) fn repo_matches_status(e: &RepoEntrySummary, status: i32) -> bool {
+    match status {
+        1 => e.subscribed,
+        2 => !e.subscribed,
+        3 => e.has_update,
+        _ => true,
+    }
+}
+
 pub(super) fn filter_repo_indices(
     entries: &[RepoEntrySummary],
     search_index: &[String],
     cat: i32,
+    status: i32,
     selected_group: Option<&str>,
     selected_folder: Option<&str>,
     query_lower: &str,
@@ -177,7 +195,7 @@ pub(super) fn filter_repo_indices(
         .iter()
         .enumerate()
         .filter_map(|(idx, e)| {
-            if !repo_matches_category(e, cat) {
+            if !repo_matches_category(e, cat) || !repo_matches_status(e, status) {
                 return None;
             }
             if let Some(target_group) = selected_group
@@ -242,7 +260,9 @@ pub(crate) struct RepoFilterKey {
     pub data_version: u64,
     pub sub_version: u64,
     pub pending_version: u64,
+    pub selection_version: u64,
     pub category: i32,
+    pub status: i32,
     pub group_idx: i32,
     pub folder_idx: i32,
     pub query: String,
@@ -258,6 +278,7 @@ pub(super) fn is_only_pending_changed(
             prev_k.data_version == new_key.data_version
                 && prev_k.sub_version == new_key.sub_version
                 && prev_k.category == new_key.category
+                && prev_k.status == new_key.status
                 && prev_k.group_idx == new_key.group_idx
                 && prev_k.folder_idx == new_key.folder_idx
                 && prev_k.query == new_key.query
@@ -282,6 +303,17 @@ pub(crate) fn sync_repo_entries_to_window(
         st.repo_entries_meta = Some(entries_meta);
         st.repo_data_version = st.repo_data_version.wrapping_add(1);
         st.repo_search_index = build_repo_search_index(&snap.repo_catalog.entries);
+        let valid: HashSet<&str> = snap
+            .repo_catalog
+            .entries
+            .iter()
+            .map(|e| e.rel_path.as_str())
+            .collect();
+        let before = st.selected_repo_paths.len();
+        st.selected_repo_paths.retain(|p| valid.contains(p.as_str()));
+        if st.selected_repo_paths.len() != before {
+            st.repo_selection_version = st.repo_selection_version.wrapping_add(1);
+        }
     }
 
     // Separate O(1) subscription check via sub_rev (falls back to dual hash only for unversioned mock snapshots).
@@ -415,11 +447,16 @@ pub(crate) fn sync_repo_entries_to_window(
         w.global::<RepoStore>().get_repo_search_text().to_lowercase()
     };
 
+    let status = w.global::<RepoStore>().get_repo_status_filter();
+    w.global::<RepoStore>()
+        .set_repo_selected_count(st.selected_repo_paths.len() as i32);
     let key = RepoFilterKey {
         data_version: st.repo_data_version,
         sub_version: st.repo_sub_version,
         pending_version: st.repo_pending_version,
+        selection_version: st.repo_selection_version,
         category: cat,
+        status,
         group_idx: clamped_group_idx,
         folder_idx: clamped_folder_idx,
         query: query.clone(),
@@ -428,14 +465,19 @@ pub(crate) fn sync_repo_entries_to_window(
         return;
     }
 
-    // Fast path: if only pending_paths changed (same filter & entries & sub state),
+    // Fast path: if only pending_paths / selected_paths changed (same filter & entries & sub state),
     // mutate RepoFilteredModel in-place so ListView preserves exact scroll position!
     let only_pending_changed = is_only_pending_changed(force, st.last_repo_key.as_ref(), &key);
     st.last_repo_key = Some(key);
     if only_pending_changed
         && let Some(model) = &st.repo_model
     {
-        model.update_in_place(Arc::clone(snap), st.pending_repo_paths.clone(), true);
+        model.update_in_place(
+            Arc::clone(snap),
+            st.pending_repo_paths.clone(),
+            st.selected_repo_paths.clone(),
+            true,
+        );
         return;
     }
     let selected_folder = if clamped_folder_idx > 0 {
@@ -450,6 +492,7 @@ pub(crate) fn sync_repo_entries_to_window(
         &snap.repo_catalog.entries,
         &st.repo_search_index,
         cat,
+        status,
         selected_group,
         selected_folder,
         &query,
@@ -458,7 +501,7 @@ pub(crate) fn sync_repo_entries_to_window(
     let alt_matches = if should_compute_alt_matches(
         shown,
         &query,
-        cat != 0 || selected_group.is_some() || selected_folder.is_some(),
+        cat != 0 || status != 0 || selected_group.is_some() || selected_folder.is_some(),
     ) {
         st.repo_search_index
             .iter()
@@ -474,13 +517,19 @@ pub(crate) fn sync_repo_entries_to_window(
         snap.repo_catalog.entries.len()
     )));
     if let Some(model) = &st.repo_model {
-        model.replace_contents(Arc::clone(snap), indices, st.pending_repo_paths.clone());
+        model.replace_contents(
+            Arc::clone(snap),
+            indices,
+            st.pending_repo_paths.clone(),
+            st.selected_repo_paths.clone(),
+        );
     } else {
         let model = Rc::new(RepoFilteredModel {
             inner: RefCell::new(RepoModelInner {
                 snapshot: Arc::clone(snap),
                 indices,
                 pending_paths: st.pending_repo_paths.clone(),
+                selected_paths: st.selected_repo_paths.clone(),
             }),
             notify: ModelNotify::default(),
         });
@@ -570,14 +619,19 @@ mod tests {
     fn filters_by_category_subscribed_and_updatable() {
         let snap = sample_snapshot();
         let idx = build_repo_search_index(&snap.repo_catalog.entries);
-        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 0, None, None, ""), vec![0, 1, 2, 3]);
-        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 1, None, None, ""), vec![0]);
-        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 2, None, None, ""), vec![1]);
-        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 3, None, None, ""), vec![2]);
-        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 4, None, None, ""), vec![3]);
-        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 5, None, None, ""), vec![0, 1]);
-        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 6, None, None, ""), vec![1, 3]);
-        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 7, None, None, ""), vec![2, 3]);
+        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 0, 0, None, None, ""), vec![0, 1, 2, 3]);
+        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 1, 0, None, None, ""), vec![0]);
+        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 2, 0, None, None, ""), vec![1]);
+        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 3, 0, None, None, ""), vec![2]);
+        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 4, 0, None, None, ""), vec![3]);
+        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 5, 0, None, None, ""), vec![0, 1]);
+        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 6, 0, None, None, ""), vec![1, 3]);
+        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 7, 0, None, None, ""), vec![2, 3]);
+        // status filter: 0=全部, 1=已订阅, 2=未订阅, 3=可更新
+        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 0, 1, None, None, ""), vec![0, 1]);
+        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 0, 2, None, None, ""), vec![2, 3]);
+        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 0, 3, None, None, ""), vec![1, 3]);
+        assert_eq!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 2, 3, None, None, ""), vec![1]);
     }
 
     #[test]
@@ -585,13 +639,14 @@ mod tests {
         let snap = sample_snapshot();
         let idx = build_repo_search_index(&snap.repo_catalog.entries);
         assert_eq!(
-            filter_repo_indices(&snap.repo_catalog.entries, &idx, 0, Some("效率"), None, ""),
+            filter_repo_indices(&snap.repo_catalog.entries, &idx, 0, 0, Some("效率"), None, ""),
             vec![1]
         );
         assert_eq!(
             filter_repo_indices(
                 &snap.repo_catalog.entries,
                 &idx,
+                0,
                 0,
                 Some("蒙德"),
                 Some("蒙德/采集"),
@@ -605,6 +660,7 @@ mod tests {
                 &snap.repo_catalog.entries,
                 &idx,
                 0,
+                0,
                 None,
                 None,
                 &"AutoDomain 自动化脚本 resin".to_lowercase()
@@ -612,13 +668,13 @@ mod tests {
             vec![1]
         );
         assert_eq!(
-            filter_repo_indices(&snap.repo_catalog.entries, &idx, 0, None, None, "那维莱特"),
+            filter_repo_indices(&snap.repo_catalog.entries, &idx, 0, 0, None, None, "那维莱特"),
             vec![2]
         );
-        assert!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 0, None, None, "无此条目").is_empty());
+        assert!(filter_repo_indices(&snap.repo_catalog.entries, &idx, 0, 0, None, None, "无此条目").is_empty());
         // 空搜索重置为当前分类全部结果
         assert_eq!(
-            filter_repo_indices(&snap.repo_catalog.entries, &idx, 0, None, None, ""),
+            filter_repo_indices(&snap.repo_catalog.entries, &idx, 0, 0, None, None, ""),
             vec![0, 1, 2, 3]
         );
     }
@@ -627,12 +683,13 @@ mod tests {
     fn repo_filtered_model_row_count_data_and_out_of_bounds() {
         let snap = sample_snapshot();
         let idx = build_repo_search_index(&snap.repo_catalog.entries);
-        let indices = filter_repo_indices(&snap.repo_catalog.entries, &idx, 0, None, None, "");
+        let indices = filter_repo_indices(&snap.repo_catalog.entries, &idx, 0, 0, None, None, "");
         let model = RepoFilteredModel {
             inner: RefCell::new(RepoModelInner {
                 snapshot: Arc::clone(&snap),
                 indices,
                 pending_paths: HashSet::new(),
+                selected_paths: HashSet::new(),
             }),
             notify: ModelNotify::default(),
         };
@@ -646,17 +703,21 @@ mod tests {
         assert_eq!(js_row.description.as_str(), "AutoDomain · 支持浓缩树脂");
         assert_eq!(js_row.version.as_str(), "v1.0.0");
         assert!(!js_row.pending);
+        assert!(!js_row.selected);
         assert!(js_row.subscribed);
         assert!(js_row.has_update);
 
         // 验证 update_in_place 与 replace_contents
         let mut pending = HashSet::new();
         pending.insert("js/AutoDomain".to_string());
-        model.update_in_place(Arc::clone(&snap), pending, true);
+        let mut selected = HashSet::new();
+        selected.insert("js/AutoDomain".to_string());
+        model.update_in_place(Arc::clone(&snap), pending, selected, true);
         assert!(model.row_data(1).unwrap().pending);
+        assert!(model.row_data(1).unwrap().selected);
 
-        let only_combat = filter_repo_indices(&snap.repo_catalog.entries, &idx, 3, None, None, "");
-        model.replace_contents(snap, only_combat, HashSet::new());
+        let only_combat = filter_repo_indices(&snap.repo_catalog.entries, &idx, 3, 0, None, None, "");
+        model.replace_contents(snap, only_combat, HashSet::new(), HashSet::new());
         assert_eq!(model.row_count(), 1);
         assert_eq!(model.row_data(0).unwrap().name.as_str(), "neuvillette");
         assert!(model.row_data(1).is_none());
@@ -688,7 +749,9 @@ mod tests {
             data_version: 1,
             sub_version: 2,
             pending_version: 10,
+            selection_version: 0,
             category: 0,
+            status: 0,
             group_idx: 1,
             folder_idx: 2,
             query: "abc".to_string(),

@@ -4,8 +4,11 @@ use std::rc::Rc;
 use bgi_control::CoreCommand;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::state_sync::ProjectKind;
-use crate::{AppWindow, JsSettingField, ModalStore, SettingsEditModal, SettingsModalTarget, UiState};
+use crate::state_sync::{matches_all_tokens, ProjectKind};
+use crate::{
+    AddProjectCandidateItem, AppWindow, JsSettingField, ModalStore, SettingsEditModal,
+    SettingsModalTarget, UiState,
+};
 use super::parse_i32;
 
 
@@ -123,6 +126,7 @@ pub(super) fn wire_modal(
                     group,
                     index,
                     has_params,
+                    ..
                 } => {
                     st.send_cmd(
                         "更新任务合集项目",
@@ -137,7 +141,283 @@ pub(super) fn wire_modal(
             }
         });
     }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<ModalStore>().on_repair_missing_script(move || {
+            let mut st = super::try_borrow_state!(st, "modal.repair_missing_script");
+            let folder = st.settings_modal.as_ref().and_then(|m| match &m.target {
+                SettingsModalTarget::GroupProject {
+                    missing_script_folder,
+                    ..
+                } => missing_script_folder.clone(),
+                _ => None,
+            });
+            let Some(folder) = folder else {
+                st.set_toast("当前项目没有可修复的脚本目录", true);
+                return;
+            };
+            let matched_rel = st
+                .last_snapshot
+                .repo_catalog
+                .entries
+                .iter()
+                .find(|e| {
+                    ProjectKind::parse(&e.category) == ProjectKind::Javascript
+                        && (e.name.eq_ignore_ascii_case(&folder)
+                            || e.rel_path
+                                .rsplit('/')
+                                .next()
+                                .is_some_and(|seg| seg.eq_ignore_ascii_case(&folder)))
+                })
+                .map(|e| e.rel_path.clone());
+            let Some(rel_path) = matched_rel else {
+                st.set_toast(
+                    format!("在线仓库中未找到脚本「{folder}」，请先到资源中心检查更新"),
+                    true,
+                );
+                return;
+            };
+            st.pending_repo_paths.insert(rel_path.clone());
+            st.repo_pending_version = st.repo_pending_version.wrapping_add(1);
+            st.send_cmd(
+                "从仓库修复脚本",
+                CoreCommand::SubscribeRepoPaths {
+                    paths: vec![rel_path],
+                    add_to_group: None,
+                },
+            );
+            if let Some(w) = w_weak.upgrade() {
+                w.global::<ModalStore>().set_settings_modal_open(false);
+            }
+            st.settings_modal = None;
+        });
+    }
+    // --- Add Project Modal ---
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<ModalStore>().on_open_add_project_modal(move || {
+            if let Some(w) = w_weak.upgrade() {
+                let mut st = super::try_borrow_state!(st, "modal.open_add_project_modal");
+                st.add_project_selected.clear();
+                st.add_project_modal_tab = 0;
+                let modal = w.global::<ModalStore>();
+                modal.set_add_project_modal_tab(0);
+                modal.set_add_project_modal_search(SharedString::new());
+                modal.set_add_project_modal_selected_count(0);
+                sync_add_project_modal_items(&w, &st);
+                modal.set_add_project_modal_open(true);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<ModalStore>().on_add_project_modal_filter_changed(move || {
+            if let Some(w) = w_weak.upgrade() {
+                let mut st = super::try_borrow_state!(st, "modal.add_project_modal_filter_changed");
+                let tab = w.global::<ModalStore>().get_add_project_modal_tab();
+                if st.add_project_modal_tab != tab {
+                    st.add_project_modal_tab = tab;
+                    st.add_project_selected.clear();
+                    w.global::<ModalStore>().set_add_project_modal_selected_count(0);
+                }
+                sync_add_project_modal_items(&w, &st);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<ModalStore>().on_toggle_add_project_item(move |id, checked| {
+            let key = id.to_string();
+            let mut st = super::try_borrow_state!(st, "modal.toggle_add_project_item");
+            if checked {
+                st.add_project_selected.insert(key);
+            } else {
+                st.add_project_selected.remove(&key);
+            }
+            if let Some(w) = w_weak.upgrade() {
+                w.global::<ModalStore>()
+                    .set_add_project_modal_selected_count(st.add_project_selected.len() as i32);
+                sync_add_project_modal_items(&w, &st);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<ModalStore>().on_submit_add_project_modal(move || {
+            let Some(w) = w_weak.upgrade() else { return };
+            let mut st = super::try_borrow_state!(st, "modal.submit_add_project_modal");
+            let selected: Vec<String> = st.add_project_selected.drain().collect();
+            let tab = w.global::<ModalStore>().get_add_project_modal_tab();
+            w.global::<ModalStore>().set_add_project_modal_selected_count(0);
+            if selected.is_empty() {
+                w.global::<ModalStore>().set_add_project_modal_open(false);
+                return;
+            }
+            let group = super::resolve_target_group(
+                &st.selected_group_name,
+                w.global::<crate::PathingStore>().get_path_target_group().trim(),
+                st.last_snapshot.script_groups.first().map(|g| g.name.as_str()),
+            );
+            let exists = st.last_snapshot.script_groups.iter().any(|g| g.name == group);
+            if !exists {
+                st.send_cmd_silent(
+                    "新建任务合集",
+                    CoreCommand::CreateScriptGroup {
+                        name: group.clone(),
+                    },
+                );
+            }
+            let mut items = Vec::with_capacity(selected.len());
+            for id in selected {
+                match tab {
+                    1 => {
+                        let raw_name = st
+                            .last_snapshot
+                            .js_scripts
+                            .iter()
+                            .find(|s| s.folder_name == id)
+                            .map(|s| s.name.clone())
+                            .unwrap_or_else(|| id.clone());
+                        items.push(bgi_control::BatchScriptGroupProject {
+                            project_type: ProjectKind::Javascript.as_str().to_string(),
+                            folder_name: id,
+                            name: raw_name,
+                            js_script_settings: None,
+                        });
+                    }
+                    2 => {
+                        items.push(bgi_control::BatchScriptGroupProject {
+                            project_type: ProjectKind::KeyMouse.as_str().to_string(),
+                            folder_name: String::new(),
+                            name: id,
+                            js_script_settings: None,
+                        });
+                    }
+                    _ => {
+                        let (folder_name, name) = id
+                            .rsplit_once('/')
+                            .or_else(|| id.rsplit_once('\\'))
+                            .map(|(d, f)| (d.to_string(), f.to_string()))
+                            .unwrap_or_else(|| (String::new(), id));
+                        items.push(bgi_control::BatchScriptGroupProject {
+                            project_type: ProjectKind::Pathing.as_str().to_string(),
+                            folder_name,
+                            name,
+                            js_script_settings: None,
+                        });
+                    }
+                }
+            }
+            let count = items.len();
+            st.send_cmd_silent(
+                "批量加入合集项目",
+                CoreCommand::BatchAddScriptGroupProjects {
+                    group: group.clone(),
+                    items,
+                },
+            );
+            st.set_toast(format!("已将 {count} 项批量加入合集「{group}」"), false);
+            w.global::<ModalStore>().set_add_project_modal_open(false);
+        });
+    }
 
+}
+
+fn sync_add_project_modal_items(w: &AppWindow, st: &UiState) {
+    let modal = w.global::<ModalStore>();
+    let tab = modal.get_add_project_modal_tab();
+    let query = modal.get_add_project_modal_search().to_lowercase();
+    let target_group = st
+        .last_snapshot
+        .script_groups
+        .iter()
+        .find(|g| g.name == st.selected_group_name);
+    let mut items: Vec<AddProjectCandidateItem> = Vec::new();
+    match tab {
+        1 => {
+            for s in &st.last_snapshot.js_scripts {
+                if !query.is_empty()
+                    && !matches_all_tokens(
+                        &format!("{} {} {}", s.name, s.folder_name, s.description),
+                        &query,
+                    )
+                {
+                    continue;
+                }
+                let already = target_group.is_some_and(|g| {
+                    g.projects.iter().any(|p| {
+                        ProjectKind::parse(&p.project_type) == ProjectKind::Javascript
+                            && (p.folder_name == s.folder_name || p.name == s.name)
+                    })
+                });
+                items.push(AddProjectCandidateItem {
+                    id: SharedString::from(s.folder_name.as_str()),
+                    name: SharedString::from(s.name.as_str()),
+                    subtitle: SharedString::from(s.description.as_str()),
+                    category: SharedString::from("自动化脚本"),
+                    selected: st.add_project_selected.contains(&s.folder_name),
+                    already_added: already,
+                });
+            }
+        }
+        2 => {
+            for name in &st.last_snapshot.key_mouse_scripts {
+                if !query.is_empty() && !matches_all_tokens(name, &query) {
+                    continue;
+                }
+                let already = target_group.is_some_and(|g| {
+                    g.projects.iter().any(|p| {
+                        ProjectKind::parse(&p.project_type) == ProjectKind::KeyMouse
+                            && (p.name == *name
+                                || p.name.strip_suffix(".json") == name.strip_suffix(".json"))
+                    })
+                });
+                items.push(AddProjectCandidateItem {
+                    id: SharedString::from(name.as_str()),
+                    name: SharedString::from(name.as_str()),
+                    subtitle: SharedString::from("键鼠录制宏"),
+                    category: SharedString::from("键鼠宏"),
+                    selected: st.add_project_selected.contains(name),
+                    already_added: already,
+                });
+            }
+        }
+        _ => {
+            for p in &st.last_snapshot.paths {
+                if !query.is_empty()
+                    && !matches_all_tokens(&format!("{} {}", p.name, p.file_path), &query)
+                {
+                    continue;
+                }
+                let (folder, fname) = p
+                    .file_path
+                    .rsplit_once('/')
+                    .or_else(|| p.file_path.rsplit_once('\\'))
+                    .unwrap_or(("", p.file_path.as_str()));
+                let already = target_group.is_some_and(|g| {
+                    g.projects.iter().any(|gp| {
+                        ProjectKind::parse(&gp.project_type) == ProjectKind::Pathing
+                            && (gp.name == fname || gp.name == p.name)
+                            && (gp.folder_name.is_empty() || gp.folder_name == folder)
+                    })
+                });
+                items.push(AddProjectCandidateItem {
+                    id: SharedString::from(p.file_path.as_str()),
+                    name: SharedString::from(p.name.as_str()),
+                    subtitle: SharedString::from(folder),
+                    category: SharedString::from("采集路线"),
+                    selected: st.add_project_selected.contains(&p.file_path),
+                    already_added: already,
+                });
+            }
+        }
+    }
+    modal.set_add_project_modal_items(ModelRc::from(Rc::new(VecModel::from(items))));
 }
 
 pub(super) fn open_standalone_js_modal(w: &AppWindow, st: &mut UiState, folder: &str) {
@@ -166,6 +446,8 @@ pub(super) fn open_standalone_js_modal(w: &AppWindow, st: &mut UiState, folder: 
     });
     w.global::<ModalStore>().set_settings_modal_title(SharedString::from(format!("JS 脚本参数 · {}", js.name)));
     w.global::<ModalStore>().set_settings_modal_show_run_num(false);
+    w.global::<ModalStore>().set_settings_modal_missing_script(false);
+    w.global::<ModalStore>().set_settings_modal_missing_hint(SharedString::new());
     w.global::<ModalStore>().set_settings_modal_fields(ModelRc::from(Rc::new(VecModel::from(fields))));
     w.global::<ModalStore>().set_settings_modal_open(true);
 }
@@ -206,16 +488,20 @@ pub(super) fn open_group_project_modal(w: &AppWindow, st: &mut UiState, group: &
         (Vec::new(), serde_json::json!({}), false)
     };
     let fields = build_modal_fields(&controls, &mut values);
-    let title = if ProjectKind::parse(&proj.project_type) == ProjectKind::Javascript && !has_params {
-        format!("编辑任务合集项目 · {}（未找到本地脚本定义，仅可改循环次数）", proj.name)
+    let is_missing_js =
+        ProjectKind::parse(&proj.project_type) == ProjectKind::Javascript && !has_params;
+    let title = format!("编辑任务合集项目 · {}", proj.name);
+    let missing_hint = if is_missing_js {
+        format!("未找到本地脚本「{}」，可尝试从在线仓库修复或仅修改循环次数。", proj.folder_name)
     } else {
-        format!("编辑任务合集项目 · {}", proj.name)
+        String::new()
     };
     st.settings_modal = Some(SettingsEditModal {
         target: SettingsModalTarget::GroupProject {
             group: group.to_string(),
             index,
             has_params,
+            missing_script_folder: is_missing_js.then(|| proj.folder_name.clone()),
         },
         controls,
         values,
@@ -224,6 +510,8 @@ pub(super) fn open_group_project_modal(w: &AppWindow, st: &mut UiState, group: &
     w.global::<ModalStore>().set_settings_modal_title(SharedString::from(title));
     w.global::<ModalStore>().set_settings_modal_show_run_num(true);
     w.global::<ModalStore>().set_settings_modal_run_num(SharedString::from(proj.run_num.to_string()));
+    w.global::<ModalStore>().set_settings_modal_missing_script(is_missing_js);
+    w.global::<ModalStore>().set_settings_modal_missing_hint(SharedString::from(missing_hint));
     w.global::<ModalStore>().set_settings_modal_fields(ModelRc::from(Rc::new(VecModel::from(fields))));
     w.global::<ModalStore>().set_settings_modal_open(true);
 }

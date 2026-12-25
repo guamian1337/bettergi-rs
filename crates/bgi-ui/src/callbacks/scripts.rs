@@ -204,6 +204,112 @@ pub(super) fn wire_scripts(
             );
         });
     }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<ScriptsStore>().on_km_filter_changed(move || {
+            if let Some(w) = w_weak.upgrade() {
+                let mut st = super::try_borrow_state!(st, "scripts.km_filter_changed");
+                let snap = st.last_snapshot.clone();
+                crate::state_sync::sync_key_mouse_scripts_to_window(&w, &mut st, &snap, false);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<ScriptsStore>().on_add_km_to_group(move |name| {
+            let mut st = super::try_borrow_state!(st, "scripts.add_km_to_group");
+            let ui_target = w_weak
+                .upgrade()
+                .map(|w| w.global::<PathingStore>().get_path_target_group().trim().to_string())
+                .unwrap_or_default();
+            let group = resolve_target_group(
+                &ui_target,
+                &st.selected_group_name,
+                st.last_snapshot.script_groups.first().map(|g| g.name.as_str()),
+            );
+            let exists = st.last_snapshot.script_groups.iter().any(|g| g.name == group);
+            if !exists {
+                st.send_cmd_silent(
+                    "新建任务合集",
+                    CoreCommand::CreateScriptGroup {
+                        name: group.clone(),
+                    },
+                );
+            }
+            st.send_cmd(
+                "键鼠宏加入合集",
+                CoreCommand::AddScriptGroupProject {
+                    group,
+                    project_type: ProjectKind::KeyMouse.as_str().to_string(),
+                    folder_name: String::new(),
+                    name: name.to_string(),
+                },
+            );
+        });
+    }
+    {
+        let st = state.clone();
+        window.global::<ScriptsStore>().on_rename_km_script(move |old_name, new_name| {
+            let mut st = super::try_borrow_state!(st, "scripts.rename_km_script");
+            let trimmed = new_name.trim();
+            if trimmed.is_empty() {
+                st.set_toast("请输入新的键鼠宏名称", true);
+                return;
+            }
+            st.send_cmd(
+                "重命名键鼠宏",
+                CoreCommand::RenameKeyMouseScript {
+                    old_name: old_name.to_string(),
+                    new_name: trimmed.to_string(),
+                },
+            );
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<ScriptsStore>().on_delete_km_script(move |name| {
+            let km_name = name.to_string();
+            if let Some(w) = w_weak.upgrade() {
+                let mut st = super::try_borrow_state!(st, "scripts.delete_km_script");
+                super::open_confirm_dialog(
+                    &w,
+                    &mut st,
+                    crate::PendingConfirmAction::DeleteKeyMouseScript {
+                        name: km_name.clone(),
+                    },
+                    "确认删除键鼠宏",
+                    &format!("即将删除键鼠录制文件「{km_name}」，此操作不可撤销。确定继续吗？"),
+                    "确认删除",
+                    true,
+                );
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<crate::ModalStore>().on_submit_km_rename_modal(move |old_name, new_name| {
+            let trimmed = new_name.trim();
+            let mut st = super::try_borrow_state!(st, "scripts.submit_km_rename_modal");
+            if trimmed.is_empty() {
+                st.set_toast("请输入新的键鼠宏名称", true);
+                return;
+            }
+            st.send_cmd(
+                "重命名键鼠宏",
+                CoreCommand::RenameKeyMouseScript {
+                    old_name: old_name.to_string(),
+                    new_name: trimmed.to_string(),
+                },
+            );
+            if let Some(w) = w_weak.upgrade() {
+                w.global::<crate::ModalStore>().set_km_rename_modal_open(false);
+            }
+        });
+    }
 
 
 }
