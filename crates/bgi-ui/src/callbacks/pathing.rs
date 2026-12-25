@@ -4,7 +4,10 @@ use std::rc::Rc;
 use bgi_control::CoreCommand;
 use slint::{ComponentHandle, Model};
 
-use crate::state_sync::{sync_js_scripts_to_window, sync_paths_to_window, ProjectKind};
+use crate::state_sync::{
+    split_relative_pathing_folder_and_name, strip_pathing_root, sync_js_scripts_to_window,
+    sync_paths_to_window, ProjectKind,
+};
 use crate::{AppWindow, NavTab, PathingStore, PendingConfirmAction, ScriptsStore, UiState};
 use super::{open_confirm_dialog, parse_u32, parse_u64, resolve_target_group};
 
@@ -149,14 +152,17 @@ pub(super) fn wire_pathing(
                         .or_else(|| p.file_path.rsplit_once('\\'))
                         .map(|(d, _)| d)
                         .unwrap_or("");
-                    let norm_dir = crate::state_sync::strip_pathing_root(
+                    let norm_dir = strip_pathing_root(
                         raw_dir,
                         &st.last_snapshot.config.pathing_dir,
                     );
                     if norm_dir != key && !norm_dir.starts_with(&prefix) {
                         return None;
                     }
-                    let (folder_name, name) = split_path_folder_and_name(&p.file_path);
+                    let (folder_name, name) = split_relative_pathing_folder_and_name(
+                        &p.file_path,
+                        &st.last_snapshot.config.pathing_dir,
+                    );
                     Some(bgi_control::BatchScriptGroupProject {
                         project_type: ProjectKind::Pathing.as_str().to_string(),
                         folder_name,
@@ -231,7 +237,10 @@ pub(super) fn wire_pathing(
                     },
                 );
             }
-            let (folder_name, name) = split_path_folder_and_name(&file_path);
+            let (folder_name, name) = split_relative_pathing_folder_and_name(
+                &file_path,
+                &st.last_snapshot.config.pathing_dir,
+            );
             st.send_cmd(
                 "路线加入任务合集",
                 CoreCommand::AddScriptGroupProject {
@@ -276,7 +285,10 @@ pub(super) fn wire_pathing(
                     && !item.in_target_group
                 {
                     let file_path = item.file_path.to_string();
-                    let (folder_name, name) = split_path_folder_and_name(&file_path);
+                    let (folder_name, name) = split_relative_pathing_folder_and_name(
+                        &file_path,
+                        &st.last_snapshot.config.pathing_dir,
+                    );
                     batch_items.push(bgi_control::BatchScriptGroupProject {
                         project_type: ProjectKind::Pathing.as_str().to_string(),
                         folder_name,
@@ -380,14 +392,6 @@ pub(super) fn wire_pathing(
 
 const BATCH_ADD_CONFIRM_THRESHOLD: usize = 20;
 
-fn split_path_folder_and_name(file_path: &str) -> (String, String) {
-    file_path
-        .rsplit_once('/')
-        .or_else(|| file_path.rsplit_once('\\'))
-        .map(|(d, f)| (d.to_string(), f.to_string()))
-        .unwrap_or_else(|| (String::new(), file_path.to_string()))
-}
-
 fn format_batch_add_confirm_msg(added: usize, group: &str) -> Option<String> {
     (added > BATCH_ADD_CONFIRM_THRESHOLD)
         .then(|| format!("即将把当前筛选的 {added} 条路线批量加入合集「{group}」，确定继续吗？"))
@@ -395,23 +399,7 @@ fn format_batch_add_confirm_msg(added: usize, group: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_batch_add_confirm_msg, split_path_folder_and_name};
-
-    #[test]
-    fn split_path_folder_and_name_handles_unix_windows_and_bare_names() {
-        assert_eq!(
-            split_path_folder_and_name("蒙德/铁矿/route1.json"),
-            ("蒙德/铁矿".to_string(), "route1.json".to_string())
-        );
-        assert_eq!(
-            split_path_folder_and_name("璃月\\水晶\\route2.json"),
-            ("璃月\\水晶".to_string(), "route2.json".to_string())
-        );
-        assert_eq!(
-            split_path_folder_and_name("bare_route.json"),
-            (String::new(), "bare_route.json".to_string())
-        );
-    }
+    use super::format_batch_add_confirm_msg;
 
     #[test]
     fn format_batch_add_confirm_msg_triggers_only_above_threshold() {

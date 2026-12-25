@@ -126,10 +126,18 @@ impl GroupRunner {
             .max()
             .unwrap_or(0)
             + 1;
+        let folder_name = if project_type == ProjectType::Pathing {
+            normalize_pathing_folder_name(
+                folder_name,
+                Path::new(self.pathing_root.as_deref().unwrap_or("")),
+            )
+        } else {
+            folder_name.trim().to_string()
+        };
         self.groups[pos].projects.push(ScriptGroupProject {
             index: next_index,
             name: name.to_string(),
-            folder_name: folder_name.trim().to_string(),
+            folder_name,
             project_type,
             ..Default::default()
         });
@@ -238,9 +246,17 @@ impl GroupRunner {
                 return Err("批量添加中存在空白项目名".into());
             }
             let project_type = parse_project_type(&item.project_type)?;
+            let folder_name = if project_type == ProjectType::Pathing {
+                normalize_pathing_folder_name(
+                    &item.folder_name,
+                    Path::new(self.pathing_root.as_deref().unwrap_or("")),
+                )
+            } else {
+                item.folder_name.trim().to_string()
+            };
             parsed_items.push((
                 project_type,
-                item.folder_name.trim().to_string(),
+                folder_name,
                 name.to_string(),
                 item.js_script_settings.clone(),
             ));
@@ -626,14 +642,17 @@ impl GroupRunner {
 
     /// 解析 Pathing 项目到实际文件：优先 folder/name 拼接，再尝试直接文件名。
     fn resolve_pathing(&self, relative: &str) -> Result<String, String> {
-        let safe_rel = bgi_script::safe_relative(relative)
-            .ok_or_else(|| format!("非法路径文件引用: {relative}"))?;
         // 路径根目录来自 config；这里通过 store 目录反推 user 目录再取配置不现实，
         // 因此由 core 侧注入 base 目录（见 set_pathing_root）。
         let root = self
             .pathing_root
             .as_deref()
             .ok_or_else(|| "未设置路径根目录".to_string())?;
+        // 兼容存量历史绝对路径：仅当严格位于 `pathing_root` 内且不含 `..` 时才剥离前缀，
+        // 外部盘符 / UNC / 穿越路径原样交给 `safe_relative` 拒绝。
+        let normalized = normalize_pathing_folder_name(relative, Path::new(root));
+        let safe_rel = bgi_script::safe_relative(&normalized)
+            .ok_or_else(|| format!("非法路径文件引用: {relative}"))?;
         let candidate = Path::new(root).join(&safe_rel);
         if candidate.exists() {
             return Ok(candidate.to_string_lossy().to_string());
@@ -756,6 +775,74 @@ pub enum Step {
 
 pub(super) const STANDALONE_JS_SETTINGS_FILE: &str = "settings.user.json";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathScheme {
+    Relative,
+    DriveAbs,
+    Unc,
+    RootSlash,
+}
+
+fn split_path_scheme_and_segments(raw: &str) -> (PathScheme, Vec<String>) {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .unwrap_or(trimmed);
+    let scheme = if stripped.starts_with(r"\\") || stripped.starts_with("//") {
+        PathScheme::Unc
+    } else if stripped.len() >= 2
+        && stripped.as_bytes()[0].is_ascii_alphabetic()
+        && stripped.as_bytes()[1] == b':'
+    {
+        PathScheme::DriveAbs
+    } else if stripped.starts_with(['/', '\\']) {
+        PathScheme::RootSlash
+    } else {
+        PathScheme::Relative
+    };
+    let segs = stripped
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(ToOwned::to_owned)
+        .collect();
+    (scheme, segs)
+}
+
+/// 将 `ProjectType::Pathing` 的目录或相对路径归一化为相对 `pathing_root` 的 `/` 路径。
+///
+/// - 相对路径（不含 `..`）：统一 `\` → `/` 并去除首尾 `/` 与冗余 `.`。
+/// - 绝对路径且严格位于 `pathing_root` 内（忽略大小写、`\\?\` 与分隔符差异，按段匹配以防
+///   `AutoPathing2` 误剥离）：剥离 `pathing_root` 前缀后返回相对 `/` 路径（根目录返回 `""`）。
+/// - 绝对路径但在 `pathing_root` 外、scheme 不匹配或含 `..` 越界：原样返回，交由
+///   `bgi_script::safe_relative` 安全拒绝。
+pub fn normalize_pathing_folder_name(raw_folder: &str, pathing_root: &Path) -> String {
+    let trimmed = raw_folder.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (scheme, segs) = split_path_scheme_and_segments(trimmed);
+    if segs.iter().any(|s| s == "..") {
+        return trimmed.to_string();
+    }
+    if scheme == PathScheme::Relative {
+        return segs.join("/");
+    }
+    let root_str = pathing_root.to_string_lossy();
+    let (root_scheme, root_segs) = split_path_scheme_and_segments(&root_str);
+    if scheme != root_scheme || root_segs.is_empty() || segs.len() < root_segs.len() {
+        return trimmed.to_string();
+    }
+    let matches_prefix = root_segs
+        .iter()
+        .zip(segs.iter())
+        .all(|(r, s)| r.eq_ignore_ascii_case(s));
+    if !matches_prefix {
+        return trimmed.to_string();
+    }
+    segs[root_segs.len()..].join("/")
+}
+
 #[cfg(test)]
 mod pathing_resolve_tests {
     use super::*;
@@ -777,11 +864,119 @@ mod pathing_resolve_tests {
         let mut runner = GroupRunner::new(&root);
         runner.set_pathing_root(pathing.to_string_lossy().into_owned());
         assert!(runner.resolve_pathing("../outside.json").is_err());
+        assert!(runner.resolve_pathing("..\\outside.json").is_err());
         assert!(runner.resolve_pathing("C:/Windows/win.ini").is_err());
+        assert!(runner.resolve_pathing(r"C:\Windows\System32\evil.json").is_err());
+        assert!(
+            runner
+                .resolve_pathing(&format!("{}/../outside.json", pathing.display()))
+                .is_err()
+        );
+        assert!(
+            runner
+                .resolve_pathing(&format!("{}2/route.json", pathing.display()))
+                .is_err()
+        );
         assert_eq!(
             PathBuf::from(runner.resolve_pathing("蒙德/route.json").unwrap()),
             inside
         );
+        assert_eq!(
+            PathBuf::from(runner.resolve_pathing(&inside.to_string_lossy()).unwrap()),
+            inside
+        );
+        assert_eq!(
+            PathBuf::from(
+                runner
+                    .resolve_pathing(&format!(r"\\?\{}", inside.display()))
+                    .unwrap()
+            ),
+            inside
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_pathing_folder_name_handles_inside_outside_and_boundaries() {
+        let root = Path::new(r"D:\bgiprro\bettergi-rs\User\AutoPathing");
+        assert_eq!(
+            normalize_pathing_folder_name(
+                r"D:\bgiprro\bettergi-rs\User\AutoPathing\地方特产\至冬\妖精绿艾",
+                root
+            ),
+            "地方特产/至冬/妖精绿艾"
+        );
+        assert_eq!(
+            normalize_pathing_folder_name(
+                r"\\?\d:\bgiprro\bettergi-rs\user\autopathing\地方特产\枫丹\",
+                root
+            ),
+            "地方特产/枫丹"
+        );
+        assert_eq!(
+            normalize_pathing_folder_name(r"D:\bgiprro\bettergi-rs\User\AutoPathing", root),
+            ""
+        );
+        assert_eq!(
+            normalize_pathing_folder_name(r"地方特产\至冬\金蕨/", root),
+            "地方特产/至冬/金蕨"
+        );
+        // 兄弟目录（AutoPathing2）、外部盘符、越界 `..` 一律保持原样
+        let sibling = r"D:\bgiprro\bettergi-rs\User\AutoPathing2\evil";
+        assert_eq!(normalize_pathing_folder_name(sibling, root), sibling);
+        let external = r"C:\Windows\System32";
+        assert_eq!(normalize_pathing_folder_name(external, root), external);
+        let traversal = r"D:\bgiprro\bettergi-rs\User\AutoPathing\..\outside";
+        assert_eq!(normalize_pathing_folder_name(traversal, root), traversal);
+    }
+
+    #[test]
+    fn add_and_batch_add_normalize_abs_pathing_folder_name() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("bgi-runner-norm-{}-{nonce}", std::process::id()));
+        let pathing = root.join("AutoPathing");
+        std::fs::create_dir_all(&pathing).unwrap();
+
+        let mut runner = GroupRunner::new(&root);
+        runner.set_pathing_root(pathing.to_string_lossy().into_owned());
+        runner.create_group("测试组").unwrap();
+
+        let abs_folder = pathing.join("地方特产").join("至冬").join("妖精绿艾");
+        runner
+            .add_project(
+                "测试组",
+                "Pathing",
+                &abs_folder.to_string_lossy(),
+                "01.json",
+            )
+            .unwrap();
+        runner
+            .batch_add_projects(
+                "测试组",
+                &[
+                    bgi_control::BatchScriptGroupProject {
+                        project_type: "Pathing".into(),
+                        folder_name: pathing.join("地方特产").join("枫丹").to_string_lossy().into_owned(),
+                        name: "02.json".into(),
+                        js_script_settings: None,
+                    },
+                    bgi_control::BatchScriptGroupProject {
+                        project_type: "Pathing".into(),
+                        folder_name: r"C:\Windows\System32".into(),
+                        name: "evil.json".into(),
+                        js_script_settings: None,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let projects = &runner.summaries()[0].projects;
+        assert_eq!(projects[0].folder_name, "地方特产/至冬/妖精绿艾");
+        assert_eq!(projects[1].folder_name, "地方特产/枫丹");
+        assert_eq!(projects[2].folder_name, r"C:\Windows\System32");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -366,6 +366,19 @@ pub(crate) fn strip_pathing_root(dir: &str, pathing_dir: &str) -> String {
     dir_parts.join("/")
 }
 
+/// 将路线文件完整路径拆分为 `(相对 folder_name, 文件名)`，
+/// 统一剥离 `pathing_dir` 根前缀并使用 `/` 分隔，与在线仓库及 BetterGI 规范对齐。
+pub(crate) fn split_relative_pathing_folder_and_name(
+    file_path: &str,
+    pathing_dir: &str,
+) -> (String, String) {
+    let (raw_dir, name) = file_path
+        .rsplit_once('/')
+        .or_else(|| file_path.rsplit_once('\\'))
+        .unwrap_or(("", file_path));
+    (strip_pathing_root(raw_dir, pathing_dir), name.to_string())
+}
+
 pub(crate) fn build_pathing_tree_rows(
     leaves: Vec<(String, PathingTreeRow)>,
     expanded_dirs: &HashSet<String>,
@@ -775,6 +788,37 @@ mod tests {
         assert_eq!(
             strip_pathing_root(r"D:\foo\AutoPathing2\bar", r"D:\foo\AutoPathing"),
             "D:/foo/AutoPathing2/bar"
+        );
+    }
+
+    #[test]
+    fn split_relative_pathing_folder_and_name_normalizes_abs_and_rel_paths() {
+        let root = r"D:\bgiprro\bettergi-rs\User\AutoPathing";
+        assert_eq!(
+            split_relative_pathing_folder_and_name(
+                r"D:\bgiprro\bettergi-rs\User\AutoPathing\地方特产\至冬\妖精绿艾\01.json",
+                root
+            ),
+            ("地方特产/至冬/妖精绿艾".to_string(), "01.json".to_string())
+        );
+        assert_eq!(
+            split_relative_pathing_folder_and_name(
+                r"D:\bgiprro\bettergi-rs\User\AutoPathing\01.json",
+                root
+            ),
+            (String::new(), "01.json".to_string())
+        );
+        assert_eq!(
+            split_relative_pathing_folder_and_name("蒙德/铁矿/route1.json", root),
+            ("蒙德/铁矿".to_string(), "route1.json".to_string())
+        );
+        assert_eq!(
+            split_relative_pathing_folder_and_name(r"璃月\水晶\route2.json", root),
+            ("璃月/水晶".to_string(), "route2.json".to_string())
+        );
+        assert_eq!(
+            split_relative_pathing_folder_and_name("bare_route.json", root),
+            (String::new(), "bare_route.json".to_string())
         );
     }
 }

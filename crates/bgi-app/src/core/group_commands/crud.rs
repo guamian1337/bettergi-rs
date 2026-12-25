@@ -92,27 +92,33 @@ pub(super) fn handle_crud(
             project_type,
             folder_name,
             name,
-        } => group_runner
-            .add_project(group, project_type, folder_name, name)
-            .map(|_| {
-                snapshot.script_groups = group_runner.summaries();
-                core.emit_log(
-                    LogLevel::Info,
-                    "ScriptGroup",
-                    format!("已往「{group}」添加项目「{name}」（{project_type}）"),
-                );
-            })
-            .map_err(|e| e.to_string()),
-        CoreCommand::BatchAddScriptGroupProjects { group, items } => group_runner
-            .batch_add_projects(group, items)
-            .map(|count| {
-                snapshot.script_groups = group_runner.summaries();
-                core.emit_log(
-                    LogLevel::Info,
-                    "ScriptGroup",
-                    format!("已批量往「{group}」添加 {count} 个项目"),
-                );
-            }),
+        } => {
+            group_runner.set_pathing_root(resolve_pathing_root(snapshot));
+            group_runner
+                .add_project(group, project_type, folder_name, name)
+                .map(|_| {
+                    snapshot.script_groups = group_runner.summaries();
+                    core.emit_log(
+                        LogLevel::Info,
+                        "ScriptGroup",
+                        format!("已往「{group}」添加项目「{name}」（{project_type}）"),
+                    );
+                })
+                .map_err(|e| e.to_string())
+        }
+        CoreCommand::BatchAddScriptGroupProjects { group, items } => {
+            group_runner.set_pathing_root(resolve_pathing_root(snapshot));
+            group_runner
+                .batch_add_projects(group, items)
+                .map(|count| {
+                    snapshot.script_groups = group_runner.summaries();
+                    core.emit_log(
+                        LogLevel::Info,
+                        "ScriptGroup",
+                        format!("已批量往「{group}」添加 {count} 个项目"),
+                    );
+                })
+        }
         CoreCommand::ToggleScriptGroupProject {
             group,
             index,

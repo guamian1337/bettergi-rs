@@ -4,7 +4,9 @@ use std::rc::Rc;
 use bgi_control::CoreCommand;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::state_sync::{matches_all_tokens, ProjectKind, BUILTIN_DAILY_ITEMS};
+use crate::state_sync::{
+    matches_all_tokens, split_relative_pathing_folder_and_name, ProjectKind, BUILTIN_DAILY_ITEMS,
+};
 use crate::{
     AddProjectCandidateItem, AppWindow, JsSettingField, ModalStore, SettingsEditModal,
     SettingsModalTarget, UiState,
@@ -402,11 +404,10 @@ pub(super) fn wire_modal(
                         });
                     }
                     _ => {
-                        let (folder_name, name) = id
-                            .rsplit_once('/')
-                            .or_else(|| id.rsplit_once('\\'))
-                            .map(|(d, f)| (d.to_string(), f.to_string()))
-                            .unwrap_or_else(|| (String::new(), id));
+                        let (folder_name, name) = split_relative_pathing_folder_and_name(
+                            &id,
+                            &st.last_snapshot.config.pathing_dir,
+                        );
                         items.push(bgi_control::BatchScriptGroupProject {
                             project_type: ProjectKind::Pathing.as_str().to_string(),
                             folder_name,
