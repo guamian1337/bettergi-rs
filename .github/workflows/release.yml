@@ -271,4 +271,4 @@ jobs:
             - **Microsoft Edge WebView2 Runtime**（仅启用 `HtmlMask` 时需要）
             - 无 GPU / 虚拟机 / 驱动异常可使用 `--software-ui` 强制 CPU 渲染
 
-            > 说明：CI 包使用公开 NuGet 包 `BetterGI.Assets.Model 1.0.41`（内置 `PP-OCRv6_small_*`），运行时会自动回退使用 `small` 模型。
+            > 说明：发行包已强制内置并 SHA-256 校验官方 `PP-OCRv6_tiny_*` 模型（来源：`PaddlePaddle/PP-OCRv6_tiny_{det,rec}_onnx`），不回退 `small`。

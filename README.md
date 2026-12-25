@@ -44,8 +44,9 @@ BetterGI Rust 原生重构仓库（独立 Cargo Workspace，解耦控制面 + Sl
 .\scripts\setup_nuget_assets.ps1 -GameTaskSourceDir "<path-to-BetterGenshinImpact\GameTask>"
 # 注：BetterGI.Assets.Model 1.0.41 已包含战斗模型（avatar_side_classify_sim.onnx、e_classify_sim.onnx、q_classify_sim.onnx），
 # 仅在需要重新校验 SHA256 或手动替换模型时运行 .\scripts\setup_combat_assets.ps1。
-# 另注：BetterGI.Assets.Model 1.0.41 仅含 PP-OCRv6_small_*；assets/index.json 默认优先 PP-OCRv6_tiny_*（更省内存），
-# 缺失时运行时会自动回退到 PP-OCRv6_small_*。
+# 另注：PP-OCRv6_tiny_* 为核心必需模型（BetterGI.Assets.Model 1.0.41 未包含），
+# setup_nuget_assets.ps1 会自动从官方 PaddlePaddle/PP-OCRv6_tiny_{det,rec}_onnx 下载并校验 SHA-256，
+# package_dist.ps1 也会强制校验该 4 个文件（缺失即失败，不回退 PP-OCRv6_small_*）。
 
 # 3. 编译、测试与运行
 cargo build --workspace

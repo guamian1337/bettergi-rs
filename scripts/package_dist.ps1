@@ -82,14 +82,19 @@ Require-File (Join-Path $AssetsRoot "Model\World\bgi_world.onnx") "缺少大世�
 Require-File (Join-Path $AssetsRoot "Model\ItemV2\item.onnx") "缺少物品模型"
 Require-File (Join-Path $AssetsRoot "Model\ItemV2\item.csv") "缺少物品标签表"
 
-$hasTinyOcr = (Test-Path -LiteralPath (Join-Path $AssetsRoot "Model\PaddleOCR\Det\V6\PP-OCRv6_tiny_det_infer\slim.onnx")) -and
-    (Test-Path -LiteralPath (Join-Path $AssetsRoot "Model\PaddleOCR\Rec\V6\PP-OCRv6_tiny_rec_infer\slim.onnx")) -and
-    (Test-Path -LiteralPath (Join-Path $AssetsRoot "Model\PaddleOCR\Rec\V6\PP-OCRv6_tiny_rec_infer\inference.yml"))
-$hasSmallOcr = (Test-Path -LiteralPath (Join-Path $AssetsRoot "Model\PaddleOCR\Det\V6\PP-OCRv6_small_det_infer\slim.onnx")) -and
-    (Test-Path -LiteralPath (Join-Path $AssetsRoot "Model\PaddleOCR\Rec\V6\PP-OCRv6_small_rec_infer\slim.onnx")) -and
-    (Test-Path -LiteralPath (Join-Path $AssetsRoot "Model\PaddleOCR\Rec\V6\PP-OCRv6_small_rec_infer\inference.yml"))
-if (-not $hasTinyOcr -and -not $hasSmallOcr) {
-    throw "assets\Model\PaddleOCR\ 中既无完整的 PP-OCRv6_tiny 也无 PP-OCRv6_small 模型"
+$requiredTinyOcr = @(
+    @{ rel = "Model\PaddleOCR\Det\V6\PP-OCRv6_tiny_det_infer\slim.onnx";     sha256 = "193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8" },
+    @{ rel = "Model\PaddleOCR\Det\V6\PP-OCRv6_tiny_det_infer\inference.yml"; sha256 = "3ac018be6f97499a08faa3bbdeb33640968d9307f6736d152902747a9f259593" },
+    @{ rel = "Model\PaddleOCR\Rec\V6\PP-OCRv6_tiny_rec_infer\slim.onnx";     sha256 = "9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6" },
+    @{ rel = "Model\PaddleOCR\Rec\V6\PP-OCRv6_tiny_rec_infer\inference.yml"; sha256 = "66170210bad538e83fff3c4a3867e547d6bf20b50d64b20347c4b913f3034ea1" }
+)
+foreach ($item in $requiredTinyOcr) {
+    $p = Join-Path $AssetsRoot $item.rel
+    Require-File $p "PP-OCRv6_tiny 为核心必需模型，请先执行 scripts\setup_nuget_assets.ps1 自动下载"
+    $actualHash = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $item.sha256) {
+        throw "PP-OCRv6_tiny 模型哈希不匹配: $p (got=$actualHash expected=$($item.sha256))"
+    }
 }
 
 if (Test-Path -LiteralPath $OutputDir) {
@@ -159,8 +164,8 @@ if ($SkipUnusedModels) {
         "ItemV2",
         "Mine",
         "World",
-        "PaddleOCR\Det\V6",
-        "PaddleOCR\Rec\V6"
+        "PaddleOCR\Det\V6\PP-OCRv6_tiny_det_infer",
+        "PaddleOCR\Rec\V6\PP-OCRv6_tiny_rec_infer"
     )
     Copy-FileToRel -Src (Join-Path $modelSrc "LICENSE") -DstRoot $modelDst -RelPath "LICENSE"
     Copy-FileToRel -Src (Join-Path $modelSrc "PaddleOCR\README.md") -DstRoot $modelDst -RelPath "PaddleOCR\README.md"
@@ -204,5 +209,5 @@ $stats = Get-ChildItem -LiteralPath $OutputDir -Recurse -File | Measure-Object -
 $totalMb = [math]::Round($stats.Sum / 1MB, 2)
 Write-Host "[OK] Packaged bettergi ($Profile) -> $OutputDir"
 Write-Host "     Files: $($stats.Count), Total size: $totalMb MB"
-Write-Host "     OCR V6 tiny present: $hasTinyOcr, V6 small present: $hasSmallOcr"
+Write-Host "     OCR V6 tiny verified: 4/4 files SHA-256 OK"
 Write-Host "     Note: Target machine requires VC++ 2015-2022 Redistributable (x64); Windows N/KN requires Media Feature Pack."

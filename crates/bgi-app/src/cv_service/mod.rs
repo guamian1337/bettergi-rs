@@ -255,19 +255,16 @@ impl CvOcrServices {
 
     fn resolve_ocr_paths(&self) -> Result<PaddleOcrPaths, String> {
         let assets = self.assets.read().unwrap();
-        let paddle_dir = assets.root().join("Model").join("PaddleOCR");
-        let paths = match assets.ocr_paths() {
-            Ok((det, rec, dict)) => Some(PaddleOcrPaths {
-                ort_dll_path: None,
-                det_model_path: det,
-                rec_model_path: rec,
-                rec_yml_path: dict,
-            }),
-            Err(_) => PaddleOcrPaths::from_model_root(&paddle_dir, None),
-        };
-        drop(assets);
-        paths.ok_or_else(|| {
-            format!("在 {paddle_dir:?} 下未找到 PP-OCRv6/V5/V4 Det/Rec 模型与 inference.yml")
+        let (det, rec, dict) = assets.ocr_paths().map_err(|e| {
+            format!(
+                "PaddleOCR 模型配置或文件缺失（不回退到 PP-OCRv6_small/V5/V4）: {e}"
+            )
+        })?;
+        Ok(PaddleOcrPaths {
+            ort_dll_path: None,
+            det_model_path: det,
+            rec_model_path: rec,
+            rec_yml_path: dict,
         })
     }
 
@@ -960,5 +957,63 @@ impl MapState {
         self.minimap_match_method
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case("SIFT"))
+    }
+}
+
+#[cfg(test)]
+mod ocr_resolve_tests {
+    use super::*;
+    use bgi_control::{UiSnapshot, create_control_bus};
+
+    #[test]
+    fn resolve_ocr_paths_errors_when_tiny_missing_even_if_small_exists() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_assets = std::env::temp_dir().join(format!("bgi_ocr_no_fallback_{nonce}"));
+        std::fs::create_dir_all(&temp_assets).unwrap();
+
+        let index_json = serde_json::json!({
+            "schema": 1,
+            "default_locale": "zh-CN",
+            "locales": {
+                "zh-CN": {
+                    "ocr": {
+                        "det": "Model/PaddleOCR/Det/V6/PP-OCRv6_tiny_det_infer/slim.onnx",
+                        "rec": "Model/PaddleOCR/Rec/V6/PP-OCRv6_tiny_rec_infer/slim.onnx",
+                        "dict": "Model/PaddleOCR/Rec/V6/PP-OCRv6_tiny_rec_infer/inference.yml"
+                    }
+                }
+            }
+        });
+        std::fs::write(
+            temp_assets.join("index.json"),
+            serde_json::to_vec(&index_json).unwrap(),
+        )
+        .unwrap();
+
+        // 仅放置 PP-OCRv6_small，验证 resolve_ocr_paths 绝不静默回退到 small。
+        for rel in [
+            r"Model\PaddleOCR\Det\V6\PP-OCRv6_small_det_infer\slim.onnx",
+            r"Model\PaddleOCR\Rec\V6\PP-OCRv6_small_rec_infer\slim.onnx",
+            r"Model\PaddleOCR\Rec\V6\PP-OCRv6_small_rec_infer\inference.yml",
+        ] {
+            let p = temp_assets.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"stub").unwrap();
+        }
+
+        let (_client, _dispatcher, core) = create_control_bus(UiSnapshot::default());
+        let svc = CvOcrServices::new(temp_assets.clone(), core.log_publisher());
+        let err = svc
+            .resolve_ocr_paths()
+            .expect_err("missing PP-OCRv6_tiny must return Err instead of falling back to small");
+        assert!(
+            err.contains("PP-OCRv6_tiny"),
+            "error must mention missing PP-OCRv6_tiny path, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_assets);
     }
 }

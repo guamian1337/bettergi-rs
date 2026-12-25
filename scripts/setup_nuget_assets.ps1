@@ -208,12 +208,69 @@ function Sync-GameTaskSubset {
     }
 }
 
-function Warn-OcrTinyPresence([string]$AssetsRoot) {
-    $tinyDet = Join-Path $AssetsRoot "Model\PaddleOCR\Det\V6\PP-OCRv6_tiny_det_infer\slim.onnx"
-    $tinyRec = Join-Path $AssetsRoot "Model\PaddleOCR\Rec\V6\PP-OCRv6_tiny_rec_infer\slim.onnx"
-    if (-not (Test-Path -LiteralPath $tinyDet -PathType Leaf) -or -not (Test-Path -LiteralPath $tinyRec -PathType Leaf)) {
-        Write-Warning "assets/index.json 默认优先 PP-OCRv6_tiny_*，但 BetterGI.Assets.Model 1.0.41 仅包含 PP-OCRv6_small_*。运行时将自动回退到 PP-OCRv6_small（体积更大、内存更高）。如需 tiny 模型请手动放置到 Model\PaddleOCR\{Det,Rec}\V6\。"
+function Ensure-OcrV6TinyModels {
+    param(
+        [string]$AssetsRoot,
+        [bool]$DisableDownload
+    )
+    $files = @(
+        [ordered]@{
+            rel    = "Model\PaddleOCR\Det\V6\PP-OCRv6_tiny_det_infer\slim.onnx"
+            url    = "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_det_onnx/resolve/2ba1506c0380b8f0b03dd142459aac66d4421f6c/inference.onnx"
+            sha256 = "193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8"
+        },
+        [ordered]@{
+            rel    = "Model\PaddleOCR\Det\V6\PP-OCRv6_tiny_det_infer\inference.yml"
+            url    = "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_det_onnx/resolve/2ba1506c0380b8f0b03dd142459aac66d4421f6c/inference.yml"
+            sha256 = "3ac018be6f97499a08faa3bbdeb33640968d9307f6736d152902747a9f259593"
+        },
+        [ordered]@{
+            rel    = "Model\PaddleOCR\Rec\V6\PP-OCRv6_tiny_rec_infer\slim.onnx"
+            url    = "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/2612ab37152ae0a677521bae4e1e3d4fb4cf7c30/inference.onnx"
+            sha256 = "9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6"
+        },
+        [ordered]@{
+            rel    = "Model\PaddleOCR\Rec\V6\PP-OCRv6_tiny_rec_infer\inference.yml"
+            url    = "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/2612ab37152ae0a677521bae4e1e3d4fb4cf7c30/inference.yml"
+            sha256 = "66170210bad538e83fff3c4a3867e547d6bf20b50d64b20347c4b913f3034ea1"
+        }
+    )
+
+    foreach ($item in $files) {
+        $dest = Join-Path $AssetsRoot $item.rel
+        $needDownload = $true
+        if (Test-Path -LiteralPath $dest -PathType Leaf) {
+            $existingHash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($existingHash -eq $item.sha256) {
+                $needDownload = $false
+            } else {
+                Write-Warning "PP-OCRv6_tiny 文件哈希不匹配: $dest (got=$existingHash expected=$($item.sha256))"
+            }
+        }
+        if (-not $needDownload) {
+            continue
+        }
+        if ($DisableDownload) {
+            throw "缺少或校验失败必需的 PP-OCRv6_tiny 模型（已指定 -NoDownload）: $dest"
+        }
+        $parent = Split-Path -Parent $dest
+        if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $parent | Out-Null
+        }
+        $tmpFile = "$dest.download"
+        try {
+            Write-Host "[DOWNLOAD] $($item.rel) <- $($item.url)"
+            Invoke-WebRequest -Uri $item.url -OutFile $tmpFile -TimeoutSec 60
+            $dlHash = (Get-FileHash -LiteralPath $tmpFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($dlHash -ne $item.sha256) {
+                throw "PP-OCRv6_tiny 下载文件 SHA256 校验失败: $($item.rel) (got=$dlHash expected=$($item.sha256))"
+            }
+            Move-Item -LiteralPath $tmpFile -Destination $dest -Force
+        } finally {
+            Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+        }
     }
+    Write-Host "[OK] PP-OCRv6_tiny models verified (4/4 files SHA-256 OK)"
 }
 
 if ($manifestMatches) {
@@ -221,7 +278,7 @@ if ($manifestMatches) {
     foreach ($pkg in $packages) {
         Write-Host "  - $($pkg.id) $($pkg.version)"
     }
-    Warn-OcrTinyPresence -AssetsRoot $DestinationDir
+    Ensure-OcrV6TinyModels -AssetsRoot $DestinationDir -DisableDownload $NoDownload.IsPresent
     if (-not $SkipGameTask) {
         Sync-GameTaskSubset -SourceRoot $GameTaskSourceDir -DestAssetsRoot $DestinationDir -ForceCopy $Force.IsPresent
     }
@@ -264,7 +321,7 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($manifestPath, (($manifestObj | ConvertTo-Json -Depth 4) + "`r`n"), $utf8NoBom)
 Write-Host "[OK] Wrote manifest $manifestPath"
 
-Warn-OcrTinyPresence -AssetsRoot $DestinationDir
+Ensure-OcrV6TinyModels -AssetsRoot $DestinationDir -DisableDownload $NoDownload.IsPresent
 if (-not $SkipGameTask) {
     Sync-GameTaskSubset -SourceRoot $GameTaskSourceDir -DestAssetsRoot $DestinationDir -ForceCopy $Force.IsPresent
 }

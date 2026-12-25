@@ -37,51 +37,31 @@ pub struct PaddleOcrPaths {
 }
 
 impl PaddleOcrPaths {
-    /// Resolves PP-OCRv6 tiny (falling back to V6 small, V5, then V4 if absent) under an `Assets/Model/PaddleOCR` folder.
+    /// Resolves required PP-OCRv6 tiny files under an `Assets/Model/PaddleOCR` folder.
+    /// Does not silently fall back to V6 small, V5, or V4 when tiny is missing.
     pub fn from_model_root(
         paddle_dir: impl AsRef<Path>,
         ort_dll_path: Option<PathBuf>,
     ) -> Option<Self> {
         let root = paddle_dir.as_ref();
-        let candidates = [
-            (
-                root.join(r"Det\V6\PP-OCRv6_tiny_det_infer\slim.onnx"),
-                root.join(r"Rec\V6\PP-OCRv6_tiny_rec_infer\slim.onnx"),
-                root.join(r"Rec\V6\PP-OCRv6_tiny_rec_infer\inference.yml"),
-            ),
-            (
-                root.join(r"Det\V6\PP-OCRv6_small_det_infer\slim.onnx"),
-                root.join(r"Rec\V6\PP-OCRv6_small_rec_infer\slim.onnx"),
-                root.join(r"Rec\V6\PP-OCRv6_small_rec_infer\inference.yml"),
-            ),
-            (
-                root.join(r"Det\V5\PP-OCRv5_mobile_det_infer\slim.onnx"),
-                root.join(r"Rec\V5\PP-OCRv5_mobile_rec_infer\slim.onnx"),
-                root.join(r"Rec\V5\PP-OCRv5_mobile_rec_infer\inference.yml"),
-            ),
-            (
-                root.join(r"Det\V4\PP-OCRv4_mobile_det_infer\slim.onnx"),
-                root.join(r"Rec\V4\PP-OCRv4_mobile_rec_infer\slim.onnx"),
-                root.join(r"Rec\V4\PP-OCRv4_mobile_rec_infer\inference.yml"),
-            ),
-        ];
+        let det = root.join(r"Det\V6\PP-OCRv6_tiny_det_infer\slim.onnx");
+        let rec = root.join(r"Rec\V6\PP-OCRv6_tiny_rec_infer\slim.onnx");
+        let yml = root.join(r"Rec\V6\PP-OCRv6_tiny_rec_infer\inference.yml");
 
-        for (det, rec, yml) in candidates {
-            if det.exists() && rec.exists() && yml.exists() {
-                tracing::info!(
-                    target: "bgi::vision",
-                    det = %det.display(),
-                    rec = %rec.display(),
-                    dict = %yml.display(),
-                    "selected PaddleOCR model"
-                );
-                return Some(Self {
-                    ort_dll_path,
-                    det_model_path: det,
-                    rec_model_path: rec,
-                    rec_yml_path: yml,
-                });
-            }
+        if det.exists() && rec.exists() && yml.exists() {
+            tracing::info!(
+                target: "bgi::vision",
+                det = %det.display(),
+                rec = %rec.display(),
+                dict = %yml.display(),
+                "selected PaddleOCR model"
+            );
+            return Some(Self {
+                ort_dll_path,
+                det_model_path: det,
+                rec_model_path: rec,
+                rec_yml_path: yml,
+            });
         }
         None
     }
@@ -1213,7 +1193,7 @@ mod tests {
     }
 
     #[test]
-    fn from_model_root_prefers_v6_over_v5_and_v4() {
+    fn from_model_root_requires_v6_tiny_without_fallback() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1232,28 +1212,23 @@ mod tests {
             r"Rec\V4\PP-OCRv4_mobile_rec_infer\slim.onnx",
             r"Rec\V4\PP-OCRv4_mobile_rec_infer\inference.yml",
         );
-        let p4 = PaddleOcrPaths::from_model_root(&temp_root, None).unwrap();
-        assert!(p4.det_model_path.to_string_lossy().contains("PP-OCRv4"));
+        assert!(PaddleOcrPaths::from_model_root(&temp_root, None).is_none());
 
         create_triplet(
             r"Det\V5\PP-OCRv5_mobile_det_infer\slim.onnx",
             r"Rec\V5\PP-OCRv5_mobile_rec_infer\slim.onnx",
             r"Rec\V5\PP-OCRv5_mobile_rec_infer\inference.yml",
         );
-        let p5 = PaddleOcrPaths::from_model_root(&temp_root, None).unwrap();
-        assert!(p5.det_model_path.to_string_lossy().contains("PP-OCRv5"));
+        assert!(PaddleOcrPaths::from_model_root(&temp_root, None).is_none());
 
         create_triplet(
             r"Det\V6\PP-OCRv6_small_det_infer\slim.onnx",
             r"Rec\V6\PP-OCRv6_small_rec_infer\slim.onnx",
             r"Rec\V6\PP-OCRv6_small_rec_infer\inference.yml",
         );
-        let p6_small = PaddleOcrPaths::from_model_root(&temp_root, None).unwrap();
         assert!(
-            p6_small
-                .det_model_path
-                .to_string_lossy()
-                .contains("PP-OCRv6_small")
+            PaddleOcrPaths::from_model_root(&temp_root, None).is_none(),
+            "must not silently fall back to PP-OCRv6_small when PP-OCRv6_tiny is absent"
         );
 
         create_triplet(
