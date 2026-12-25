@@ -803,7 +803,7 @@ impl WgcCapturer {
         if self.pending_slot.is_none()
             && !completed_pending
             && !bypass_soft_throttle
-            && self.cached_w > 0
+            && self.has_cached_full()
             && should_throttle_capture(self.last_capture_at, true, stage_interval_ms, now)
         {
             self.shared
@@ -816,16 +816,16 @@ impl WgcCapturer {
 
         // Only submit a new frame when no staging slot is in flight.
         if self.pending_slot.is_none() {
-            // Pull newest frame from mailbox (only block up to FRAME_WAIT_TIMEOUT on cold-start `cached_w == 0`).
+            // Pull newest frame from mailbox (only block up to FRAME_WAIT_TIMEOUT on cold-start `!has_cached_full()`).
             let deadline = Instant::now() + FRAME_WAIT_TIMEOUT;
-            let need_wait = self.cached_w == 0;
+            let need_wait = !self.has_cached_full();
             if let Some(held) = self.peek_produced_frame(need_wait, deadline)? {
                 let frame_gen = held.pool_gen;
                 let arrived_at = held.arrived_at;
                 let arrival_seq = held.arrival_seq;
                 if frame_gen != self.current_gen {
                     drop(held);
-                    if self.cached_w > 0 {
+                    if self.has_cached_full() {
                         let (w, h, buf) = self.checkout_cached_full(pool);
                         return Ok((
                             w,
@@ -838,7 +838,7 @@ impl WgcCapturer {
                     }
                     return Err(CaptureError::FrameNotReady);
                 }
-                if arrival_seq == self.last_full_arrival_seq && self.cached_w > 0 {
+                if arrival_seq == self.last_full_arrival_seq && self.has_cached_full() {
                     drop(held);
                     let (w, h, buf) = self.checkout_cached_full(pool);
                     return Ok((
@@ -852,7 +852,7 @@ impl WgcCapturer {
                 }
                 let Ok(content_size) = held.frame.ContentSize() else {
                     drop(held);
-                    if self.cached_w > 0 {
+                    if self.has_cached_full() {
                         let (w, h, buf) = self.checkout_cached_full(pool);
                         return Ok((
                             w,
@@ -867,7 +867,7 @@ impl WgcCapturer {
                 };
                 if content_size.Width <= 0 || content_size.Height <= 0 {
                     drop(held);
-                    if self.cached_w > 0 {
+                    if self.has_cached_full() {
                         let (w, h, buf) = self.checkout_cached_full(pool);
                         return Ok((
                             w,
@@ -892,7 +892,7 @@ impl WgcCapturer {
                 }
 
                 let frame_ts = held.frame.SystemRelativeTime().map(|t| t.Duration).unwrap_or(0);
-                if frame_ts != 0 && frame_ts == self.last_ts && self.cached_w > 0 {
+                if frame_ts != 0 && frame_ts == self.last_ts && self.has_cached_full() {
                     self.last_full_arrival_seq = arrival_seq;
                     drop(held);
                     let (w, h, buf) = self.checkout_cached_full(pool);
@@ -973,7 +973,7 @@ impl WgcCapturer {
             }
         }
 
-        if self.cached_w > 0 {
+        if self.has_cached_full() {
             let (w, h, buf) = self.checkout_cached_full(pool);
             Ok((
                 w,
@@ -1360,8 +1360,25 @@ impl WgcCapturer {
         Ok(())
     }
 
+    fn has_cached_full(&self) -> bool {
+        self.cached_w > 0
+            && (!self.cached_bgr.is_empty()
+                || self
+                    .cached_view
+                    .as_deref()
+                    .and_then(FrameView::as_full_slice)
+                    .is_some())
+    }
+
     fn checkout_cached_full(&self, pool: &FrameBufferPool) -> (u32, u32, PooledBuffer) {
-        let out = pool.checkout_copy(&self.cached_bgr);
+        let src = if !self.cached_bgr.is_empty() {
+            self.cached_bgr.as_slice()
+        } else if let Some(s) = self.cached_view.as_deref().and_then(FrameView::as_full_slice) {
+            s
+        } else {
+            &[]
+        };
+        let out = pool.checkout_copy(src);
         (self.cached_w, self.cached_h, out)
     }
 
