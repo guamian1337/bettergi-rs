@@ -1,11 +1,12 @@
 import { Theme, IconName } from "../theme.slint";
-import { ScriptsStore, ModalStore } from "../stores.slint";
-import { BgiButton, ButtonVariant, BgiCard, BgiSubTab, BgiSubTabBar, BgiBadge, BgiEmptyState, BgiSearchInput } from "../components.slint";
-import { ListView, LineEdit } from "std-widgets.slint";
+import { ScriptsStore } from "../stores.slint";
+import { BgiButton, ButtonVariant, BgiBadge, BgiEmptyState, BgiSearchInput } from "../components.slint";
+import { ListView } from "std-widgets.slint";
 
 export component ScriptsPage inherits VerticalLayout {
     in property <bool> embedded: false;
-    in-out property <int> sub-tab: 0; // 0=JS脚本, 1=键鼠脚本
+
+    private property <bool> show-more: false;
 
     callback open-groups-tab(string);
     callback open-repo-tab();
@@ -13,96 +14,124 @@ export component ScriptsPage inherits VerticalLayout {
     padding: root.embedded ? 0px : 14px;
     spacing: 8px;
 
-    if !root.embedded : HorizontalLayout {
+    if !root.embedded && ScriptsStore.active-script-name != "" : HorizontalLayout {
         spacing: 8px;
-        BgiSubTabBar {
-            for label[idx] in ["自动化脚本", "键鼠录制脚本"] : BgiSubTab {
-                label: label;
-                active: root.sub-tab == idx;
-                clicked => { root.sub-tab = idx; }
-            }
-        }
         Rectangle { horizontal-stretch: 1; }
-        if ScriptsStore.key-mouse-recording && root.sub-tab != 1 : BgiBadge {
-            label: "键鼠录制中...";
-            text-color: Theme.text-red;
-            bg-color: Theme.soft-red;
+        BgiBadge {
+            label: "运行中: " + ScriptsStore.active-script-name;
+            max-width: 220px;
+            text-color: Theme.text-green;
+            bg-color: Theme.soft-green;
             y: (parent.height - self.height) / 2;
         }
-        if ScriptsStore.active-script-name != "" && root.sub-tab != 0 : HorizontalLayout {
-            spacing: 8px;
-            BgiBadge { label: "运行中: " + ScriptsStore.active-script-name; max-width: 220px; text-color: Theme.text-green; bg-color: Theme.soft-green; y: (parent.height - self.height) / 2; }
-            BgiButton { label: "停止脚本"; variant: ButtonVariant.danger; compact: true; y: (parent.height - self.height) / 2; clicked => { ScriptsStore.stop-active-script(); } }
+        BgiButton {
+            label: "停止脚本";
+            variant: ButtonVariant.danger;
+            compact: true;
+            y: (parent.height - self.height) / 2;
+            clicked => { ScriptsStore.stop-active-script(); }
         }
     }
 
-    if root.sub-tab == 0 : VerticalLayout {
+    // Concise search bar + count + 全部加入合集 + collapsible ··· menu
+    HorizontalLayout {
         spacing: 8px;
-        vertical-stretch: 1;
-
-        HorizontalLayout {
-            spacing: 8px;
-            BgiSearchInput {
-                horizontal-stretch: 1;
-                min-width: 120px;
-                text <=> ScriptsStore.js-search-filter;
-                placeholder: "搜索自动化脚本名称、目录或描述...";
-                edited(_) => { ScriptsStore.js-filter-changed(); }
-                cleared => { ScriptsStore.js-filter-changed(); }
-            }
-            BgiButton {
-                label: "未加入合集";
-                variant: ScriptsStore.js-only-unadded ? ButtonVariant.soft-blue : ButtonVariant.subtle;
-                compact: true;
-                y: (parent.height - self.height) / 2;
-                clicked => { ScriptsStore.js-only-unadded = !ScriptsStore.js-only-unadded; ScriptsStore.js-filter-changed(); }
-            }
-            BgiButton {
-                label: "可配参数";
-                variant: ScriptsStore.js-only-has-settings ? ButtonVariant.soft-blue : ButtonVariant.subtle;
-                compact: true;
-                y: (parent.height - self.height) / 2;
-                clicked => { ScriptsStore.js-only-has-settings = !ScriptsStore.js-only-has-settings; ScriptsStore.js-filter-changed(); }
-            }
-            if ScriptsStore.js-search-filter != "" || ScriptsStore.js-only-unadded || ScriptsStore.js-only-has-settings : BgiButton {
-                label: "清空";
-                variant: ButtonVariant.ghost;
-                compact: true;
-                y: (parent.height - self.height) / 2;
-                clicked => {
-                    ScriptsStore.js-search-filter = "";
-                    ScriptsStore.js-only-unadded = false;
-                    ScriptsStore.js-only-has-settings = false;
-                    ScriptsStore.js-filter-changed();
-                }
+        BgiSearchInput {
+            horizontal-stretch: 1;
+            min-width: 120px;
+            text <=> ScriptsStore.js-search-filter;
+            placeholder: "搜索自动化脚本名称、目录或描述...";
+            edited(_) => { ScriptsStore.js-filter-changed(); }
+            cleared => { ScriptsStore.js-filter-changed(); }
+        }
+        if ScriptsStore.js-search-filter != "" : BgiButton {
+            label: "清空";
+            variant: ButtonVariant.ghost;
+            compact: true;
+            y: (parent.height - self.height) / 2;
+            clicked => {
+                ScriptsStore.js-search-filter = "";
+                ScriptsStore.js-filter-changed();
             }
         }
+        if ScriptsStore.js-scripts.length > 0 : Text {
+            text: ScriptsStore.js-count-text != "" ? ScriptsStore.js-count-text : ("共 " + ScriptsStore.js-scripts.length + " 个");
+            font-size: Theme.font-caption;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+        }
+        if ScriptsStore.js-scripts.length > 0 : BgiButton {
+            label: "全部加入合集";
+            variant: ButtonVariant.subtle;
+            compact: true;
+            y: (parent.height - self.height) / 2;
+            clicked => { ScriptsStore.add-all-filtered-js-to-group(); }
+        }
+        BgiButton {
+            label: "···";
+            variant: root.show-more ? ButtonVariant.soft-blue : ButtonVariant.subtle;
+            compact: true;
+            tooltip: "导入、打开目录或刷新";
+            y: (parent.height - self.height) / 2;
+            clicked => { root.show-more = !root.show-more; }
+        }
+    }
 
+    if root.show-more : Rectangle {
+        border-radius: Theme.radius-block;
+        background: Theme.bg-card-alt;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
         HorizontalLayout {
-            padding-left: 2px;
-            padding-right: 4px;
+            padding: 8px;
             spacing: 6px;
-            BgiButton { label: "导入目录"; variant: ButtonVariant.subtle; compact: true; y: (parent.height - self.height) / 2; clicked => { ScriptsStore.browse-import-js(); } }
-            BgiButton { label: "打开目录"; variant: ButtonVariant.ghost; compact: true; has-icon: true; icon-name: IconName.folder; y: (parent.height - self.height) / 2; clicked => { ScriptsStore.open-js-dir(); } }
-            BgiButton { label: "刷新"; variant: ButtonVariant.ghost; compact: true; has-icon: true; icon-name: IconName.refresh; y: (parent.height - self.height) / 2; clicked => { ScriptsStore.refresh-js-scripts(); } }
-            Rectangle { horizontal-stretch: 1; }
-            if ScriptsStore.js-scripts.length > 0 : Text {
-                text: ScriptsStore.js-count-text != "" ? ScriptsStore.js-count-text : ("共 " + ScriptsStore.js-scripts.length + " 个");
-                font-size: Theme.font-caption;
-                color: Theme.text-muted;
-                vertical-alignment: center;
-            }
-            if ScriptsStore.js-scripts.length > 0 : BgiButton {
-                label: "全部加入合集";
+            BgiButton {
+                label: "导入目录";
                 variant: ButtonVariant.subtle;
                 compact: true;
                 y: (parent.height - self.height) / 2;
-                clicked => { ScriptsStore.add-all-filtered-js-to-group(); }
+                clicked => {
+                    root.show-more = false;
+                    ScriptsStore.browse-import-js();
+                }
             }
+            BgiButton {
+                label: "打开目录";
+                variant: ButtonVariant.ghost;
+                compact: true;
+                has-icon: true;
+                icon-name: IconName.folder;
+                y: (parent.height - self.height) / 2;
+                clicked => {
+                    root.show-more = false;
+                    ScriptsStore.open-js-dir();
+                }
+            }
+            BgiButton {
+                label: "刷新";
+                variant: ButtonVariant.ghost;
+                compact: true;
+                has-icon: true;
+                icon-name: IconName.refresh;
+                y: (parent.height - self.height) / 2;
+                clicked => {
+                    root.show-more = false;
+                    ScriptsStore.refresh-js-scripts();
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
         }
+    }
 
-        if ScriptsStore.js-scripts.length > 0 : ListView {
-            vertical-stretch: 1;
+    // Same-layer visible switch avoids ListView teardown/focus loss on empty filter
+    Rectangle {
+        vertical-stretch: 1;
+        background: transparent;
+
+        ListView {
+            visible: ScriptsStore.js-scripts.length > 0;
+            width: 100%;
+            height: 100%;
             for item in ScriptsStore.js-scripts : Rectangle {
                 height: 66px;
                 background: transparent;
@@ -191,27 +220,28 @@ export component ScriptsPage inherits VerticalLayout {
                 }
             }
         }
-        if ScriptsStore.js-scripts.length == 0 : VerticalLayout {
-            vertical-stretch: 1;
+
+        VerticalLayout {
+            visible: ScriptsStore.js-scripts.length == 0;
+            width: 100%;
+            height: 100%;
             alignment: center;
             spacing: 8px;
             BgiEmptyState {
-                title: (ScriptsStore.js-search-filter != "" || ScriptsStore.js-only-unadded || ScriptsStore.js-only-has-settings) ? "未找到匹配的自动化脚本" : "暂无自动化脚本";
-                description: (ScriptsStore.js-search-filter != "" || ScriptsStore.js-only-unadded || ScriptsStore.js-only-has-settings) ? "尝试清空搜索词或取消上方筛选条件。" : "可在在线仓库订阅脚本，或将脚本文件夹导入本地目录后刷新。";
-                icon-name: (ScriptsStore.js-search-filter != "" || ScriptsStore.js-only-unadded || ScriptsStore.js-only-has-settings) ? IconName.search : IconName.folder;
-                action-label: (ScriptsStore.js-search-filter != "" || ScriptsStore.js-only-unadded || ScriptsStore.js-only-has-settings) ? "清除筛选" : "去在线仓库订阅";
+                title: ScriptsStore.js-search-filter != "" ? "未找到匹配的自动化脚本" : "暂无自动化脚本";
+                description: ScriptsStore.js-search-filter != "" ? "尝试清空搜索词。" : "可在在线仓库订阅脚本，或将脚本文件夹导入本地目录后刷新。";
+                icon-name: ScriptsStore.js-search-filter != "" ? IconName.search : IconName.folder;
+                action-label: ScriptsStore.js-search-filter != "" ? "清除筛选" : "去在线仓库订阅";
                 action-clicked => {
-                    if ScriptsStore.js-search-filter != "" || ScriptsStore.js-only-unadded || ScriptsStore.js-only-has-settings {
+                    if ScriptsStore.js-search-filter != "" {
                         ScriptsStore.js-search-filter = "";
-                        ScriptsStore.js-only-unadded = false;
-                        ScriptsStore.js-only-has-settings = false;
                         ScriptsStore.js-filter-changed();
                     } else {
                         root.open-repo-tab();
                     }
                 }
             }
-            if ScriptsStore.js-search-filter == "" && !ScriptsStore.js-only-unadded && !ScriptsStore.js-only-has-settings : HorizontalLayout {
+            if ScriptsStore.js-search-filter == "" : HorizontalLayout {
                 alignment: center;
                 BgiButton {
                     label: "或导入本地脚本目录";
@@ -219,180 +249,6 @@ export component ScriptsPage inherits VerticalLayout {
                     compact: true;
                     clicked => { ScriptsStore.browse-import-js(); }
                 }
-            }
-        }
-    }
-
-    if root.sub-tab == 1 : VerticalLayout {
-        spacing: 8px;
-        vertical-stretch: 1;
-
-        BgiCard {
-            title: "键鼠操作录制";
-            subtitle: "填写名称（留空自动命名）后点击「开始录制」，切回游戏操作完成后停止保存。";
-            HorizontalLayout {
-                spacing: 8px;
-                LineEdit {
-                    horizontal-stretch: 1;
-                    min-width: 0px;
-                    height: 30px;
-                    text <=> ScriptsStore.recording-save-name;
-                    placeholder-text: "输入脚本名称（可选）";
-                    accepted(_) => {
-                        if ScriptsStore.key-mouse-recording {
-                            ScriptsStore.stop-key-mouse-recording(ScriptsStore.recording-save-name);
-                        } else {
-                            ScriptsStore.start-key-mouse-recording();
-                        }
-                    }
-                }
-                if !ScriptsStore.key-mouse-recording : BgiButton {
-                    label: "开始录制";
-                    variant: ButtonVariant.primary;
-                    compact: true;
-                    y: (parent.height - self.height) / 2;
-                    clicked => { ScriptsStore.start-key-mouse-recording(); }
-                }
-                if ScriptsStore.key-mouse-recording : HorizontalLayout {
-                    spacing: 8px;
-                    BgiBadge {
-                        label: "正在录制";
-                        text-color: Theme.text-red;
-                        bg-color: Theme.soft-red;
-                        y: (parent.height - self.height) / 2;
-                    }
-                    BgiButton {
-                        label: "停止并保存";
-                        variant: ButtonVariant.danger;
-                        compact: true;
-                        y: (parent.height - self.height) / 2;
-                        clicked => { ScriptsStore.stop-key-mouse-recording(ScriptsStore.recording-save-name); }
-                    }
-                }
-            }
-        }
-
-        // KeyMouse search & count bar
-        HorizontalLayout {
-            spacing: 8px;
-            BgiSearchInput {
-                horizontal-stretch: 1;
-                min-width: 120px;
-                text <=> ScriptsStore.km-search-filter;
-                placeholder: "搜索键鼠宏名称...";
-                edited(_) => { ScriptsStore.km-filter-changed(); }
-                cleared => { ScriptsStore.km-filter-changed(); }
-            }
-            if ScriptsStore.km-search-filter != "" : BgiButton {
-                label: "清空";
-                variant: ButtonVariant.ghost;
-                compact: true;
-                y: (parent.height - self.height) / 2;
-                clicked => {
-                    ScriptsStore.km-search-filter = "";
-                    ScriptsStore.km-filter-changed();
-                }
-            }
-            if ScriptsStore.key-mouse-items.length > 0 : Text {
-                text: "共 " + ScriptsStore.key-mouse-items.length + " 个";
-                font-size: Theme.font-caption;
-                color: Theme.text-muted;
-                vertical-alignment: center;
-            }
-        }
-
-        if ScriptsStore.key-mouse-items.length > 0 : ListView {
-            vertical-stretch: 1;
-            for item in ScriptsStore.key-mouse-items : Rectangle {
-                height: 54px;
-                background: transparent;
-
-                Rectangle {
-                    property <bool> row-active: km-touch.has-hover || km-add-btn.hovered || km-rename-btn.hovered || km-del-btn.hovered || km-run-btn.hovered;
-
-                    accessible-role: groupbox;
-                    accessible-label: "键鼠宏：" + item.name;
-                    y: 0px;
-                    width: parent.width - 6px;
-                    height: 48px;
-                    border-radius: Theme.radius-block;
-                    background: row-active ? Theme.bg-hover : Theme.bg-card;
-                    border-width: 1px;
-                    border-color: Theme.border-subtle;
-
-                    km-touch := TouchArea {}
-
-                    HorizontalLayout {
-                        padding-left: 12px;
-                        padding-right: 10px;
-                        spacing: 6px;
-                        Text {
-                            text: item.name;
-                            font-size: Theme.font-ui;
-                            font-weight: 500;
-                            color: Theme.text-primary;
-                            vertical-alignment: center;
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                        }
-                        km-add-btn := BgiButton {
-                            label: item.in-target-group ? "已在合集" : "加入合集";
-                            variant: item.in-target-group ? ButtonVariant.ghost : ButtonVariant.subtle;
-                            enabled: !item.in-target-group;
-                            has-icon: item.in-target-group;
-                            icon-name: IconName.check;
-                            compact: true;
-                            muted: !(row-active || item.in-target-group);
-                            y: (parent.height - self.height) / 2;
-                            clicked => { ScriptsStore.add-km-to-group(item.name); }
-                        }
-                        km-rename-btn := BgiButton {
-                            visible: row-active;
-                            label: "重命名";
-                            variant: ButtonVariant.ghost;
-                            compact: true;
-                            y: (parent.height - self.height) / 2;
-                            clicked => {
-                                ModalStore.km-rename-modal-target = item.name;
-                                ModalStore.km-rename-modal-draft = item.name;
-                                ModalStore.km-rename-modal-open = true;
-                            }
-                        }
-                        km-del-btn := BgiButton {
-                            visible: row-active;
-                            width: 28px;
-                            variant: ButtonVariant.ghost-danger;
-                            has-icon: true;
-                            icon-name: IconName.trash;
-                            tooltip: "删除键鼠宏";
-                            compact: true;
-                            y: (parent.height - self.height) / 2;
-                            clicked => { ScriptsStore.delete-km-script(item.name); }
-                        }
-                        km-run-btn := BgiButton {
-                            width: 28px;
-                            variant: row-active ? ButtonVariant.soft-blue : ButtonVariant.ghost;
-                            has-icon: true;
-                            icon-name: IconName.play;
-                            tooltip: "回放键鼠宏";
-                            compact: true;
-                            muted: !row-active;
-                            y: (parent.height - self.height) / 2;
-                            clicked => { ScriptsStore.start-key-mouse-script(item.name); }
-                        }
-                    }
-                }
-            }
-        }
-        if ScriptsStore.key-mouse-items.length == 0 : BgiEmptyState {
-            vertical-stretch: 1;
-            title: ScriptsStore.km-search-filter != "" ? "未找到匹配的键鼠宏" : "暂无键鼠宏";
-            description: ScriptsStore.km-search-filter != "" ? "尝试清空搜索词。" : "点击上方「开始录制」创建首个键鼠回放脚本。";
-            icon-name: ScriptsStore.km-search-filter != "" ? IconName.search : IconName.folder;
-            action-label: ScriptsStore.km-search-filter != "" ? "清除筛选" : "";
-            action-clicked => {
-                ScriptsStore.km-search-filter = "";
-                ScriptsStore.km-filter-changed();
             }
         }
     }

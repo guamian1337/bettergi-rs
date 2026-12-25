@@ -1,6 +1,6 @@
 import { Theme, ButtonVariant, IconName } from "../theme.slint";
 import { PathingStore } from "../stores.slint";
-import { BgiButton, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiBadge, BgiEmptyState, BgiSearchInput, BgiComboBox } from "../components.slint";
+import { BgiButton, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiBadge, BgiEmptyState, BgiSearchInput, BgiIcon } from "../components.slint";
 import { ListView } from "std-widgets.slint";
 
 export component PathingPage inherits VerticalLayout {
@@ -44,7 +44,6 @@ export component PathingPage inherits VerticalLayout {
             BgiInputRow { width: 186px; label: "间隔 (毫秒)"; label-width: 82px; input-width: 96px; text <=> PathingStore.pathing-loop-delay-ms; edited(_) => { PathingStore.save-pathing-options(); } accepted(_) => { PathingStore.save-pathing-options(); } }
             Rectangle { horizontal-stretch: 1; }
         }
-        // Stack toggle rows cleanly without competing horizontal-stretch spacers
         VerticalLayout {
             spacing: 4px;
             max-width: 560px;
@@ -86,7 +85,7 @@ export component PathingPage inherits VerticalLayout {
         }
     }
 
-    // Compact filter bar (no repeated target-group chrome)
+    // Minimal search bar (flat dropdowns replaced by interactive folder tree below!)
     HorizontalLayout {
         spacing: 8px;
         BgiSearchInput {
@@ -96,29 +95,6 @@ export component PathingPage inherits VerticalLayout {
             placeholder: "按路线名或目录筛选（支持空格多词）...";
             edited(_) => { PathingStore.path-filter-changed(); }
             cleared => { PathingStore.path-filter-changed(); }
-        }
-        if PathingStore.path-group-options.length > 2 : BgiComboBox {
-            min-width: 100px;
-            max-width: 145px;
-            horizontal-stretch: 0;
-            height: 30px;
-            y: (parent.height - self.height) / 2;
-            model: PathingStore.path-group-options;
-            current-index <=> PathingStore.path-group-idx;
-            selected(_) => {
-                PathingStore.path-folder-idx = 0;
-                PathingStore.path-filter-changed();
-            }
-        }
-        if root.width >= Theme.bp-compact : BgiComboBox {
-            min-width: 110px;
-            max-width: 190px;
-            horizontal-stretch: 0;
-            height: 30px;
-            y: (parent.height - self.height) / 2;
-            model: PathingStore.path-folder-options;
-            current-index <=> PathingStore.path-folder-idx;
-            selected(_) => { PathingStore.path-filter-changed(); }
         }
         BgiButton {
             label: "未加入合集";
@@ -130,14 +106,12 @@ export component PathingPage inherits VerticalLayout {
                 PathingStore.path-filter-changed();
             }
         }
-        if PathingStore.path-search-filter != "" || PathingStore.path-group-idx != 0 || PathingStore.path-folder-idx != 0 || PathingStore.path-only-unadded : BgiButton {
+        if PathingStore.path-search-filter != "" || PathingStore.path-only-unadded : BgiButton {
             label: "清空";
             variant: ButtonVariant.ghost;
             compact: true;
             y: (parent.height - self.height) / 2;
             clicked => {
-                PathingStore.path-group-idx = 0;
-                PathingStore.path-folder-idx = 0;
                 PathingStore.path-only-unadded = false;
                 PathingStore.path-search-filter = "";
                 PathingStore.path-filter-changed();
@@ -150,13 +124,13 @@ export component PathingPage inherits VerticalLayout {
         padding-right: 4px;
         spacing: 8px;
         Text {
-            text: PathingStore.path-count-text != "" ? PathingStore.path-count-text : ("共 " + PathingStore.path-items.length + " 条路线");
+            text: PathingStore.path-count-text != "" ? PathingStore.path-count-text : ("共 " + PathingStore.path-items.length + " 项");
             font-size: Theme.font-caption;
             color: Theme.text-muted;
             vertical-alignment: center;
         }
-        BgiButton {
-            label: "全部加入合集";
+        if PathingStore.path-search-filter != "" : BgiButton {
+            label: "搜索结果全部加入合集";
             variant: ButtonVariant.subtle;
             compact: true;
             y: (parent.height - self.height) / 2;
@@ -165,85 +139,156 @@ export component PathingPage inherits VerticalLayout {
         Rectangle { horizontal-stretch: 1; }
     }
 
-    // Virtualized ListView (fixed 56px row height)
-    if PathingStore.path-items.length > 0 : ListView {
+    // Same-layer visible switching (never destroy/recreate ListView on empty filter!)
+    Rectangle {
         vertical-stretch: 1;
-        for item in PathingStore.path-items : Rectangle {
-            height: 56px;
-            background: transparent;
+        background: transparent;
 
-            Rectangle {
-                property <bool> row-active: touch.has-hover || add-btn.hovered || run-btn.hovered;
+        ListView {
+            visible: PathingStore.path-items.length > 0;
+            width: 100%;
+            height: 100%;
+            for item in PathingStore.path-items : Rectangle {
+                height: item.is-dir ? 42px : 52px;
+                background: transparent;
 
-                accessible-role: groupbox;
-                accessible-label: item.folder != "" ? (item.name + "，" + item.folder) : item.name;
-                x: 0px;
-                y: 0px;
-                width: parent.width - 6px;
-                height: 50px;
-                border-radius: Theme.radius-block;
-                background: (PathingStore.pathing-running && item.active) ? Theme.soft-green : (row-active ? Theme.bg-hover : Theme.bg-card);
-                border-width: 1px;
-                border-color: (PathingStore.pathing-running && item.active) ? Theme.accent-green : Theme.border-subtle;
-                clip: true;
+                // Folder row
+                if item.is-dir : Rectangle {
+                    x: item.depth * 16px;
+                    y: 0px;
+                    width: parent.width - item.depth * 16px - 6px;
+                    height: 36px;
+                    border-radius: Theme.radius-block;
+                    background: pdir-touch.has-hover ? Theme.bg-hover : Theme.bg-card-alt;
+                    border-width: 1px;
+                    border-color: Theme.border-hairline;
 
-                if PathingStore.pathing-running && item.active : Rectangle {
-                    x: 4px;
-                    y: 8px;
-                    width: 3px;
-                    height: parent.height - 16px;
-                    border-radius: 1.5px;
-                    background: Theme.accent-green;
+                    pdir-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { PathingStore.toggle-pathing-dir(item.path-key); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 6px;
+                        BgiIcon {
+                            name: item.expanded ? IconName.chevron-down : IconName.chevron-right;
+                            size: 13px;
+                            tint: Theme.text-secondary;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        BgiIcon {
+                            name: IconName.folder;
+                            size: 14px;
+                            tint: Theme.text-sky;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Text {
+                            text: item.name;
+                            font-size: Theme.font-ui;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        BgiBadge {
+                            label: "" + item.child-count;
+                            text-color: Theme.text-secondary;
+                            bg-color: Theme.bg-card;
+                            bordered: true;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        BgiButton {
+                            label: "整夹加入合集";
+                            variant: pdir-touch.has-hover || self.hovered ? ButtonVariant.soft-blue : ButtonVariant.ghost;
+                            compact: true;
+                            muted: !(pdir-touch.has-hover || self.hovered);
+                            y: (parent.height - self.height) / 2;
+                            clicked => { PathingStore.add-pathing-dir-to-group(item.path-key); }
+                        }
+                    }
                 }
 
-                touch := TouchArea {}
+                // Leaf path row
+                if !item.is-dir : Rectangle {
+                    property <bool> row-active: touch.has-hover || add-btn.hovered || run-btn.hovered;
 
-                HorizontalLayout {
-                    padding-left: (PathingStore.pathing-running && item.active) ? 14px : 12px;
-                    padding-right: 12px;
-                    spacing: 8px;
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        min-width: 0px;
-                        alignment: center;
-                        spacing: 2px;
+                    accessible-role: groupbox;
+                    accessible-label: item.folder != "" ? (item.name + "，" + item.folder) : item.name;
+                    x: item.depth * 16px;
+                    y: 0px;
+                    width: parent.width - item.depth * 16px - 6px;
+                    height: 46px;
+                    border-radius: Theme.radius-block;
+                    background: (PathingStore.pathing-running && item.active) ? Theme.soft-green : (row-active ? Theme.bg-hover : Theme.bg-card);
+                    border-width: 1px;
+                    border-color: (PathingStore.pathing-running && item.active) ? Theme.accent-green : Theme.border-subtle;
+                    clip: true;
+
+                    if PathingStore.pathing-running && item.active : Rectangle {
+                        x: 4px;
+                        y: 7px;
+                        width: 3px;
+                        height: parent.height - 14px;
+                        border-radius: 1.5px;
+                        background: Theme.accent-green;
+                    }
+
+                    touch := TouchArea {}
+
+                    HorizontalLayout {
+                        padding-left: (PathingStore.pathing-running && item.active) ? 14px : 12px;
+                        padding-right: 10px;
+                        spacing: 8px;
                         HorizontalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
                             spacing: 6px;
-                            Text { text: item.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; overflow: elide; min-width: 0px; horizontal-stretch: 0; vertical-alignment: center; }
+                            Text {
+                                text: item.name;
+                                font-size: Theme.font-ui;
+                                font-weight: 500;
+                                color: Theme.text-primary;
+                                overflow: elide;
+                                min-width: 0px;
+                                horizontal-stretch: 0;
+                                vertical-alignment: center;
+                            }
                             if PathingStore.pathing-running && item.active : BgiBadge { label: "运行中"; text-color: Theme.text-green; bg-color: Theme.bg-card; bordered: true; y: (parent.height - self.height) / 2; }
                             if item.skipped-text != "" : BgiBadge { label: "跳过: " + item.skipped-text; text-color: Theme.text-amber; bg-color: Theme.soft-amber; y: (parent.height - self.height) / 2; }
                             Rectangle { horizontal-stretch: 1; }
                         }
-                        if item.folder != "" : Text { text: item.folder; font-size: Theme.font-caption; color: Theme.text-muted; overflow: elide; }
-                    }
-                    HorizontalLayout {
-                        spacing: 4px;
-                        alignment: center;
-                        add-btn := BgiButton {
-                            label: item.in-target-group ? "已在合集" : "加入合集";
-                            variant: item.in-target-group ? ButtonVariant.ghost : ButtonVariant.subtle;
-                            enabled: !item.in-target-group;
-                            has-icon: item.in-target-group;
-                            icon-name: IconName.check;
-                            compact: true;
-                            muted: !(row-active || item.in-target-group);
-                            y: (parent.height - self.height) / 2;
-                            clicked => { PathingStore.add-path-to-group(item.file-path); }
-                        }
-                        run-btn := BgiButton {
-                            width: 28px;
-                            variant: (PathingStore.pathing-running && item.active) ? ButtonVariant.danger : (row-active ? ButtonVariant.soft-blue : ButtonVariant.ghost);
-                            has-icon: true;
-                            icon-name: (PathingStore.pathing-running && item.active) ? IconName.stop : IconName.play;
-                            tooltip: (PathingStore.pathing-running && item.active) ? "停止运行" : "立即运行";
-                            compact: true;
-                            muted: !(row-active || (PathingStore.pathing-running && item.active));
-                            y: (parent.height - self.height) / 2;
-                            clicked => {
-                                if PathingStore.pathing-running && item.active {
-                                    PathingStore.stop-pathing();
-                                } else {
-                                    PathingStore.start-single-path(item.file-path);
+                        HorizontalLayout {
+                            spacing: 4px;
+                            alignment: center;
+                            add-btn := BgiButton {
+                                label: item.in-target-group ? "已在合集" : "加入合集";
+                                variant: item.in-target-group ? ButtonVariant.ghost : ButtonVariant.subtle;
+                                enabled: !item.in-target-group;
+                                has-icon: item.in-target-group;
+                                icon-name: IconName.check;
+                                compact: true;
+                                muted: !(row-active || item.in-target-group);
+                                y: (parent.height - self.height) / 2;
+                                clicked => { PathingStore.add-path-to-group(item.file-path); }
+                            }
+                            run-btn := BgiButton {
+                                width: 28px;
+                                variant: (PathingStore.pathing-running && item.active) ? ButtonVariant.danger : (row-active ? ButtonVariant.soft-blue : ButtonVariant.ghost);
+                                has-icon: true;
+                                icon-name: (PathingStore.pathing-running && item.active) ? IconName.stop : IconName.play;
+                                tooltip: (PathingStore.pathing-running && item.active) ? "停止运行" : "立即运行";
+                                compact: true;
+                                muted: !(row-active || (PathingStore.pathing-running && item.active));
+                                y: (parent.height - self.height) / 2;
+                                clicked => {
+                                    if PathingStore.pathing-running && item.active {
+                                        PathingStore.stop-pathing();
+                                    } else {
+                                        PathingStore.start-single-path(item.file-path);
+                                    }
                                 }
                             }
                         }
@@ -251,23 +296,23 @@ export component PathingPage inherits VerticalLayout {
                 }
             }
         }
-    }
 
-    if PathingStore.path-items.length == 0 : BgiEmptyState {
-        vertical-stretch: 1;
-        title: (PathingStore.path-search-filter != "" || PathingStore.path-group-idx != 0 || PathingStore.path-folder-idx != 0 || PathingStore.path-only-unadded) ? "未找到匹配的采集路线" : "还没有采集路线";
-        description: (PathingStore.path-search-filter != "" || PathingStore.path-group-idx != 0 || PathingStore.path-folder-idx != 0 || PathingStore.path-only-unadded) ? "尝试清空搜索词或调整大类、目录与筛选条件。" : "去「在线仓库」一键下载社区路线，或展开上方选项导入本地文件。";
-        icon-name: (PathingStore.path-search-filter != "" || PathingStore.path-group-idx != 0 || PathingStore.path-folder-idx != 0 || PathingStore.path-only-unadded) ? IconName.search : IconName.folder;
-        action-label: (PathingStore.path-search-filter != "" || PathingStore.path-group-idx != 0 || PathingStore.path-folder-idx != 0 || PathingStore.path-only-unadded) ? "清除筛选" : "去在线仓库下载";
-        action-clicked => {
-            if PathingStore.path-search-filter != "" || PathingStore.path-group-idx != 0 || PathingStore.path-folder-idx != 0 || PathingStore.path-only-unadded {
-                PathingStore.path-search-filter = "";
-                PathingStore.path-group-idx = 0;
-                PathingStore.path-folder-idx = 0;
-                PathingStore.path-only-unadded = false;
-                PathingStore.path-filter-changed();
-            } else {
-                root.open-repo-tab();
+        BgiEmptyState {
+            visible: PathingStore.path-items.length == 0;
+            width: 100%;
+            height: 100%;
+            title: (PathingStore.path-search-filter != "" || PathingStore.path-only-unadded) ? "未找到匹配的采集路线" : "还没有采集路线";
+            description: (PathingStore.path-search-filter != "" || PathingStore.path-only-unadded) ? "尝试清空搜索词或取消筛选。" : "去「在线仓库」一键下载社区路线，或展开上方选项导入本地文件。";
+            icon-name: (PathingStore.path-search-filter != "" || PathingStore.path-only-unadded) ? IconName.search : IconName.folder;
+            action-label: (PathingStore.path-search-filter != "" || PathingStore.path-only-unadded) ? "清除筛选" : "去在线仓库下载";
+            action-clicked => {
+                if PathingStore.path-search-filter != "" || PathingStore.path-only-unadded {
+                    PathingStore.path-search-filter = "";
+                    PathingStore.path-only-unadded = false;
+                    PathingStore.path-filter-changed();
+                } else {
+                    root.open-repo-tab();
+                }
             }
         }
     }

@@ -156,11 +156,53 @@ pub(super) fn wire_tasks(
             if let Some(w) = w_weak.upgrade() {
                 let mut st = super::try_borrow_state!(st, "tasks.move_one_dragon_step");
                 let mut cfg = build_one_dragon_config(&w, &st);
-                let Some((f, t)) = swap_step_indices(from, to, cfg.steps.len()) else {
+                if !reorder_steps(&mut cfg.steps, from, to) {
+                    return;
+                }
+                st.send_cmd_silent("调整一条龙顺序", CoreCommand::SetOneDragonConfig(cfg));
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<TasksStore>().on_add_one_dragon_step(move |key| {
+            if let Some(w) = w_weak.upgrade() {
+                let Some(kind) = bgi_control::OneDragonStepKind::from_builtin_key(&key) else {
                     return;
                 };
-                cfg.steps.swap(f, t);
-                st.send_cmd_silent("调整一条龙顺序", CoreCommand::SetOneDragonConfig(cfg));
+                let mut st = super::try_borrow_state!(st, "tasks.add_one_dragon_step");
+                let mut cfg = build_one_dragon_config(&w, &st);
+                let next_n = cfg.steps.len() + 1;
+                let mut id = format!("{key}_{next_n}");
+                let mut suffix = next_n;
+                while cfg.steps.iter().any(|s| s.id == id) {
+                    suffix += 1;
+                    id = format!("{key}_{suffix}");
+                }
+                cfg.steps.push(bgi_control::OneDragonStepItem {
+                    id,
+                    name: kind.default_name(),
+                    kind,
+                    enabled: true,
+                });
+                st.send_cmd_silent("添加一条龙步骤", CoreCommand::SetOneDragonConfig(cfg));
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<TasksStore>().on_remove_one_dragon_step(move |id| {
+            if let Some(w) = w_weak.upgrade() {
+                let mut st = super::try_borrow_state!(st, "tasks.remove_one_dragon_step");
+                let mut cfg = build_one_dragon_config(&w, &st);
+                let before = cfg.steps.len();
+                cfg.steps.retain(|s| s.id != id.as_str());
+                if cfg.steps.len() == before {
+                    return;
+                }
+                st.send_cmd_silent("移除一条龙步骤", CoreCommand::SetOneDragonConfig(cfg));
             }
         });
     }
@@ -455,11 +497,7 @@ pub(super) fn wire_tasks(
     // Misc tasks
     {
         let st = state.clone();
-        let w_weak = window.as_weak();
         window.on_start_salvage_preview(move || {
-            if let Some(w) = w_weak.upgrade() {
-                w.set_tasks_sub_tab(4);
-            }
             let mut st = super::try_borrow_state!(st, "tasks.start_salvage_preview");
             st
                 .send_cmd("圣遗物分解预览", CoreCommand::StartArtifactSalvagePreview);
@@ -496,38 +534,6 @@ pub(super) fn wire_tasks(
                 "确认分解",
                 true,
             );
-        });
-    }
-    {
-        let st = state.clone();
-        window.global::<TasksStore>().on_probe_character_profile(move || {
-            let mut st = super::try_borrow_state!(st, "tasks.probe_character_profile");
-            st
-                .send_cmd("识别角色总览", CoreCommand::ProbeCharacterProfile);
-        });
-    }
-    {
-        let st = state.clone();
-        window.global::<TasksStore>().on_probe_weapon_details(move || {
-            let mut st = super::try_borrow_state!(st, "tasks.probe_weapon_details");
-            st
-                .send_cmd("识别武器详情", CoreCommand::ProbeWeaponDetails);
-        });
-    }
-    {
-        let st = state.clone();
-        window.global::<TasksStore>().on_probe_talent_details(move || {
-            let mut st = super::try_borrow_state!(st, "tasks.probe_talent_details");
-            st
-                .send_cmd("识别天赋详情", CoreCommand::ProbeTalentDetails);
-        });
-    }
-    {
-        let st = state.clone();
-        window.global::<TasksStore>().on_probe_character_attributes(move || {
-            let mut st = super::try_borrow_state!(st, "tasks.probe_character_attributes");
-            st
-                .send_cmd("识别角色属性", CoreCommand::ProbeCharacterAttributes);
         });
     }
     {
@@ -621,16 +627,21 @@ fn can_start_auto_domain(domain_name: &str) -> bool {
     !domain_name.trim().is_empty()
 }
 
-fn swap_step_indices(from: i32, to: i32, len: usize) -> Option<(usize, usize)> {
-    let f = usize::try_from(from).ok()?;
-    let t = usize::try_from(to).ok()?;
-    (f < len && t < len).then_some((f, t))
+fn reorder_steps<T>(steps: &mut Vec<T>, from: i32, to: i32) -> bool {
+    let Ok(f) = usize::try_from(from) else { return false };
+    let Ok(t) = usize::try_from(to) else { return false };
+    if f >= steps.len() || t >= steps.len() || f == t {
+        return false;
+    }
+    let item = steps.remove(f);
+    steps.insert(t, item);
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        can_start_auto_domain, parse_guardian_slot, resolve_fight_strategy_name, swap_step_indices,
+        can_start_auto_domain, parse_guardian_slot, reorder_steps, resolve_fight_strategy_name,
     };
 
     #[test]
@@ -652,10 +663,15 @@ mod tests {
     }
 
     #[test]
-    fn swap_step_indices_and_domain_guard_validate_inputs() {
-        assert_eq!(swap_step_indices(-1, 1, 3), None);
-        assert_eq!(swap_step_indices(0, 3, 3), None);
-        assert_eq!(swap_step_indices(0, 2, 3), Some((0, 2)));
+    fn reorder_steps_uses_remove_insert_and_domain_guard_validates_inputs() {
+        let mut items = vec!["A", "B", "C", "D"];
+        assert!(!reorder_steps(&mut items, -1, 1));
+        assert!(!reorder_steps(&mut items, 0, 4));
+        assert!(!reorder_steps(&mut items, 2, 2));
+        assert!(reorder_steps(&mut items, 0, 2));
+        assert_eq!(items, vec!["B", "C", "A", "D"]);
+        assert!(reorder_steps(&mut items, 3, 1));
+        assert_eq!(items, vec!["B", "D", "C", "A"]);
         assert!(!can_start_auto_domain(""));
         assert!(!can_start_auto_domain("   "));
         assert!(can_start_auto_domain("华池岩岫"));

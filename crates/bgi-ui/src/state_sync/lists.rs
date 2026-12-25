@@ -1,5 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -7,12 +7,12 @@ use bgi_control::{JsScriptSummary, UiSnapshot};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{
-    AppWindow, GroupProjectItem, JsScriptItem, KeyMouseScriptItem, PathItem, PathingStore,
-    ScriptGroupItem, ScriptGroupStore, ScriptsStore, UiState,
+    AppWindow, GroupProjectItem, JsScriptItem, PathingStore, PathingTreeRow, ScriptGroupItem,
+    ScriptGroupStore, ScriptsStore, UiState,
 };
 use super::{
     format_js_display_and_desc, format_repo_display_name, matches_all_tokens, path_parent_dir,
-    repo_parent_group, PathingSkipKind, ProjectKind,
+    PathingSkipKind, ProjectKind,
 };
 
 pub(crate) fn sync_script_groups_to_window(w: &AppWindow, st: &mut UiState, snap: &UiSnapshot) {
@@ -155,19 +155,11 @@ pub(crate) struct ScriptGroupsKey {
     pub(crate) selected_group_name: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PathFoldersKey {
-    pub(crate) paths_hash: u64,
-    pub(crate) group_idx: i32,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JsFilterKey {
     pub total_count: usize,
     pub content_hash: u64,
     pub query: String,
-    pub only_unadded: bool,
-    pub only_has_settings: bool,
     pub active_script: String,
 }
 
@@ -176,9 +168,8 @@ pub(crate) struct PathsFilterKey {
     pub total_count: usize,
     pub paths_hash: u64,
     pub group_hash: u64,
+    pub expand_version: u64,
     pub query: String,
-    pub group_idx: i32,
-    pub folder_idx: i32,
     pub only_unadded: bool,
     pub active_path: String,
 }
@@ -219,14 +210,10 @@ pub(crate) fn sync_js_scripts_to_window(
         s.version.hash(&mut hasher);
         s.has_settings.hash(&mut hasher);
     }
-    let only_unadded = w.global::<ScriptsStore>().get_js_only_unadded();
-    let only_has_settings = w.global::<ScriptsStore>().get_js_only_has_settings();
     let key = JsFilterKey {
         total_count: snap.js_scripts.len(),
         content_hash: hasher.finish(),
         query: query.clone(),
-        only_unadded,
-        only_has_settings,
         active_script: active_script.to_string(),
     };
     if !force && st.last_js_key.as_ref() == Some(&key) {
@@ -261,8 +248,8 @@ pub(crate) fn sync_js_scripts_to_window(
                 &display_name,
                 &clean_desc,
                 in_group,
-                only_unadded,
-                only_has_settings,
+                false,
+                false,
                 &query,
             ) {
                 return None;
@@ -287,83 +274,79 @@ pub(crate) fn sync_js_scripts_to_window(
     w.global::<ScriptsStore>().set_js_scripts(ModelRc::from(Rc::new(VecModel::from(js_items))));
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct KmFilterKey {
-    pub content_hash: u64,
-    pub target_group: String,
-    pub query: String,
+#[derive(Default)]
+struct PathTreeNode {
+    subdirs: std::collections::BTreeMap<String, PathTreeNode>,
+    leaves: Vec<PathingTreeRow>,
+    total_leaves: usize,
 }
 
-pub(crate) fn sync_key_mouse_scripts_to_window(
-    w: &AppWindow,
-    st: &mut UiState,
-    snap: &UiSnapshot,
-    force: bool,
-) {
-    let query = w
-        .global::<ScriptsStore>()
-        .get_km_search_filter()
-        .to_lowercase();
-    let target_group_name = w
-        .global::<PathingStore>()
-        .get_path_target_group()
-        .to_string();
-    let target_group = snap
-        .script_groups
-        .iter()
-        .find(|g| g.name == target_group_name);
-    let mut hasher = DefaultHasher::new();
-    for name in &snap.key_mouse_scripts {
-        name.hash(&mut hasher);
-    }
-    if let Some(g) = target_group {
-        for p in &g.projects {
-            if ProjectKind::parse(&p.project_type) == ProjectKind::KeyMouse {
-                p.name.hash(&mut hasher);
-            }
+impl PathTreeNode {
+    fn insert_leaf(&mut self, parts: &[&str], row: PathingTreeRow) {
+        self.total_leaves += 1;
+        if let Some((first, rest)) = parts.split_first() {
+            self.subdirs
+                .entry((*first).to_string())
+                .or_default()
+                .insert_leaf(rest, row);
+        } else {
+            self.leaves.push(row);
         }
     }
-    let key = KmFilterKey {
-        content_hash: hasher.finish(),
-        target_group: target_group_name,
-        query: query.clone(),
-    };
-    if !force && st.last_km_key.as_ref() == Some(&key) {
-        return;
-    }
-    st.last_km_key = Some(key);
+}
 
-    let mut in_group_set = HashSet::new();
-    if let Some(g) = target_group {
-        for p in &g.projects {
-            if ProjectKind::parse(&p.project_type) == ProjectKind::KeyMouse {
-                in_group_set.insert(p.name.as_str());
-                if let Some(stem) = p.name.strip_suffix(".json") {
-                    in_group_set.insert(stem);
-                }
+pub(crate) fn build_pathing_tree_rows(
+    leaves: Vec<(String, PathingTreeRow)>,
+    expanded_dirs: &HashSet<String>,
+    auto_expand: bool,
+) -> Vec<PathingTreeRow> {
+    let mut root = PathTreeNode::default();
+    for (dir, row) in leaves {
+        let parts: Vec<&str> = dir.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+        root.insert_leaf(&parts, row);
+    }
+
+    fn flatten(
+        node: &PathTreeNode,
+        prefix: &str,
+        depth: i32,
+        expanded_dirs: &HashSet<String>,
+        auto_expand: bool,
+        out: &mut Vec<PathingTreeRow>,
+    ) {
+        for (dir_name, child) in &node.subdirs {
+            let path_key = if prefix.is_empty() {
+                dir_name.clone()
+            } else {
+                format!("{prefix}/{dir_name}")
+            };
+            let expanded = auto_expand || expanded_dirs.contains(&path_key);
+            out.push(PathingTreeRow {
+                is_dir: true,
+                depth,
+                expanded,
+                child_count: child.total_leaves as i32,
+                path_key: SharedString::from(path_key.as_str()),
+                name: SharedString::from(dir_name.as_str()),
+                file_path: SharedString::new(),
+                folder: SharedString::new(),
+                skipped_text: SharedString::new(),
+                active: false,
+                in_target_group: false,
+            });
+            if expanded {
+                flatten(child, &path_key, depth + 1, expanded_dirs, auto_expand, out);
             }
+        }
+        for mut leaf in node.leaves.clone() {
+            leaf.depth = depth;
+            out.push(leaf);
         }
     }
 
-    let items: Vec<KeyMouseScriptItem> = snap
-        .key_mouse_scripts
-        .iter()
-        .filter_map(|name| {
-            if !query.is_empty() && !matches_all_tokens(name, &query) {
-                return None;
-            }
-            let in_group = in_group_set.contains(name.as_str())
-                || name
-                    .strip_suffix(".json")
-                    .is_some_and(|stem| in_group_set.contains(stem));
-            Some(KeyMouseScriptItem {
-                name: SharedString::from(name.as_str()),
-                in_target_group: in_group,
-            })
-        })
-        .collect();
-    w.global::<ScriptsStore>()
-        .set_key_mouse_items(ModelRc::from(Rc::new(VecModel::from(items))));
+    let mut out = Vec::with_capacity(root.subdirs.len() + root.leaves.len());
+    flatten(&root, "", 0, expanded_dirs, auto_expand, &mut out);
+    out
 }
 
 pub(crate) fn sync_paths_to_window(
@@ -380,8 +363,6 @@ pub(crate) fn sync_paths_to_window(
     } else {
         w.global::<PathingStore>().get_path_search_filter().to_lowercase()
     };
-    let raw_group_idx = w.global::<PathingStore>().get_path_group_idx();
-    let raw_folder_idx = w.global::<PathingStore>().get_path_folder_idx();
     let only_unadded = w.global::<PathingStore>().get_path_only_unadded();
     let active = snap.active_path_file.as_deref().unwrap_or("");
     let target_group_name = w.global::<PathingStore>().get_path_target_group().to_string();
@@ -408,68 +389,13 @@ pub(crate) fn sync_paths_to_window(
         p.skipped_actions.hash(&mut paths_hasher);
     }
     let paths_hash = paths_hasher.finish();
-    let folders_cache_key = PathFoldersKey { paths_hash, group_idx: raw_group_idx };
-    if force || st.last_path_folders_key != Some(folders_cache_key) {
-        let mut groups = BTreeSet::new();
-        for p in &snap.paths {
-            let dir = path_parent_dir(&p.file_path);
-            let grp = repo_parent_group(dir);
-            if !grp.is_empty() {
-                groups.insert(grp.to_string());
-            }
-        }
-        st.path_groups_cache = groups.into_iter().collect();
-        let clamped_grp = raw_group_idx.clamp(0, st.path_groups_cache.len() as i32);
-        if clamped_grp != raw_group_idx {
-            w.global::<PathingStore>().set_path_group_idx(clamped_grp);
-        }
-        let mut grp_opts = Vec::with_capacity(st.path_groups_cache.len() + 1);
-        grp_opts.push(SharedString::from("全部大类"));
-        for g in &st.path_groups_cache {
-            grp_opts.push(SharedString::from(g.as_str()));
-        }
-        w.global::<PathingStore>().set_path_group_options(ModelRc::from(Rc::new(VecModel::from(grp_opts))));
 
-        let selected_grp = if clamped_grp > 0 {
-            st.path_groups_cache.get((clamped_grp - 1) as usize).map(String::as_str)
-        } else {
-            None
-        };
-        let mut folders = BTreeSet::new();
-        for p in &snap.paths {
-            let dir = path_parent_dir(&p.file_path);
-            if dir.is_empty() {
-                continue;
-            }
-            if let Some(target_grp) = selected_grp
-                && repo_parent_group(dir) != target_grp
-            {
-                continue;
-            }
-            folders.insert(dir.to_string());
-        }
-        st.path_folders_cache = folders.into_iter().collect();
-        let mut folder_opts = Vec::with_capacity(st.path_folders_cache.len() + 1);
-        folder_opts.push(SharedString::from("全部目录"));
-        for f in &st.path_folders_cache {
-            folder_opts.push(SharedString::from(f.as_str()));
-        }
-        w.global::<PathingStore>().set_path_folder_options(ModelRc::from(Rc::new(VecModel::from(folder_opts))));
-        st.last_path_folders_key = Some(PathFoldersKey { paths_hash, group_idx: clamped_grp });
-    }
-
-    let group_idx = raw_group_idx.clamp(0, st.path_groups_cache.len() as i32);
-    let folder_idx = raw_folder_idx.clamp(0, st.path_folders_cache.len() as i32);
-    if folder_idx != raw_folder_idx {
-        w.global::<PathingStore>().set_path_folder_idx(folder_idx);
-    }
     let key = PathsFilterKey {
         total_count: snap.paths.len(),
         paths_hash,
         group_hash,
+        expand_version: st.pathing_expand_version,
         query: query.clone(),
-        group_idx,
-        folder_idx,
         only_unadded,
         active_path: active.to_string(),
     };
@@ -477,18 +403,7 @@ pub(crate) fn sync_paths_to_window(
         return;
     }
     st.last_paths_key = Some(key);
-    st.last_path_target_group = target_group_name.clone();
-
-    let selected_group = if group_idx > 0 {
-        st.path_groups_cache.get((group_idx - 1) as usize).map(String::as_str)
-    } else {
-        None
-    };
-    let selected_folder = if folder_idx > 0 {
-        st.path_folders_cache.get((folder_idx - 1) as usize).map(String::as_str)
-    } else {
-        None
-    };
+    st.last_path_target_group = target_group_name;
 
     let mut group_path_exact = HashSet::new();
     let mut group_path_any_dir = HashSet::new();
@@ -503,21 +418,11 @@ pub(crate) fn sync_paths_to_window(
             }
         }
     }
-    let items: Vec<PathItem> = snap
+    let leaves: Vec<(String, PathingTreeRow)> = snap
         .paths
         .iter()
         .filter_map(|p| {
             let dir = path_parent_dir(&p.file_path);
-            if let Some(target_grp) = selected_group
-                && repo_parent_group(dir) != target_grp
-            {
-                return None;
-            }
-            if let Some(target_dir) = selected_folder
-                && dir != target_dir
-            {
-                return None;
-            }
             let display_name = format_repo_display_name(p.name.as_str());
             let in_group = path_in_target_group(
                 dir,
@@ -535,23 +440,33 @@ pub(crate) fn sync_paths_to_window(
                     return None;
                 }
             }
-            Some(PathItem {
-            name: SharedString::from(display_name),
-            file_path: SharedString::from(p.file_path.as_str()),
-            folder: SharedString::from(dir),
-            in_target_group: in_group,
-            skipped_text: SharedString::from(format_skipped_actions(&p.skipped_actions)),
-            active: p.file_path == active,
-        })
+            Some((
+                dir.to_string(),
+                PathingTreeRow {
+                    is_dir: false,
+                    depth: 0,
+                    expanded: false,
+                    child_count: 0,
+                    path_key: SharedString::from(p.file_path.as_str()),
+                    name: SharedString::from(display_name),
+                    file_path: SharedString::from(p.file_path.as_str()),
+                    folder: SharedString::from(dir),
+                    in_target_group: in_group,
+                    skipped_text: SharedString::from(format_skipped_actions(&p.skipped_actions)),
+                    active: p.file_path == active,
+                },
+            ))
         })
         .collect();
-    let shown = items.len();
+    let shown = leaves.len();
+    let rows = build_pathing_tree_rows(leaves, &st.expanded_pathing_dirs, !query.is_empty());
     w.global::<PathingStore>().set_path_count_text(SharedString::from(format!(
         "共 {} / {} 条",
         shown,
         snap.paths.len()
     )));
-    w.global::<PathingStore>().set_path_items(ModelRc::from(Rc::new(VecModel::from(items))));
+    w.global::<PathingStore>()
+        .set_path_items(ModelRc::from(Rc::new(VecModel::from(rows))));
 }
 
 pub(super) fn path_in_target_group(
@@ -669,5 +584,64 @@ mod tests {
             false,
             "不存在"
         ));
+    }
+
+    fn mk_leaf(dir: &str, name: &str) -> (String, PathingTreeRow) {
+        let file_path = if dir.is_empty() {
+            format!("{name}.json")
+        } else {
+            format!("{dir}/{name}.json")
+        };
+        (
+            dir.to_string(),
+            PathingTreeRow {
+                is_dir: false,
+                depth: 0,
+                expanded: false,
+                child_count: 0,
+                path_key: SharedString::from(file_path.as_str()),
+                name: SharedString::from(name),
+                file_path: SharedString::from(file_path.as_str()),
+                folder: SharedString::from(dir),
+                skipped_text: SharedString::new(),
+                active: false,
+                in_target_group: false,
+            },
+        )
+    }
+
+    #[test]
+    fn build_pathing_tree_rows_collapses_expands_and_auto_expands_on_search() {
+        let leaves = vec![
+            mk_leaf("蒙德/风龙废墟", "route_1"),
+            mk_leaf("蒙德/风龙废墟", "route_2"),
+            mk_leaf("璃月", "route_3"),
+        ];
+
+        // 1. Default collapsed: only top-level dirs visible
+        let collapsed = build_pathing_tree_rows(leaves.clone(), &HashSet::new(), false);
+        assert_eq!(collapsed.len(), 2);
+        assert!(collapsed[0].is_dir && collapsed[0].name == "璃月" && collapsed[0].child_count == 1 && !collapsed[0].expanded);
+        assert!(collapsed[1].is_dir && collapsed[1].name == "蒙德" && collapsed[1].child_count == 2 && !collapsed[1].expanded);
+
+        // 2. Expanding 蒙德 reveals nested subdir 风龙废墟 (still collapsed)
+        let mut expanded = HashSet::new();
+        expanded.insert("蒙德".to_string());
+        let mid = build_pathing_tree_rows(leaves.clone(), &expanded, false);
+        assert_eq!(mid.len(), 3);
+        assert_eq!(mid[1].name.as_str(), "蒙德");
+        assert!(mid[1].expanded);
+        assert_eq!(mid[2].name.as_str(), "风龙废墟");
+        assert_eq!(mid[2].depth, 1);
+        assert!(!mid[2].expanded);
+
+        // 3. Auto-expand (search active) flattens all ancestors and leaves with depths
+        let auto = build_pathing_tree_rows(leaves, &HashSet::new(), true);
+        assert_eq!(auto.len(), 6); // 璃月, route_3, 蒙德, 风龙废墟, route_1, route_2
+        assert_eq!(auto[0].name.as_str(), "璃月");
+        assert_eq!(auto[1].name.as_str(), "route_3");
+        assert_eq!(auto[1].depth, 1);
+        assert_eq!(auto[4].name.as_str(), "route_1");
+        assert_eq!(auto[4].depth, 2);
     }
 }

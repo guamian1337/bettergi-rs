@@ -6,7 +6,7 @@ import { PathingPage } from "pathing.slint";
 import { ScriptsPage } from "scripts.slint";
 
 export component ResourcesPage inherits VerticalLayout {
-    // 0=在线仓库, 1=采集路线, 2=自动化脚本, 3=键鼠宏
+    // 0=在线仓库, 1=采集路线, 2=自动化脚本
     in-out property <int> sub-tab: 0;
     in property <string> current-group-name: "";
 
@@ -40,11 +40,6 @@ export component ResourcesPage inherits VerticalLayout {
                 active: root.sub-tab == 2;
                 clicked => { root.select-sub-tab(2); }
             }
-            BgiSubTab {
-                label: "键鼠宏";
-                active: root.sub-tab == 3;
-                clicked => { root.select-sub-tab(3); }
-            }
         }
         Rectangle { horizontal-stretch: 1; }
         if root.current-group-name != "" && root.width >= Theme.bp-compact : BgiBadge {
@@ -52,12 +47,6 @@ export component ResourcesPage inherits VerticalLayout {
             text-color: Theme.text-secondary;
             bg-color: Theme.bg-card-alt;
             max-width: 220px;
-            y: (parent.height - self.height) / 2;
-        }
-        if ScriptsStore.key-mouse-recording && root.sub-tab != 3 : BgiBadge {
-            label: "键鼠录制中...";
-            text-color: Theme.text-red;
-            bg-color: Theme.soft-red;
             y: (parent.height - self.height) / 2;
         }
         if ScriptsStore.active-script-name != "" && root.sub-tab != 2 : HorizontalLayout {
@@ -98,15 +87,6 @@ export component ResourcesPage inherits VerticalLayout {
     if root.sub-tab == 2 : ScriptsPage {
         vertical-stretch: 1;
         embedded: true;
-        sub-tab: 0;
-        open-groups-tab(g) => { root.open-groups-tab(g); }
-        open-repo-tab => { root.select-sub-tab(0); }
-    }
-
-    if root.sub-tab == 3 : ScriptsPage {
-        vertical-stretch: 1;
-        embedded: true;
-        sub-tab: 1;
         open-groups-tab(g) => { root.open-groups-tab(g); }
         open-repo-tab => { root.select-sub-tab(0); }
     }

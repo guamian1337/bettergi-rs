@@ -3,13 +3,12 @@ import {
     ButtonVariant,
     IconName,
     LogItem,
-    PathItem,
+    PathingTreeRow,
     ScriptGroupItem,
     GroupProjectItem,
     JsScriptItem,
-    KeyMouseScriptItem,
     AddProjectCandidateItem,
-    RepoItem,
+    RepoTreeRow,
     HotkeyItem,
     CommandPaletteItem,
     LeaseItem,
@@ -34,13 +33,12 @@ export {
     ButtonVariant,
     IconName,
     LogItem,
-    PathItem,
+    PathingTreeRow,
     ScriptGroupItem,
     GroupProjectItem,
     JsScriptItem,
-    KeyMouseScriptItem,
     AddProjectCandidateItem,
-    RepoItem,
+    RepoTreeRow,
     HotkeyItem,
     CommandPaletteItem,
     LeaseItem,
@@ -227,7 +225,6 @@ export component AppWindow inherits Window {
     in-out property <int> active-tab: 0;
     in-out property <int> triggers-sub-tab: 0;
     in-out property <int> tasks-sub-tab: 0;
-    in-out property <int> scripts-sub-tab: 0;
     in-out property <int> capture-sub-tab: 0;
     in-out property <int> settings-sub-tab: 0;
 
@@ -278,7 +275,7 @@ export component AppWindow inherits Window {
 
     // Callbacks (Settings)
 
-    private property <bool> any-modal-open: ModalStore.command-palette-open || ModalStore.confirm-dialog-open || ModalStore.settings-modal-open || ModalStore.repo-uri-modal-open || ModalStore.group-name-modal-open || ModalStore.km-rename-modal-open || ModalStore.unsub-modal-open || ModalStore.add-project-modal-open;
+    private property <bool> any-modal-open: ModalStore.command-palette-open || ModalStore.confirm-dialog-open || ModalStore.settings-modal-open || ModalStore.repo-uri-modal-open || ModalStore.group-name-modal-open || ModalStore.unsub-modal-open || ModalStore.add-project-modal-open;
 
     // Top-level FocusScope intercepts Ctrl+K globally (guarded when capturing hotkeys)
     FocusScope {
@@ -332,11 +329,6 @@ export component AppWindow inherits Window {
                 if ModalStore.group-name-modal-open {
                     ModalStore.group-name-modal-draft = "";
                     ModalStore.group-name-modal-open = false;
-                    return accept;
-                }
-                if ModalStore.km-rename-modal-open {
-                    ModalStore.km-rename-modal-draft = "";
-                    ModalStore.km-rename-modal-open = false;
                     return accept;
                 }
                 if ModalStore.unsub-modal-open {
@@ -823,19 +815,14 @@ export component AppWindow inherits Window {
             if root.active-tab == 3 || root.active-tab == 5 || root.active-tab == 6 : ResourcesPage {
                 width: 100%; height: 100%;
                 sub-tab: root.active-tab == 3 ? 0 :
-                         (root.active-tab == 6 ? 1 :
-                         (root.scripts-sub-tab == 1 ? 3 : 2));
+                         (root.active-tab == 6 ? 1 : 2);
                 current-group-name: ScriptGroupStore.selected-group-name;
                 select-sub-tab(t) => {
                     if t == 0 {
                         root.active-tab = 3;
                     } else if t == 1 {
                         root.active-tab = 6;
-                    } else if t == 2 {
-                        root.scripts-sub-tab = 0;
-                        root.active-tab = 5;
                     } else {
-                        root.scripts-sub-tab = 1;
                         root.active-tab = 5;
                     }
                 }
@@ -844,7 +831,6 @@ export component AppWindow inherits Window {
                     if cat == "地图追踪" {
                         root.active-tab = 6;
                     } else if cat == "自动化脚本" {
-                        root.scripts-sub-tab = 0;
                         root.active-tab = 5;
                     } else if cat == "战斗策略" {
                         root.active-tab = 2;
@@ -871,11 +857,7 @@ export component AppWindow inherits Window {
                         root.active-tab = 3;
                     } else if t == 1 {
                         root.active-tab = 6;
-                    } else if t == 2 {
-                        root.scripts-sub-tab = 0;
-                        root.active-tab = 5;
                     } else {
-                        root.scripts-sub-tab = 1;
                         root.active-tab = 5;
                     }
                 }

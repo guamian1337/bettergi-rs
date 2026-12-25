@@ -29,14 +29,25 @@ use slint::{Color, SharedString};
 use crate::LogItem;
 
 pub(crate) use lists::{
-    sync_js_scripts_to_window, sync_key_mouse_scripts_to_window, sync_paths_to_window,
-    sync_script_groups_to_window, JsFilterKey, KmFilterKey, PathFoldersKey, PathsFilterKey,
-    ScriptGroupsKey,
+    build_pathing_tree_rows, sync_js_scripts_to_window, sync_paths_to_window,
+    sync_script_groups_to_window, JsFilterKey, PathsFilterKey, ScriptGroupsKey,
 };
 pub(crate) use logs::{sync_logs_to_window, sync_raw_keys_to_window, LogFilterKey, LogsFilterKey};
 pub(crate) use repo_model::{
-    sync_repo_entries_to_window, RepoEntriesMeta, RepoFilterKey, RepoFilteredModel, RepoFoldersKey, RepoSubMeta,
+    sync_repo_entries_to_window, RepoEntriesMeta, RepoFilterKey, RepoFilteredModel, RepoSubMeta,
 };
+
+pub(crate) const BUILTIN_DAILY_ITEMS: &[(&str, &str)] = &[
+    ("ClaimMail", "领取邮件"),
+    ("CraftCondensedResin", "合成浓缩树脂"),
+    ("Expedition", "探索派遣"),
+    ("AutoDomain", "自动秘境"),
+    ("AutoBoss", "自动首领讨伐"),
+    ("AutoStygian", "幽境危战"),
+    ("AutoLeyLine", "自动地脉花"),
+    ("ClaimDailyRewards", "领取每日奖励"),
+    ("SereniteaPot", "尘歌壶领宝钱"),
+];
 pub(crate) use snapshot::{apply_snapshot, WindowTitleKey};
 pub(self) use config_drafts::hydrate_config_drafts;
 
@@ -49,6 +60,7 @@ pub(crate) enum ProjectKind {
     Combat,
     Tcg,
     OneDragon,
+    Builtin,
     Other,
 }
 
@@ -61,6 +73,7 @@ impl ProjectKind {
             "combat" => Self::Combat,
             "tcg" => Self::Tcg,
             "onedragon" | "one_dragon" => Self::OneDragon,
+            "builtin" => Self::Builtin,
             _ => Self::Other,
         }
     }
@@ -73,6 +86,7 @@ impl ProjectKind {
             Self::Combat => "Combat",
             Self::Tcg => "Tcg",
             Self::OneDragon => "OneDragon",
+            Self::Builtin => "Builtin",
             Self::Other => "Other",
         }
     }
@@ -84,6 +98,7 @@ impl ProjectKind {
             Self::Combat => Some("战斗策略"),
             Self::Tcg => Some("七圣召唤"),
             Self::OneDragon => Some("一条龙"),
+            Self::Builtin => Some("内置日常"),
             Self::KeyMouse | Self::Other => None,
         }
     }
@@ -296,7 +311,7 @@ pub(super) fn format_repo_version(raw: &str) -> String {
     }
 }
 
-pub(super) fn repo_matches_category(e: &RepoEntrySummary, cat: i32) -> bool {
+pub(crate) fn repo_matches_category(e: &RepoEntrySummary, cat: i32) -> bool {
     match cat {
         1 => ProjectKind::parse(&e.category) == ProjectKind::Pathing,
         2 => ProjectKind::parse(&e.category) == ProjectKind::Javascript,

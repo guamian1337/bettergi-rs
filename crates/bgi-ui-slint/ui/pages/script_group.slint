@@ -14,7 +14,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
     private property <int> drag-from-proj-index: -1;
     private property <int> drag-target-idx: -1;
 
-    callback open-resources-tab(int); // 0=repo, 1=pathing, 2=scripts, 3=keymouse
+    callback open-resources-tab(int); // 0=repo, 1=pathing, 2=scripts
 
     padding: 14px;
     spacing: 12px;
@@ -44,14 +44,6 @@ export component ScriptGroupPage inherits HorizontalLayout {
                 icon-name: root.effective-collapsed ? IconName.chevron-right : IconName.chevron-down;
                 tooltip: root.effective-collapsed ? "展开合集列表" : "折叠合集列表";
                 clicked => { root.sidebar-collapsed = !root.sidebar-collapsed; }
-            }
-            if !root.effective-collapsed : BgiButton {
-                variant: ButtonVariant.ghost;
-                compact: true;
-                has-icon: true;
-                icon-name: IconName.refresh;
-                tooltip: "刷新合集列表";
-                clicked => { ScriptGroupStore.refresh-groups(); }
             }
             if !root.effective-collapsed : BgiButton {
                 label: "+ 新建";
@@ -189,83 +181,128 @@ export component ScriptGroupPage inherits HorizontalLayout {
                 }
             }
 
-            // Expandable ··· menu panel
+            // Expandable vertical grouped ··· panel
             if root.show-more-menu : Rectangle {
                 border-radius: Theme.radius-block;
                 background: Theme.bg-card-alt;
                 border-width: 1px;
                 border-color: Theme.border-subtle;
-                HorizontalLayout {
-                    padding: 8px;
-                    spacing: 6px;
-                    BgiButton {
-                        label: "重命名";
-                        variant: ButtonVariant.subtle;
-                        compact: true;
-                        y: (parent.height - self.height) / 2;
-                        clicked => {
-                            root.show-more-menu = false;
-                            ModalStore.group-name-modal-mode = "rename";
-                            ModalStore.group-name-modal-title = "重命名任务合集";
-                            ModalStore.group-name-modal-target = ScriptGroupStore.selected-group-name;
-                            ModalStore.group-name-modal-draft = ScriptGroupStore.selected-group-name;
-                            ModalStore.group-name-modal-open = true;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+
+                    // Group 1: 编辑
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "编辑";
+                            width: 40px;
+                            font-size: Theme.font-caption;
+                            font-weight: 600;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+                        BgiButton {
+                            label: "重命名";
+                            variant: ButtonVariant.subtle;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => {
+                                root.show-more-menu = false;
+                                ModalStore.group-name-modal-mode = "rename";
+                                ModalStore.group-name-modal-title = "重命名任务合集";
+                                ModalStore.group-name-modal-target = ScriptGroupStore.selected-group-name;
+                                ModalStore.group-name-modal-draft = ScriptGroupStore.selected-group-name;
+                                ModalStore.group-name-modal-open = true;
+                            }
+                        }
+                        BgiButton {
+                            label: "复制";
+                            variant: ButtonVariant.subtle;
+                            compact: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => {
+                                root.show-more-menu = false;
+                                ModalStore.group-name-modal-mode = "duplicate";
+                                ModalStore.group-name-modal-title = "复制为新合集";
+                                ModalStore.group-name-modal-target = ScriptGroupStore.selected-group-name;
+                                ModalStore.group-name-modal-draft = ScriptGroupStore.selected-group-name + " 副本";
+                                ModalStore.group-name-modal-open = true;
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Text {
+                            text: "完成后通知";
+                            font-size: Theme.font-body;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                        BgiSwitch {
+                            checked: ScriptGroupStore.selected-group-notify;
+                            a11y-label: "完成后发送消息提醒";
+                            y: (parent.height - self.height) / 2;
+                            toggled(v) => { ScriptGroupStore.set-group-notify(ScriptGroupStore.selected-group-name, v); }
                         }
                     }
-                    BgiButton {
-                        label: "复制";
-                        variant: ButtonVariant.subtle;
-                        compact: true;
-                        y: (parent.height - self.height) / 2;
-                        clicked => {
-                            root.show-more-menu = false;
-                            ModalStore.group-name-modal-mode = "duplicate";
-                            ModalStore.group-name-modal-title = "复制为新合集";
-                            ModalStore.group-name-modal-target = ScriptGroupStore.selected-group-name;
-                            ModalStore.group-name-modal-draft = ScriptGroupStore.selected-group-name + " 副本";
-                            ModalStore.group-name-modal-open = true;
+
+                    Rectangle { height: 1px; background: Theme.border-divider; }
+
+                    // Group 2: 批量
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "批量";
+                            width: 40px;
+                            font-size: Theme.font-caption;
+                            font-weight: 600;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
                         }
-                    }
-                    BgiButton {
-                        label: "全部启用";
-                        variant: ButtonVariant.subtle;
-                        compact: true;
-                        enabled: ScriptGroupStore.selected-group-projects.length > 0;
-                        y: (parent.height - self.height) / 2;
-                        clicked => { ScriptGroupStore.set-all-projects-enabled(ScriptGroupStore.selected-group-name, true); }
-                    }
-                    BgiButton {
-                        label: "全部禁用";
-                        variant: ButtonVariant.subtle;
-                        compact: true;
-                        enabled: ScriptGroupStore.selected-group-projects.length > 0;
-                        y: (parent.height - self.height) / 2;
-                        clicked => { ScriptGroupStore.set-all-projects-enabled(ScriptGroupStore.selected-group-name, false); }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                    Text {
-                        text: "完成后通知";
-                        font-size: Theme.font-body;
-                        color: Theme.text-secondary;
-                        vertical-alignment: center;
-                    }
-                    BgiSwitch {
-                        checked: ScriptGroupStore.selected-group-notify;
-                        a11y-label: "完成后发送消息提醒";
-                        y: (parent.height - self.height) / 2;
-                        toggled(v) => { ScriptGroupStore.set-group-notify(ScriptGroupStore.selected-group-name, v); }
-                    }
-                    BgiButton {
-                        label: "删除合集";
-                        variant: ButtonVariant.ghost-danger;
-                        compact: true;
-                        has-icon: true;
-                        icon-name: IconName.trash;
-                        y: (parent.height - self.height) / 2;
-                        clicked => {
-                            root.show-more-menu = false;
-                            ScriptGroupStore.delete-group(ScriptGroupStore.selected-group-name);
+                        BgiButton {
+                            label: "全部启用";
+                            variant: ButtonVariant.subtle;
+                            compact: true;
+                            enabled: ScriptGroupStore.selected-group-projects.length > 0;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { ScriptGroupStore.set-all-projects-enabled(ScriptGroupStore.selected-group-name, true); }
                         }
+                        BgiButton {
+                            label: "全部禁用";
+                            variant: ButtonVariant.subtle;
+                            compact: true;
+                            enabled: ScriptGroupStore.selected-group-projects.length > 0;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { ScriptGroupStore.set-all-projects-enabled(ScriptGroupStore.selected-group-name, false); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-divider; }
+
+                    // Group 3: 危险
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "危险";
+                            width: 40px;
+                            font-size: Theme.font-caption;
+                            font-weight: 600;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+                        BgiButton {
+                            label: "删除合集";
+                            variant: ButtonVariant.ghost-danger;
+                            compact: true;
+                            has-icon: true;
+                            icon-name: IconName.trash;
+                            y: (parent.height - self.height) / 2;
+                            clicked => {
+                                root.show-more-menu = false;
+                                ScriptGroupStore.delete-group(ScriptGroupStore.selected-group-name);
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
                     }
                 }
             }
@@ -297,7 +334,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                     background: transparent;
 
                     row-rect := Rectangle {
-                        property <bool> row-active: row-touch.has-hover || handle-touch.has-hover || row-switch.hovered || run-btn.hovered || edit-btn.hovered || del-btn.hovered || top-btn.hovered || bot-btn.hovered || log-btn.hovered || root.drag-from-idx == idx;
+                        property <bool> row-active: row-touch.has-hover || handle-touch.has-hover || row-switch.hovered || run-btn.hovered || edit-btn.hovered || del-btn.hovered || log-btn.hovered || root.drag-from-idx == idx;
 
                         x: 0px;
                         y: 0px;
@@ -398,9 +435,8 @@ export component ScriptGroupPage inherits HorizontalLayout {
                                     BgiBadge {
                                         label: proj.project-type == "Pathing" ? "采集路线" :
                                                ((proj.project-type == "Javascript" || proj.project-type == "JsScript") ? "自动化脚本" :
-                                               (proj.project-type == "KeyMouse" ? "键鼠宏" :
                                                (proj.project-type == "Combat" ? "战斗策略" :
-                                               (proj.project-type == "Builtin" ? "内置任务" : "其他任务"))));
+                                               (proj.project-type == "Builtin" ? "内置日常" : "其他任务")));
                                         bg-color: proj.running ? Theme.bg-card : Theme.bg-subtle-btn;
                                         bordered: proj.running;
                                         y: (parent.height - self.height) / 2;
@@ -428,24 +464,6 @@ export component ScriptGroupPage inherits HorizontalLayout {
                                     compact: true;
                                     y: (parent.height - self.height) / 2;
                                     clicked => { ScriptGroupStore.open-project-logs(proj.task-id); }
-                                }
-                                top-btn := BgiButton {
-                                    visible: row-active && idx > 0;
-                                    label: "置顶";
-                                    variant: ButtonVariant.ghost;
-                                    compact: true;
-                                    tooltip: "移至第一项";
-                                    y: (parent.height - self.height) / 2;
-                                    clicked => { ScriptGroupStore.move-project-to-top(ScriptGroupStore.selected-group-name, proj.index); }
-                                }
-                                bot-btn := BgiButton {
-                                    visible: row-active && idx + 1 < ScriptGroupStore.selected-group-projects.length;
-                                    label: "置底";
-                                    variant: ButtonVariant.ghost;
-                                    compact: true;
-                                    tooltip: "移至最后一项";
-                                    y: (parent.height - self.height) / 2;
-                                    clicked => { ScriptGroupStore.move-project-to-bottom(ScriptGroupStore.selected-group-name, proj.index); }
                                 }
                                 run-btn := BgiButton {
                                     variant: row-active ? ButtonVariant.soft-blue : ButtonVariant.ghost;
@@ -489,7 +507,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                 spacing: 8px;
                 BgiEmptyState {
                     title: "该任务合集暂无项目";
-                    description: "点击下方按钮从采集路线、自动化脚本或键鼠宏中批量挑选加入。";
+                    description: "点击下方按钮从采集路线、自动化脚本或内置日常中批量挑选加入。";
                     icon-name: IconName.folder;
                     action-label: "+ 添加项目";
                     action-clicked => {

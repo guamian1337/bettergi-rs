@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bgi_control::{
-    CvDebugResult, HotkeyAction, HotkeyBinding, ScriptGroupSummary, TaskOutcome, TaskReport,
+    CvDebugResult, HotkeyAction, HotkeyBinding, ScriptGroupSummary,
     TaskState, UiSnapshot, WindowCandidate,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -13,8 +13,8 @@ use crate::{AppWindow, HomeStore, HotkeyItem, LeaseItem, OneDragonStepRow, Pathi
 use super::{
     avg_ms, compute_task_progress, format_compact_timestamp, format_mask_overlay_status,
     format_status_summary, format_task_label, hotkey_action_id, hydrate_config_drafts,
-    sync_js_scripts_to_window, sync_key_mouse_scripts_to_window, sync_paths_to_window,
-    sync_repo_entries_to_window, sync_script_groups_to_window,
+    sync_js_scripts_to_window, sync_paths_to_window, sync_repo_entries_to_window,
+    sync_script_groups_to_window,
 };
 
 fn format_window_title(selected: Option<&WindowCandidate>) -> String {
@@ -96,39 +96,6 @@ fn build_window_selector_options(snap: &UiSnapshot) -> (Vec<String>, Vec<Option<
         }
     }
     (win_opts, hwnds, selected_idx)
-}
-
-fn format_task_report_summary(rep: &TaskReport) -> String {
-    let outcome = match rep.outcome {
-        TaskOutcome::Success => "成功",
-        TaskOutcome::Partial => "部分完成",
-        TaskOutcome::Failed => "失败",
-        TaskOutcome::Cancelled => "已取消",
-    };
-    let fail = rep
-        .failure
-        .as_deref()
-        .map(|f| format!("\n错误原因: {f}"))
-        .unwrap_or_default();
-    let elapsed_str = if rep.elapsed_ms >= 60_000 {
-        let secs = rep.elapsed_ms / 1000;
-        format!("{}分{:02}秒", secs / 60, secs % 60)
-    } else if rep.elapsed_ms >= 1000 {
-        format!("{:.1} 秒", rep.elapsed_ms as f64 / 1000.0)
-    } else {
-        format!("{} 毫秒", rep.elapsed_ms)
-    };
-    format!(
-        "任务：{}（#{}）  ·  结果：{}  ·  轮次：{}/{}  ·  阶段：{}  ·  耗时：{}{}",
-        rep.task_name,
-        rep.task_id,
-        outcome,
-        rep.runs_completed,
-        rep.runs_requested,
-        rep.stage,
-        elapsed_str,
-        fail
-    )
 }
 
 fn apply_shell_and_window_snapshot(
@@ -222,7 +189,6 @@ fn apply_capture_and_cv_snapshot(
     set_if_changed!(&w.global::<CaptureStore>(), get_preview_enabled, set_preview_enabled, snap.preview_enabled);
     set_if_changed!(&w.global::<CaptureStore>(), get_frame_recording, set_frame_recording, snap.frame_recording);
     set_if_changed!(&w.global::<CaptureStore>(), get_frame_replaying, set_frame_replaying, snap.frame_replaying);
-    set_if_changed!(&w.global::<ScriptsStore>(), get_key_mouse_recording, set_key_mouse_recording, snap.key_mouse_recording);
 
     let fps_text = format_capture_fps_text(snap);
     set_str_if_changed!(w.global::<ShellStore>(), get_capture_fps_text, set_capture_fps_text, fps_text);
@@ -373,37 +339,6 @@ fn apply_task_state_and_report_snapshot(
     set_if_changed!(w.global::<ShellStore>(), get_task_progress_ratio, set_task_progress_ratio, progress_ratio);
     set_str_if_changed!(w.global::<ShellStore>(), get_task_progress_detail, set_task_progress_detail, progress_detail);
 
-    // Character profile (diff-guarded so VecModel isn't rebuilt every 100ms tick)
-    if prev.is_none_or(|p| p.last_character_profile != snap.last_character_profile) {
-        if let Some(prof) = &snap.last_character_profile {
-            set_str_if_changed!(&w.global::<TasksStore>(), get_profile_captured_at, set_profile_captured_at, prof.captured_at.as_str());
-            set_str_if_changed!(&w.global::<TasksStore>(), get_profile_summary, set_profile_summary, prof.summary.as_str());
-            let details: Vec<SharedString> = prof
-                .details
-                .iter()
-                .map(|s| SharedString::from(s.as_str()))
-                .collect();
-            w.global::<TasksStore>().set_profile_details(ModelRc::from(Rc::new(VecModel::from(details))));
-        } else {
-            set_str_if_changed!(&w.global::<TasksStore>(), get_profile_captured_at, set_profile_captured_at, "");
-            set_str_if_changed!(&w.global::<TasksStore>(), get_profile_summary, set_profile_summary, "");
-            w.global::<TasksStore>().set_profile_details(ModelRc::from(Rc::new(VecModel::from(Vec::new()))));
-        }
-    }
-
-    // Task report & salvage preview report (diff-guarded)
-    if prev.is_none_or(|p| p.last_task_report != snap.last_task_report) {
-        if let Some(rep) = &snap.last_task_report {
-            set_str_if_changed!(
-                &w.global::<TasksStore>(),
-                get_last_report_summary,
-                set_last_report_summary,
-                format_task_report_summary(rep)
-            );
-        } else {
-            set_str_if_changed!(&w.global::<TasksStore>(), get_last_report_summary, set_last_report_summary, "");
-        }
-    }
     if let Some(salv) = &snap.last_salvage_preview_report {
         w.set_last_salvage_summary(SharedString::from(format!(
             "扫描页数: {} | 候选分解: {} 件 | 跳过(锁:{}, 五星:{}, 空:{}) | 停止原因: {:?}",
@@ -474,21 +409,7 @@ fn apply_groups_paths_and_scripts_snapshot(
         sync_js_scripts_to_window(w, st, snap, prev.is_none());
     }
 
-    if prev.is_none_or(|p| p.key_mouse_scripts != snap.key_mouse_scripts) {
-        let km_items: Vec<SharedString> = snap
-            .key_mouse_scripts
-            .iter()
-            .map(|s| SharedString::from(s.as_str()))
-            .collect();
-        w.global::<ScriptsStore>().set_key_mouse_scripts(ModelRc::from(Rc::new(VecModel::from(km_items))));
-    }
-    if prev.is_none_or(|p| {
-        p.key_mouse_scripts != snap.key_mouse_scripts || p.script_groups != snap.script_groups
-    }) {
-        sync_key_mouse_scripts_to_window(w, st, snap, prev.is_none());
-    }
-
-    // Pathing (cached + folder filter + count text)
+    // Pathing (cached + tree + count text)
     set_str_if_changed!(&w.global::<PathingStore>(), get_active_path_file, set_active_path_file,
         snap.active_path_file.as_deref().unwrap_or("")
     );
@@ -914,42 +835,6 @@ mod tests {
             format_capture_stats_text(&snap),
             "1920x1080 · 60.0 FPS · 8.3ms · 共 42 帧"
         );
-    }
-
-    #[test]
-    fn task_report_summary_formats_outcomes_elapsed_and_failure() {
-        let mut rep = TaskReport {
-            task_id: 7,
-            task_name: "自动秘境".to_string(),
-            outcome: TaskOutcome::Success,
-            runs_completed: 3,
-            runs_requested: 3,
-            current_index: None,
-            total_points: 0,
-            failure: None,
-            stage: "done".to_string(),
-            elapsed_ms: 850,
-        };
-        assert_eq!(
-            format_task_report_summary(&rep),
-            "任务：自动秘境（#7）  ·  结果：成功  ·  轮次：3/3  ·  阶段：done  ·  耗时：850 毫秒"
-        );
-
-        rep.outcome = TaskOutcome::Partial;
-        rep.elapsed_ms = 12_340;
-        assert!(format_task_report_summary(&rep).contains("结果：部分完成"));
-        assert!(format_task_report_summary(&rep).contains("耗时：12.3 秒"));
-
-        rep.outcome = TaskOutcome::Cancelled;
-        rep.elapsed_ms = 125_000;
-        assert!(format_task_report_summary(&rep).contains("结果：已取消"));
-        assert!(format_task_report_summary(&rep).contains("耗时：2分05秒"));
-
-        rep.outcome = TaskOutcome::Failed;
-        rep.failure = Some("画面丢失".to_string());
-        let failed = format_task_report_summary(&rep);
-        assert!(failed.contains("结果：失败"));
-        assert!(failed.ends_with("\n错误原因: 画面丢失"));
     }
 
     #[test]

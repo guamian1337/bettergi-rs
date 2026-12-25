@@ -46,6 +46,76 @@ pub(super) fn wire_repo(
     }
     {
         let st = state.clone();
+        window.global::<RepoStore>().on_cancel_update_repo(move || {
+            let mut st = super::try_borrow_state!(st, "repo.cancel_update_repo");
+            st.send_cmd("取消仓库更新", CoreCommand::CancelUpdateCenterRepo);
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<RepoStore>().on_toggle_repo_dir(move |path_key| {
+            let key = path_key.to_string();
+            let mut st = super::try_borrow_state!(st, "repo.toggle_repo_dir");
+            if !st.expanded_repo_dirs.remove(&key) {
+                st.expanded_repo_dirs.insert(key);
+            }
+            st.repo_expand_version = st.repo_expand_version.wrapping_add(1);
+            if let Some(w) = w_weak.upgrade() {
+                let snap = st.last_snapshot.clone();
+                sync_repo_entries_to_window(&w, &mut st, &snap, false);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<RepoStore>().on_subscribe_repo_dir(move |path_key| {
+            let key = path_key.to_string();
+            let prefix = format!("{key}/");
+            let mut st = super::try_borrow_state!(st, "repo.subscribe_repo_dir");
+            let cat = w_weak
+                .upgrade()
+                .map(|w| w.global::<RepoStore>().get_repo_category_filter())
+                .unwrap_or(0);
+            let matched: Vec<String> = st
+                .last_snapshot
+                .repo_catalog
+                .entries
+                .iter()
+                .filter(|e| {
+                    crate::state_sync::repo_matches_category(e, cat)
+                        && !e.subscribed
+                        && (e.parent_folder == key || e.parent_folder.starts_with(&prefix))
+                })
+                .map(|e| e.rel_path.clone())
+                .collect();
+            let paths: Vec<String> = matched
+                .into_iter()
+                .filter(|p| st.pending_repo_paths.insert(p.clone()))
+                .collect();
+            if paths.is_empty() {
+                st.set_toast(format!("目录「{key}」下无未订阅条目"), false);
+                return;
+            }
+            let count = paths.len();
+            st.repo_pending_version = st.repo_pending_version.wrapping_add(1);
+            st.send_cmd_silent(
+                "整夹订阅",
+                CoreCommand::SubscribeRepoPaths {
+                    paths,
+                    add_to_group: None,
+                },
+            );
+            st.set_toast(format!("正在订阅目录「{key}」下的 {count} 项..."), false);
+            if let Some(w) = w_weak.upgrade() {
+                let snap = st.last_snapshot.clone();
+                sync_repo_entries_to_window(&w, &mut st, &snap, false);
+            }
+        });
+    }
+    {
+        let st = state.clone();
         window.global::<RepoStore>().on_update_all_subscribed(move || {
             let mut st = super::try_borrow_state!(st, "repo.update_all_subscribed");
             st
@@ -108,18 +178,11 @@ pub(super) fn wire_repo(
                 let mut st = super::try_borrow_state!(st, "repo.repo_filter_changed");
                 let cat = w.global::<RepoStore>().get_repo_category_filter();
                 let status = w.global::<RepoStore>().get_repo_status_filter();
-                let group_idx = w.global::<RepoStore>().get_repo_group_idx();
-                let folder_idx = w.global::<RepoStore>().get_repo_folder_idx();
                 let search_cleared = w.global::<RepoStore>().get_repo_search_text().is_empty();
                 let filter_changed = st
                     .last_repo_key
                     .as_ref()
-                    .is_none_or(|k| {
-                        k.category != cat
-                            || k.status != status
-                            || k.group_idx != group_idx
-                            || k.folder_idx != folder_idx
-                    });
+                    .is_none_or(|k| k.category != cat || k.status != status);
                 if filter_changed || search_cleared {
                     st.repo_filter_due_at = None;
                     let snap = st.last_snapshot.clone();

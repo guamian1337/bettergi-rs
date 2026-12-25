@@ -1,6 +1,6 @@
 import {
-    Theme, RepoItem, ScriptGroupItem, GroupProjectItem, JsScriptItem, KeyMouseScriptItem,
-    AddProjectCandidateItem, PathItem, LogItem, LeaseItem, OneDragonStepRow, HotkeyItem,
+    Theme, RepoTreeRow, ScriptGroupItem, GroupProjectItem, JsScriptItem,
+    AddProjectCandidateItem, PathingTreeRow, LogItem, LeaseItem, OneDragonStepRow, HotkeyItem,
     CommandPaletteItem, JsSettingField,
 } from "theme.slint";
 
@@ -32,18 +32,15 @@ export global RepoStore {
     in-out property <int> repo-category-filter: 0;
     in-out property <int> repo-status-filter: 0; // 0=全部, 1=已订阅, 2=未订阅, 3=可更新
     in-out property <int> repo-selected-count: 0;
-    in-out property <[string]> repo-group-options: ["全部大类"];
-    in-out property <int> repo-group-idx: 0;
-    in-out property <[string]> repo-folder-options: ["全部目录"];
-    in-out property <int> repo-folder-idx: 0;
     in-out property <string> repo-count-text: "";
     in-out property <int> repo-alt-match-count: 0;
     in-out property <string> repo-search-text: "";
     in-out property <bool> repo-delete-local-on-unsub: false;
-    in-out property <[RepoItem]> repo-entries: [];
+    in-out property <[RepoTreeRow]> repo-entries: [];
 
     callback save-repo-config();
     callback update-repo();
+    callback cancel-update-repo();
     callback update-all-subscribed();
     callback browse-import-zip();
     callback import-repo-uri(string);
@@ -51,6 +48,8 @@ export global RepoStore {
     callback reset-repo();
     callback repo-filter-changed();
     callback repo-delete-local-toggled(bool);
+    callback toggle-repo-dir(string); // path-key
+    callback subscribe-repo-dir(string); // path-key
     callback subscribe-entry(string);
     callback subscribe-entry-to-group(string, string);
     callback unsubscribe-entry(string);
@@ -84,8 +83,6 @@ export global ScriptGroupStore {
     callback toggle-project(string, int, bool);
     callback set-all-projects-enabled(string, bool);
     callback move-project(string, int, int);
-    callback move-project-to-top(string, int);
-    callback move-project-to-bottom(string, int);
     callback edit-project(string, int);
     callback remove-project(string, int);
     callback open-project-logs(string); // task-id
@@ -95,14 +92,7 @@ export global ScriptsStore {
     in-out property <[JsScriptItem]> js-scripts: [];
     in-out property <string> js-search-filter: "";
     in-out property <string> js-count-text: "";
-    in-out property <bool> js-only-unadded: false;
-    in-out property <bool> js-only-has-settings: false;
-    in-out property <[string]> key-mouse-scripts: [];
-    in-out property <[KeyMouseScriptItem]> key-mouse-items: [];
-    in-out property <string> km-search-filter: "";
     in-out property <string> active-script-name: "";
-    in-out property <bool> key-mouse-recording: false;
-    in-out property <string> recording-save-name: "";
 
     callback refresh-js-scripts();
     callback js-filter-changed();
@@ -113,13 +103,6 @@ export global ScriptsStore {
     callback open-js-settings(string);
     callback add-js-to-group(string);
     callback add-all-filtered-js-to-group();
-    callback start-key-mouse-script(string);
-    callback start-key-mouse-recording();
-    callback stop-key-mouse-recording(string);
-    callback km-filter-changed();
-    callback add-km-to-group(string);
-    callback rename-km-script(string, string);
-    callback delete-km-script(string);
 }
 
 export global PathingStore {
@@ -129,16 +112,12 @@ export global PathingStore {
     in-out property <bool> pathing-wait-loading: false;
     in-out property <bool> pathing-auto-pick: true;
     in-out property <string> path-search-filter: "";
-    in-out property <[string]> path-group-options: ["全部大类"];
-    in-out property <int> path-group-idx: 0;
-    in-out property <[string]> path-folder-options: ["全部目录"];
-    in-out property <int> path-folder-idx: 0;
     in-out property <bool> path-only-unadded: false;
     in-out property <string> path-count-text: "";
     in-out property <string> path-target-group: "";
     in-out property <string> active-path-file: "";
     in-out property <bool> pathing-running: false;
-    in-out property <[PathItem]> path-items: [];
+    in-out property <[PathingTreeRow]> path-items: [];
 
     callback save-pathing-dir();
     callback browse-pathing-dir();
@@ -147,6 +126,8 @@ export global PathingStore {
     callback refresh-paths();
     callback save-pathing-options();
     callback path-filter-changed();
+    callback toggle-pathing-dir(string); // path-key
+    callback add-pathing-dir-to-group(string); // path-key
     callback add-path-to-group(string);
     callback add-all-filtered-paths-to-group();
     callback start-single-path(string);
@@ -256,10 +237,6 @@ export global TasksStore {
     in-out property <string> music-hold-min-ms: "80";
     in-out property <string> macro-enhance-delay-ms: "100";
     in-out property <string> macro-turn-dx: "200";
-    in-out property <string> profile-captured-at: "";
-    in-out property <string> profile-summary: "";
-    in-out property <[string]> profile-details: [];
-    in-out property <string> last-report-summary: "";
     callback refresh-fight-strategies();
     callback save-auto-fight();
     callback start-auto-fight();
@@ -271,6 +248,8 @@ export global TasksStore {
     callback start-auto-stygian();
     callback toggle-one-dragon-step(string, bool);
     callback move-one-dragon-step(int, int);
+    callback add-one-dragon-step(string); // builtin key e.g. "ClaimDailyRewards"
+    callback remove-one-dragon-step(string); // step.id
     callback save-one-dragon();
     callback start-one-dragon();
     callback save-leyline();
@@ -292,10 +271,6 @@ export global TasksStore {
     callback save-macro-config();
     callback run-enhance-artifact();
     callback run-turn-around();
-    callback probe-character-profile();
-    callback probe-weapon-details();
-    callback probe-talent-details();
-    callback probe-character-attributes();
 }
 
 export global CaptureStore {
@@ -387,10 +362,14 @@ export global ModalStore {
     in-out property <string> settings-modal-run-num: "1";
     in property <bool> settings-modal-missing-script: false;
     in property <string> settings-modal-missing-hint: "";
+    in-out property <string> settings-modal-search: "";
     in property <[JsSettingField]> settings-modal-fields: [];
     callback update-modal-field-str(int, string);
     callback update-modal-field-bool(int, bool);
     callback update-modal-field-opt(int, int);
+    callback update-modal-field-multi(int, int, bool); // (field-idx, opt-idx, checked)
+    callback settings-modal-search-changed(string);
+    callback reset-settings-modal-defaults();
     callback save-settings-modal();
     callback cancel-settings-modal();
     callback repair-missing-script();
@@ -403,12 +382,6 @@ export global ModalStore {
     in-out property <string> group-name-modal-draft: "";
     callback submit-group-name-modal(string, string, string); // (mode, target, new-name)
 
-    // Rename KeyMouse Script Modal
-    in-out property <bool> km-rename-modal-open: false;
-    in property <string> km-rename-modal-target: "";
-    in-out property <string> km-rename-modal-draft: "";
-    callback submit-km-rename-modal(string, string);
-
     // Unsubscribe Confirm Modal (with persistent delete-local checkbox)
     in-out property <bool> unsub-modal-open: false;
     in property <string> unsub-modal-rel-path: "";
@@ -417,7 +390,7 @@ export global ModalStore {
 
     // In-Group "+ 添加项目" Multi-Select Picker Modal
     in-out property <bool> add-project-modal-open: false;
-    in-out property <int> add-project-modal-tab: 0; // 0=采集路线, 1=自动化脚本, 2=键鼠宏
+    in-out property <int> add-project-modal-tab: 0; // 0=采集路线, 1=自动化脚本, 2=内置日常
     in-out property <string> add-project-modal-search: "";
     in-out property <int> add-project-modal-selected-count: 0;
     in property <[AddProjectCandidateItem]> add-project-modal-items: [];

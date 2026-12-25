@@ -248,42 +248,6 @@ pub(super) fn wire_script_group(
     }
     {
         let st = state.clone();
-        window.global::<ScriptGroupStore>().on_move_project_to_top(move |group, index| {
-            let mut st = super::try_borrow_state!(st, "script_group.move_project_to_top");
-            st.send_cmd(
-                "置顶项目",
-                CoreCommand::MoveScriptGroupProject {
-                    group: group.to_string(),
-                    index,
-                    target_index: 1,
-                },
-            );
-        });
-    }
-    {
-        let st = state.clone();
-        window.global::<ScriptGroupStore>().on_move_project_to_bottom(move |group, index| {
-            let mut st = super::try_borrow_state!(st, "script_group.move_project_to_bottom");
-            let group_name = group.to_string();
-            let target_index = st
-                .last_snapshot
-                .script_groups
-                .iter()
-                .find(|g| g.name == group_name)
-                .map(|g| g.project_count.max(1) as i32)
-                .unwrap_or(1);
-            st.send_cmd(
-                "置底项目",
-                CoreCommand::MoveScriptGroupProject {
-                    group: group_name,
-                    index,
-                    target_index,
-                },
-            );
-        });
-    }
-    {
-        let st = state.clone();
         let w_weak = window.as_weak();
         window.global::<ScriptGroupStore>().on_open_project_logs(move |task_id| {
             if let Some(w) = w_weak.upgrade() {

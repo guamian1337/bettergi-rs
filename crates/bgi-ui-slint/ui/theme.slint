@@ -134,7 +134,12 @@ export struct LogItem {
     trace-id: string,
 }
 
-export struct PathItem {
+export struct PathingTreeRow {
+    is-dir: bool,
+    depth: int,
+    expanded: bool,
+    child-count: int,
+    path-key: string,
     name: string,
     file-path: string,
     folder: string,
@@ -163,11 +168,6 @@ export struct GroupProjectItem {
     task-id: string,
 }
 
-export struct KeyMouseScriptItem {
-    name: string,
-    in-target-group: bool,
-}
-
 export struct AddProjectCandidateItem {
     id: string,
     name: string,
@@ -187,7 +187,12 @@ export struct JsScriptItem {
     in-target-group: bool,
 }
 
-export struct RepoItem {
+export struct RepoTreeRow {
+    is-dir: bool,
+    depth: int,
+    expanded: bool,
+    child-count: int,
+    path-key: string,
     rel-path: string,
     category: string,
     parent-folder: string,
@@ -230,10 +235,12 @@ export struct OneDragonStepRow {
 }
 
 export struct JsSettingField {
-    control-type: string,
+    control-type: string, // "separator" | "checkbox" | "select" | "multi-checkbox" | "input-text"
     label: string,
+    description: string,
     str-val: string,
     bool-val: bool,
     options: [string],
+    multi-selected: [bool],
     selected-option: int,
 }
