@@ -62,8 +62,9 @@ jobs:
           if ($isTag) {
             $tagName = "${{ github.ref_name }}"
             $tagVersion = $tagName.TrimStart('v')
-            if ($tagVersion -ne $cargoVersion) {
-              throw "Tag 版本 ($tagVersion) 与 Cargo.toml workspace version ($cargoVersion) 不一致！"
+            $escapedCargo = [regex]::Escape($cargoVersion)
+            if ($tagVersion -ne $cargoVersion -and $tagVersion -notmatch "^$escapedCargo-(alpha|beta|rc)(\.[0-9]+)?$") {
+              throw "Tag 版本 ($tagVersion) 与 Cargo.toml workspace version ($cargoVersion) 不匹配！"
             }
             $releaseTag = $tagName
             $version = $tagVersion
@@ -71,12 +72,14 @@ jobs:
             $version = $cargoVersion
             $releaseTag = "v$cargoVersion"
           }
+          $isPrerelease = $version -match '-'
           $zipName = "bettergi-rs-v$version-windows-x64.zip"
           "version=$version" >> $env:GITHUB_OUTPUT
           "tag=$releaseTag" >> $env:GITHUB_OUTPUT
           "zip_name=$zipName" >> $env:GITHUB_OUTPUT
           "is_tag=$($isTag.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
-          Write-Host "[OK] Version=$version, Tag=$releaseTag, Zip=$zipName, IsTag=$isTag"
+          "is_prerelease=$($isPrerelease.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          Write-Host "[OK] Version=$version, Tag=$releaseTag, Zip=$zipName, IsTag=$isTag, IsPrerelease=$isPrerelease"
 
       - name: Ensure LLVM / libclang
         id: llvm
@@ -259,7 +262,7 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: BetterGI-RS ${{ steps.meta.outputs.tag }}
-          prerelease: ${{ inputs.prerelease == true }}
+          prerelease: ${{ inputs.prerelease == true || steps.meta.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           files: |
             dist/${{ steps.meta.outputs.zip_name }}
