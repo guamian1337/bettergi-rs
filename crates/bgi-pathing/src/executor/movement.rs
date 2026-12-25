@@ -410,7 +410,8 @@ impl PathExecutor {
                         sprint_held = false;
                     }
                     // 对齐公版 PathExecutor.cs:981-991：不依赖 MotionStatus，避免附身阿夏误判 Fly 时不冲刺。
-                    if dist > 6.0 && last_dash.elapsed() >= Duration::from_millis(950) {
+                    // 距离阈值：公版 2048 块图像坐标 distance > 20，折算世界坐标 10.0，冷却 1000ms。
+                    if dist > 10.0 && last_dash.elapsed() >= Duration::from_millis(1000) {
                         last_dash = Instant::now();
                         host.mouse_right_click();
                     }
