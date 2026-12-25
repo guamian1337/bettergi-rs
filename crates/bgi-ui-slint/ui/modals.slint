@@ -56,6 +56,7 @@ export component AppModals inherits Rectangle {
 
         settings-modal-focus := FocusScope {
             vertical-stretch: 1;
+            min-height: 0px;
             init => { self.focus(); }
             key-pressed(ev) => {
                 if ev.text == Key.Escape {
@@ -67,6 +68,8 @@ export component AppModals inherits Rectangle {
             }
 
             VerticalLayout {
+                width: 100%;
+                height: 100%;
                 spacing: 8px;
 
                 if ModalStore.settings-modal-missing-script : Rectangle {
@@ -121,204 +124,247 @@ export component AppModals inherits Rectangle {
                     }
                 }
 
-                Flickable {
+                // Explicit clipped scroll region prevents Flickable content from bleeding into footer buttons
+                Rectangle {
                     vertical-stretch: 1;
-                    content-width: self.width;
-                    content-height: modal-fields-col.preferred-height;
-                    modal-fields-col := VerticalLayout {
-                        width: parent.width;
-                        padding-right: 4px;
-                        spacing: 12px;
-                        alignment: start;
+                    min-height: 0px;
+                    clip: true;
+                    background: transparent;
 
-                        for field[idx] in ModalStore.settings-modal-fields : VerticalLayout {
-                            spacing: 4px;
+                    Flickable {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.width;
+                        content-height: modal-fields-col.preferred-height;
+                        modal-fields-col := VerticalLayout {
+                            width: parent.width;
+                            padding-right: 6px;
+                            padding-bottom: 6px;
+                            spacing: 8px;
+                            alignment: start;
 
-                            // Separator heading
-                            if field.control-type == "separator" : VerticalLayout {
-                                spacing: 6px;
-                                padding-top: idx == 0 ? 0px : 4px;
-                                Rectangle { height: 1px; background: Theme.border-divider; }
-                                Text {
-                                    text: field.label;
-                                    font-size: Theme.font-ui;
-                                    font-weight: 600;
-                                    color: Theme.text-primary;
-                                    wrap: word-wrap;
-                                }
-                                if field.description != "" : Text {
-                                    text: field.description;
-                                    font-size: Theme.font-caption;
-                                    color: Theme.text-muted;
-                                    wrap: word-wrap;
-                                }
-                            }
+                            for field[idx] in ModalStore.settings-modal-fields : VerticalLayout {
+                                spacing: 3px;
 
-                            // Checkbox (inline checkbox + wrapped label)
-                            if field.control-type == "checkbox" : VerticalLayout {
-                                spacing: 2px;
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    BgiCheckbox {
-                                        checked: field.bool-val;
-                                        a11y-label: field.label;
-                                        y: (parent.height - self.height) / 2;
-                                        toggled(v) => { ModalStore.update-modal-field-bool(idx, v); }
-                                    }
+                                // Separator heading
+                                if field.control-type == "separator" : VerticalLayout {
+                                    spacing: 4px;
+                                    padding-top: idx == 0 ? 0px : 6px;
+                                    Rectangle { height: 1px; background: Theme.border-divider; }
                                     Text {
-                                        horizontal-stretch: 1;
                                         text: field.label;
                                         font-size: Theme.font-ui;
+                                        font-weight: 600;
                                         color: Theme.text-primary;
                                         wrap: word-wrap;
-                                        vertical-alignment: center;
+                                    }
+                                    if field.description != "" : Text {
+                                        text: field.description;
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
                                     }
                                 }
-                                if field.description != "" : Text {
-                                    text: field.description;
-                                    font-size: Theme.font-caption;
-                                    color: Theme.text-muted;
-                                    wrap: word-wrap;
-                                }
-                            }
 
-                            // Select (vertical stack: label + desc + full-width combo)
-                            if field.control-type == "select" : VerticalLayout {
-                                spacing: 4px;
-                                Text {
-                                    text: field.label;
-                                    font-size: Theme.font-ui;
-                                    font-weight: 500;
-                                    color: Theme.text-primary;
-                                    wrap: word-wrap;
+                                // Checkbox (inline checkbox + wrapped label)
+                                if field.control-type == "checkbox" : VerticalLayout {
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        BgiCheckbox {
+                                            checked: field.bool-val;
+                                            a11y-label: field.label;
+                                            y: (parent.height - self.height) / 2;
+                                            toggled(v) => { ModalStore.update-modal-field-bool(idx, v); }
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: field.label;
+                                            font-size: Theme.font-ui;
+                                            color: Theme.text-primary;
+                                            wrap: word-wrap;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    if field.description != "" : Text {
+                                        text: field.description;
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
+                                    }
                                 }
-                                if field.description != "" : Text {
-                                    text: field.description;
-                                    font-size: Theme.font-caption;
-                                    color: Theme.text-muted;
-                                    wrap: word-wrap;
-                                }
-                                if field.options.length > 0 : BgiComboBox {
-                                    horizontal-stretch: 1;
-                                    height: 30px;
-                                    model: field.options;
-                                    current-index: field.selected-option;
-                                    selected(_) => { ModalStore.update-modal-field-opt(idx, self.current-index); }
-                                }
-                                if field.options.length == 0 : Text {
-                                    text: "（无可选选项）";
-                                    font-size: Theme.font-caption;
-                                    color: Theme.text-muted;
-                                }
-                            }
 
-                            // Multi-checkbox (vertical stack: label + desc + checkbox per option)
-                            if field.control-type == "multi-checkbox" : VerticalLayout {
-                                spacing: 4px;
-                                Text {
-                                    text: field.label;
-                                    font-size: Theme.font-ui;
-                                    font-weight: 500;
-                                    color: Theme.text-primary;
-                                    wrap: word-wrap;
+                                // Select (vertical stack: label + desc + full-width combo)
+                                if field.control-type == "select" : VerticalLayout {
+                                    spacing: 3px;
+                                    Text {
+                                        text: field.label;
+                                        font-size: Theme.font-ui;
+                                        font-weight: 500;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                    if field.description != "" : Text {
+                                        text: field.description;
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
+                                    }
+                                    if field.options.length > 0 : BgiComboBox {
+                                        horizontal-stretch: 1;
+                                        height: 30px;
+                                        model: field.options;
+                                        current-index: field.selected-option;
+                                        selected(_) => { ModalStore.update-modal-field-opt(idx, self.current-index); }
+                                    }
+                                    if field.options.length == 0 : Text {
+                                        text: "（无可选选项）";
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-muted;
+                                    }
                                 }
-                                if field.description != "" : Text {
-                                    text: field.description;
-                                    font-size: Theme.font-caption;
-                                    color: Theme.text-muted;
-                                    wrap: word-wrap;
-                                }
-                                Rectangle {
-                                    border-radius: Theme.radius-block;
-                                    background: Theme.bg-card-alt;
-                                    border-width: 1px;
-                                    border-color: Theme.border-subtle;
-                                    VerticalLayout {
-                                        padding: 8px;
-                                        spacing: 6px;
-                                        for opt[opt-idx] in field.options : HorizontalLayout {
-                                            spacing: 8px;
-                                            BgiCheckbox {
-                                                checked: opt-idx < field.multi-selected.length ? field.multi-selected[opt-idx] : false;
-                                                a11y-label: opt;
-                                                y: (parent.height - self.height) / 2;
-                                                toggled(v) => { ModalStore.update-modal-field-multi(idx, opt-idx, v); }
+
+                                // Multi-checkbox (vertical stack: label + desc + checkbox per option)
+                                if field.control-type == "multi-checkbox" : VerticalLayout {
+                                    spacing: 3px;
+                                    Text {
+                                        text: field.label;
+                                        font-size: Theme.font-ui;
+                                        font-weight: 500;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                    if field.description != "" : Text {
+                                        text: field.description;
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
+                                    }
+                                    Rectangle {
+                                        border-radius: Theme.radius-block;
+                                        background: Theme.bg-card-alt;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 5px;
+                                            for opt[opt-idx] in field.options : HorizontalLayout {
+                                                spacing: 8px;
+                                                BgiCheckbox {
+                                                    checked: opt-idx < field.multi-selected.length ? field.multi-selected[opt-idx] : false;
+                                                    a11y-label: opt;
+                                                    y: (parent.height - self.height) / 2;
+                                                    toggled(v) => { ModalStore.update-modal-field-multi(idx, opt-idx, v); }
+                                                }
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    text: opt;
+                                                    font-size: Theme.font-body;
+                                                    color: Theme.text-primary;
+                                                    wrap: word-wrap;
+                                                    vertical-alignment: center;
+                                                }
                                             }
-                                            Text {
-                                                horizontal-stretch: 1;
-                                                text: opt;
-                                                font-size: Theme.font-body;
-                                                color: Theme.text-primary;
-                                                wrap: word-wrap;
-                                                vertical-alignment: center;
+                                            if field.options.length == 0 : Text {
+                                                text: "（无可选选项）";
+                                                font-size: Theme.font-caption;
+                                                color: Theme.text-muted;
                                             }
                                         }
-                                        if field.options.length == 0 : Text {
-                                            text: "（无可选选项）";
-                                            font-size: Theme.font-caption;
-                                            color: Theme.text-muted;
-                                        }
+                                    }
+                                }
+
+                                // Explicit multi-line textarea
+                                if field.control-type == "textarea" : VerticalLayout {
+                                    spacing: 3px;
+                                    Text {
+                                        text: field.label;
+                                        font-size: Theme.font-ui;
+                                        font-weight: 500;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                    if field.description != "" : Text {
+                                        text: field.description;
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
+                                    }
+                                    TextEdit {
+                                        horizontal-stretch: 1;
+                                        height: 68px;
+                                        font-size: Theme.font-body;
+                                        text: field.str-val;
+                                        edited(v) => { ModalStore.update-modal-field-str(idx, v); }
+                                    }
+                                }
+
+                                // input-text / fallback (compact 32px LineEdit avoids heavy TextEdit churn)
+                                if field.control-type != "separator" && field.control-type != "checkbox" && field.control-type != "select" && field.control-type != "multi-checkbox" && field.control-type != "textarea" : VerticalLayout {
+                                    spacing: 3px;
+                                    Text {
+                                        text: field.label;
+                                        font-size: Theme.font-ui;
+                                        font-weight: 500;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                    if field.description != "" : Text {
+                                        text: field.description;
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
+                                    }
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        height: 32px;
+                                        font-size: Theme.font-body;
+                                        text: field.str-val;
+                                        edited(v) => { ModalStore.update-modal-field-str(idx, v); }
                                     }
                                 }
                             }
 
-                            // input-text / fallback (vertical stack: label + desc + full-width multi-line TextEdit)
-                            if field.control-type != "separator" && field.control-type != "checkbox" && field.control-type != "select" && field.control-type != "multi-checkbox" : VerticalLayout {
-                                spacing: 4px;
-                                Text {
-                                    text: field.label;
-                                    font-size: Theme.font-ui;
-                                    font-weight: 500;
-                                    color: Theme.text-primary;
-                                    wrap: word-wrap;
-                                }
-                                if field.description != "" : Text {
-                                    text: field.description;
-                                    font-size: Theme.font-caption;
-                                    color: Theme.text-muted;
-                                    wrap: word-wrap;
-                                }
-                                TextEdit {
-                                    horizontal-stretch: 1;
-                                    height: 60px;
-                                    font-size: Theme.font-body;
-                                    text: field.str-val;
-                                    edited(v) => { ModalStore.update-modal-field-str(idx, v); }
-                                }
+                            if ModalStore.settings-modal-fields.length == 0 && ModalStore.settings-modal-search != "" : BgiEmptyState {
+                                title: "未找到匹配的参数";
+                                description: "尝试清空搜索词查看全部参数。";
+                                icon-name: IconName.search;
                             }
-                        }
-
-                        if ModalStore.settings-modal-fields.length == 0 && ModalStore.settings-modal-search != "" : BgiEmptyState {
-                            title: "未找到匹配的参数";
-                            description: "尝试清空搜索词查看全部参数。";
-                            icon-name: IconName.search;
                         }
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 8px;
-                    BgiButton {
-                        visible: ModalStore.settings-modal-fields.length > 0 || ModalStore.settings-modal-search != "";
-                        label: "恢复默认";
-                        variant: ButtonVariant.ghost;
-                        compact: true;
-                        clicked => { ModalStore.reset-settings-modal-defaults(); }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                    BgiButton {
-                        label: "取消";
-                        variant: ButtonVariant.subtle;
-                        compact: true;
-                        clicked => { ModalStore.settings-modal-open = false; ModalStore.cancel-settings-modal(); }
-                    }
-                    BgiButton {
-                        label: "保存参数";
-                        variant: ButtonVariant.primary;
-                        compact: true;
-                        clicked => {
-                            ModalStore.save-settings-modal();
-                            ModalStore.settings-modal-open = false;
+                // Opaque footer bar with top divider prevents any visual bleed-through
+                Rectangle {
+                    background: Theme.bg-card;
+                    VerticalLayout {
+                        spacing: 8px;
+                        Rectangle { height: 1px; background: Theme.border-divider; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            BgiButton {
+                                visible: ModalStore.settings-modal-fields.length > 0 || ModalStore.settings-modal-search != "";
+                                label: "恢复默认";
+                                variant: ButtonVariant.ghost;
+                                compact: true;
+                                clicked => { ModalStore.reset-settings-modal-defaults(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            BgiButton {
+                                label: "取消";
+                                variant: ButtonVariant.subtle;
+                                compact: true;
+                                clicked => { ModalStore.settings-modal-open = false; ModalStore.cancel-settings-modal(); }
+                            }
+                            BgiButton {
+                                label: "保存参数";
+                                variant: ButtonVariant.primary;
+                                compact: true;
+                                clicked => {
+                                    ModalStore.save-settings-modal();
+                                    ModalStore.settings-modal-open = false;
+                                }
+                            }
                         }
                     }
                 }

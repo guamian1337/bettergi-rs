@@ -423,6 +423,7 @@ fn apply_groups_paths_and_scripts_snapshot(
         p.paths != snap.paths
             || p.script_groups != snap.script_groups
             || p.active_path_file != snap.active_path_file
+            || p.config.pathing_dir != snap.config.pathing_dir
     }) {
         sync_paths_to_window(w, st, snap, prev.is_none());
     }

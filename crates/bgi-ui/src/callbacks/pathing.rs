@@ -143,12 +143,16 @@ pub(super) fn wire_pathing(
                 .paths
                 .iter()
                 .filter_map(|p| {
-                    let norm_dir = p
+                    let raw_dir = p
                         .file_path
-                        .replace('\\', "/")
                         .rsplit_once('/')
-                        .map(|(d, _)| d.to_string())
-                        .unwrap_or_default();
+                        .or_else(|| p.file_path.rsplit_once('\\'))
+                        .map(|(d, _)| d)
+                        .unwrap_or("");
+                    let norm_dir = crate::state_sync::strip_pathing_root(
+                        raw_dir,
+                        &st.last_snapshot.config.pathing_dir,
+                    );
                     if norm_dir != key && !norm_dir.starts_with(&prefix) {
                         return None;
                     }

@@ -29,7 +29,7 @@ use slint::{Color, SharedString};
 use crate::LogItem;
 
 pub(crate) use lists::{
-    sync_js_scripts_to_window, sync_paths_to_window,
+    strip_pathing_root, sync_js_scripts_to_window, sync_paths_to_window,
     sync_script_groups_to_window, JsFilterKey, PathsFilterKey, ScriptGroupsKey,
 };
 pub(crate) use logs::{sync_logs_to_window, sync_raw_keys_to_window, LogFilterKey, LogsFilterKey};

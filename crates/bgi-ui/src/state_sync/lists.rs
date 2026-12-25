@@ -169,6 +169,7 @@ pub(crate) struct PathsFilterKey {
     pub paths_hash: u64,
     pub group_hash: u64,
     pub expand_version: u64,
+    pub pathing_dir: String,
     pub query: String,
     pub only_unadded: bool,
     pub active_path: String,
@@ -295,6 +296,76 @@ impl PathTreeNode {
     }
 }
 
+fn normalize_win_path_segments(raw: &str) -> Vec<&str> {
+    let trimmed = raw.trim();
+    let without_verbatim = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .unwrap_or(trimmed);
+    without_verbatim
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect()
+}
+
+fn is_windows_drive_segment(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn segments_eq_case_insensitive(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
+}
+
+/// 剥离 `pathing_dir` 根前缀（大小写、分隔符、`\\?\`、尾斜杠归一化），
+/// 返回用于树形展示与 `path_key` 匹配的相对目录（`/` 分隔）。
+pub(crate) fn strip_pathing_root(dir: &str, pathing_dir: &str) -> String {
+    let dir_parts = normalize_win_path_segments(dir);
+    if dir_parts.is_empty() {
+        return String::new();
+    }
+    let root_parts = normalize_win_path_segments(pathing_dir);
+    if !root_parts.is_empty() {
+        // 1. Exact segment prefix match (e.g. D:\bgiprro\...\User\AutoPathing)
+        if dir_parts.len() >= root_parts.len()
+            && dir_parts[..root_parts.len()]
+                .iter()
+                .zip(root_parts.iter())
+                .all(|(a, b)| segments_eq_case_insensitive(a, b))
+        {
+            return dir_parts[root_parts.len()..].join("/");
+        }
+        // 2. Relative configured root (e.g. User/AutoPathing) inside an absolute file_path
+        if !is_windows_drive_segment(root_parts[0]) && dir_parts.len() > root_parts.len() {
+            for start in (0..=dir_parts.len() - root_parts.len()).rev() {
+                if dir_parts[start..start + root_parts.len()]
+                    .iter()
+                    .zip(root_parts.iter())
+                    .all(|(a, b)| segments_eq_case_insensitive(a, b))
+                {
+                    return dir_parts[start + root_parts.len()..].join("/");
+                }
+            }
+        }
+    }
+    // 3. Fallback when pathing_dir is empty or mismatched on an absolute Windows path:
+    //    strip up through `User/AutoPathing` so absolute disk prefixes never leak into the tree.
+    if is_windows_drive_segment(dir_parts[0]) && dir_parts.len() >= 2 {
+        for start in (0..=dir_parts.len() - 2).rev() {
+            if segments_eq_case_insensitive(dir_parts[start], "User")
+                && segments_eq_case_insensitive(dir_parts[start + 1], "AutoPathing")
+            {
+                return dir_parts[start + 2..].join("/");
+            }
+        }
+    }
+    dir_parts.join("/")
+}
+
 pub(crate) fn build_pathing_tree_rows(
     leaves: Vec<(String, PathingTreeRow)>,
     expanded_dirs: &HashSet<String>,
@@ -395,6 +466,7 @@ pub(crate) fn sync_paths_to_window(
         paths_hash,
         group_hash,
         expand_version: st.pathing_expand_version,
+        pathing_dir: snap.config.pathing_dir.clone(),
         query: query.clone(),
         only_unadded,
         active_path: active.to_string(),
@@ -422,10 +494,17 @@ pub(crate) fn sync_paths_to_window(
         .paths
         .iter()
         .filter_map(|p| {
-            let dir = path_parent_dir(&p.file_path);
+            let raw_dir = path_parent_dir(&p.file_path);
+            let rel_dir = strip_pathing_root(raw_dir, &snap.config.pathing_dir);
             let display_name = format_repo_display_name(p.name.as_str());
             let in_group = path_in_target_group(
-                dir,
+                raw_dir,
+                p.name.as_str(),
+                display_name,
+                &group_path_any_dir,
+                &group_path_exact,
+            ) || path_in_target_group(
+                &rel_dir,
                 p.name.as_str(),
                 display_name,
                 &group_path_any_dir,
@@ -441,7 +520,7 @@ pub(crate) fn sync_paths_to_window(
                 }
             }
             Some((
-                dir.to_string(),
+                rel_dir.clone(),
                 PathingTreeRow {
                     is_dir: false,
                     depth: 0,
@@ -450,7 +529,7 @@ pub(crate) fn sync_paths_to_window(
                     path_key: SharedString::from(p.file_path.as_str()),
                     name: SharedString::from(display_name),
                     file_path: SharedString::from(p.file_path.as_str()),
-                    folder: SharedString::from(dir),
+                    folder: SharedString::from(rel_dir.as_str()),
                     in_target_group: in_group,
                     skipped_text: SharedString::from(format_skipped_actions(&p.skipped_actions)),
                     active: p.file_path == active,
@@ -643,5 +722,59 @@ mod tests {
         assert_eq!(auto[1].depth, 1);
         assert_eq!(auto[4].name.as_str(), "route_1");
         assert_eq!(auto[4].depth, 2);
+    }
+
+    #[test]
+    fn strip_pathing_root_removes_windows_abs_prefix_and_keeps_relative_tree() {
+        // 1. Mixed case, slashes, \\?\ verbatim prefix, trailing slash
+        let rel = strip_pathing_root(
+            r"\\?\D:\bgiprro\bettergi-rs\User\AutoPathing\地方特产\挪德卡莱\便携轴承",
+            "d:/BGIPRRO/bettergi-rs/user/autopathing/",
+        );
+        assert_eq!(rel, "地方特产/挪德卡莱/便携轴承");
+
+        // 2. Tree root row starts directly at 地方特产 (depth 0), NO D:/bgiprro/bettergi-rs/User/AutoPathing
+        let tree = build_pathing_tree_rows(vec![mk_leaf(&rel, "便携轴承-1")], &HashSet::new(), false);
+        assert_eq!(tree.len(), 1);
+        assert!(tree[0].is_dir);
+        assert_eq!(tree[0].depth, 0);
+        assert_eq!(tree[0].name.as_str(), "地方特产");
+        assert_eq!(tree[0].path_key.as_str(), "地方特产");
+
+        // 3. Relative configured pathing_dir against absolute file path
+        assert_eq!(
+            strip_pathing_root(
+                r"D:\bgiprro\bettergi-rs\User\AutoPathing\地方特产\蒙德",
+                "User/AutoPathing"
+            ),
+            "地方特产/蒙德"
+        );
+
+        // 4. Empty pathing_dir fallback strips up through User/AutoPathing
+        assert_eq!(
+            strip_pathing_root(r"D:\bgiprro\bettergi-rs\User\AutoPathing\敌人与魔物", ""),
+            "敌人与魔物"
+        );
+
+        // 5. Already relative path unchanged
+        assert_eq!(
+            strip_pathing_root("璃月\\渌华池", r"D:\bgiprro\bettergi-rs\User\AutoPathing"),
+            "璃月/渌华池"
+        );
+
+        // 6. Exact root dir becomes empty string (root-level leaf)
+        assert_eq!(
+            strip_pathing_root(
+                r"D:\bgiprro\bettergi-rs\User\AutoPathing",
+                r"D:\bgiprro\bettergi-rs\User\AutoPathing\"
+            ),
+            ""
+        );
+
+        // 7. Partial segment name mismatch does NOT wrongly strip AutoPathing2
+        assert_eq!(
+            strip_pathing_root(r"D:\foo\AutoPathing2\bar", r"D:\foo\AutoPathing"),
+            "D:/foo/AutoPathing2/bar"
+        );
     }
 }
