@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::time::Instant;
 
-use opencv::core::{self, Mat, MatTraitConst, Rect, Size};
+use opencv::core::{self, Mat, MatTraitConst, MatTraitConstManual, Rect, Size};
 use opencv::imgcodecs::{IMREAD_COLOR, IMREAD_GRAYSCALE, imread};
 use opencv::imgproc::{self, INTER_AREA, INTER_NEAREST, TM_SQDIFF};
 #[cfg(test)]
@@ -301,14 +301,85 @@ impl TeyvatMiniMapLocalizer {
         )
     }
 
-    /// Returns `false` for solid black/white/loading frames whose minimap lacks terrain contrast.
+    /// Returns `false` for solid black/white/loading frames or white/dark teleport fade-in frames
+    /// whose minimap lacks reliable terrain contrast.
+    ///
+    /// 经真实 `failed.7z` (29 张 `minimap_jump`) 标定：
+    /// - 18/18 白屏淡出过渡帧圆内灰度 `p5 = 143..228`（正常亮地形如纳塔 `p5 <= 86`）→ 拦 `p5 > 120`
+    /// - 5/5 暗屏淡入过渡帧圆内 `p90 = 49..88 && std = 4.9..16.9`（正常暗地形 `p90 >= 97`）→ 拦 `p90 < 92 && std < 18.0`
     pub fn has_terrain_contrast(minimap_bgr: &Mat) -> bool {
         let mut mean = core::Scalar::default();
         let mut stddev = core::Scalar::default();
         if core::mean_std_dev(minimap_bgr, &mut mean, &mut stddev, &core::no_array()).is_err() {
             return true;
         }
-        stddev[0].max(stddev[1]).max(stddev[2]) >= 4.0
+        if stddev[0].max(stddev[1]).max(stddev[2]) < 4.0 {
+            return false;
+        }
+        let w = minimap_bgr.cols();
+        let h = minimap_bgr.rows();
+        if w < 64 || h < 64 || minimap_bgr.channels() != 3 {
+            return true;
+        }
+        let cx = w as f32 * 0.5;
+        let cy = h as f32 * 0.5;
+        let r = w.min(h) as f32 * 0.425; // 212px -> r ≈ 90px
+        let r_sq = r * r;
+        let mut hist = [0u32; 256];
+        let mut count = 0u64;
+        let mut sum = 0u64;
+        let mut sum_sq = 0u64;
+        for y in 0..h {
+            let dy = y as f32 - cy;
+            let dy_sq = dy * dy;
+            if dy_sq > r_sq {
+                continue;
+            }
+            let Ok(row) = minimap_bgr.at_row::<core::Vec3b>(y) else {
+                return true;
+            };
+            for (x, px) in row.iter().enumerate() {
+                let dx = x as f32 - cx;
+                if dx * dx + dy_sq <= r_sq {
+                    // ITU-R BT.601 近似灰度: (29*B + 150*G + 77*R) >> 8
+                    let luma = ((29u32 * px[0] as u32 + 150u32 * px[1] as u32 + 77u32 * px[2] as u32) >> 8) as usize;
+                    hist[luma] += 1;
+                    count += 1;
+                    sum += luma as u64;
+                    sum_sq += (luma as u64) * (luma as u64);
+                }
+            }
+        }
+        if count < 256 {
+            return true;
+        }
+        let p5_target = count / 20;
+        let p90_target = (count * 9) / 10;
+        let mut acc = 0u64;
+        let mut p5 = 0usize;
+        let mut p90 = 255usize;
+        let mut got_p5 = false;
+        for (val, &c) in hist.iter().enumerate() {
+            acc += c as u64;
+            if !got_p5 && acc >= p5_target {
+                p5 = val;
+                got_p5 = true;
+            }
+            if acc >= p90_target {
+                p90 = val;
+                break;
+            }
+        }
+        if p5 > 120 {
+            return false;
+        }
+        let mean_g = sum as f64 / count as f64;
+        let var_g = (sum_sq as f64 / count as f64 - mean_g * mean_g).max(0.0);
+        let std_g = var_g.sqrt();
+        if p90 < 92 && std_g < 18.0 {
+            return false;
+        }
+        true
     }
 
     fn should_load_manifest(file_name: &str, scope: LayerLoadScope) -> bool {

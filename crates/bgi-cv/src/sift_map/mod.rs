@@ -1,5 +1,6 @@
 mod bigmap;
 mod coord;
+mod hivf;
 mod minimap;
 mod submap;
 #[cfg(test)]
@@ -66,6 +67,32 @@ pub fn load_keypoints_with_response_bin(
         responses.push(response);
     }
     Ok((pts, responses))
+}
+
+/// Loads BetterGI's raw binary `*_SIFT.kp.bin` coordinates along with each keypoint's quantized
+/// `angle` (`u8`, `256 == 360°`, bytes `[12..16]`) for North-Up angular pre-filtering.
+pub fn load_keypoints_with_angle_bin(
+    kp_path: impl AsRef<Path>,
+) -> Result<(Vec<Point2f>, Vec<u8>), CvError> {
+    const KP_RECORD_BYTES: usize = 28;
+    let bytes = fs::read(kp_path)?;
+    if bytes.is_empty() || bytes.len() % KP_RECORD_BYTES != 0 {
+        return Err(CvError::InvalidImage(format!(
+            "KeyPoint 二进制大小 {} 不是 {KP_RECORD_BYTES} 的整数倍",
+            bytes.len(),
+        )));
+    }
+    let count = bytes.len() / KP_RECORD_BYTES;
+    let mut pts = Vec::with_capacity(count);
+    let mut angles = Vec::with_capacity(count);
+    for chunk in bytes.as_chunks::<KP_RECORD_BYTES>().0 {
+        let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let y = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let angle_deg = f32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+        pts.push(Point2f::new(x, y));
+        angles.push(hivf::angle_deg_to_u8(angle_deg));
+    }
+    Ok((pts, angles))
 }
 
 pub fn load_descriptors_png_u8(mat_path: impl AsRef<Path>) -> Result<Mat, CvError> {

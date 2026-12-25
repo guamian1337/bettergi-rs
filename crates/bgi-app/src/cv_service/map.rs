@@ -478,12 +478,17 @@ impl CvOcrServices {
     ) -> Result<Option<(bgi_pathing::BigMapProjection, usize)>, String> {
         let started = Instant::now();
         let mut setup_err = None;
+        let mut skipped_non_bigmap = false;
         let res = bgi_cv::matchers::with_frame_bgr_view(
             bytes,
             width,
             height,
             is_bgr24,
             |full_bgr| {
+                if !bgi_cv::sift_map::BigMapSiftMatcher::is_bigmap_ui_visible(full_bgr) {
+                    skipped_non_bigmap = true;
+                    return Err(bgi_cv::CvError::MatchFailed("not_bigmap_ui".into()));
+                }
                 let mut map = self.map.lock().unwrap();
                 let kind = map.active_map;
                 if !kind.is_teyvat() {
@@ -507,6 +512,17 @@ impl CvOcrServices {
         );
         if let Some(msg) = setup_err {
             return Err(msg);
+        }
+        if skipped_non_bigmap {
+            self.log_pub.emit(
+                LogLevel::Debug,
+                "CV",
+                format!(
+                    "[大地图 SIFT] 预检未检测到完整大地图 UI（可能仍在主世界或地区抽屉已展开），已跳过 ({:.2}ms)",
+                    started.elapsed().as_secs_f32() * 1000.0
+                ),
+            );
+            return Ok(None);
         }
         let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
         match res {
