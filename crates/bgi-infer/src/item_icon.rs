@@ -82,50 +82,81 @@ impl ItemIconRecognizer {
         &mut self,
         bgr: &Mat,
     ) -> Result<Option<ItemIconMatch>, InferError> {
-        if bgr.rows() as usize != INPUT_SIZE
-            || bgr.cols() as usize != INPUT_SIZE
-            || bgr.typ() != CV_8UC3
-        {
-            return Err(InferError::Runtime(format!(
-                "ItemV2 输入必须为 {INPUT_SIZE}x{INPUT_SIZE}、CV_8UC3 的 BGR 图像，实际为 {}x{}、类型 {}",
-                bgr.cols(),
-                bgr.rows(),
-                bgr.typ()
-            )));
-        }
+        let span = tracing::debug_span!(
+            target: "bgi::vision",
+            "infer.item_icon",
+            model = "item_v2",
+            kind = "embedding",
+            hit = tracing::field::Empty,
+            label = tracing::field::Empty,
+            score = tracing::field::Empty,
+            ok = tracing::field::Empty,
+            error = tracing::field::Empty
+        );
+        let _guard = span.enter();
+        let res = (|| -> Result<Option<ItemIconMatch>, InferError> {
+            if bgr.rows() as usize != INPUT_SIZE
+                || bgr.cols() as usize != INPUT_SIZE
+                || bgr.typ() != CV_8UC3
+            {
+                return Err(InferError::Runtime(format!(
+                    "ItemV2 输入必须为 {INPUT_SIZE}x{INPUT_SIZE}、CV_8UC3 的 BGR 图像，实际为 {}x{}、类型 {}",
+                    bgr.cols(),
+                    bgr.rows(),
+                    bgr.typ()
+                )));
+            }
 
-        // OpenCV permits strided ROIs; make them contiguous before reading pixel bytes.
-        let contiguous;
-        let bgr = if bgr.is_continuous() {
-            bgr
-        } else {
-            contiguous = bgr
-                .try_clone()
-                .map_err(|e| InferError::Runtime(format!("复制 ItemV2 输入失败: {e}")))?;
-            &contiguous
-        };
-        let bytes = bgr
-            .data_bytes()
-            .map_err(|e| InferError::Runtime(format!("读取 ItemV2 输入失败: {e}")))?;
-        bgr_to_rgb_nchw_into(bytes, &mut self.nchw_buf);
-        let visual_id = icon_visual_hash(bgr);
-        let tensor = TensorRef::from_array_view((
-            [1usize, 3, INPUT_SIZE, INPUT_SIZE],
-            self.nchw_buf.as_slice(),
-        ))
-        .map_err(|e| InferError::Runtime(format!("构造 ItemV2 输入 Tensor 失败: {e}")))?;
-        let outputs = self
-            .session
-            .run(ort::inputs![self.input_name.as_str() => tensor])
-            .map_err(|e| InferError::Runtime(format!("ItemV2 推理失败: {e}")))?;
-        let output = outputs
-            .get("embedding")
-            .ok_or_else(|| InferError::Runtime("ItemV2 模型没有返回 embedding 输出".into()))?;
-        let (shape, values) = output
-            .try_extract_tensor::<f32>()
-            .map_err(|e| InferError::Runtime(format!("读取 ItemV2 embedding 失败: {e}")))?;
-        let embedding = normalize_model_output(shape, values)?;
-        best_match(&embedding, &self.prototypes, visual_id)
+            // OpenCV permits strided ROIs; make them contiguous before reading pixel bytes.
+            let contiguous;
+            let bgr = if bgr.is_continuous() {
+                bgr
+            } else {
+                contiguous = bgr
+                    .try_clone()
+                    .map_err(|e| InferError::Runtime(format!("复制 ItemV2 输入失败: {e}")))?;
+                &contiguous
+            };
+            let bytes = bgr
+                .data_bytes()
+                .map_err(|e| InferError::Runtime(format!("读取 ItemV2 输入失败: {e}")))?;
+            bgr_to_rgb_nchw_into(bytes, &mut self.nchw_buf);
+            let visual_id = icon_visual_hash(bgr);
+            let tensor = TensorRef::from_array_view((
+                [1usize, 3, INPUT_SIZE, INPUT_SIZE],
+                self.nchw_buf.as_slice(),
+            ))
+            .map_err(|e| InferError::Runtime(format!("构造 ItemV2 输入 Tensor 失败: {e}")))?;
+            let outputs = self
+                .session
+                .run(ort::inputs![self.input_name.as_str() => tensor])
+                .map_err(|e| InferError::Runtime(format!("ItemV2 推理失败: {e}")))?;
+            let output = outputs
+                .get("embedding")
+                .ok_or_else(|| InferError::Runtime("ItemV2 模型没有返回 embedding 输出".into()))?;
+            let (shape, values) = output
+                .try_extract_tensor::<f32>()
+                .map_err(|e| InferError::Runtime(format!("读取 ItemV2 embedding 失败: {e}")))?;
+            let embedding = normalize_model_output(shape, values)?;
+            best_match(&embedding, &self.prototypes, visual_id)
+        })();
+        match &res {
+            Ok(Some(matched)) => {
+                span.record("ok", true);
+                span.record("hit", true);
+                span.record("label", matched.name.as_str());
+                span.record("score", matched.score as f64);
+            }
+            Ok(None) => {
+                span.record("ok", true);
+                span.record("hit", false);
+            }
+            Err(err) => {
+                span.record("ok", false);
+                span.record("error", tracing::field::display(err));
+            }
+        }
+        res
     }
 
     /// Recognizes only relic icons; non-relic matches are negative evidence.
@@ -164,8 +195,12 @@ fn bgr_to_rgb_nchw_into(bytes: &[u8], out: &mut Vec<f32>) {
 }
 
 fn icon_visual_hash(bgr: &Mat) -> u64 {
-    let Ok(bytes) = bgr.data_bytes() else {
-        return 0;
+    let bytes = match bgr.data_bytes() {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::debug!(target: "bgi::vision", error = %e, "icon_visual_hash failed to read Mat bytes");
+            return 0;
+        }
     };
     let mut hash = 0_u64;
     for row in 0..8 {
@@ -228,6 +263,13 @@ fn best_match(
         return Ok(None);
     };
     if score < MATCH_THRESHOLD {
+        tracing::debug!(
+            target: "bgi::vision",
+            best = %prototype.name,
+            score,
+            threshold = MATCH_THRESHOLD,
+            "ItemV2 icon below match threshold"
+        );
         return Ok(None);
     }
     Ok(Some(ArtifactIconMatch {

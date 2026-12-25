@@ -208,9 +208,42 @@ pub(crate) struct GpuBgr24Packer {
 
 impl GpuBgr24Packer {
     pub fn new(device: &ID3D11Device) -> Self {
-        let cs = compile_pack_cs(device).ok();
-        let cs_2d = compile_pack_2d_cs(device).ok();
-        let multi_cs = compile_multi_pack_cs(device).ok();
+        let cs = match compile_pack_cs(device) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::warn!(
+                    target: "bgi::capture",
+                    shader = "pack_bgr24",
+                    error = %e,
+                    "D3D11 compute shader 编译失败，回退至 CPU/staging 路径"
+                );
+                None
+            }
+        };
+        let cs_2d = match compile_pack_2d_cs(device) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::warn!(
+                    target: "bgi::capture",
+                    shader = "pack_bgr24_2d",
+                    error = %e,
+                    "D3D11 compute shader 编译失败，回退至 CPU/staging 路径"
+                );
+                None
+            }
+        };
+        let multi_cs = match compile_multi_pack_cs(device) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::warn!(
+                    target: "bgi::capture",
+                    shader = "pack_multi_roi_bgr24",
+                    error = %e,
+                    "D3D11 compute shader 编译失败，回退至单 ROI/staging 路径"
+                );
+                None
+            }
+        };
         Self {
             cs,
             cs_2d,

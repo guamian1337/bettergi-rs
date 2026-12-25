@@ -9,4 +9,5 @@ arc-swap.workspace = true
 bgi-control = { path = "../bgi-control" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
 windows.workspace = true

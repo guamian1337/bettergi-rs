@@ -272,6 +272,10 @@ impl QuickTeleportMatcher {
         }
         let scale = (cw as f64 / 1920.0).min(ch as f64 / 1080.0);
 
+        let log_cv_err = |stage: &'static str, err: CvError| {
+            tracing::debug!(target: "bgi::vision", stage, error = %err, "QuickTeleportMatcher OpenCV call failed");
+        };
+
         // 先确认在大地图界面（左下角设置按钮），避免在主界面/菜单/加载动画误触。
         let in_big_map = clamp_roi(
             (10.0 * scale).round() as i32,
@@ -282,7 +286,9 @@ impl QuickTeleportMatcher {
             ch,
         )
         .and_then(|roi| {
-            let sub = roi_to_gray(full_bgr, roi).ok()?;
+            let sub = roi_to_gray(full_bgr, roi)
+                .map_err(|e| log_cv_err("map_settings.gray", e))
+                .ok()?;
             match_scaled_template(
                 &sub,
                 &self.map_settings_gray,
@@ -290,6 +296,7 @@ impl QuickTeleportMatcher {
                 scale,
                 MAP_SETTINGS_THRESHOLD,
             )
+            .map_err(|e| log_cv_err("map_settings.match", e))
             .ok()?
         })
         .is_some();
@@ -307,7 +314,9 @@ impl QuickTeleportMatcher {
             ch,
         )
         .and_then(|roi| {
-            let sub = roi_to_gray(full_bgr, roi).ok()?;
+            let sub = roi_to_gray(full_bgr, roi)
+                .map_err(|e| log_cv_err("go_teleport.gray", e))
+                .ok()?;
             if let Some((x, y, _)) = match_scaled_template(
                 &sub,
                 &self.go_teleport_gray,
@@ -315,6 +324,7 @@ impl QuickTeleportMatcher {
                 scale,
                 TELEPORT_BUTTON_THRESHOLD,
             )
+            .map_err(|e| log_cv_err("go_teleport.match", e))
             .ok()?
             {
                 return Some((x, y));
@@ -326,6 +336,7 @@ impl QuickTeleportMatcher {
                 scale,
                 TELEPORT_CORE_THRESHOLD,
             )
+            .map_err(|e| log_cv_err("go_teleport_core.match", e))
             .ok()??;
             let half_w = (14.0 * scale).round() as i32;
             let half_h = (14.0 * scale).round() as i32;
@@ -353,8 +364,11 @@ impl QuickTeleportMatcher {
             ch,
         )
         .and_then(|roi| {
-            let sub = roi_to_gray(full_bgr, roi).ok()?;
+            let sub = roi_to_gray(full_bgr, roi)
+                .map_err(|e| log_cv_err("map_close.gray", e))
+                .ok()?;
             match_scaled_template(&sub, &self.map_close_gray, roi, scale, MAP_CHROME_THRESHOLD)
+                .map_err(|e| log_cv_err("map_close.match", e))
                 .ok()?
         })
         .is_some();
@@ -375,8 +389,11 @@ impl QuickTeleportMatcher {
             ch,
         )
         .and_then(|roi| {
-            let sub = roi_to_gray(full_bgr, roi).ok()?;
+            let sub = roi_to_gray(full_bgr, roi)
+                .map_err(|e| log_cv_err("map_choose.gray", e))
+                .ok()?;
             match_scaled_template(&sub, &self.map_choose_gray, roi, scale, MAP_CHROME_THRESHOLD)
+                .map_err(|e| log_cv_err("map_choose.match", e))
                 .ok()?
         })
         .is_some();

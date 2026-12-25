@@ -219,7 +219,8 @@ pub trait FightIo {
         match level {
             FightLogLevel::Error => tracing::error!("{message}"),
             FightLogLevel::Warn => tracing::warn!("{message}"),
-            _ => tracing::info!("{message}"),
+            FightLogLevel::Debug => tracing::debug!("{message}"),
+            FightLogLevel::Info => tracing::info!("{message}"),
         }
     }
 

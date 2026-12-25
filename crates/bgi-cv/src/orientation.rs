@@ -1102,6 +1102,13 @@ impl MiniMapPreprocessor {
         let (angle, conf) = self.predict_rotation_with_confidence(minimap_bgr)?;
         if conf < 0.2 {
             let fallback = compute_camera_gia_fallback(minimap_bgr)?;
+            tracing::debug!(
+                target: "bgi::vision",
+                primary_angle = angle,
+                primary_conf = conf,
+                fallback_angle = fallback,
+                "camera orientation low confidence; using GIA fallback"
+            );
             Ok((fallback, conf))
         } else {
             Ok((angle, conf))

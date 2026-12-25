@@ -128,11 +128,23 @@ impl BigMapSiftMatcher {
             if rx < 0 || ry < 0 || rx + rw > w || ry + rh > h {
                 return None;
             }
-            let roi = Mat::roi(frame_bgr, Rect::new(rx, ry, rw, rh)).ok()?;
+            let roi = match Mat::roi(frame_bgr, Rect::new(rx, ry, rw, rh)) {
+                Ok(roi) => roi,
+                Err(e) => {
+                    tracing::debug!(target: "bgi::vision", rx, ry, rw, rh, error = %e, "is_bigmap_ui_visible Mat::roi failed");
+                    return None;
+                }
+            };
             let mut hits = 0u32;
             let mut total = 0u32;
             for r in 0..roi.rows() {
-                let row = roi.at_row::<core::Vec3b>(r).ok()?;
+                let row = match roi.at_row::<core::Vec3b>(r) {
+                    Ok(row) => row,
+                    Err(e) => {
+                        tracing::debug!(target: "bgi::vision", r, error = %e, "is_bigmap_ui_visible at_row failed");
+                        return None;
+                    }
+                };
                 for px in row {
                     let b = px[0];
                     let g = px[1];

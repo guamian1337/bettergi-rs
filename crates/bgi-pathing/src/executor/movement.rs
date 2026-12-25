@@ -555,7 +555,12 @@ impl PathExecutor {
                     target_orientation_deg(obs.game_x as f64, obs.game_y as f64, target_x, target_y);
                 // C# WaitUntilRotatedTo 失败会先清异常界面再试一次，最终不报错；
                 // 对齐为：旋转失败不阻断精确接近，继续小碎步。
-                let _ = Self::wait_until_rotated_to(host, target_angle, 4.0, 12);
+                if let Err(err) = Self::wait_until_rotated_to(host, target_angle, 4.0, 12) {
+                    host.on_log(
+                        LogLevel::Debug,
+                        format!("MoveCloseTo: 转向未完成，继续小碎步接近: {err}"),
+                    );
+                }
             }
             // 小碎步接近（C#: KeyDown 60ms → KeyUp，间隙按用户调参为 0）；
             // 爬墙速度远低于奔跑，60ms 每步仅 ~0.15u，climb 目标改长按 400ms（~1u/步）。

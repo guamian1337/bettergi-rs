@@ -511,7 +511,15 @@ pub fn load_path_summary_fast(path: impl AsRef<Path>) -> Result<PathSummary, Pat
                 parsed.positions.iter().map(|wp| wp.action.as_deref()),
             ))
         }
-        Err(_) => load_path_file(path_ref).map(|(summary, _)| summary),
+        Err(err) => {
+            tracing::debug!(
+                target: "bgi::pathing",
+                path = %path_ref.display(),
+                error = %err,
+                "快速路径摘要解析失败，回退为完整解析"
+            );
+            load_path_file(path_ref).map(|(summary, _)| summary)
+        }
     }
 }
 
@@ -582,7 +590,18 @@ pub fn scan_path_directory(root: impl AsRef<Path>, limit: usize) -> Vec<PathSumm
     if files.len() < 64 {
         return files
             .into_iter()
-            .filter_map(|p| load_path_summary_fast(p).ok())
+            .filter_map(|p| match load_path_summary_fast(&p) {
+                Ok(summary) => Some(summary),
+                Err(err) => {
+                    tracing::warn!(
+                        target: "bgi::pathing",
+                        path = %p.display(),
+                        error = %err,
+                        "扫描路径目录时跳过无效路径文件"
+                    );
+                    None
+                }
+            })
             .collect();
     }
     let workers = std::thread::available_parallelism()
@@ -597,8 +616,14 @@ pub fn scan_path_directory(root: impl AsRef<Path>, limit: usize) -> Vec<PathSumm
             scope.spawn(move || {
                 out.reserve(chunk.len());
                 for p in chunk {
-                    if let Ok(summary) = load_path_summary_fast(p) {
-                        out.push(summary);
+                    match load_path_summary_fast(p) {
+                        Ok(summary) => out.push(summary),
+                        Err(err) => tracing::warn!(
+                            target: "bgi::pathing",
+                            path = %p.display(),
+                            error = %err,
+                            "扫描路径目录时跳过无效路径文件"
+                        ),
                     }
                 }
             });

@@ -19,7 +19,15 @@ pub fn merge_pathing_json(path: &Path) -> Result<Value, PathingError> {
     }
     match merge_with_original(path, original.clone()) {
         Ok(merged) => Ok(merged),
-        Err(_) => Ok(original),
+        Err(err) => {
+            tracing::warn!(
+                target: "bgi::pathing",
+                path = %path.display(),
+                error = %err,
+                "control.json5 合并失败，回退为未合并路径"
+            );
+            Ok(original)
+        }
     }
 }
 

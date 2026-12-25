@@ -67,8 +67,9 @@ fn record_combat_span(span: &tracing::Span, res: &Result<CombatClassification, I
             span.record("label", cls.label.as_str());
             span.record("confidence", cls.confidence as f64);
         }
-        Err(_) => {
+        Err(err) => {
             span.record("ok", false);
+            span.record("error", tracing::field::display(err));
         }
     }
 }
@@ -142,7 +143,8 @@ impl CombatClassifier {
             kind = "classifier",
             label = tracing::field::Empty,
             confidence = tracing::field::Empty,
-            ok = tracing::field::Empty
+            ok = tracing::field::Empty,
+            error = tracing::field::Empty
         );
         let _guard = span.enter();
         let res = classify(&mut self.avatar, bgr, top_n, "Avatar");
@@ -168,13 +170,16 @@ impl CombatClassifier {
             kind = "classifier",
             label = tracing::field::Empty,
             confidence = tracing::field::Empty,
-            ok = tracing::field::Empty
+            ok = tracing::field::Empty,
+            error = tracing::field::Empty
         );
         let _guard = span.enter();
-        let model = self
-            .e
-            .as_mut()
-            .ok_or_else(|| InferError::Runtime("E 分类模型未加载（load_e=false）".into()))?;
+        let Some(model) = self.e.as_mut() else {
+            let err = InferError::Runtime("E 分类模型未加载（load_e=false）".into());
+            span.record("ok", false);
+            span.record("error", tracing::field::display(&err));
+            return Err(err);
+        };
         let res = classify(model, bgr, top_n, "E");
         record_combat_span(&span, &res);
         res
@@ -198,7 +203,8 @@ impl CombatClassifier {
             kind = "classifier",
             label = tracing::field::Empty,
             confidence = tracing::field::Empty,
-            ok = tracing::field::Empty
+            ok = tracing::field::Empty,
+            error = tracing::field::Empty
         );
         let _guard = span.enter();
         let res = classify(&mut self.q, bgr, top_n, "Q");

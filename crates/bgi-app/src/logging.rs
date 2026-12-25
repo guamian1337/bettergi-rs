@@ -3,39 +3,96 @@ use std::io::{self, BufWriter, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bgi_control::{LogEntry, LogLevel, LogPublisher};
+use bgi_control::{LogEntry, LogLevel, LogPublisher, LogSink};
 use image::RgbImage;
 use opencv::core::{CV_8UC3, Mat, MatTraitConst, MatTraitConstManual};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::prelude::*;
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{EnvFilter, Layer};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
 
-const MAX_LOG_FILES: usize = 14;
+const MAX_LOG_AGE_DAYS: i64 = 14;
+const MAX_LOG_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_FAILED_IMAGES: usize = 50;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 
 static FAILED_IMG_SEQ: AtomicU64 = AtomicU64::new(0);
+static LOCAL_OFFSET_SECS: OnceLock<i64> = OnceLock::new();
 
 pub fn log_dir_path() -> PathBuf {
     crate::config_store::data_root().join("log")
 }
 
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m, d)
+}
+
+fn local_offset_secs() -> i64 {
+    *LOCAL_OFFSET_SECS.get_or_init(|| {
+        let st = unsafe { GetLocalTime() };
+        let local_days = days_from_civil(i64::from(st.wYear), i64::from(st.wMonth), i64::from(st.wDay));
+        let local_secs = local_days * 86_400
+            + i64::from(st.wHour) * 3600
+            + i64::from(st.wMinute) * 60
+            + i64::from(st.wSecond);
+        let utc_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        // Round to nearest minute to absorb sub-second skew between the two clock reads.
+        ((local_secs - utc_secs) as f64 / 60.0).round() as i64 * 60
+    })
+}
+
+pub fn format_unix_ms_local(unix_ms: u64) -> (String, String) {
+    let total_secs = (unix_ms / 1000) as i64 + local_offset_secs();
+    let ms = unix_ms % 1000;
+    let days = total_secs.div_euclid(86_400);
+    let rem = total_secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    (
+        format!("{year:04}-{month:02}-{day:02}"),
+        format!("{hour:02}:{minute:02}:{second:02}.{ms:03}"),
+    )
+}
+
 pub fn local_date_and_time() -> (String, String) {
-    let st = unsafe { GetLocalTime() };
-    let date = format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay);
-    let time = format!(
-        "{:02}:{:02}:{:02}.{:03}",
-        st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
-    );
-    (date, time)
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0);
+    format_unix_ms_local(unix_ms)
 }
 
 pub fn open_log_dir() -> Result<PathBuf, String> {
@@ -214,20 +271,31 @@ struct RollingFileLogger {
     last_flush: Instant,
     /// write_entry 已写入但尚未 flush 的标记；空闲进程靠后台线程据此刷盘。
     dirty: bool,
+    failed_writes: Arc<AtomicU64>,
 }
 
 impl RollingFileLogger {
-    fn new(log_dir: PathBuf) -> Self {
+    fn new(log_dir: PathBuf, failed_writes: Arc<AtomicU64>) -> Self {
         let mut logger = Self {
             log_dir,
             current_date: String::new(),
             writer: None,
             last_flush: Instant::now(),
             dirty: false,
+            failed_writes,
         };
         let (date, _) = local_date_and_time();
-        let _ = logger.ensure_writer(&date);
+        if let Err(err) = logger.ensure_writer(&date) {
+            logger.record_io_error("open", &err);
+        }
         logger
+    }
+
+    fn record_io_error(&self, op: &str, err: &io::Error) {
+        let count = self.failed_writes.fetch_add(1, Ordering::Relaxed) + 1;
+        if count == 1 || count.is_multiple_of(100) {
+            eprintln!("[LogSink] 日志文件 {op} 失败 (累计 {count} 次): {err}");
+        }
     }
 
     fn ensure_writer(&mut self, date: &str) -> io::Result<()> {
@@ -235,8 +303,10 @@ impl RollingFileLogger {
             return Ok(());
         }
 
-        if let Some(mut old) = self.writer.take() {
-            let _ = old.flush();
+        if let Some(mut old) = self.writer.take()
+            && let Err(err) = old.flush()
+        {
+            self.record_io_error("flush_old", &err);
         }
 
         fs::create_dir_all(&self.log_dir)?;
@@ -249,31 +319,52 @@ impl RollingFileLogger {
         self.current_date = date.to_owned();
         self.writer = Some(BufWriter::new(file));
         self.last_flush = Instant::now();
-        cleanup_old_logs(&self.log_dir, MAX_LOG_FILES);
+        cleanup_old_logs(&self.log_dir, date, MAX_LOG_AGE_DAYS, MAX_LOG_TOTAL_BYTES);
         Ok(())
     }
 
     fn write_entry(&mut self, date: &str, line: &str, force_flush: bool) {
-        if self.ensure_writer(date).is_err() {
+        if let Err(err) = self.ensure_writer(date) {
+            self.record_io_error("ensure_writer", &err);
             return;
         }
+        let mut flush_err: Option<io::Error> = None;
+        let mut write_err: Option<io::Error> = None;
         if let Some(writer) = self.writer.as_mut() {
-            let _ = writeln!(writer, "{line}");
-            self.dirty = true;
-            if force_flush || self.last_flush.elapsed() >= FLUSH_INTERVAL {
-                let _ = writer.flush();
-                self.dirty = false;
-                self.last_flush = Instant::now();
+            if let Err(err) = writeln!(writer, "{line}") {
+                write_err = Some(err);
+            } else {
+                self.dirty = true;
+                if force_flush || self.last_flush.elapsed() >= FLUSH_INTERVAL {
+                    if let Err(err) = writer.flush() {
+                        flush_err = Some(err);
+                    } else {
+                        self.dirty = false;
+                        self.last_flush = Instant::now();
+                    }
+                }
             }
+        }
+        if let Some(err) = write_err {
+            self.record_io_error("write", &err);
+        }
+        if let Some(err) = flush_err {
+            self.record_io_error("flush", &err);
         }
     }
 
     fn flush(&mut self) {
+        let mut flush_err: Option<io::Error> = None;
         if let Some(writer) = self.writer.as_mut() {
-            let _ = writer.flush();
+            if let Err(err) = writer.flush() {
+                flush_err = Some(err);
+            }
             self.last_flush = Instant::now();
         }
         self.dirty = false;
+        if let Some(err) = flush_err {
+            self.record_io_error("flush", &err);
+        }
     }
 
     /// 空闲期刷盘：仅当有未落盘内容时才执行 I/O。
@@ -284,38 +375,128 @@ impl RollingFileLogger {
     }
 }
 
-fn cleanup_old_logs(log_dir: &Path, keep: usize) {
+/// Pluggable rolling-file + stderr [`LogSink`] backend.
+pub struct RollingFileLogSink {
+    logger: Arc<Mutex<RollingFileLogger>>,
+    failed_writes: Arc<AtomicU64>,
+}
+
+impl RollingFileLogSink {
+    pub fn new(log_dir: PathBuf) -> Self {
+        let failed_writes = Arc::new(AtomicU64::new(0));
+        let logger = Arc::new(Mutex::new(RollingFileLogger::new(
+            log_dir,
+            failed_writes.clone(),
+        )));
+        Self {
+            logger,
+            failed_writes,
+        }
+    }
+
+    pub fn flush_if_dirty(&self) {
+        let mut guard = self.logger.lock().unwrap_or_else(|err| err.into_inner());
+        guard.flush_if_dirty();
+    }
+}
+
+impl LogSink for RollingFileLogSink {
+    fn write(&self, entry: &LogEntry) {
+        let (date, time) = if entry.unix_ms > 0 {
+            format_unix_ms_local(entry.unix_ms)
+        } else {
+            let (d, t) = local_date_and_time();
+            (d, if entry.timestamp.is_empty() { t } else { entry.timestamp.clone() })
+        };
+        let line = format_log_line(&date, &time, entry);
+        eprintln!("{line}");
+        let force_flush = matches!(entry.level, LogLevel::Warn | LogLevel::Error);
+        let mut guard = self.logger.lock().unwrap_or_else(|err| err.into_inner());
+        guard.write_entry(&date, &line, force_flush);
+    }
+
+    fn flush(&self) {
+        let mut guard = self.logger.lock().unwrap_or_else(|err| err.into_inner());
+        guard.flush();
+    }
+
+    fn failed_write_count(&self) -> u64 {
+        self.failed_writes.load(Ordering::Relaxed)
+    }
+}
+
+fn parse_log_date_days(file_name: &str) -> Option<i64> {
+    let rest = file_name.strip_prefix("bettergi-")?;
+    let date = rest.get(..10)?;
+    let mut parts = date.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day))
+}
+
+fn cleanup_old_logs(log_dir: &Path, today_date: &str, max_age_days: i64, max_total_bytes: u64) {
     let Ok(entries) = fs::read_dir(log_dir) else {
         return;
     };
-    let mut files: Vec<(String, PathBuf)> = entries
+    let today_days = parse_log_date_days(&format!("bettergi-{today_date}.log"));
+    let mut files: Vec<(String, PathBuf, Option<i64>, u64)> = entries
         .filter_map(|res| res.ok())
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with("bettergi-") && name.ends_with(".log") {
-                Some((name, entry.path()))
+                let path = entry.path();
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let day = parse_log_date_days(&name);
+                Some((name, path, day, size))
             } else {
                 None
             }
         })
         .collect();
 
-    if files.len() <= keep {
-        return;
-    }
-
     // Filenames use YYYY-MM-DD so lexicographical order matches chronological order.
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    let remove_count = files.len().saturating_sub(keep);
-    for (_, path) in files.into_iter().take(remove_count) {
-        let _ = fs::remove_file(path);
+
+    let mut kept = Vec::with_capacity(files.len());
+    let mut total_bytes: u64 = 0;
+    for item in files {
+        let expired = match (today_days, item.2) {
+            (Some(today), Some(file_day)) => today - file_day >= max_age_days,
+            _ => false,
+        };
+        if expired {
+            let _ = fs::remove_file(&item.1);
+        } else {
+            total_bytes = total_bytes.saturating_add(item.3);
+            kept.push(item);
+        }
+    }
+
+    // Enforce total size cap oldest-first while preserving the newest log file.
+    let mut idx = 0;
+    while total_bytes > max_total_bytes && kept.len().saturating_sub(idx) > 1 {
+        let (_, ref path, _, size) = kept[idx];
+        if fs::remove_file(path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(size);
+        }
+        idx += 1;
     }
 }
 
-fn format_log_line(date: &str, entry: &LogEntry) -> String {
+fn format_log_line(date: &str, time: &str, entry: &LogEntry) -> String {
+    let mut ctx = String::new();
+    if let Some(tid) = entry.task_id {
+        ctx.push_str(&format!("[task={tid}]"));
+    }
+    if let Some(tr) = entry.trace_id {
+        ctx.push_str(&format!("[trace={tr}]"));
+    }
     format!(
-        "[{date} {}][{}][{}] {}",
-        entry.timestamp,
+        "[{date} {time}][{}][{}]{ctx} {}",
         entry.level.tag(),
         entry.target,
         entry.message
@@ -374,9 +555,9 @@ struct UiAndFileTracingLayer {
 
 impl<S> Layer<S> for UiAndFileTracingLayer
 where
-    S: tracing::Subscriber,
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
 {
-    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
         let level = match *event.metadata().level() {
             tracing::Level::ERROR => LogLevel::Error,
             tracing::Level::WARN => LogLevel::Warn,
@@ -384,90 +565,97 @@ where
             tracing::Level::DEBUG | tracing::Level::TRACE => LogLevel::Debug,
         };
 
+        let mut task_id = None;
+        let mut trace_id = None;
+        if let Some(scope) = ctx.event_scope(event) {
+            for span in scope.from_root() {
+                let ext = span.extensions();
+                if let Some(data) = ext.get::<crate::telemetry::SpanData>() {
+                    if trace_id.is_none() {
+                        trace_id = Some(data.trace_id);
+                    }
+                    if task_id.is_none() {
+                        task_id = data.fields.get("task_id").and_then(serde_json::Value::as_u64);
+                    }
+                }
+            }
+        }
+
         let mut visitor = MessageFieldVisitor::default();
         event.record(&mut visitor);
         let msg = visitor.finish();
-        self.publisher.emit(level, event.metadata().target(), msg);
+        self.publisher
+            .emit_with_context(level, event.metadata().target(), msg, task_id, trace_id);
     }
 }
 
 pub struct LoggingGuard {
-    file_logger: Arc<Mutex<RollingFileLogger>>,
+    log_sink: Arc<RollingFileLogSink>,
     telemetry_store: Arc<crate::telemetry::TelemetryStore>,
 }
 
 impl Drop for LoggingGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.file_logger.lock() {
-            guard.flush();
-        }
+        self.log_sink.flush();
         self.telemetry_store.flush();
     }
 }
 
 pub fn init_logging(publisher: LogPublisher) -> LoggingGuard {
     let log_dir = log_dir_path();
-    let file_logger = Arc::new(Mutex::new(RollingFileLogger::new(log_dir)));
+    let log_sink = Arc::new(RollingFileLogSink::new(log_dir));
     let telemetry_store = crate::telemetry::init_global_store();
+    telemetry_store.set_log_publisher(publisher.clone());
 
     publisher.set_timestamp_provider(Some(Arc::new(|| local_date_and_time().1)));
-
-    let logger_for_mirror = file_logger.clone();
-    publisher.set_mirror(Some(Arc::new(move |entry: &LogEntry| {
-        let (date, _) = local_date_and_time();
-        let line = format_log_line(&date, entry);
-        eprintln!("{line}");
-        let force_flush = matches!(entry.level, LogLevel::Warn | LogLevel::Error);
-        let mut guard = logger_for_mirror
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        guard.write_entry(&date, &line, force_flush);
-    })));
+    publisher.add_sink(log_sink.clone());
 
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new("info,wgpu=warn,wgpu_core=warn,wgpu_hal=warn,naga=warn,i_slint_renderer_skia=warn")
     });
 
+    // Register CausalTraceLayer first so SpanData is populated before UiAndFileTracingLayer reads it.
     let _ = tracing_subscriber::registry()
+        .with(
+            crate::telemetry::CausalTraceLayer::new(telemetry_store.clone())
+                .with_filter(crate::telemetry::telemetry_target_filter()),
+        )
         .with(
             UiAndFileTracingLayer {
                 publisher: publisher.clone(),
             }
             .with_filter(env_filter),
         )
-        .with(
-            crate::telemetry::CausalTraceLayer::new(telemetry_store.clone())
-                .with_filter(crate::telemetry::telemetry_target_filter()),
-        )
         .try_init();
 
     // 空闲期刷盘线程：没有新日志时 write_entry 永远不会触发定时 flush，
     // 空闲进程的启动日志会一直滞留在 BufWriter 里（debug 下常见 Warn/Error
     // 强刷掩盖了这个问题）。每 FLUSH_INTERVAL 检查一次 dirty 标记。
-    let flusher = file_logger.clone();
+    let flusher = log_sink.clone();
     let telemetry_flusher = telemetry_store.clone();
     let _ = std::thread::Builder::new()
         .name("log-flush".into())
         .spawn(move || {
             loop {
                 std::thread::sleep(FLUSH_INTERVAL);
-                {
-                    let mut guard = flusher.lock().unwrap_or_else(|err| err.into_inner());
-                    guard.flush_if_dirty();
-                }
+                flusher.flush_if_dirty();
                 telemetry_flusher.flush_if_dirty();
             }
         });
 
-    install_panic_hook(publisher, file_logger.clone());
+    install_panic_hook(publisher, log_sink.clone(), telemetry_store.clone());
 
     LoggingGuard {
-        file_logger,
+        log_sink,
         telemetry_store,
     }
 }
 
-fn install_panic_hook(publisher: LogPublisher, file_logger: Arc<Mutex<RollingFileLogger>>) {
+fn install_panic_hook(
+    publisher: LogPublisher,
+    log_sink: Arc<RollingFileLogSink>,
+    telemetry_store: Arc<crate::telemetry::TelemetryStore>,
+) {
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         let payload = if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
@@ -489,9 +677,8 @@ fn install_panic_hook(publisher: LogPublisher, file_logger: Arc<Mutex<RollingFil
             "panic",
             format!("thread panicked at {location}: {payload}\n{backtrace}"),
         );
-        if let Ok(mut guard) = file_logger.lock() {
-            guard.flush();
-        }
+        log_sink.flush();
+        telemetry_store.flush();
 
         prev_hook(panic_info);
     }));
@@ -504,32 +691,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rolling_file_logger_writes_and_prunes_old_days() {
+    fn rolling_file_logger_prunes_by_age_and_preserves_same_day_pid_files() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let temp_dir = std::env::temp_dir().join(format!("bettergi-log-test-{unique}"));
         let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
 
-        {
-            let mut logger = RollingFileLogger {
-                log_dir: temp_dir.clone(),
-                current_date: String::new(),
-                writer: None,
-                last_flush: Instant::now(),
-                dirty: false,
-            };
-            for day in 1..=16 {
-                let date = format!("2026-11-{day:02}");
-                logger.write_entry(
-                    &date,
-                    &format!("[{date} 12:00:00.000][INF][test] day {day}"),
-                    true,
-                );
-            }
-            logger.flush();
+        // 1 expired file (>14 days old) + 18 same-day PID files must NOT evict same-day logs.
+        fs::write(temp_dir.join("bettergi-2026-11-01-p100.log"), "old").unwrap();
+        for pid in 1..=18 {
+            fs::write(
+                temp_dir.join(format!("bettergi-2026-11-16-p{pid}.log")),
+                format!("day 16 pid {pid}"),
+            )
+            .unwrap();
         }
+        cleanup_old_logs(&temp_dir, "2026-11-16", MAX_LOG_AGE_DAYS, MAX_LOG_TOTAL_BYTES);
 
         let mut names: Vec<String> = fs::read_dir(&temp_dir)
             .unwrap()
@@ -539,22 +719,29 @@ mod tests {
             .collect();
         names.sort();
 
-        assert_eq!(names.len(), MAX_LOG_FILES);
-        let expected_first = log_file_name("2026-11-03");
-        let expected_last = log_file_name("2026-11-16");
-        assert_eq!(
-            names.first().map(String::as_str),
-            Some(expected_first.as_str())
-        );
-        assert_eq!(
-            names.last().map(String::as_str),
-            Some(expected_last.as_str())
-        );
+        assert_eq!(names.len(), 18);
+        assert!(!names.iter().any(|n| n.contains("2026-11-01")));
 
-        let latest = fs::read_to_string(temp_dir.join(&expected_last)).unwrap();
-        assert!(latest.contains("[INF][test] day 16"));
+        // Verify size cap prunes oldest files first while keeping the newest.
+        cleanup_old_logs(&temp_dir, "2026-11-16", MAX_LOG_AGE_DAYS, 40);
+        let mut remaining: Vec<String> = fs::read_dir(&temp_dir)
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        assert!(remaining.len() < 18);
+        assert!(remaining.iter().any(|n| n == "bettergi-2026-11-16-p9.log"));
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn format_unix_ms_local_uses_single_instant() {
+        let (d, t) = format_unix_ms_local(1_766_620_800_123);
+        assert_eq!(d.len(), 10);
+        assert_eq!(t.len(), 12);
+        assert!(t.ends_with(".123"));
     }
 
     #[test]

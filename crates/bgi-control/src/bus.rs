@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -15,16 +16,28 @@ pub type UiWakeCallback = Arc<dyn Fn() + Send + Sync>;
 pub type TimestampProvider = Arc<dyn Fn() -> String + Send + Sync>;
 pub type LogMirrorCallback = Arc<dyn Fn(&LogEntry) + Send + Sync>;
 
+/// Pluggable log sink backend (rolling text file, future SQLite/DB, etc.).
+/// Implementations must NOT call `tracing::*!` inside `write`/`flush`.
+pub trait LogSink: Send + Sync + 'static {
+    fn write(&self, entry: &LogEntry);
+    fn flush(&self) {}
+    fn failed_write_count(&self) -> u64 {
+        0
+    }
+}
+
 /// Shared log sink bridging `CoreEndpoint::emit_log`, `tracing` layers, disk persistence, and UI.
 #[derive(Clone)]
 pub struct LogPublisher {
     event_tx: mpsc::Sender<CoreEvent>,
     waker_slot: UiWakerSlot,
     log_seq: Arc<AtomicU64>,
+    dropped_events: Arc<AtomicU64>,
     start_instant: std::time::Instant,
     history: Arc<Mutex<VecDeque<LogEntry>>>,
     timestamp_fn: Arc<ArcSwap<Option<TimestampProvider>>>,
     mirror_slot: Arc<ArcSwap<Option<LogMirrorCallback>>>,
+    sinks: Arc<ArcSwap<Vec<Arc<dyn LogSink>>>>,
 }
 
 impl LogPublisher {
@@ -39,9 +52,73 @@ impl LogPublisher {
         self.mirror_slot.store(Arc::new(mirror));
     }
 
+    /// Registers a pluggable [`LogSink`] backend invoked synchronously for every log entry.
+    pub fn add_sink(&self, sink: Arc<dyn LogSink>) {
+        let mut next = (**self.sinks.load()).clone();
+        next.push(sink);
+        self.sinks.store(Arc::new(next));
+    }
+
+    /// Flushes all registered [`LogSink`] backends.
+    pub fn flush_sinks(&self) {
+        for sink in self.sinks.load().iter() {
+            sink.flush();
+        }
+    }
+
+    /// Returns total number of log write errors across all registered [`LogSink`] backends.
+    pub fn failed_write_count(&self) -> u64 {
+        self.sinks
+            .load()
+            .iter()
+            .map(|sink| sink.failed_write_count())
+            .sum()
+    }
+
+    /// Returns total number of events dropped due to bounded event channel overflow.
+    pub fn dropped_event_count(&self) -> u64 {
+        self.dropped_events.load(Ordering::Relaxed)
+    }
+
+    /// Returns retained log entries in chronological order.
+    pub fn recent_logs(&self) -> Vec<LogEntry> {
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Returns retained log entries strictly newer than `after_seq`.
+    pub fn recent_logs_since(&self, after_seq: u64) -> Vec<LogEntry> {
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|e| e.seq > after_seq)
+            .cloned()
+            .collect()
+    }
+
     pub fn emit(&self, level: LogLevel, target: impl Into<String>, message: impl Into<String>) {
+        self.emit_with_context(level, target, message, None, None);
+    }
+
+    pub fn emit_with_context(
+        &self,
+        level: LogLevel,
+        target: impl Into<String>,
+        message: impl Into<String>,
+        task_id: Option<u64>,
+        trace_id: Option<u64>,
+    ) {
         let seq = self.log_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
+        let unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
         let timestamp = self
             .timestamp_fn
             .load()
@@ -56,6 +133,9 @@ impl LogPublisher {
             level,
             target: target.into(),
             message: message.into(),
+            task_id,
+            trace_id,
+            unix_ms,
         };
 
         {
@@ -69,8 +149,13 @@ impl LogPublisher {
         if let Some(mirror) = self.mirror_slot.load().as_ref() {
             mirror(&entry);
         }
+        for sink in self.sinks.load().iter() {
+            sink.write(&entry);
+        }
 
-        let _ = self.event_tx.try_send(CoreEvent::Log(entry));
+        if self.event_tx.try_send(CoreEvent::Log(entry)).is_err() {
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+        }
         self.waker_slot.wake();
     }
 }
@@ -101,6 +186,7 @@ pub struct ControlClient {
     preview_consumer_active: Arc<AtomicBool>,
     waker_slot: UiWakerSlot,
     log_history: Arc<Mutex<VecDeque<LogEntry>>>,
+    dropped_events: Arc<AtomicU64>,
 }
 
 impl ControlClient {
@@ -139,6 +225,22 @@ impl ControlClient {
             .iter()
             .cloned()
             .collect()
+    }
+
+    /// Returns retained log entries strictly newer than `after_seq`.
+    pub fn recent_logs_since(&self, after_seq: u64) -> Vec<LogEntry> {
+        self.log_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|e| e.seq > after_seq)
+            .cloned()
+            .collect()
+    }
+
+    /// Returns total number of events dropped due to bounded event channel overflow.
+    pub fn dropped_event_count(&self) -> u64 {
+        self.dropped_events.load(Ordering::Relaxed)
     }
 
     pub fn latest_preview(&self) -> Option<Arc<FramePreview>> {
@@ -248,12 +350,28 @@ impl CoreEndpoint {
 
     /// Bounded non-blocking event emission (`try_send` never back-pressures core tasks).
     pub fn emit_event(&self, event: CoreEvent) {
-        let _ = self.event_tx.try_send(event);
+        if self.event_tx.try_send(event).is_err() {
+            self.log_publisher
+                .dropped_events
+                .fetch_add(1, Ordering::Relaxed);
+        }
         self.waker_slot.wake();
     }
 
     pub fn emit_log(&self, level: LogLevel, target: impl Into<String>, message: impl Into<String>) {
         self.log_publisher.emit(level, target, message);
+    }
+
+    pub fn emit_log_with_context(
+        &self,
+        level: LogLevel,
+        target: impl Into<String>,
+        message: impl Into<String>,
+        task_id: Option<u64>,
+        trace_id: Option<u64>,
+    ) {
+        self.log_publisher
+            .emit_with_context(level, target, message, task_id, trace_id);
     }
 }
 
@@ -266,15 +384,19 @@ pub fn create_control_bus(
     let preview_slot: SharedPreview = Arc::new(ArcSwap::from_pointee(None));
     let preview_consumer_active = Arc::new(AtomicBool::new(true));
     let waker_slot = UiWakerSlot::default();
+    let dropped_events = Arc::new(AtomicU64::new(0));
+    let sinks = Arc::new(ArcSwap::from_pointee(Vec::new()));
     let log_history = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_HISTORY)));
     let log_publisher = LogPublisher {
         event_tx: event_tx.clone(),
         waker_slot: waker_slot.clone(),
         log_seq: Arc::new(AtomicU64::new(0)),
+        dropped_events: dropped_events.clone(),
         start_instant: std::time::Instant::now(),
         history: log_history.clone(),
         timestamp_fn: Arc::new(ArcSwap::from_pointee(None)),
         mirror_slot: Arc::new(ArcSwap::from_pointee(None)),
+        sinks,
     };
 
     let dispatcher = CommandDispatcher {
@@ -288,6 +410,7 @@ pub fn create_control_bus(
         preview_consumer_active: preview_consumer_active.clone(),
         waker_slot: waker_slot.clone(),
         log_history,
+        dropped_events,
     };
     let core = CoreEndpoint {
         cmd_rx,

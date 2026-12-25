@@ -483,3 +483,36 @@ fn child_group_cycle_detection_and_one_dragon_migration() {
     assert!(err.contains("循环引用"), "unexpected err: {err}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn json_execution_record_store_uses_unified_log_dir_and_recovers_corrupt_file() {
+    let root = temp_dir("exec-records-unified");
+    let user_dir = root.join("User");
+    let store = GroupStore::new(&user_dir);
+    let rec = ExecutionRecord {
+        guid: "abc123".into(),
+        group_name: "daily".into(),
+        project_name: "route.json".into(),
+        folder_name: "dir".into(),
+        project_type: "Pathing".into(),
+        server_start_time: None,
+        start_time: "2026-12-25 10:00:00".into(),
+        server_end_time: None,
+        end_time: "2026-12-25 10:01:00".into(),
+        is_successful: true,
+    };
+    store.append_record(&rec).unwrap();
+    let unified_dir = root.join("log").join("execution_records");
+    assert!(unified_dir.is_dir(), "expected unified log/execution_records dir");
+    assert!(!user_dir.join("log").exists(), "should not write under User/log");
+    assert_eq!(store.recent_records(7).len(), 1);
+
+    // Corrupt today's JSON file and ensure append recovers while backing up corrupt copy.
+    let stamp = local_date_stamp();
+    let today_file = unified_dir.join(format!("{stamp}.json"));
+    fs::write(&today_file, "{corrupt json").unwrap();
+    store.append_record(&rec).unwrap();
+    assert!(unified_dir.join(format!("{stamp}.corrupt.json")).is_file());
+    assert_eq!(store.recent_records(7).len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}

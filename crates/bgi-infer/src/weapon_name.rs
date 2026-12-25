@@ -73,9 +73,24 @@ impl WeaponNameCatalog {
     }
 
     pub fn match_name(&self, ocr_text: &str) -> Result<WeaponNameMatch, InferError> {
+        let span = tracing::debug_span!(
+            target: "bgi::vision",
+            "infer.weapon_name",
+            kind = "fuzzy_match",
+            matched = tracing::field::Empty,
+            distance = tracing::field::Empty,
+            reliable = tracing::field::Empty,
+            ambiguous = tracing::field::Empty,
+            ok = tracing::field::Empty,
+            error = tracing::field::Empty
+        );
+        let _guard = span.enter();
         let normalized = normalize_weapon_name(ocr_text.trim());
         if normalized.is_empty() {
-            return Err(InferError::Runtime("武器名称 OCR 结果为空".into()));
+            let err = InferError::Runtime("武器名称 OCR 结果为空".into());
+            span.record("ok", false);
+            span.record("error", tracing::field::display(&err));
+            return Err(err);
         }
         let normalized_len = normalized.chars().count();
         let mut candidates: Vec<_> = self
@@ -100,9 +115,10 @@ impl WeaponNameCatalog {
                 .then_with(|| left.name.cmp(&right.name))
         });
         let Some(best) = candidates.first() else {
-            return Err(InferError::Runtime(
-                "武器名称表中没有与 OCR 文本等长的候选".into(),
-            ));
+            let err = InferError::Runtime("武器名称表中没有与 OCR 文本等长的候选".into());
+            span.record("ok", false);
+            span.record("error", tracing::field::display(&err));
+            return Err(err);
         };
         let ambiguous = candidates
             .iter()
@@ -111,6 +127,11 @@ impl WeaponNameCatalog {
             != 1;
         let mut result = best.clone();
         result.reliable = result.distance <= 1 && !ambiguous;
+        span.record("ok", true);
+        span.record("matched", result.name.as_str());
+        span.record("distance", result.distance as u64);
+        span.record("reliable", result.reliable);
+        span.record("ambiguous", ambiguous);
         Ok(result)
     }
 }

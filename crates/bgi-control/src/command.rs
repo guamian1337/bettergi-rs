@@ -43,6 +43,12 @@ pub struct LogEntry {
     pub level: LogLevel,
     pub target: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<u64>,
+    #[serde(default)]
+    pub unix_ms: u64,
 }
 
 /// Events sent over bounded mpsc from core to UI (`try_send` on core side).

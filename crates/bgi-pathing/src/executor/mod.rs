@@ -502,12 +502,22 @@ impl PathExecutor {
                         }
                     }
                     // 取消/识别失败/传送失败等硬错误：直接传播，不重试
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        guard.host.on_log(
+                            LogLevel::Error,
+                            format!("PathExecutor:「{task_name}」段执行中止: {err}"),
+                        );
+                        return Err(err);
+                    }
                 }
             }
             if let Some(err) = final_error
                 && is_last_segment
             {
+                guard.host.on_log(
+                    LogLevel::Error,
+                    format!("PathExecutor:「{task_name}」最终段失败: {err}"),
+                );
                 return Err(err);
             }
         }

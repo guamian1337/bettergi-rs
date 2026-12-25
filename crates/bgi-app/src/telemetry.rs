@@ -257,8 +257,8 @@ impl Visit for JsonFieldVisitor {
     }
 }
 
-struct SpanData {
-    trace_id: u64,
+pub(crate) struct SpanData {
+    pub(crate) trace_id: u64,
     span_id: u64,
     parent_id: Option<u64>,
     name: String,
@@ -269,7 +269,7 @@ struct SpanData {
     start_us: u64,
     started_at: Instant,
     thread: String,
-    fields: BTreeMap<String, Value>,
+    pub(crate) fields: BTreeMap<String, Value>,
 }
 
 fn trace_file_name(date: &str) -> String {
@@ -280,22 +280,43 @@ fn trace_file_name(date: &str) -> String {
     }
 }
 
+/// Pluggable telemetry sink backend (rolling JSONL file, future SQLite/DB, etc.).
+pub trait TelemetrySink: Send + Sync + 'static {
+    fn write(&self, date: &str, record: &CausalRecord, force_flush: bool);
+    fn flush(&self) {}
+    fn flush_if_dirty(&self) {
+        self.flush();
+    }
+    fn failed_write_count(&self) -> u64 {
+        0
+    }
+}
+
 struct RollingTraceWriter {
     dir: PathBuf,
     current_date: String,
     writer: Option<BufWriter<File>>,
     last_flush: Instant,
     dirty: bool,
+    failed_writes: Arc<AtomicU64>,
 }
 
 impl RollingTraceWriter {
-    fn new(dir: PathBuf) -> Self {
+    fn new(dir: PathBuf, failed_writes: Arc<AtomicU64>) -> Self {
         Self {
             dir,
             current_date: String::new(),
             writer: None,
             last_flush: Instant::now(),
             dirty: false,
+            failed_writes,
+        }
+    }
+
+    fn record_io_error(&self, op: &str, err: &dyn std::fmt::Display) {
+        let count = self.failed_writes.fetch_add(1, Ordering::Relaxed) + 1;
+        if count == 1 || count.is_multiple_of(100) {
+            eprintln!("[Telemetry] JSONL {op} 失败 (累计 {count} 次): {err}");
         }
     }
 
@@ -303,8 +324,10 @@ impl RollingTraceWriter {
         if self.writer.is_some() && self.current_date == date {
             return Ok(());
         }
-        if let Some(mut old) = self.writer.take() {
-            let _ = old.flush();
+        if let Some(mut old) = self.writer.take()
+            && let Err(err) = old.flush()
+        {
+            self.record_io_error("flush_old", &err);
         }
         fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(trace_file_name(date));
@@ -317,34 +340,87 @@ impl RollingTraceWriter {
     }
 
     fn write_record(&mut self, date: &str, record: &CausalRecord, force_flush: bool) {
-        if self.ensure_writer(date).is_err() {
+        if let Err(err) = self.ensure_writer(date) {
+            self.record_io_error("ensure_writer", &err);
             return;
         }
-        if let Some(writer) = self.writer.as_mut()
-            && serde_json::to_writer(&mut *writer, record).is_ok()
-            && writeln!(writer).is_ok()
-        {
-            self.dirty = true;
-            if force_flush || self.last_flush.elapsed() >= FLUSH_INTERVAL {
-                let _ = writer.flush();
-                self.dirty = false;
-                self.last_flush = Instant::now();
+        let mut io_err: Option<String> = None;
+        if let Some(writer) = self.writer.as_mut() {
+            if let Err(err) = serde_json::to_writer(&mut *writer, record) {
+                io_err = Some(format!("serialize: {err}"));
+            } else if let Err(err) = writeln!(writer) {
+                io_err = Some(format!("writeln: {err}"));
+            } else {
+                self.dirty = true;
+                if force_flush || self.last_flush.elapsed() >= FLUSH_INTERVAL {
+                    if let Err(err) = writer.flush() {
+                        io_err = Some(format!("flush: {err}"));
+                    } else {
+                        self.dirty = false;
+                        self.last_flush = Instant::now();
+                    }
+                }
             }
+        }
+        if let Some(msg) = io_err {
+            self.record_io_error("write", &msg);
         }
     }
 
     fn flush(&mut self) {
+        let mut err_msg: Option<String> = None;
         if let Some(writer) = self.writer.as_mut() {
-            let _ = writer.flush();
+            if let Err(err) = writer.flush() {
+                err_msg = Some(err.to_string());
+            }
             self.last_flush = Instant::now();
         }
         self.dirty = false;
+        if let Some(msg) = err_msg {
+            self.record_io_error("flush", &msg);
+        }
     }
 
     fn flush_if_dirty(&mut self) {
         if self.dirty {
             self.flush();
         }
+    }
+}
+
+struct RollingTraceSink {
+    writer: Mutex<RollingTraceWriter>,
+    failed_writes: Arc<AtomicU64>,
+}
+
+impl RollingTraceSink {
+    fn new(dir: PathBuf) -> Arc<Self> {
+        let failed_writes = Arc::new(AtomicU64::new(0));
+        Arc::new(Self {
+            writer: Mutex::new(RollingTraceWriter::new(dir, failed_writes.clone())),
+            failed_writes,
+        })
+    }
+}
+
+impl TelemetrySink for RollingTraceSink {
+    fn write(&self, date: &str, record: &CausalRecord, force_flush: bool) {
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        guard.write_record(date, record, force_flush);
+    }
+
+    fn flush(&self) {
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        guard.flush();
+    }
+
+    fn flush_if_dirty(&self) {
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        guard.flush_if_dirty();
+    }
+
+    fn failed_write_count(&self) -> u64 {
+        self.failed_writes.load(Ordering::Relaxed)
     }
 }
 
@@ -377,7 +453,8 @@ fn cleanup_old_traces(dir: &Path, keep: usize) {
 pub struct TelemetryStore {
     traces_dir: Option<PathBuf>,
     jsonl_enabled: AtomicBool,
-    writer: Mutex<Option<RollingTraceWriter>>,
+    sink: Mutex<Option<Arc<dyn TelemetrySink>>>,
+    log_publisher: OnceLock<bgi_control::LogPublisher>,
     failures_dir: Option<PathBuf>,
     max_failure_dumps: usize,
     ring: Mutex<VecDeque<CausalRecord>>,
@@ -390,11 +467,13 @@ impl TelemetryStore {
     /// - `record_jsonl == true` 时同步滚动写入全量 `trace-YYYY-MM-DD.jsonl`，并支持运行时热切换。
     pub fn with_options(dir: PathBuf, record_jsonl: bool) -> Arc<Self> {
         let failures_dir = Some(dir.join("failures"));
-        let writer = record_jsonl.then(|| RollingTraceWriter::new(dir.clone()));
+        let sink: Option<Arc<dyn TelemetrySink>> =
+            record_jsonl.then(|| RollingTraceSink::new(dir.clone()) as Arc<dyn TelemetrySink>);
         Arc::new(Self {
             traces_dir: Some(dir),
             jsonl_enabled: AtomicBool::new(record_jsonl),
-            writer: Mutex::new(writer),
+            sink: Mutex::new(sink),
+            log_publisher: OnceLock::new(),
             failures_dir,
             max_failure_dumps: MAX_FAILURE_DUMPS,
             ring: Mutex::new(VecDeque::with_capacity(MAX_RING_RECORDS.min(512))),
@@ -412,7 +491,8 @@ impl TelemetryStore {
         Arc::new(Self {
             traces_dir: None,
             jsonl_enabled: AtomicBool::new(false),
-            writer: Mutex::new(None),
+            sink: Mutex::new(None),
+            log_publisher: OnceLock::new(),
             failures_dir: None,
             max_failure_dumps: MAX_FAILURE_DUMPS,
             ring: Mutex::new(VecDeque::with_capacity(max_ring.min(512))),
@@ -420,26 +500,35 @@ impl TelemetryStore {
         })
     }
 
+    pub fn set_log_publisher(&self, publisher: bgi_control::LogPublisher) {
+        let _ = self.log_publisher.set(publisher);
+    }
+
     /// 运行时热切换全量 JSONL 录制开关；关闭时会先刷盘并释放文件句柄。
     pub fn set_jsonl_enabled(&self, enabled: bool) {
         self.jsonl_enabled.store(enabled, Ordering::Release);
-        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         if enabled {
             if guard.is_none()
                 && let Some(dir) = &self.traces_dir
             {
-                *guard = Some(RollingTraceWriter::new(dir.clone()));
+                *guard = Some(RollingTraceSink::new(dir.clone()));
             }
-        } else if let Some(mut old) = guard.take() {
+        } else if let Some(old) = guard.take() {
             old.flush();
         }
     }
 
+    pub fn failed_write_count(&self) -> u64 {
+        let guard = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map_or(0, |s| s.failed_write_count())
+    }
+
     fn push(&self, date: &str, record: CausalRecord, force_flush: bool) {
         if self.jsonl_enabled.load(Ordering::Acquire) {
-            let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(writer) = guard.as_mut() {
-                writer.write_record(date, &record, force_flush);
+            let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(sink) = sink {
+                sink.write(date, &record, force_flush);
             }
         }
         let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
@@ -450,16 +539,16 @@ impl TelemetryStore {
     }
 
     pub fn flush(&self) {
-        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(writer) = guard.as_mut() {
-            writer.flush();
+        let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(sink) = sink {
+            sink.flush();
         }
     }
 
     pub fn flush_if_dirty(&self) {
-        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(writer) = guard.as_mut() {
-            writer.flush_if_dirty();
+        let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(sink) = sink {
+            sink.flush_if_dirty();
         }
     }
 
@@ -504,17 +593,7 @@ impl TelemetryStore {
             .ok_or_else(|| format!("未在内存遥测缓冲中找到 trace_id={trace_id}"))?;
         fs::create_dir_all(dir)
             .map_err(|e| format!("创建失败因果树目录失败 ({}): {e}", dir.display()))?;
-        let safe_tag: String = tag
-            .chars()
-            .take(40)
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let safe_tag = sanitize_file_tag(tag);
         let (date, time) = local_date_and_time();
         let stamp_date = date.replace('-', "");
         let stamp_time = time.replace(':', "").replace('.', "_");
@@ -526,6 +605,28 @@ impl TelemetryStore {
         fs::write(&path, content).map_err(|e| format!("写入因果树文件失败: {e}"))?;
         prune_old_failure_dumps(dir, keep);
         Ok(path)
+    }
+}
+
+fn sanitize_file_tag(tag: &str) -> String {
+    let cleaned: String = tag
+        .chars()
+        .take(40)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches([' ', '.']);
+    if trimmed.is_empty() {
+        "task".to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -904,11 +1005,33 @@ where
         if should_dump_failure {
             match self.store.dump_failure_trace(trace_id, &failure_tag) {
                 Ok(Some(path)) => {
-                    eprintln!("[Telemetry] 任务失败，已自动导出因果树: {}", path.display());
+                    let msg = format!("任务失败，已自动导出因果树: {}", path.display());
+                    if let Some(pub_ref) = self.store.log_publisher.get() {
+                        pub_ref.emit_with_context(
+                            bgi_control::LogLevel::Warn,
+                            "Telemetry",
+                            msg,
+                            None,
+                            Some(trace_id),
+                        );
+                    } else {
+                        eprintln!("[Telemetry] {msg}");
+                    }
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    eprintln!("[Telemetry] 导出失败因果树出错 (trace_id={trace_id}): {err}");
+                    let msg = format!("导出失败因果树出错 (trace_id={trace_id}): {err}");
+                    if let Some(pub_ref) = self.store.log_publisher.get() {
+                        pub_ref.emit_with_context(
+                            bgi_control::LogLevel::Error,
+                            "Telemetry",
+                            msg,
+                            None,
+                            Some(trace_id),
+                        );
+                    } else {
+                        eprintln!("[Telemetry] {msg}");
+                    }
                 }
             }
         }
@@ -1151,5 +1274,12 @@ mod tests {
             ]
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_file_tag_preserves_cjk_and_strips_windows_forbidden_chars() {
+        assert_eq!(sanitize_file_tag("10-绝云间-琉璃袋-6个"), "10-绝云间-琉璃袋-6个");
+        assert_eq!(sanitize_file_tag("a/b:c*d?\"e<f>g|h."), "a_b_c_d__e_f_g_h");
+        assert_eq!(sanitize_file_tag("   ...  "), "task");
     }
 }

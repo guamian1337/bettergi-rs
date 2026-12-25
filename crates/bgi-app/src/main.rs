@@ -691,6 +691,9 @@ mod mask_hud_tests {
                 level: bgi_control::LogLevel::Debug,
                 target: "CV".to_string(),
                 message: "ignored debug".to_string(),
+                task_id: None,
+                trace_id: None,
+                unix_ms: 0,
             },
             bgi_control::LogEntry {
                 seq: 2,
@@ -699,6 +702,9 @@ mod mask_hud_tests {
                 level: bgi_control::LogLevel::Info,
                 target: "Pathing".to_string(),
                 message: "TpTask: 开始传送至 (489.4, 222.3)".to_string(),
+                task_id: None,
+                trace_id: None,
+                unix_ms: 0,
             },
             bgi_control::LogEntry {
                 seq: 3,
@@ -707,6 +713,9 @@ mod mask_hud_tests {
                 level: bgi_control::LogLevel::Info,
                 target: "CV".to_string(),
                 message: "大地图 SIFT 定位成功 (inliers=174)".to_string(),
+                task_id: None,
+                trace_id: None,
+                unix_ms: 0,
             },
             bgi_control::LogEntry {
                 seq: 4,
@@ -715,6 +724,9 @@ mod mask_hud_tests {
                 level: bgi_control::LogLevel::Warn,
                 target: "Pathing".to_string(),
                 message: "前方坡度较大，尝试绕行或攀爬".to_string(),
+                task_id: None,
+                trace_id: None,
+                unix_ms: 0,
             },
         ];
         (snap, logs)

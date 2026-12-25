@@ -307,7 +307,8 @@ impl TeyvatMiniMapLocalizer {
     pub fn has_terrain_contrast(minimap_bgr: &Mat) -> bool {
         let mut mean = core::Scalar::default();
         let mut stddev = core::Scalar::default();
-        if core::mean_std_dev(minimap_bgr, &mut mean, &mut stddev, &core::no_array()).is_err() {
+        if let Err(e) = core::mean_std_dev(minimap_bgr, &mut mean, &mut stddev, &core::no_array()) {
+            tracing::debug!(target: "bgi::vision", error = %e, "has_terrain_contrast mean_std_dev failed");
             return true;
         }
         if stddev[0].max(stddev[1]).max(stddev[2]) < 4.0 {
@@ -332,8 +333,12 @@ impl TeyvatMiniMapLocalizer {
             if dy_sq > r_sq {
                 continue;
             }
-            let Ok(row) = minimap_bgr.at_row::<core::Vec3b>(y) else {
-                return true;
+            let row = match minimap_bgr.at_row::<core::Vec3b>(y) {
+                Ok(row) => row,
+                Err(e) => {
+                    tracing::debug!(target: "bgi::vision", y, error = %e, "has_terrain_contrast at_row failed");
+                    return true;
+                }
             };
             for (x, px) in row.iter().enumerate() {
                 let dx = x as f32 - cx;
@@ -431,10 +436,20 @@ impl TeyvatMiniMapLocalizer {
         }
 
         let mut jobs = Vec::new();
+        let mut skipped_missing = 0usize;
         for json_path in manifests {
             let text = fs::read_to_string(&json_path)?;
-            let Ok(items) = serde_json::from_str::<Vec<LayerManifestItem>>(&text) else {
-                continue;
+            let items = match serde_json::from_str::<Vec<LayerManifestItem>>(&text) {
+                Ok(items) => items,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "bgi::vision",
+                        path = %json_path.display(),
+                        error = %e,
+                        "skipping malformed map layer manifest"
+                    );
+                    continue;
+                }
             };
             for item in items {
                 if cancel.load(Ordering::Relaxed) {
@@ -464,6 +479,14 @@ impl TeyvatMiniMapLocalizer {
                 let color_path = self.map_dir.join(&color_name);
                 let gray_path = self.map_dir.join(&gray_name);
                 if !color_path.exists() || !gray_path.exists() {
+                    skipped_missing += 1;
+                    tracing::debug!(
+                        target: "bgi::vision",
+                        layer_id = %item.layer_id,
+                        color_exists = color_path.exists(),
+                        gray_exists = gray_path.exists(),
+                        "skipping map layer with missing image asset"
+                    );
                     continue;
                 }
                 jobs.push(LayerLoadJob {
@@ -472,6 +495,14 @@ impl TeyvatMiniMapLocalizer {
                     gray_path,
                 });
             }
+        }
+        if skipped_missing > 0 {
+            tracing::warn!(
+                target: "bgi::vision",
+                skipped_missing,
+                map_dir = %self.map_dir.display(),
+                "skipped map layers with missing color/gray image files"
+            );
         }
 
         let workers = std::thread::available_parallelism()
@@ -487,10 +518,22 @@ impl TeyvatMiniMapLocalizer {
         let load_one = |job: &LayerLoadJob| -> Result<Option<TemplateMapLayer>, CvError> {
             let color_mat = imread(&*job.color_path.to_string_lossy(), IMREAD_COLOR)?;
             if color_mat.empty() {
+                tracing::warn!(
+                    target: "bgi::vision",
+                    layer_id = %job.item.layer_id,
+                    path = %job.color_path.display(),
+                    "skipping map layer with empty color image"
+                );
                 return Ok(None);
             }
             let gray_mat = imread(&*job.gray_path.to_string_lossy(), IMREAD_GRAYSCALE)?;
             if gray_mat.empty() {
+                tracing::warn!(
+                    target: "bgi::vision",
+                    layer_id = %job.item.layer_id,
+                    path = %job.gray_path.display(),
+                    "skipping map layer with empty gray image"
+                );
                 return Ok(None);
             }
             let gray_size = (gray_mat.cols(), gray_mat.rows());

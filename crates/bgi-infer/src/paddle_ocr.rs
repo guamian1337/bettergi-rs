@@ -68,6 +68,13 @@ impl PaddleOcrPaths {
 
         for (det, rec, yml) in candidates {
             if det.exists() && rec.exists() && yml.exists() {
+                tracing::info!(
+                    target: "bgi::vision",
+                    det = %det.display(),
+                    rec = %rec.display(),
+                    dict = %yml.display(),
+                    "selected PaddleOCR model"
+                );
                 return Some(Self {
                     ort_dll_path,
                     det_model_path: det,
@@ -128,6 +135,11 @@ pub(crate) fn get_or_init_ort_env(
         .with_name("bgi-infer")
         .build()
         .map_err(|e| InferError::Unavailable(format!("初始化 ORT Environment 失败: {e}")))?;
+    tracing::info!(
+        target: "bgi::vision",
+        dll = %dll.display(),
+        "loaded ONNX Runtime DLL"
+    );
     Ok(Arc::clone(ORT_ENV.get_or_init(|| Arc::new(env))))
 }
 
@@ -338,10 +350,18 @@ impl PaddleOcrEngine {
                     .map_err(|e| InferError::Runtime(format!("OpenCV DNN 加载 Det 模型失败: {e}")))?;
                 let mut rec = read_net_from_onnx(&self.paths.rec_model_path, ENGINE_AUTO)
                     .map_err(|e| InferError::Runtime(format!("OpenCV DNN 加载 Rec 模型失败: {e}")))?;
-                let _ = det.set_preferable_backend(DNN_BACKEND_OPENCV);
-                let _ = det.set_preferable_target(DNN_TARGET_CPU);
-                let _ = rec.set_preferable_backend(DNN_BACKEND_OPENCV);
-                let _ = rec.set_preferable_target(DNN_TARGET_CPU);
+                if let Err(e) = det.set_preferable_backend(DNN_BACKEND_OPENCV) {
+                    tracing::warn!(target: "bgi::vision", error = %e, "OpenCV DNN Det set_preferable_backend failed");
+                }
+                if let Err(e) = det.set_preferable_target(DNN_TARGET_CPU) {
+                    tracing::warn!(target: "bgi::vision", error = %e, "OpenCV DNN Det set_preferable_target failed");
+                }
+                if let Err(e) = rec.set_preferable_backend(DNN_BACKEND_OPENCV) {
+                    tracing::warn!(target: "bgi::vision", error = %e, "OpenCV DNN Rec set_preferable_backend failed");
+                }
+                if let Err(e) = rec.set_preferable_target(DNN_TARGET_CPU) {
+                    tracing::warn!(target: "bgi::vision", error = %e, "OpenCV DNN Rec set_preferable_target failed");
+                }
                 ModelBackend::OpenCvDnn {
                     det: SendSyncNet(det),
                     rec: SendSyncNet(rec),
@@ -369,23 +389,34 @@ impl PaddleOcrEngine {
             "infer.paddle_ocr_cropped",
             model = "paddle_ocr_rec",
             kind = "ocr",
+            backend = self.backend.as_config_str(),
             width = bgr.cols().max(0) as u32,
             height = bgr.rows().max(0) as u32,
+            rec_ms = tracing::field::Empty,
             hits = tracing::field::Empty,
             confidence = tracing::field::Empty,
             text = tracing::field::Empty,
-            ok = tracing::field::Empty
+            ok = tracing::field::Empty,
+            error = tracing::field::Empty
         );
         let _guard = span.enter();
-        self.ensure_loaded()?;
+        if let Err(e) = self.ensure_loaded() {
+            span.record("ok", false);
+            span.record("error", tracing::field::display(&e));
+            return Err(e);
+        }
         let loaded = self.models.as_mut().unwrap();
+        let rec_started = std::time::Instant::now();
         let (text, score) = match run_rec(&mut loaded.backend, bgr, &loaded.labels, &mut loaded.rec_nchw_buf) {
             Ok(v) => v,
             Err(e) => {
+                span.record("rec_ms", rec_started.elapsed().as_secs_f64() * 1000.0);
                 span.record("ok", false);
+                span.record("error", tracing::field::display(&e));
                 return Err(e);
             }
         };
+        span.record("rec_ms", rec_started.elapsed().as_secs_f64() * 1000.0);
         span.record("ok", true);
         if text.is_empty() || !score.is_finite() {
             span.record("hits", 0_u64);
@@ -414,50 +445,75 @@ impl PaddleOcrEngine {
             "infer.paddle_ocr",
             model = "paddle_ocr",
             kind = "ocr",
+            backend = self.backend.as_config_str(),
             width = bgr.cols().max(0) as u32,
             height = bgr.rows().max(0) as u32,
+            det_ms = tracing::field::Empty,
+            rec_ms = tracing::field::Empty,
+            box_count = tracing::field::Empty,
             hits = tracing::field::Empty,
             confidence = tracing::field::Empty,
             text = tracing::field::Empty,
-            ok = tracing::field::Empty
+            ok = tracing::field::Empty,
+            error = tracing::field::Empty
         );
         let _guard = span.enter();
-        self.ensure_loaded()?;
+        if let Err(e) = self.ensure_loaded() {
+            span.record("ok", false);
+            span.record("error", tracing::field::display(&e));
+            return Err(e);
+        }
         let loaded = self.models.as_mut().unwrap();
+        let det_started = std::time::Instant::now();
         let boxes = match run_det(&mut loaded.backend, bgr, &mut loaded.det_nchw_buf) {
             Ok(b) => b,
             Err(e) => {
+                span.record("det_ms", det_started.elapsed().as_secs_f64() * 1000.0);
                 span.record("ok", false);
+                span.record("error", tracing::field::display(&e));
                 return Err(e);
             }
         };
+        span.record("det_ms", det_started.elapsed().as_secs_f64() * 1000.0);
+        span.record("box_count", boxes.len() as u64);
         if boxes.is_empty() {
             span.record("ok", true);
             span.record("hits", 0_u64);
             return Ok(OcrResult::default());
         }
 
+        let rec_started = std::time::Instant::now();
         let mut regions = Vec::with_capacity(boxes.len());
         let mut texts = Vec::with_capacity(boxes.len());
-        for b in boxes {
-            let crop = get_rotate_crop_image(bgr, &b.points)?;
-            let (text, score) = run_rec(&mut loaded.backend, &crop, &loaded.labels, &mut loaded.rec_nchw_buf)?;
-            if score >= 0.5 && !text.is_empty() {
-                let rr = opencv::geometry::min_area_rect(&Vector::<Point2f>::from_slice(&b.points))
-                    .map_err(|e| InferError::Runtime(e.message))?;
-                let br = rr
-                    .bounding_rect()
-                    .map_err(|e| InferError::Runtime(e.message))?;
-                texts.push(text.clone());
-                regions.push(OcrRegion {
-                    text,
-                    score,
-                    x: br.x as f32,
-                    y: br.y as f32,
-                    width: br.width as f32,
-                    height: br.height as f32,
-                });
+        let rec_res = (|| -> Result<(), InferError> {
+            for b in boxes {
+                let crop = get_rotate_crop_image(bgr, &b.points)?;
+                let (text, score) =
+                    run_rec(&mut loaded.backend, &crop, &loaded.labels, &mut loaded.rec_nchw_buf)?;
+                if score >= 0.5 && !text.is_empty() {
+                    let rr = opencv::geometry::min_area_rect(&Vector::<Point2f>::from_slice(&b.points))
+                        .map_err(|e| InferError::Runtime(e.message))?;
+                    let br = rr
+                        .bounding_rect()
+                        .map_err(|e| InferError::Runtime(e.message))?;
+                    texts.push(text.clone());
+                    regions.push(OcrRegion {
+                        text,
+                        score,
+                        x: br.x as f32,
+                        y: br.y as f32,
+                        width: br.width as f32,
+                        height: br.height as f32,
+                    });
+                }
             }
+            Ok(())
+        })();
+        span.record("rec_ms", rec_started.elapsed().as_secs_f64() * 1000.0);
+        if let Err(e) = rec_res {
+            span.record("ok", false);
+            span.record("error", tracing::field::display(&e));
+            return Err(e);
         }
 
         let joined = texts.join("\n");
@@ -797,7 +853,9 @@ fn min_box_from_points(pts: &Vector<Point2f>) -> Result<([Point2f; 4], f32), Inf
 
 fn min_box_from_rect(rect: &RotatedRect) -> ([Point2f; 4], f32) {
     let mut corners = [Point2f::default(); 4];
-    rect.points(&mut corners).unwrap_or_default();
+    if let Err(e) = rect.points(&mut corners) {
+        tracing::debug!(target: "bgi::vision", error = %e, "RotatedRect::points failed in OCR min_box_from_rect");
+    }
     corners.sort_by(|a, b| a.x.total_cmp(&b.x));
 
     let (idx1, idx4) = if corners[1].y > corners[0].y {

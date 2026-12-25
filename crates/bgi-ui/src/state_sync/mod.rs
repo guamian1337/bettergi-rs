@@ -316,6 +316,14 @@ pub(super) fn to_log_item(e: LogEntry) -> LogItem {
         level_rank: e.level.rank() as i32,
         target: SharedString::from(e.target),
         message: SharedString::from(e.message),
+        task_id: e
+            .task_id
+            .map(|id| SharedString::from(id.to_string()))
+            .unwrap_or_default(),
+        trace_id: e
+            .trace_id
+            .map(|id| SharedString::from(id.to_string()))
+            .unwrap_or_default(),
     }
 }
 

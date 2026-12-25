@@ -646,6 +646,11 @@ impl MiniMapSiftLocalizer {
             }
             let middle = &name["Teyvat_".len()..name.len() - "_2048_SIFT.kp.bin".len()];
             let Ok(floor) = middle.parse::<i32>() else {
+                tracing::warn!(
+                    target: "bgi::vision",
+                    file = %name,
+                    "skipping Teyvat 2048 SIFT keypoint file with unparseable floor"
+                );
                 continue;
             };
             let mat_path = self
@@ -653,6 +658,13 @@ impl MiniMapSiftLocalizer {
                 .join(format!("Teyvat_{floor}_2048_SIFT.mat.png"));
             if mat_path.is_file() {
                 pairs.push((floor, path, mat_path));
+            } else {
+                tracing::warn!(
+                    target: "bgi::vision",
+                    kp_path = %path.display(),
+                    mat_path = %mat_path.display(),
+                    "skipping Teyvat 2048 SIFT keypoint file missing descriptor mat.png"
+                );
             }
         }
         if pairs.is_empty() {
@@ -707,7 +719,13 @@ impl MiniMapSiftLocalizer {
         let mut mean = core::Scalar::default();
         let mut stddev = core::Scalar::default();
         core::mean_std_dev(&mini_bgr, &mut mean, &mut stddev, &mask)?;
-        if stddev[0].max(stddev[1]).max(stddev[2]) < 4.0 {
+        let max_stddev = stddev[0].max(stddev[1]).max(stddev[2]);
+        if max_stddev < 4.0 {
+            tracing::debug!(
+                target: "bgi::vision",
+                flat_stddev = max_stddev,
+                "minimap SIFT skipped: low terrain contrast"
+            );
             return Ok(None);
         }
 
@@ -763,6 +781,12 @@ impl MiniMapSiftLocalizer {
             false,
         )?;
         if self.query_kps_buf.is_empty() || self.query_desc_buf.empty() {
+            tracing::debug!(
+                target: "bgi::vision",
+                kps = self.query_kps_buf.len(),
+                desc_empty = self.query_desc_buf.empty(),
+                "minimap SIFT missed: no query keypoints extracted"
+            );
             return Ok(None);
         }
         let (q_u7, q_norms) = extract_query_u7_and_angles(
@@ -780,6 +804,7 @@ impl MiniMapSiftLocalizer {
         };
 
         let hint_img = prev_game_pos.map(|(gx, gy)| self.coord.game_to_image(gx, gy));
+        let mut last_block_len: Option<usize> = None;
         for layer_idx in order {
             let matched = if let Some((img_x, img_y)) = hint_img {
                 let block_len = self.layers[layer_idx].match_block_ratio(
@@ -792,6 +817,7 @@ impl MiniMapSiftLocalizer {
                     &mut self.src_pts_buf,
                     &mut self.dst_pts_buf,
                 );
+                last_block_len = Some(block_len);
                 if block_len < 7 {
                     None
                 } else {
@@ -834,6 +860,15 @@ impl MiniMapSiftLocalizer {
             }
         }
 
+        tracing::debug!(
+            target: "bgi::vision",
+            kps = self.query_kps_buf.len(),
+            layers = self.layers.len(),
+            local = hint_img.is_some(),
+            last_block_len = ?last_block_len,
+            good_matches = self.src_pts_buf.len(),
+            "minimap SIFT missed across all layers"
+        );
         Ok(None)
     }
 }
@@ -855,6 +890,12 @@ pub(super) fn solve_minimap_sift_fit(
     let fit = fit_translation_scale_ransac(src_pts, dst_pts, reproj_thresh)?;
     let inliers = fit.inliers;
     if inliers < 4 {
+        tracing::debug!(
+            target: "bgi::vision",
+            good_count,
+            inliers,
+            "minimap SIFT fit rejected: too few inliers"
+        );
         return None;
     }
 
@@ -866,11 +907,19 @@ pub(super) fn solve_minimap_sift_fit(
     let (center_x, center_y) = coord.image_to_game(p_center.x, p_center.y);
     let (br_x, br_y) = coord.image_to_game(p_br.x, p_br.y);
     if !center_x.is_finite() || !center_y.is_finite() {
+        tracing::debug!(target: "bgi::vision", inliers, "minimap SIFT fit rejected: non-finite center");
         return None;
     }
     let span_x = (tl_x - br_x).abs();
     let span_y = (tl_y - br_y).abs();
     if !(40.0..=800.0).contains(&span_x) || !(40.0..=800.0).contains(&span_y) {
+        tracing::debug!(
+            target: "bgi::vision",
+            inliers,
+            span_x,
+            span_y,
+            "minimap SIFT fit rejected: viewport span out of bounds"
+        );
         return None;
     }
 

@@ -4,8 +4,8 @@ use std::rc::Rc;
 use bgi_control::{CoreCommand, GenshinStartConfig};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::state_sync::sync_repo_entries_to_window;
-use crate::{AppWindow, CommandPaletteItem, HomeStore, ModalStore, NavTab, ShellStore, PendingConfirmAction, Theme, UiState};
+use crate::state_sync::{sync_logs_to_window, sync_repo_entries_to_window};
+use crate::{AppWindow, CommandPaletteItem, HomeStore, LogsStore, ModalStore, NavTab, ShellStore, PendingConfirmAction, Theme, UiState};
 use super::{
     build_auto_domain_config, build_auto_fight_config, build_one_dragon_config,
     open_confirm_dialog,
@@ -143,10 +143,17 @@ pub(super) fn wire_shell_and_home(
         });
     }
     {
+        let st = state.clone();
         let w_weak = window.as_weak();
         window.global::<ShellStore>().on_open_error_logs(move || {
             if let Some(w) = w_weak.upgrade() {
+                let mut st = super::try_borrow_state!(st, "shell.open_error_logs");
                 w.set_active_tab(NavTab::Logs.index());
+                let logs = w.global::<LogsStore>();
+                logs.set_log_min_level_idx(3);
+                logs.set_log_filter_text(SharedString::new());
+                st.log_filter_due_at = None;
+                sync_logs_to_window(&w, &mut st, true);
             }
         });
     }

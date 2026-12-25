@@ -92,23 +92,43 @@ impl SubMapSiftMatcher {
             if let Some(middle) = name
                 .strip_prefix(&prefix)
                 .and_then(|s| s.strip_suffix("_1024_SIFT.kp.bin"))
-                && let Ok(floor) = middle.parse::<i32>()
             {
-                let mat_path = self
-                    .map_dir
-                    .join(format!("{prefix}{floor}_1024_SIFT.mat.png"));
-                if mat_path.is_file() {
-                    precomputed.push((floor, path, mat_path));
+                if let Ok(floor) = middle.parse::<i32>() {
+                    let mat_path = self
+                        .map_dir
+                        .join(format!("{prefix}{floor}_1024_SIFT.mat.png"));
+                    if mat_path.is_file() {
+                        precomputed.push((floor, path, mat_path));
+                    } else {
+                        tracing::warn!(
+                            target: "bgi::vision",
+                            kp_path = %path.display(),
+                            mat_path = %mat_path.display(),
+                            "skipping submap SIFT keypoint file missing descriptor mat.png"
+                        );
+                    }
+                } else {
+                    tracing::warn!(
+                        target: "bgi::vision",
+                        file = %name,
+                        "skipping submap SIFT keypoint file with unparseable floor"
+                    );
                 }
                 continue;
             }
             let floor_str = name
                 .strip_prefix(&prefix)
                 .and_then(|s| s.strip_suffix("_1024.png").or_else(|| s.strip_suffix("_1024.webp")));
-            if let Some(middle) = floor_str
-                && let Ok(floor) = middle.parse::<i32>()
-            {
-                raw_images.push((floor, path));
+            if let Some(middle) = floor_str {
+                if let Ok(floor) = middle.parse::<i32>() {
+                    raw_images.push((floor, path));
+                } else {
+                    tracing::warn!(
+                        target: "bgi::vision",
+                        file = %name,
+                        "skipping submap 1024 image with unparseable floor"
+                    );
+                }
             }
         }
 
@@ -130,6 +150,17 @@ impl SubMapSiftMatcher {
                     self.spec.cols,
                     self.spec.block_width,
                 )?);
+            } else {
+                tracing::warn!(
+                    target: "bgi::vision",
+                    kind = self.kind.as_str(),
+                    floor,
+                    pts = pts.len(),
+                    desc_rows = desc.rows(),
+                    kp_path = %kp_path.display(),
+                    mat_path = %mat_path.display(),
+                    "skipping precomputed submap SIFT layer due to empty or mismatched features"
+                );
             }
         }
 
@@ -141,6 +172,13 @@ impl SubMapSiftMatcher {
             let path_str = img_path.to_string_lossy();
             let img = imread(&*path_str, IMREAD_GRAYSCALE)?;
             if img.empty() {
+                tracing::warn!(
+                    target: "bgi::vision",
+                    kind = self.kind.as_str(),
+                    floor,
+                    path = %img_path.display(),
+                    "skipping empty submap 1024 image"
+                );
                 continue;
             }
             let mut kps = Vector::<KeyPoint>::new();
@@ -148,6 +186,14 @@ impl SubMapSiftMatcher {
             self.sift
                 .detect_and_compute(&img, &core::no_array(), &mut kps, &mut desc, false)?;
             if kps.is_empty() || desc.empty() {
+                tracing::warn!(
+                    target: "bgi::vision",
+                    kind = self.kind.as_str(),
+                    floor,
+                    path = %img_path.display(),
+                    kps = kps.len(),
+                    "skipping submap 1024 image with no extracted SIFT features"
+                );
                 continue;
             }
             let mut pts = Vec::with_capacity(kps.len());
@@ -167,6 +213,16 @@ impl SubMapSiftMatcher {
                     self.spec.cols,
                     self.spec.block_width,
                 )?);
+            } else {
+                tracing::warn!(
+                    target: "bgi::vision",
+                    kind = self.kind.as_str(),
+                    floor,
+                    pts = pts.len(),
+                    desc_rows = desc.rows(),
+                    path = %img_path.display(),
+                    "skipping submap 1024 image due to keypoint/descriptor row mismatch"
+                );
             }
         }
 
@@ -353,7 +409,14 @@ impl SubMapSiftMatcher {
         let mut mean = core::Scalar::default();
         let mut stddev = core::Scalar::default();
         core::mean_std_dev(&mini_bgr, &mut mean, &mut stddev, &mask)?;
-        if stddev[0].max(stddev[1]).max(stddev[2]) < 4.0 {
+        let max_stddev = stddev[0].max(stddev[1]).max(stddev[2]);
+        if max_stddev < 4.0 {
+            tracing::debug!(
+                target: "bgi::vision",
+                kind = self.kind.as_str(),
+                flat_stddev = max_stddev,
+                "submap minimap SIFT skipped: low terrain contrast"
+            );
             return Ok(None);
         }
 
@@ -407,6 +470,13 @@ impl SubMapSiftMatcher {
         self.minimap_sift
             .detect_and_compute(query_img, query_mask, &mut query_kps, &mut query_desc, false)?;
         if query_kps.len() < 7 || query_desc.empty() {
+            tracing::debug!(
+                target: "bgi::vision",
+                kind = self.kind.as_str(),
+                kps = query_kps.len(),
+                desc_empty = query_desc.empty(),
+                "submap minimap SIFT missed: insufficient query keypoints"
+            );
             return Ok(None);
         }
         let mut q_pts = Vec::new();
@@ -423,6 +493,7 @@ impl SubMapSiftMatcher {
 
         let mut src_pts = Vec::new();
         let mut dst_pts = Vec::new();
+        let mut last_block_len: Option<usize> = None;
         for layer_idx in order {
             let matched = if let Some((px, py)) = prev_world {
                 let (img_x, img_y) = self.coord.game_to_image(px, py);
@@ -436,6 +507,7 @@ impl SubMapSiftMatcher {
                     &mut src_pts,
                     &mut dst_pts,
                 );
+                last_block_len = Some(block_len);
                 if block_len >= 7 {
                     solve_minimap_sift_fit(
                         &src_pts,
@@ -478,6 +550,16 @@ impl SubMapSiftMatcher {
             }
         }
 
+        tracing::debug!(
+            target: "bgi::vision",
+            kind = self.kind.as_str(),
+            kps = query_kps.len(),
+            layers = self.layers.len(),
+            local = prev_world.is_some(),
+            last_block_len = ?last_block_len,
+            good_matches = src_pts.len(),
+            "submap minimap SIFT missed across all layers"
+        );
         Ok(None)
     }
 }

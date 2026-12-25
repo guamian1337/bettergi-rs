@@ -141,6 +141,8 @@ export global LogsStore {
     in-out property <int> log-min-level-idx: 1;
     in-out property <string> log-filter-text: "";
     in-out property <[LogItem]> filtered-logs: [];
+    in property <string> log-count-text: "";
+    in property <int> log-dropped-count: 0;
 
     callback log-filter-changed();
     callback clear-logs();

@@ -69,39 +69,47 @@ impl MiningDetector {
     }
 
     pub fn detect_bgr(&mut self, bgr: &Mat) -> Result<Vec<MiningDetection>, InferError> {
+        let model_name = self
+            .model_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("yolo_mining");
         let span = tracing::debug_span!(
             target: "bgi::vision",
             "infer.mining_yolo",
-            model = "yolo_mining",
+            model = model_name,
             kind = "yolo",
+            min_confidence = self.min_confidence as f64,
             hits = tracing::field::Empty,
             confidence = tracing::field::Empty,
-            ok = tracing::field::Empty
+            ok = tracing::field::Empty,
+            error = tracing::field::Empty
         );
         let _guard = span.enter();
-        if bgr.empty() || bgr.typ() != CV_8UC3 {
-            span.record("ok", false);
-            return Err(InferError::Runtime(
-                "采矿输入必须是非空 CV_8UC3 BGR 图像".into(),
-            ));
-        }
-        let layout = prepare_input_into(bgr, &mut self.nchw_buf)?;
-        let tensor = TensorRef::from_array_view((
-            [1usize, 3, MODEL_SIZE, MODEL_SIZE],
-            self.nchw_buf.as_slice(),
-        ))
-        .map_err(|error| InferError::Runtime(format!("构造采矿输入 Tensor 失败: {error}")))?;
-        let outputs = self
-            .session
-            .run(ort::inputs!["images" => tensor])
-            .map_err(|error| InferError::Runtime(format!("采矿模型推理失败: {error}")))?;
-        let output = outputs
-            .get("output0")
-            .ok_or_else(|| InferError::Runtime("采矿模型没有返回 output0".into()))?;
-        let (shape, values) = output
-            .try_extract_tensor::<f32>()
-            .map_err(|error| InferError::Runtime(format!("读取采矿模型输出失败: {error}")))?;
-        let res = decode_output(shape, values, layout, self.min_confidence);
+        let res = (|| -> Result<Vec<MiningDetection>, InferError> {
+            if bgr.empty() || bgr.typ() != CV_8UC3 {
+                return Err(InferError::Runtime(
+                    "采矿输入必须是非空 CV_8UC3 BGR 图像".into(),
+                ));
+            }
+            let layout = prepare_input_into(bgr, &mut self.nchw_buf)?;
+            let tensor = TensorRef::from_array_view((
+                [1usize, 3, MODEL_SIZE, MODEL_SIZE],
+                self.nchw_buf.as_slice(),
+            ))
+            .map_err(|error| InferError::Runtime(format!("构造采矿输入 Tensor 失败: {error}")))?;
+            let outputs = self
+                .session
+                .run(ort::inputs!["images" => tensor])
+                .map_err(|error| InferError::Runtime(format!("采矿模型推理失败: {error}")))?;
+            let output = outputs
+                .get("output0")
+                .ok_or_else(|| InferError::Runtime("采矿模型没有返回 output0".into()))?;
+            let (shape, values) = output
+                .try_extract_tensor::<f32>()
+                .map_err(|error| InferError::Runtime(format!("读取采矿模型输出失败: {error}")))?;
+            decode_output(shape, values, layout, self.min_confidence)
+        })();
         match &res {
             Ok(dets) => {
                 span.record("ok", true);
@@ -110,8 +118,9 @@ impl MiningDetector {
                     span.record("confidence", best.confidence as f64);
                 }
             }
-            Err(_) => {
+            Err(err) => {
                 span.record("ok", false);
+                span.record("error", tracing::field::display(err));
             }
         }
         res

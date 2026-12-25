@@ -202,7 +202,19 @@ pub(super) fn wire_capture_logs(
         window.global::<LogsStore>().on_log_filter_changed(move || {
             if let Some(w) = w_weak.upgrade() {
                 let mut st = super::try_borrow_state!(st, "capture_logs.log_filter_changed");
-                sync_logs_to_window(&w, &mut st, true);
+                let min_rank = w.global::<LogsStore>().get_log_min_level_idx().clamp(0, 3);
+                let search_cleared = w.global::<LogsStore>().get_log_filter_text().is_empty();
+                let level_changed = st
+                    .last_logs_key
+                    .as_ref()
+                    .is_none_or(|k| k.min_rank != min_rank);
+                if level_changed || search_cleared {
+                    st.log_filter_due_at = None;
+                    sync_logs_to_window(&w, &mut st, true);
+                } else {
+                    st.log_filter_due_at =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
+                }
             }
         });
     }

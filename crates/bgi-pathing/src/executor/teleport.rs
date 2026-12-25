@@ -531,7 +531,16 @@ impl TpTask {
             host.sleep_ms(260);
             let recovered_bm = match host.capture_bigmap()? {
                 Some(bm) if bm.inliers >= 12 => Some(bm),
-                _ => Self::ensure_bigmap_open(host, tp_x, tp_y).ok(),
+                _ => match Self::ensure_bigmap_open(host, tp_x, tp_y) {
+                    Ok(bm) => Some(bm),
+                    Err(err) => {
+                        host.on_log(
+                            LogLevel::Warn,
+                            format!("TpTask: 误触标记面板后重新打开大地图失败: {err}"),
+                        );
+                        None
+                    }
+                },
             };
             if let Some(bm) = recovered_bm
                 && let Some((rx, ry)) = project_bigmap_click(&bm.projection, tp_x, tp_y)
@@ -557,8 +566,13 @@ impl TpTask {
         if second_outcome == ConfirmPanelOutcome::AddPinPopup {
             host.key_tap(VK_ESCAPE, 40);
             host.sleep_ms(260);
-            if !matches!(host.capture_bigmap()?, Some(bm) if bm.inliers >= 12) {
-                let _ = Self::ensure_bigmap_open(host, tp_x, tp_y);
+            if !matches!(host.capture_bigmap()?, Some(bm) if bm.inliers >= 12)
+                && let Err(err) = Self::ensure_bigmap_open(host, tp_x, tp_y)
+            {
+                host.on_log(
+                    LogLevel::Warn,
+                    format!("TpTask: 二次误触标记面板后重新打开大地图失败: {err}"),
+                );
             }
         }
 

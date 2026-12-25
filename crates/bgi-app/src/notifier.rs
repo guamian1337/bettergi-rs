@@ -74,12 +74,12 @@ pub fn notify_async(
             match res {
                 Ok(()) => log_pub.emit(
                     LogLevel::Info,
-                    "Notifier",
+                    "Notification",
                     format!("[{channel}] 通知发送成功: {}", payload.event),
                 ),
                 Err(err) => log_pub.emit(
                     LogLevel::Warn,
-                    "Notifier",
+                    "Notification",
                     format!("[{channel}] 通知发送失败: {err}"),
                 ),
             }

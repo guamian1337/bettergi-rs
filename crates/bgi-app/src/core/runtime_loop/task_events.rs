@@ -153,11 +153,17 @@ pub(super) async fn handle_pathing_event(pev: PathingEvent, ctx: &mut LoopCtx<'_
                 core.publish_snapshot(Arc::new(snapshot.clone()));
             }
         }
-        PathingEvent::Log { task_id: _, level, message } => {
+        PathingEvent::Log { task_id, level, message } => {
             // 不做 accepts_event 过滤：脚本 runFile 的寻路 host 不在
             // active_pathing 里，过滤会把执行器全部过程日志（卡住/重试/
-            // 失焦恢复）静默吞掉。
-            core.emit_log(level, "Pathing", message);
+            // 失焦恢复）静默吞掉。保留 task_id 以便按任务关联排障。
+            core.emit_log_with_context(
+                level,
+                "Pathing",
+                message,
+                (task_id != 0).then_some(task_id),
+                None,
+            );
         }
         PathingEvent::SalvagePreviewFinished { task_id, result, preview } => {
             if !accepts_event(&active_pathing, task_id) {

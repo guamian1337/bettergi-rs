@@ -41,18 +41,164 @@ pub(super) fn local_date_stamp() -> String {
     format!("{year:04}{m:02}{d:02}")
 }
 
-/// 配置组存储：每组一个 JSON，位于 `User/ScriptGroup/`。
+const MAX_EXECUTION_RECORD_DAYS: usize = 30;
+
+/// Pluggable execution-record persistence backend (JSON files today, future SQLite/DB).
+pub trait ExecutionRecordStore: Send + Sync + std::fmt::Debug + 'static {
+    fn append(&self, record: &ExecutionRecord) -> Result<(), String>;
+    fn recent(&self, days: usize) -> Vec<ExecutionRecord>;
+}
+
+/// Thread-safe, atomic JSON-per-day [`ExecutionRecordStore`] under `<log_dir>/execution_records/`.
+#[derive(Debug)]
+pub struct JsonExecutionRecordStore {
+    dir: PathBuf,
+    write_lock: std::sync::Mutex<()>,
+}
+
+impl JsonExecutionRecordStore {
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            write_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn prune_old_records(&self, today_stamp: &str, max_days: usize) {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        let mut files: Vec<(String, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.len() == 13 && name.ends_with(".json") && name[..8].chars().all(|c| c.is_ascii_digit()) {
+                    Some((name, e.path()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        // Simple chronological cap matching YYYYMMDD filenames (keep newest `max_days` daily files).
+        let _ = today_stamp;
+        if files.len() > max_days {
+            let remove_count = files.len() - max_days;
+            for (_, path) in files.into_iter().take(remove_count) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+impl ExecutionRecordStore for JsonExecutionRecordStore {
+    fn append(&self, record: &ExecutionRecord) -> Result<(), String> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        fs::create_dir_all(&self.dir).map_err(|e| format!("创建执行记录目录失败: {e}"))?;
+        let stamp = local_date_stamp();
+        let path = self.dir.join(format!("{stamp}.json"));
+        let mut records: Vec<ExecutionRecord> = if path.exists() {
+            let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+            match serde_json::from_slice(&bytes) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    let backup = self.dir.join(format!("{stamp}.corrupt.json"));
+                    let _ = fs::rename(&path, &backup);
+                    tracing::warn!(
+                        "执行记录 {} 损坏 ({err})，已备份至 {} 并重建",
+                        path.display(),
+                        backup.display()
+                    );
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        records.push(record.clone());
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp = self.dir.join(format!(".{stamp}.{nonce}.{}.tmp", std::process::id()));
+        let write_res = (|| {
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .map_err(|e| format!("创建临时执行记录失败: {e}"))?;
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer_pretty(&mut writer, &records)
+                .map_err(|e| format!("序列化执行记录失败: {e}"))?;
+            writer.flush().map_err(|e| format!("写入执行记录失败: {e}"))?;
+            writer
+                .get_ref()
+                .sync_all()
+                .map_err(|e| format!("同步执行记录失败: {e}"))?;
+            Ok::<(), String>(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&temp, &path) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("提交执行记录失败: {err}"));
+        }
+        self.prune_old_records(&stamp, MAX_EXECUTION_RECORD_DAYS);
+        Ok(())
+    }
+
+    fn recent(&self, days: usize) -> Vec<ExecutionRecord> {
+        let mut all = Vec::new();
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            let mut files: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.len() == 13 && n.ends_with(".json"))
+                })
+                .collect();
+            files.sort();
+            files.reverse();
+            for path in files.into_iter().take(days) {
+                if let Ok(bytes) = fs::read(&path)
+                    && let Ok(mut records) = serde_json::from_slice::<Vec<ExecutionRecord>>(&bytes)
+                {
+                    all.append(&mut records);
+                }
+            }
+        }
+        all
+    }
+}
+
+fn unified_execution_records_dir(user_dir: &Path) -> PathBuf {
+    if user_dir
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("User"))
+        && let Some(root) = user_dir.parent()
+    {
+        return root.join("log").join("execution_records");
+    }
+    user_dir.join("log").join("execution_records")
+}
+
+/// 配置组存储：每组一个 JSON，位于 `User/ScriptGroup/`；执行记录统一落在 `<root>/log/execution_records/`。
 #[derive(Debug)]
 pub struct GroupStore {
     dir: PathBuf,
-    records_dir: PathBuf,
+    record_store: std::sync::Arc<dyn ExecutionRecordStore>,
 }
 
 impl GroupStore {
     pub fn new(user_dir: &Path) -> Self {
+        let records_dir = unified_execution_records_dir(user_dir);
         Self {
             dir: user_dir.join("ScriptGroup"),
-            records_dir: user_dir.join("log").join("ExecutionRecords"),
+            record_store: std::sync::Arc::new(JsonExecutionRecordStore::new(records_dir)),
         }
     }
 
@@ -138,40 +284,11 @@ impl GroupStore {
     }
 
     pub fn append_record(&self, record: &ExecutionRecord) -> Result<(), String> {
-        fs::create_dir_all(&self.records_dir).map_err(|e| format!("创建执行记录目录失败: {e}"))?;
-        let path = self
-            .records_dir
-            .join(format!("{}.json", local_date_stamp()));
-        let mut records: Vec<ExecutionRecord> = if path.exists() {
-            let bytes = fs::read(&path).map_err(|e| e.to_string())?;
-            serde_json::from_slice(&bytes).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        records.push(record.clone());
-        let bytes = serde_json::to_vec_pretty(&records).map_err(|e| e.to_string())?;
-        fs::write(&path, bytes).map_err(|e| format!("写入执行记录失败: {e}"))
+        self.record_store.append(record)
     }
 
     pub fn recent_records(&self, days: usize) -> Vec<ExecutionRecord> {
-        let mut all = Vec::new();
-        if let Ok(entries) = fs::read_dir(&self.records_dir) {
-            let mut files: Vec<PathBuf> = entries
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-                .collect();
-            files.sort();
-            files.reverse();
-            for path in files.into_iter().take(days) {
-                if let Ok(bytes) = fs::read(&path)
-                    && let Ok(mut records) = serde_json::from_slice::<Vec<ExecutionRecord>>(&bytes)
-                {
-                    all.append(&mut records);
-                }
-            }
-        }
-        all
+        self.record_store.recent(days)
     }
 
     /// 对应 C# `ExecutionRecordStorage.IsSkipTask`（`ExecutionRecordStorage.cs:178-309`）。

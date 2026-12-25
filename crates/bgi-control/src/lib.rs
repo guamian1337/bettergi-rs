@@ -32,17 +32,37 @@ mod tests {
         assert_eq!(received, 512);
 
         // History retains all 600 entries even after channel overflow, and caps at MAX_LOG_HISTORY.
+        assert_eq!(client.dropped_event_count(), 88);
         let recent = client.recent_logs();
         assert_eq!(recent.len(), 600);
         assert_eq!(recent.last().map(|e| e.seq), Some(600));
+        let delta = client.recent_logs_since(597);
+        assert_eq!(delta.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![598, 599, 600]);
+        assert!(delta.iter().all(|e| e.unix_ms > 0));
+
+        // Verify LogSink dispatch and context propagation.
+        struct RecordingSink(std::sync::Arc<std::sync::Mutex<Vec<LogEntry>>>);
+        impl LogSink for RecordingSink {
+            fn write(&self, entry: &LogEntry) {
+                self.0.lock().unwrap().push(entry.clone());
+            }
+        }
+        let sink_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        core.log_publisher().add_sink(std::sync::Arc::new(RecordingSink(sink_buf.clone())));
+        core.emit_log_with_context(LogLevel::Warn, "Pathing", "ctx test", Some(42), Some(99));
+        let captured = sink_buf.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].task_id, Some(42));
+        assert_eq!(captured[0].trace_id, Some(99));
+        drop(captured);
 
         for i in 600..1200 {
             core.emit_log(LogLevel::Debug, "test", format!("msg {i}"));
         }
         let capped = client.recent_logs();
         assert_eq!(capped.len(), MAX_LOG_HISTORY);
-        assert_eq!(capped.first().map(|e| e.seq), Some(201));
-        assert_eq!(capped.last().map(|e| e.seq), Some(1200));
+        assert_eq!(capped.first().map(|e| e.seq), Some(202));
+        assert_eq!(capped.last().map(|e| e.seq), Some(1201));
 
         let rx = dispatcher.try_send(CoreCommand::RefreshWindows).unwrap();
         drop(rx);

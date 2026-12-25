@@ -25,9 +25,35 @@ pub(super) fn can_append_logs(
 }
 
 pub(super) fn matches_log_filter(entry: &LogEntry, min_rank: u8, query_lower: &str) -> bool {
-    entry.level.rank() >= min_rank
-        && (query_lower.is_empty()
-            || matches_all_tokens(&format!("{} {}", entry.target, entry.message), query_lower))
+    if entry.level.rank() < min_rank {
+        return false;
+    }
+    if query_lower.is_empty() {
+        return true;
+    }
+    let task_str = entry.task_id.map(|id| id.to_string()).unwrap_or_default();
+    let trace_str = entry.trace_id.map(|id| id.to_string()).unwrap_or_default();
+    matches_all_tokens(
+        &format!(
+            "{} {} {} {} {} {} {}",
+            entry.seq,
+            entry.timestamp,
+            entry.level.tag(),
+            entry.target,
+            entry.message,
+            task_str,
+            trace_str
+        ),
+        query_lower,
+    )
+}
+
+pub(super) fn format_log_count_text(shown: usize, total: usize, dropped: u64) -> String {
+    if dropped > 0 {
+        format!("显示 {shown} / {total} 条 · 丢弃 {dropped} 条")
+    } else {
+        format!("显示 {shown} / {total} 条")
+    }
 }
 
 pub(super) fn collect_recent_info_logs(logs: &VecDeque<LogEntry>, limit: usize) -> Vec<LogEntry> {
@@ -54,16 +80,26 @@ pub(crate) struct LogsFilterKey {
     pub total_logs: usize,
     pub min_rank: i32,
     pub query: String,
+    pub dropped_count: u64,
 }
 
 pub(crate) fn sync_logs_to_window(w: &AppWindow, st: &mut UiState, force: bool) {
     let min_rank = w.global::<LogsStore>().get_log_min_level_idx().clamp(0, 3) as u8;
-    let query = w.global::<LogsStore>().get_log_filter_text().to_lowercase();
+    let query = if !force && st.log_filter_due_at.is_some() {
+        st.last_logs_key
+            .as_ref()
+            .map(|k| k.query.clone())
+            .unwrap_or_default()
+    } else {
+        w.global::<LogsStore>().get_log_filter_text().to_lowercase()
+    };
+    let dropped = st.dropped_log_events;
     let key = LogsFilterKey {
         last_log_seq: st.last_log_seq,
         total_logs: st.logs.len(),
         min_rank: min_rank as i32,
         query: query.clone(),
+        dropped_count: dropped,
     };
     if !force && st.last_logs_key.as_ref() == Some(&key) {
         return;
@@ -127,6 +163,21 @@ pub(crate) fn sync_logs_to_window(w: &AppWindow, st: &mut UiState, force: bool) 
         st.filtered_logs_last_seq = st.last_log_seq;
         w.global::<LogsStore>().set_filtered_logs(ModelRc::from(st.filtered_logs_model.clone()));
     }
+
+    let shown = slint::Model::row_count(st.filtered_logs_model.as_ref());
+    let logs_store = w.global::<LogsStore>();
+    set_if_changed!(
+        logs_store,
+        get_log_dropped_count,
+        set_log_dropped_count,
+        i32::try_from(dropped).unwrap_or(i32::MAX)
+    );
+    set_str_if_changed!(
+        logs_store,
+        get_log_count_text,
+        set_log_count_text,
+        format_log_count_text(shown, st.logs.len(), dropped)
+    );
 }
 
 pub(crate) fn sync_raw_keys_to_window(w: &AppWindow, st: &mut UiState, force: bool) {
@@ -151,10 +202,13 @@ mod tests {
         LogEntry {
             seq,
             elapsed_ms: seq * 10,
-            timestamp: "12:00:00".to_string(),
+            unix_ms: 0,
+            timestamp: "12:00:00.000".to_string(),
             level,
             target: target.to_string(),
             message: message.to_string(),
+            task_id: None,
+            trace_id: None,
         }
     }
 
@@ -181,13 +235,29 @@ mod tests {
 
     #[test]
     fn matches_log_filter_checks_level_rank_and_tokens() {
-        let info = mk_log(1, LogLevel::Info, "bgi::pathing", "Start Mondstadt Route");
+        let mut info = mk_log(42, LogLevel::Info, "bgi::pathing", "Start Mondstadt Route");
+        info.task_id = Some(1007);
+        info.trace_id = Some(9001);
         let debug = mk_log(2, LogLevel::Debug, "bgi::pathing", "tick detail");
         assert!(matches_log_filter(&info, LogLevel::Info.rank(), ""));
         assert!(!matches_log_filter(&debug, LogLevel::Info.rank(), ""));
         assert!(matches_log_filter(&debug, LogLevel::Debug.rank(), "tick"));
         assert!(matches_log_filter(&info, LogLevel::Info.rank(), "pathing mondstadt"));
         assert!(!matches_log_filter(&info, LogLevel::Info.rank(), "pathing liyue"));
+        assert!(matches_log_filter(&info, LogLevel::Info.rank(), "42"));
+        assert!(matches_log_filter(&info, LogLevel::Info.rank(), "12:00:00.000"));
+        assert!(matches_log_filter(&info, LogLevel::Info.rank(), "inf"));
+        assert!(matches_log_filter(&info, LogLevel::Info.rank(), "1007"));
+        assert!(matches_log_filter(&info, LogLevel::Info.rank(), "9001"));
+    }
+
+    #[test]
+    fn format_log_count_text_includes_dropped_only_when_nonzero() {
+        assert_eq!(format_log_count_text(12, 100, 0), "显示 12 / 100 条");
+        assert_eq!(
+            format_log_count_text(12, 100, 7),
+            "显示 12 / 100 条 · 丢弃 7 条"
+        );
     }
 
     #[test]

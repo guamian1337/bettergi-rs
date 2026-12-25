@@ -290,6 +290,7 @@ pub struct WgcCapturer {
     last_capture_at: Option<Instant>,
     pending_slot: Option<(usize, bool, u32, u32, i64, Instant)>,
     next_slot: usize,
+    last_roi_fallback_full: bool,
 }
 
 unsafe impl Send for WgcCapturer {}
@@ -349,11 +350,18 @@ impl WgcCapturer {
                 shutting_down.store(true, Ordering::Release);
                 // Detach on a background reaper so we neither leak indefinitely once
                 // `setup_wgc_session` returns nor deadlock the caller if the OS/D3D call hangs.
-                let _ = thread::Builder::new()
+                if let Err(e) = thread::Builder::new()
                     .name("bgi-wgc-reap".to_string())
                     .spawn(move || {
                         let _ = thread_handle.join();
-                    });
+                    })
+                {
+                    tracing::warn!(
+                        target: "bgi::capture",
+                        error = %e,
+                        "启动 bgi-wgc-reap 回收线程失败"
+                    );
+                }
                 return Err(CaptureError::Api("WGC 初始化超时".into()));
             }
         };
@@ -388,6 +396,7 @@ impl WgcCapturer {
             last_capture_at: None,
             pending_slot: None,
             next_slot: 0,
+            last_roi_fallback_full: false,
         })
     }
 
@@ -1213,6 +1222,14 @@ impl WgcCapturer {
         };
         drop(held);
         if fallback_full {
+            if !self.last_roi_fallback_full {
+                self.last_roi_fallback_full = true;
+                tracing::debug!(
+                    target: "bgi::capture",
+                    roi_count = rois.len(),
+                    "Multi-ROI 面积超过阈值，回退至整帧抓取"
+                );
+            }
             let (w, h, data, _, frame_ts, arrived_at) = self.capture_bgr_ex_meta(pool, true)?;
             return Ok(FrameView::from_full_frame_at(
                 0,
@@ -1224,6 +1241,7 @@ impl WgcCapturer {
                 data,
             ));
         }
+        self.last_roi_fallback_full = false;
 
         let (used_cs, patches, total_bytes, client_w, client_h) = staged?;
         let roi_packer = self.roi_packer.as_ref().expect("roi_packer initialized");
@@ -1521,7 +1539,12 @@ fn setup_wgc_session(
     let (d3d_device, d3d_context) = create_d3d11_device()?;
     if let Ok(mt) = d3d_device.cast::<ID3D11Multithread>() {
         unsafe {
-            let _ = mt.SetMultithreadProtected(true);
+            if !mt.SetMultithreadProtected(true).as_bool() {
+                tracing::warn!(
+                    target: "bgi::capture",
+                    "ID3D11Multithread::SetMultithreadProtected(true) 返回 false"
+                );
+            }
         }
     }
     if let Ok(dxgi_dev) = d3d_device.cast::<IDXGIDevice>() {
@@ -1570,8 +1593,20 @@ fn setup_wgc_session(
         .CreateCaptureSession(&item)
         .map_err(|e| CaptureError::Api(format!("CreateCaptureSession 失败: {e}")))?;
 
-    let _ = session.SetIsCursorCaptureEnabled(false);
-    let _ = session.SetIsBorderRequired(false);
+    if let Err(e) = session.SetIsCursorCaptureEnabled(false) {
+        tracing::warn!(
+            target: "bgi::capture",
+            error = %e,
+            "WGC SetIsCursorCaptureEnabled(false) 失败"
+        );
+    }
+    if let Err(e) = session.SetIsBorderRequired(false) {
+        tracing::warn!(
+            target: "bgi::capture",
+            error = %e,
+            "WGC SetIsBorderRequired(false) 失败"
+        );
+    }
 
     let target_ms = effective_min_interval_ms(min_update_interval_ms);
     if session

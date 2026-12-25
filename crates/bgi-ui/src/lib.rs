@@ -163,6 +163,8 @@ pub(crate) struct UiState {
     pub pending_repo_paths: HashSet<String>,
     pub repo_pending_version: u64,
     pub last_logs_key: Option<state_sync::LogsFilterKey>,
+    pub log_filter_due_at: Option<Instant>,
+    pub dropped_log_events: u64,
     pub filtered_logs_model: Rc<slint::VecModel<LogItem>>,
     pub filtered_logs_filter: Option<state_sync::LogFilterKey>,
     pub filtered_logs_last_seq: u64,
@@ -216,6 +218,8 @@ impl UiState {
             pending_repo_paths: HashSet::new(),
             repo_pending_version: 0,
             last_logs_key: None,
+            log_filter_due_at: None,
+            dropped_log_events: 0,
             filtered_logs_model: Rc::new(slint::VecModel::default()),
             filtered_logs_filter: None,
             filtered_logs_last_seq: 0,
@@ -293,6 +297,10 @@ impl UiState {
     }
 
     pub(crate) fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        let text = msg.into();
+        if is_error {
+            tracing::error!(target: "bgi::ui", "{text}");
+        }
         if !is_error
             && let Some(StatusToast { is_error: cur_is_err, created_at: ts, .. }) = &self.status_toast
             && *cur_is_err
@@ -300,7 +308,7 @@ impl UiState {
         {
             return;
         }
-        self.status_toast = Some(StatusToast { text: msg.into(), is_error, created_at: Instant::now() });
+        self.status_toast = Some(StatusToast { text, is_error, created_at: Instant::now() });
     }
 
     pub(crate) fn dismiss_toast(&mut self) {
@@ -355,7 +363,7 @@ impl UiState {
         let mut changed = false;
         if !self.logs_hydrated {
             for entry in self.client.recent_logs() {
-                self.push_log(entry);
+                self.push_log_single(entry);
             }
             self.logs_hydrated = true;
             changed = true;
@@ -387,10 +395,27 @@ impl UiState {
                 }
             }
         }
+        let dropped = self.client.dropped_event_count();
+        if dropped != self.dropped_log_events {
+            self.dropped_log_events = dropped;
+            changed = true;
+        }
         changed
     }
 
     fn push_log(&mut self, entry: LogEntry) {
+        if self.last_log_seq > 0 && entry.seq > self.last_log_seq.saturating_add(1) {
+            let missed = self.client.recent_logs_since(self.last_log_seq);
+            for prev in missed {
+                if prev.seq < entry.seq {
+                    self.push_log_single(prev);
+                }
+            }
+        }
+        self.push_log_single(entry);
+    }
+
+    fn push_log_single(&mut self, entry: LogEntry) {
         if entry.seq <= self.last_log_seq {
             return;
         }
@@ -525,6 +550,13 @@ impl BgiSlintController {
             let snap = st.last_snapshot.clone();
             state_sync::sync_js_scripts_to_window(window, &mut st, &snap, false);
         }
+        let log_debounce_due = st
+            .log_filter_due_at
+            .is_some_and(|due| Instant::now() >= due);
+        if log_debounce_due {
+            st.log_filter_due_at = None;
+            state_sync::sync_logs_to_window(window, &mut st, true);
+        }
 
         let preview_visible = window.global::<ShellStore>().get_pip_active()
             || (window.get_active_tab() == NavTab::Capture.index()
@@ -647,6 +679,35 @@ mod tests {
         // Drain again without new events -> no duplicate
         let _ = st.drain_events();
         assert_eq!(st.logs.len(), 2);
+    }
+
+    #[test]
+    fn push_log_backfills_seq_gap_from_recent_logs_since() {
+        let (client, _disp, core) = create_control_bus(UiSnapshot::default());
+        core.emit_log(bgi_control::LogLevel::Info, "Test", "m1");
+        core.emit_log(bgi_control::LogLevel::Info, "Test", "m2");
+        core.emit_log(bgi_control::LogLevel::Info, "Test", "m3");
+        core.emit_log(bgi_control::LogLevel::Info, "Test", "m4");
+
+        let mut st = UiState::new(client);
+        let first = st.client.try_recv_event().expect("first event");
+        if let CoreEvent::Log(e) = first {
+            st.push_log(e);
+        }
+        st.logs_hydrated = true;
+        assert_eq!(st.last_log_seq, 1);
+
+        // Simulate receiving seq 4 after seq 2 & 3 were dropped from the bounded channel.
+        let _ = st.client.try_recv_event();
+        let _ = st.client.try_recv_event();
+        let fourth = st.client.try_recv_event().expect("fourth event");
+        if let CoreEvent::Log(e) = fourth {
+            assert_eq!(e.seq, 4);
+            st.push_log(e);
+        }
+        let seqs: Vec<u64> = st.logs.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3, 4]);
+        assert_eq!(st.last_log_seq, 4);
     }
 
     #[test]

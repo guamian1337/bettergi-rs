@@ -1,7 +1,7 @@
-import { Theme, IconName } from "../theme.slint";
+import { Theme, IconName, LogItem } from "../theme.slint";
 import { CaptureStore, LogsStore } from "../stores.slint";
 import { BgiButton, ButtonVariant, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiSubTab, BgiSubTabBar, BgiBadge, BgiEmptyState, BgiSearchInput } from "../components.slint";
-import { ListView, LineEdit } from "std-widgets.slint";
+import { ListView, LineEdit, TextEdit } from "std-widgets.slint";
 
 export component CapturePage inherits VerticalLayout {
     in-out property <int> sub-tab: 0; // 0=实时预览, 1=CV调试
@@ -324,6 +324,13 @@ export component LogsPage inherits VerticalLayout {
 
     callback export-diagnostic-bundle();
 
+    pure function format-detail(item: LogItem) -> string {
+        return "#" + item.seq + " " + item.timestamp + " [" + item.level + "] [" + item.target + "]"
+            + (item.task-id != "" ? " [task=" + item.task-id + "]" : "")
+            + (item.trace-id != "" ? " [trace=" + item.trace-id + "]" : "")
+            + " " + item.message;
+    }
+
     padding: 14px;
     spacing: 10px;
 
@@ -343,7 +350,7 @@ export component LogsPage inherits VerticalLayout {
                 horizontal-stretch: 1;
                 min-width: 0px;
                 text <=> LogsStore.log-filter-text;
-                placeholder: "搜索日志内容或功能名（支持空格多词）...";
+                placeholder: "搜索内容、模块、等级、时间、seq 或 task_id（空格多词）...";
                 edited(_) => { LogsStore.log-filter-changed(); }
                 cleared => { LogsStore.log-filter-changed(); }
             }
@@ -363,6 +370,12 @@ export component LogsPage inherits VerticalLayout {
                 root.selected-log-detail = "";
                 LogsStore.clear-logs();
             } }
+            if LogsStore.log-count-text != "" : BgiBadge {
+                label: LogsStore.log-count-text;
+                text-color: LogsStore.log-dropped-count > 0 ? Theme.text-amber : Theme.text-secondary;
+                bg-color: LogsStore.log-dropped-count > 0 ? Theme.soft-amber : Theme.bg-card-alt;
+                y: (parent.height - self.height) / 2;
+            }
             Rectangle { horizontal-stretch: 1; }
             BgiButton { label: "打开日志目录"; variant: ButtonVariant.subtle; compact: true; y: (parent.height - self.height) / 2; clicked => { LogsStore.open-log-dir(); } }
             BgiButton { label: "导出诊断包"; variant: ButtonVariant.subtle; compact: true; y: (parent.height - self.height) / 2; clicked => { root.export-diagnostic-bundle(); } }
@@ -407,19 +420,19 @@ export component LogsPage inherits VerticalLayout {
                         if ev.text == Key.Return || ev.text == Key.Space || ev.text == " " {
                             root.selected-log-idx = idx;
                             root.selected-log-seq = item.seq;
-                            root.selected-log-detail = item.timestamp + " [" + item.level + "] [" + item.target + "] " + item.message;
+                            root.selected-log-detail = root.format-detail(item);
                             return accept;
                         }
                         if ev.text == Key.DownArrow && LogsStore.filtered-logs.length > 0 {
                             root.selected-log-idx = Math.min(LogsStore.filtered-logs.length - 1, (root.selected-log-idx >= 0 ? root.selected-log-idx : idx) + 1);
                             root.selected-log-seq = LogsStore.filtered-logs[root.selected-log-idx].seq;
-                            root.selected-log-detail = LogsStore.filtered-logs[root.selected-log-idx].timestamp + " [" + LogsStore.filtered-logs[root.selected-log-idx].level + "] [" + LogsStore.filtered-logs[root.selected-log-idx].target + "] " + LogsStore.filtered-logs[root.selected-log-idx].message;
+                            root.selected-log-detail = root.format-detail(LogsStore.filtered-logs[root.selected-log-idx]);
                             return accept;
                         }
                         if ev.text == Key.UpArrow && LogsStore.filtered-logs.length > 0 {
                             root.selected-log-idx = Math.max(0, (root.selected-log-idx >= 0 ? root.selected-log-idx : idx) - 1);
                             root.selected-log-seq = LogsStore.filtered-logs[root.selected-log-idx].seq;
-                            root.selected-log-detail = LogsStore.filtered-logs[root.selected-log-idx].timestamp + " [" + LogsStore.filtered-logs[root.selected-log-idx].level + "] [" + LogsStore.filtered-logs[root.selected-log-idx].target + "] " + LogsStore.filtered-logs[root.selected-log-idx].message;
+                            root.selected-log-detail = root.format-detail(LogsStore.filtered-logs[root.selected-log-idx]);
                             return accept;
                         }
                         return reject;
@@ -429,7 +442,7 @@ export component LogsPage inherits VerticalLayout {
                     clicked => {
                         root.selected-log-idx = idx;
                         root.selected-log-seq = item.seq;
-                        root.selected-log-detail = item.timestamp + " [" + item.level + "] [" + item.target + "] " + item.message;
+                        root.selected-log-detail = root.format-detail(item);
                     }
                 }
                 HorizontalLayout {
@@ -441,7 +454,7 @@ export component LogsPage inherits VerticalLayout {
                         font-family: "Consolas";
                         font-size: Theme.font-caption;
                         color: Theme.text-muted;
-                        width: 78px;
+                        width: 96px;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -494,21 +507,13 @@ export component LogsPage inherits VerticalLayout {
         HorizontalLayout {
             padding: 10px;
             spacing: 8px;
-            Flickable {
+            TextEdit {
                 horizontal-stretch: 1;
-                height: 88px;
-                content-width: self.width;
-                content-height: log-detail-col.preferred-height;
-                log-detail-col := VerticalLayout {
-                    width: parent.width;
-                    Text {
-                        text: root.selected-log-detail;
-                        font-family: "Consolas";
-                        font-size: Theme.font-body;
-                        color: Theme.text-primary;
-                        wrap: word-wrap;
-                    }
-                }
+                height: 112px;
+                read-only: true;
+                wrap: word-wrap;
+                font-size: Theme.font-body;
+                text: root.selected-log-detail;
             }
             BgiButton {
                 label: "收起";

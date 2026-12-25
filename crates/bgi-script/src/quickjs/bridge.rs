@@ -25,7 +25,18 @@ pub(super) fn install_host_bridge(
         let k = kernel.clone();
         let scope = handle_scope.clone();
         let f = Function::new(ctx.clone(), move |method: String, args_json: String| {
-            let args: Vec<JsonValue> = serde_json::from_str(&args_json).unwrap_or_default();
+            let args: Vec<JsonValue> = match serde_json::from_str(&args_json) {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "bgi::script",
+                        method = %method,
+                        error = %err,
+                        "QuickJS bridge sync 参数 JSON 解析失败，回退为空参数"
+                    );
+                    Vec::new()
+                }
+            };
             let name = canonical_method(&method);
             if name.starts_with("log.") {
                 // log 计数由 shim 侧统一经 sync 调用，这里只计数
@@ -37,11 +48,17 @@ pub(super) fn install_host_bridge(
             register_result_handles(&scope, &result);
             let encoded: String = match serde_json::to_string(&result) {
                 Ok(v) => v,
-                Err(_) => {
+                Err(err) => {
+                    tracing::warn!(
+                        target: "bgi::script",
+                        method = %name,
+                        error = %err,
+                        "QuickJS bridge sync 返回值 JSON 序列化失败"
+                    );
                     return Err(rquickjs::Error::new_from_js_message(
                         "序列化失败",
                         "JSON 编码失败",
-                        "",
+                        &err.to_string(),
                     ));
                 }
             };
@@ -60,7 +77,18 @@ pub(super) fn install_host_bridge(
                 let k = k.clone();
                 let scope = scope.clone();
                 async move {
-                    let args: Vec<JsonValue> = serde_json::from_str(&args_json).unwrap_or_default();
+                    let args: Vec<JsonValue> = match serde_json::from_str(&args_json) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "bgi::script",
+                                method = %method,
+                                error = %err,
+                                "QuickJS bridge async 参数 JSON 解析失败，回退为空参数"
+                            );
+                            Vec::new()
+                        }
+                    };
                     let name = canonical_method(&method);
                     let result = if k.is_cancelled() {
                         Err(HostError::Cancelled)
@@ -76,11 +104,17 @@ pub(super) fn install_host_bridge(
                     };
                     let encoded: String = match serde_json::to_string(&value) {
                         Ok(v) => v,
-                        Err(_) => {
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "bgi::script",
+                                method = %name,
+                                error = %err,
+                                "QuickJS bridge async 返回值 JSON 序列化失败"
+                            );
                             return Err(rquickjs::Error::new_from_js_message(
                                 "序列化失败",
                                 "JSON 编码失败",
-                                "",
+                                &err.to_string(),
                             ));
                         }
                     };

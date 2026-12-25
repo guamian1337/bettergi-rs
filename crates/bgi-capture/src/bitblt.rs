@@ -1,6 +1,6 @@
 use std::ptr::{copy_nonoverlapping, null_mut};
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{GetLastError, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
@@ -76,12 +76,24 @@ impl BitBltCapturer {
             CreateDIBSection(Some(hdc_dest), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
         } {
             Ok(bmp) if !bmp.is_invalid() && !bits.is_null() => bmp,
-            Ok(_) | Err(_) => {
+            Ok(_) => {
+                let err = unsafe { GetLastError() };
                 unsafe {
                     let _ = DeleteDC(hdc_dest);
                     let _ = ReleaseDC(Some(hwnd), hdc_src);
                 }
-                return Err(CaptureError::Api("CreateDIBSection 失败".to_string()));
+                return Err(CaptureError::Api(format!(
+                    "CreateDIBSection 返回无效句柄或空指针 (last_error={err:?}, {width}x{height})"
+                )));
+            }
+            Err(e) => {
+                unsafe {
+                    let _ = DeleteDC(hdc_dest);
+                    let _ = ReleaseDC(Some(hwnd), hdc_src);
+                }
+                return Err(CaptureError::Api(format!(
+                    "CreateDIBSection 失败 ({width}x{height}): {e}"
+                )));
             }
         };
 

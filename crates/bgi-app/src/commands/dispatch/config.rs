@@ -491,7 +491,7 @@ pub(super) async fn try_handle(
         }
         CoreCommand::SetNotificationConfig(cfg) => {
             snapshot.config.notification = cfg;
-            core.emit_log(LogLevel::Info, "Notifier", "已保存外部通知与网络/时区配置");
+            core.emit_log(LogLevel::Info, "Notification", "已保存外部通知与网络/时区配置");
             Ok(())
         }
         CoreCommand::SetAutoMusicGameConfig(cfg) => {
@@ -554,7 +554,7 @@ pub(super) async fn try_handle(
         }
         CoreCommand::TestNotification { channel } => {
             let msg = crate::notifier::send_test(snapshot.config.notification.clone(), channel).await?;
-            core.emit_log(LogLevel::Info, "Notifier", msg);
+            core.emit_log(LogLevel::Info, "Notification", msg);
             Ok(())
         }
         CoreCommand::SetGenshinStartConfig(cfg) => {
@@ -672,7 +672,7 @@ pub(super) async fn try_handle(
             Ok(())
         }
         CoreCommand::ExportDiagnosticBundle => {
-            let path = export_diagnostic_bundle(snapshot)?;
+            let path = export_diagnostic_bundle(snapshot, core)?;
             core.emit_log(
                 LogLevel::Info,
                 "Diagnostics",
@@ -711,7 +711,30 @@ fn redact_secret(value: &str) -> String {
     }
 }
 
-fn export_diagnostic_bundle(snapshot: &UiSnapshot) -> Result<PathBuf, String> {
+fn newest_files(dir: &std::path::Path, ext: &str, limit: usize) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(ext) {
+                Some((name, e.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files
+        .into_iter()
+        .take(limit)
+        .map(|(_, p)| p.display().to_string())
+        .collect()
+}
+
+fn export_diagnostic_bundle(snapshot: &UiSnapshot, core: &CoreEndpoint) -> Result<PathBuf, String> {
     let dir = crate::logging::log_dir_path();
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("创建诊断输出目录失败 ({}): {e}", dir.display()))?;
@@ -788,6 +811,51 @@ fn export_diagnostic_bundle(snapshot: &UiSnapshot) -> Result<PathBuf, String> {
     report.push_str("\n--- Redacted CoreConfig ---\n");
     report.push_str(&cfg_json);
     report.push('\n');
+
+    let publisher = core.log_publisher();
+    let recent_logs = publisher.recent_logs();
+    let panic_count = recent_logs.iter().filter(|e| e.target == "panic").count();
+    let tel_failed = crate::telemetry::global_store()
+        .map_or(0, |s| s.failed_write_count());
+    report.push_str("\n--- Diagnostics Summary ---\n");
+    report.push_str(&format!(
+        "DroppedLogEvents: {}\n",
+        publisher.dropped_event_count()
+    ));
+    report.push_str(&format!(
+        "LogWriteFailedCount: {}\n",
+        publisher.failed_write_count()
+    ));
+    report.push_str(&format!("TelemetryWriteFailedCount: {tel_failed}\n"));
+    report.push_str(&format!("PanicEntryCount: {panic_count}\n"));
+
+    report.push_str("\n--- Latest Failure Traces (up to 10) ---\n");
+    for p in newest_files(&crate::telemetry::traces_dir_path().join("failures"), ".json", 10) {
+        report.push_str(&format!("- {p}\n"));
+    }
+    report.push_str("\n--- Latest Failed Images (up to 10) ---\n");
+    for p in newest_files(&crate::logging::failed_dir_path(), ".png", 10) {
+        report.push_str(&format!("- {p}\n"));
+    }
+
+    report.push_str("\n--- Recent Logs (up to 200) ---\n");
+    let skip = recent_logs.len().saturating_sub(200);
+    for entry in recent_logs.into_iter().skip(skip) {
+        let mut ctx = String::new();
+        if let Some(tid) = entry.task_id {
+            ctx.push_str(&format!("[task={tid}]"));
+        }
+        if let Some(tr) = entry.trace_id {
+            ctx.push_str(&format!("[trace={tr}]"));
+        }
+        report.push_str(&format!(
+            "[{}][{}][{}]{ctx} {}\n",
+            entry.timestamp,
+            entry.level.tag(),
+            entry.target,
+            entry.message
+        ));
+    }
 
     std::fs::write(&path, report)
         .map_err(|e| format!("写入诊断文件失败 ({}): {e}", path.display()))?;

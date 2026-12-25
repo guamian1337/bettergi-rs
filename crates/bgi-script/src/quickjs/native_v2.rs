@@ -591,8 +591,18 @@ pub(crate) async fn run_quickjs_v2(
     rt.set_memory_limit(limits.memory_limit).await;
     rt.set_max_stack_size(limits.stack_size).await;
 
-    let project_root =
-        std::fs::canonicalize(&run.project_dir).unwrap_or_else(|_| run.project_dir.clone());
+    let project_root = match std::fs::canonicalize(&run.project_dir) {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::debug!(
+                target: "bgi::script",
+                path = %run.project_dir.display(),
+                error = %err,
+                "脚本目录 canonicalize 失败，使用原始路径"
+            );
+            run.project_dir.clone()
+        }
+    };
     rt.set_loader(
         V2ModuleResolver {
             project_dir: project_root.clone(),
@@ -610,7 +620,18 @@ pub(crate) async fn run_quickjs_v2(
     let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel::<RunMessage>();
     let log_counter = Arc::new(AtomicUsize::new(0));
     let handle_scope = Arc::new(Mutex::new(HandleScope::new()));
-    let settings_json = serde_json::to_string(&run.settings).unwrap_or_else(|_| "{}".into());
+    let settings_json = match serde_json::to_string(&run.settings) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(
+                target: "bgi::script",
+                main = %run.main,
+                error = %err,
+                "脚本 settings 序列化失败，回退为空对象"
+            );
+            "{}".into()
+        }
+    };
 
     let main_rel = match crate::safe_relative(&run.main) {
         Some(rel) => rel,
@@ -664,12 +685,30 @@ pub(crate) async fn run_quickjs_v2(
         .await;
 
     if let Err(error) = eval_setup {
-        let detail = ctx
+        let detail = match ctx
             .with(|ctx| Ok::<Option<String>, rquickjs::Error>(take_pending_exception(&ctx)))
             .await
-            .ok()
-            .flatten();
-        let _ = teardown(ctx, rt, &handle_scope, &kernel).await;
+        {
+            Ok(d) => d,
+            Err(err) => {
+                tracing::debug!(
+                    target: "bgi::script",
+                    main = %run.main,
+                    error = %err,
+                    "读取 QuickJS 待处理异常失败"
+                );
+                None
+            }
+        };
+        let leaked = teardown(ctx, rt, &handle_scope, &kernel).await;
+        if leaked > 0 {
+            tracing::warn!(
+                target: "bgi::script",
+                main = %run.main,
+                leaked_handles = leaked,
+                "脚本编译失败清理时检测到未释放句柄"
+            );
+        }
         return Err(ScriptError::Compile(match detail {
             Some(m) => format!("脚本编译失败: {error}: {m}"),
             None => format!("脚本编译失败: {error}"),

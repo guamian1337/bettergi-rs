@@ -1,4 +1,6 @@
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use windows::Win32::Foundation::{GetLastError, GlobalFree, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -21,6 +23,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 const WHEEL_DELTA_NOTCH: i32 = 120;
+static SEND_INPUT_FAIL_STREAK: AtomicU64 = AtomicU64::new(0);
+
+fn log_send_input_result(kind: &'static str, detail: &str, ok: bool) {
+    if ok {
+        SEND_INPUT_FAIL_STREAK.store(0, Ordering::Relaxed);
+        return;
+    }
+    let streak = SEND_INPUT_FAIL_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
+    if streak == 1 || streak % 100 == 0 {
+        let err = unsafe { GetLastError() };
+        tracing::warn!(
+            target: "bgi::input",
+            kind,
+            detail,
+            fail_streak = streak,
+            last_error = ?err,
+            "SendInput 失败（可能被 UIPI/安全桌面拦截）"
+        );
+    }
+}
 
 fn mouse_action_name(dw_flags: MOUSE_EVENT_FLAGS) -> &'static str {
     if dw_flags.contains(MOUSEEVENTF_LEFTDOWN) {
@@ -82,9 +104,11 @@ fn send_mouse(dw_flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, mouse_data: u32) ->
         },
     };
     let ok = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 };
+    let action = mouse_action_name(dw_flags);
+    log_send_input_result("mouse", action, ok);
     tracing::trace!(
         target: "bgi::input",
-        action = mouse_action_name(dw_flags),
+        action = action,
         dx = dx,
         dy = dy,
         mouse_data = mouse_data,
@@ -719,6 +743,7 @@ fn send_key(vk: u16, up: bool) -> bool {
     };
     let ok = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 };
     let key_name = vk_display_name(vk);
+    log_send_input_result(if up { "key_up" } else { "key_down" }, &key_name, ok);
     tracing::trace!(
         target: "bgi::input",
         action = if up { "key_up" } else { "key_down" },

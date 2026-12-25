@@ -847,7 +847,19 @@ fn prompt_identity(width: i32, height: i32, text_rect: Rect, text_gray: &Mat) ->
             for gx in 0..16 {
                 let px = (((gx * 2 + 1) * text_rect.width) / 32)
                     .clamp(0, text_gray.cols().saturating_sub(1));
-                let luma = *text_gray.at_2d::<u8>(py, px).unwrap_or(&0) >> 5;
+                let luma = match text_gray.at_2d::<u8>(py, px) {
+                    Ok(v) => *v >> 5,
+                    Err(e) => {
+                        tracing::debug!(
+                            target: "bgi::vision",
+                            px,
+                            py,
+                            error = %e,
+                            "prompt_identity failed to sample pixel; defaulting to 0"
+                        );
+                        0
+                    }
+                };
                 hash ^= u64::from(luma);
                 hash = hash.wrapping_mul(0x100000001b3);
             }

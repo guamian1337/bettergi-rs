@@ -91,9 +91,28 @@ pub fn load_descriptors_png_u8(mat_path: impl AsRef<Path>) -> Result<Mat, CvErro
 }
 
 fn detect_png_dimensions(path: &Path) -> Option<(u32, u32)> {
-    let mut file = File::open(path).ok()?;
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!(
+                target: "bgi::vision",
+                path = %path.display(),
+                error = %e,
+                "detect_png_dimensions failed to open file; falling back to heuristic"
+            );
+            return None;
+        }
+    };
     let mut bytes = [0u8; 24];
-    file.read_exact(&mut bytes).ok()?;
+    if let Err(e) = file.read_exact(&mut bytes) {
+        tracing::warn!(
+            target: "bgi::vision",
+            path = %path.display(),
+            error = %e,
+            "detect_png_dimensions failed to read PNG header; falling back to heuristic"
+        );
+        return None;
+    }
     if &bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
         return None;
     }

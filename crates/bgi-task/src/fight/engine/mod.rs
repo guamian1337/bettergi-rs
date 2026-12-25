@@ -321,14 +321,18 @@ pub fn run(
 
             // 初始寻敌处理（AutoFightTask.cs:346-352）
             if finish_config.rotate_find_enemy_enabled && i == 0 && param.is_first_check {
-                let _ = seek_and_fight(
+                if seek_and_fight(
                     io,
                     true,
                     delay_time,
                     finish_config.detect_delay_time_ms,
                     finish_config.rotary_factor,
                     &mut state.rotation_count,
-                );
+                )
+                .is_none()
+                {
+                    io.log(L::Debug, "初始寻敌未发现敌人".to_string());
+                }
             }
 
             let avatar_index = if command.name == CURRENT_AVATAR_NAME {
@@ -830,7 +834,12 @@ fn kazuha_qin_pickup(
                         } else {
                             script.commands[ci - 1].name.as_str()
                         };
-                        let _ = execute_command(io, avatars, cmd, last_name, false);
+                        if let Err(err) = execute_command(io, avatars, cmd, last_name, false) {
+                            io.log(
+                                L::Debug,
+                                format!("战后琴拾取指令 {} 执行失败: {err}", cmd.name),
+                            );
+                        }
                         // 使用无自动拾取过滤副作用的原始 [F] 键检测（对齐 C# AutoPickAssets.PickRo）
                         if need_second && io.has_raw_f_key() {
                             need_second = false;

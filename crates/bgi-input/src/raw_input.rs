@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::thread::JoinHandle;
 
 use bgi_control::{HotkeyAction, HotkeyBinding, ModifierMask, format_hotkey};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWKEYBOARD, RID_INPUT,
@@ -232,22 +232,28 @@ impl RawInputHub {
             })
             .map_err(|e| {
                 SINGLETON_RUNNING.store(false, Ordering::SeqCst);
+                tracing::warn!(target: "bgi::input", error = %e, "启动 RawInput 线程失败");
                 InputError::Init(format!("启动 RawInput 线程失败: {e}"))
             })?;
 
         match init_rx.recv() {
-            Ok(Ok(hwnd_raw)) => Ok(Self {
-                hwnd_raw,
-                state,
-                thread: Some(handle),
-            }),
+            Ok(Ok(hwnd_raw)) => {
+                tracing::info!(target: "bgi::input", hwnd = hwnd_raw, "RawInputHub 已启动");
+                Ok(Self {
+                    hwnd_raw,
+                    state,
+                    thread: Some(handle),
+                })
+            }
             Ok(Err(msg)) => {
                 let _ = handle.join();
+                tracing::warn!(target: "bgi::input", error = %msg, "RawInputHub 初始化失败");
                 Err(InputError::Init(msg))
             }
-            Err(_) => {
+            Err(e) => {
                 let _ = handle.join();
-                Err(InputError::Init("RawInput 初始化通道意外关闭".into()))
+                tracing::warn!(target: "bgi::input", error = %e, "RawInput 初始化通道意外关闭");
+                Err(InputError::Init(format!("RawInput 初始化通道意外关闭: {e}")))
             }
         }
     }
@@ -276,6 +282,7 @@ impl RawInputHub {
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+            tracing::info!(target: "bgi::input", "RawInputHub 已停止");
         }
     }
 }
@@ -292,7 +299,13 @@ fn run_message_loop(
     init_tx: std_mpsc::SyncSender<Result<isize, String>>,
 ) {
     let class_name: PCWSTR = w!("BetterGI_Rust_RawInput_Sink");
-    let hinstance = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+    let hinstance = match unsafe { GetModuleHandleW(None) } {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!(target: "bgi::input", error = %e, "GetModuleHandleW(None) 失败，使用默认句柄");
+            Default::default()
+        }
+    };
 
     let wc = WNDCLASSW {
         lpfnWndProc: Some(raw_wnd_proc),
@@ -328,11 +341,21 @@ fn run_message_loop(
         )
     } {
         Ok(h) if !h.is_invalid() => h,
-        Ok(_) | Err(_) => {
+        Ok(_) => {
+            let err = unsafe { GetLastError() };
             unsafe {
                 drop(Box::from_raw(user_ptr));
             }
-            let _ = init_tx.send(Err("CreateWindowExW(HWND_MESSAGE) 失败".to_string()));
+            let _ = init_tx.send(Err(format!(
+                "CreateWindowExW(HWND_MESSAGE) 返回无效句柄 (last_error={err:?})"
+            )));
+            return;
+        }
+        Err(e) => {
+            unsafe {
+                drop(Box::from_raw(user_ptr));
+            }
+            let _ = init_tx.send(Err(format!("CreateWindowExW(HWND_MESSAGE) 失败: {e}")));
             return;
         }
     };
@@ -343,11 +366,11 @@ fn run_message_loop(
         dwFlags: RIDEV_INPUTSINK,
         hwndTarget: hwnd,
     }];
-    if unsafe { RegisterRawInputDevices(&dev, size_of::<RAWINPUTDEVICE>() as u32) }.is_err() {
+    if let Err(e) = unsafe { RegisterRawInputDevices(&dev, size_of::<RAWINPUTDEVICE>() as u32) } {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
-        let _ = init_tx.send(Err("RegisterRawInputDevices 失败".to_string()));
+        let _ = init_tx.send(Err(format!("RegisterRawInputDevices 失败: {e}")));
         return;
     }
 
