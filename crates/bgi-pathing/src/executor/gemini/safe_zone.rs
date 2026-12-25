@@ -3,7 +3,6 @@
 use crate::planner::BigMapProjection;
 
 pub const CALIBRATED_MAP_SCALE_FACTOR: f32 = 2.3386;
-pub const DEFAULT_MIN_CLICK_ZOOM: f32 = 1.0;
 pub const DEFAULT_MAX_CLICK_ZOOM: f32 = 3.4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]

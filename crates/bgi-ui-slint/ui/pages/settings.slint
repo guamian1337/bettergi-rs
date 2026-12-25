@@ -184,7 +184,6 @@ export component SettingsPage inherits VerticalLayout {
     // Notifications
 
     callback toggle-theme(bool);
-    callback open-hotkeys-tab();
 
     padding: 14px;
     spacing: 10px;
@@ -506,6 +505,27 @@ export component SettingsPage inherits VerticalLayout {
                                 label: label;
                                 active: SettingsStore.ocr-backend-idx == idx;
                                 clicked => { SettingsStore.ocr-backend-idx = idx; SettingsStore.save-general-settings(); }
+                            }
+                        }
+                    }
+
+                    SettingSegmentRow {
+                        title: "OpenCV 并行线程数";
+                        badge-label: "重启生效";
+                        badge-warn: true;
+                        description: SettingsStore.opencv-threads-idx == 0
+                            ? "保持 OpenCV 默认并行策略（使用全部逻辑核心，适合单开/高配）"
+                            : (SettingsStore.opencv-threads-idx == 1
+                                ? "禁用 OpenCV ConcRT 并行线程池，消除自旋与线程唤醒开销"
+                                : (SettingsStore.opencv-threads-idx == 2
+                                    ? "限制 OpenCV 最多使用 2 个线程，兼顾吞吐与低调度开销"
+                                    : "限制 OpenCV 最多使用 4 个线程，减少与游戏的抢占"));
+                        BgiSubTabBar {
+                            y: (parent.height - self.height) / 2;
+                            for label[idx] in ["自动", "1 线程", "2 线程", "4 线程"] : BgiSubTab {
+                                label: label;
+                                active: SettingsStore.opencv-threads-idx == idx;
+                                clicked => { SettingsStore.opencv-threads-idx = idx; SettingsStore.save-general-settings(); }
                             }
                         }
                     }

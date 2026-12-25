@@ -45,16 +45,6 @@ impl GroupRunner {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn store(&self) -> &GroupStore {
-        &self.store
-    }
-
-    #[allow(dead_code)]
-    pub fn groups(&self) -> &[ScriptGroup] {
-        &self.groups
-    }
-
     pub fn summaries(&self) -> Vec<bgi_control::ScriptGroupSummary> {
         group_summaries(&self.groups)
     }
@@ -729,7 +719,6 @@ pub enum Step {
         settings: Option<Value>,
     },
     /// 类型不支持时记日志后推进。
-    #[allow(dead_code)]
     Unsupported { project_type: String },
     /// 组已跑完。
     Done,

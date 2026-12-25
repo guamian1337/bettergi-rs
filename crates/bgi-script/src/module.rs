@@ -41,27 +41,11 @@ impl MethodSpec {
         }
     }
 
-    pub const fn sync_handle(name: &'static str) -> Self {
-        Self {
-            name,
-            kind: MethodKind::Sync,
-            wrap_handle: true,
-        }
-    }
-
     pub const fn async_(name: &'static str) -> Self {
         Self {
             name,
             kind: MethodKind::Async,
             wrap_handle: false,
-        }
-    }
-
-    pub const fn async_handle(name: &'static str) -> Self {
-        Self {
-            name,
-            kind: MethodKind::Async,
-            wrap_handle: true,
         }
     }
 }

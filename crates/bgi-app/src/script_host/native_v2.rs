@@ -390,7 +390,6 @@ impl CoreHostKernel {
                     ScriptLogLevel::Warn => LogLevel::Warn,
                     ScriptLogLevel::Error => LogLevel::Error,
                 };
-                self.log_calls.fetch_add(1, Ordering::Relaxed);
                 self.log_pub.emit(level, "Script", args.message);
                 Ok(Value::Null)
             }

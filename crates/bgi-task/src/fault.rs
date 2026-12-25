@@ -12,13 +12,6 @@ pub enum FaultBoundary {
     Cancellation,
 }
 
-#[derive(Debug, Clone)]
-pub struct Fault {
-    pub boundary: FaultBoundary,
-    pub at_call: u64,
-    pub message: String,
-}
-
 #[derive(Debug, Default)]
 struct FaultState {
     faults: BTreeMap<(FaultBoundary, u64), String>,
@@ -60,16 +53,6 @@ impl FaultInjector {
         } else {
             Ok(())
         }
-    }
-
-    pub fn call_count(&self, boundary: FaultBoundary) -> u64 {
-        self.state
-            .lock()
-            .unwrap()
-            .calls
-            .get(&boundary)
-            .copied()
-            .unwrap_or_default()
     }
 }
 

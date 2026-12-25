@@ -414,10 +414,6 @@ const ACTION_CAPABILITIES: &[ActionCapability] = &[
     },
 ];
 
-pub fn action_capabilities() -> &'static [ActionCapability] {
-    ACTION_CAPABILITIES
-}
-
 pub fn action_capability(action: Option<&str>) -> Option<&'static ActionCapability> {
     let action = action?.trim();
     ACTION_CAPABILITIES.iter().find(|item| item.code == action)

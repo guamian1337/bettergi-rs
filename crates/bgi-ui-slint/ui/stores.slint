@@ -6,7 +6,6 @@ import {
 export global HomeStore {
     in property <int> path-count: 0;
     in property <int> group-count: 0;
-    in property <int> js-script-count: 0;
     in-out property <bool> linked-start-enabled: true;
     in-out property <bool> auto-enter-game-enabled: true;
     in-out property <bool> auto-disable-hdr: true;
@@ -23,7 +22,6 @@ export global HomeStore {
 export global RepoStore {
     in-out property <bool> repo-ready: false;
     in-out property <bool> repo-updating: false;
-    in-out property <string> repo-folder-name: "";
     in-out property <string> repo-time: "";
     in-out property <string> repo-progress-text: "";
     in-out property <int> repo-updatable-count: 0;
@@ -132,7 +130,6 @@ export global PathingStore {
     callback refresh-paths();
     callback save-pathing-options();
     callback path-filter-changed();
-    callback select-path(string);
     callback add-path-to-group(string);
     callback add-all-filtered-paths-to-group();
     callback start-single-path(string);
@@ -323,6 +320,7 @@ export global SettingsStore {
     in-out property <int> ui-render-mode-idx: 0;
     in-out property <int> wgc-readback-mode-idx: 0;
     in-out property <int> ocr-backend-idx: 0;
+    in-out property <int> opencv-threads-idx: 0;
     in-out property <int> teleport-mode-idx: 0;
     in-out property <int> gemini-tp-op-delay-idx: 4;
     in-out property <int> gemini-tp-recog-delay-idx: 4;

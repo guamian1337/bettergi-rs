@@ -1,7 +1,7 @@
 //! 纯 Rust 软件矢量渲染后端（`tiny-skia` + `ab_glyph`）。
 //!
 //! 负责将 [`MaskSnapshot`] 渲染到透明 `tiny_skia::Pixmap`（premultiplied RGBA8）：
-//! - 窗口遮罩：`render_premultiplied_bgra` → Win32 `UpdateLayeredWindow(ULW_ALPHA, AC_SRC_ALPHA)`；
+//! - 窗口遮罩：`render_premultiplied_bgra_cached` → Win32 `UpdateLayeredWindow(ULW_ALPHA, AC_SRC_ALPHA)`；
 //! - 离屏快照：`render_offscreen` → RGBA8 / BGRA8 + PNG (`image::RgbaImage`)，零 GPU/窗口依赖。
 //! - `Recognition` 受 `show_recognition` + `override_recognition_stroke` 控制；`Feature` 恒显示自带样式。
 
@@ -333,26 +333,6 @@ impl SoftwareMaskRenderer {
             )));
         }
         for (s, d) in src.chunks_exact(4).zip(dst[..src.len()].chunks_exact_mut(4)) {
-            let a = s[3];
-            d[0] = s[2].min(a); // B
-            d[1] = s[1].min(a); // G
-            d[2] = s[0].min(a); // R
-            d[3] = a; // A
-        }
-        Ok(())
-    }
-
-    /// 渲染为 Win32 `UpdateLayeredWindow` 所需的 premultiplied BGRA8 缓冲。
-    pub fn render_premultiplied_bgra(
-        &self,
-        snap: &MaskSnapshot,
-        size: PxSize,
-        dst: &mut Vec<u8>,
-    ) -> Result<(), MaskError> {
-        let pixmap = self.render_to_pixmap(snap, size)?;
-        let src = pixmap.data();
-        dst.resize(src.len(), 0);
-        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
             let a = s[3];
             d[0] = s[2].min(a); // B
             d[1] = s[1].min(a); // G

@@ -111,13 +111,6 @@ impl Manifest {
         }
         Ok(())
     }
-
-    /// 宿主最低版本要求。本移植版**不强制**这个约束：Rust 侧版本号为 0.67.0
-    /// （对齐当前 C# 生态代差），早于 0.45 的历史顾虑已消除。
-    /// 只解析、只提示，由上层决定是否提示用户。
-    pub fn required_bgi_version(&self) -> Option<&str> {
-        self.bgi_version.as_deref()
-    }
 }
 
 /// 把 `/` 或 `\` 分隔的相对路径安全地拼到 `root` 下。
@@ -266,7 +259,7 @@ mod tests {
         assert_eq!(manifest.name, "性能测试");
         assert_eq!(manifest.main, "main.js");
         assert_eq!(manifest.settings_ui.as_deref(), Some("settings.json"));
-        assert_eq!(manifest.required_bgi_version(), Some("0.46.0"));
+        assert_eq!(manifest.bgi_version.as_deref(), Some("0.46.0"));
         assert!(!manifest.allow_js_notification);
         assert_eq!(manifest.authors[0].name, "mno");
     }

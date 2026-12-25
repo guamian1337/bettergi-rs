@@ -1,15 +1,12 @@
 //! 游戏内时间调节与主界面返回动作。
 
-use std::time::Duration;
-
 use bgi_input as input;
 use bgi_pathing::PathingHost;
-use bgi_task::circular_motion::CircularMotionCalculator;
-use bgi_task::fight::io::{FightIo, FightLogLevel, fight_vk};
+use bgi_task::fight::io::{FightIo, FightLogLevel};
 
 use crate::pathing_host::CorePathingHost;
 
-use super::{cancelled, click_1080p, find_template, frame_or_none, log, move_1080p, scale_1080p};
+use super::{cancelled, click_1080p, log, move_1080p};
 
 pub(crate) fn run_set_time(host: &mut CorePathingHost, params: Option<&str>) -> Result<(), String> {
     let Some(params) = params.map(str::trim).filter(|p| !p.is_empty()) else {

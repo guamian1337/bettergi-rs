@@ -54,13 +54,3 @@ pub struct OcrResult {
     pub text: String,
     pub regions: Vec<OcrRegion>,
 }
-
-/// Phase 2 trait boundary for PaddleOCR.
-pub trait OcrService: Send + Sync {
-    fn recognize_bgra(
-        &mut self,
-        bgra: &[u8],
-        width: u32,
-        height: u32,
-    ) -> Result<OcrResult, InferError>;
-}

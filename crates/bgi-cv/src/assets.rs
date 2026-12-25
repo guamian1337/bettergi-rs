@@ -283,14 +283,6 @@ impl AssetCatalog {
         ))
     }
 
-    pub fn text_aliases(&self, id: &str) -> &[String] {
-        self.locale_pack()
-            .text
-            .get(id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-    }
-
     pub fn roi(
         &self,
         layout: &str,

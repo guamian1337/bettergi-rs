@@ -435,11 +435,6 @@ impl TelemetryStore {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn is_jsonl_enabled(&self) -> bool {
-        self.jsonl_enabled.load(Ordering::Acquire)
-    }
-
     fn push(&self, date: &str, record: CausalRecord, force_flush: bool) {
         if self.jsonl_enabled.load(Ordering::Acquire) {
             let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -487,16 +482,6 @@ impl TelemetryStore {
     pub fn build_trace_tree(&self, trace_id: u64) -> Option<TraceTreeSnapshot> {
         let records = self.records_for_trace(trace_id);
         build_trace_tree_from_records(trace_id, &records)
-    }
-
-    /// 导出指定 `trace_id` 的完整因果树为独立 JSON 文件（用于失败现场复盘 / LLM Reflexion）。
-    #[allow(dead_code)]
-    pub fn dump_trace_tree_file(&self, trace_id: u64, tag: &str) -> Result<PathBuf, String> {
-        let dir = self
-            .failures_dir
-            .clone()
-            .unwrap_or_else(|| traces_dir_path().join("failures"));
-        self.dump_trace_tree_in_dir(&dir, trace_id, tag, self.max_failure_dumps)
     }
 
     fn dump_failure_trace(&self, trace_id: u64, tag: &str) -> Result<Option<PathBuf>, String> {
@@ -749,7 +734,6 @@ pub fn init_global_store() -> Arc<TelemetryStore> {
         .clone()
 }
 
-#[allow(dead_code)]
 pub fn global_store() -> Option<Arc<TelemetryStore>> {
     GLOBAL_STORE.get().cloned()
 }

@@ -19,55 +19,10 @@ use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::Path;
 
-use opencv::core::{CV_32FC1, Mat, MatTraitConst, Point2f};
+use opencv::core::{Mat, MatTraitConst, Point2f};
 use opencv::imgcodecs::{IMREAD_GRAYSCALE, imread};
 
 use crate::CvError;
-
-/// Loads BetterGI's raw binary `*_SIFT.kp.bin` (28-byte `cv::KeyPoint` records) safely.
-pub fn load_keypoint_points_bin(kp_path: impl AsRef<Path>) -> Result<Vec<Point2f>, CvError> {
-    const KP_RECORD_BYTES: usize = 28;
-    let bytes = fs::read(kp_path)?;
-    if bytes.is_empty() || bytes.len() % KP_RECORD_BYTES != 0 {
-        return Err(CvError::InvalidImage(format!(
-            "KeyPoint 二进制大小 {} 不是 {KP_RECORD_BYTES} 的整数倍",
-            bytes.len(),
-        )));
-    }
-    let mut pts = Vec::with_capacity(bytes.len() / KP_RECORD_BYTES);
-    for chunk in bytes.as_chunks::<KP_RECORD_BYTES>().0 {
-        let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let y = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        pts.push(Point2f::new(x, y));
-    }
-    Ok(pts)
-}
-
-/// Loads BetterGI's raw binary `*_SIFT.kp.bin` coordinates along with each keypoint's `response`
-/// (bytes `[16..20]`) for density-aware thinning.
-pub fn load_keypoints_with_response_bin(
-    kp_path: impl AsRef<Path>,
-) -> Result<(Vec<Point2f>, Vec<f32>), CvError> {
-    const KP_RECORD_BYTES: usize = 28;
-    let bytes = fs::read(kp_path)?;
-    if bytes.is_empty() || bytes.len() % KP_RECORD_BYTES != 0 {
-        return Err(CvError::InvalidImage(format!(
-            "KeyPoint 二进制大小 {} 不是 {KP_RECORD_BYTES} 的整数倍",
-            bytes.len(),
-        )));
-    }
-    let count = bytes.len() / KP_RECORD_BYTES;
-    let mut pts = Vec::with_capacity(count);
-    let mut responses = Vec::with_capacity(count);
-    for chunk in bytes.as_chunks::<KP_RECORD_BYTES>().0 {
-        let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let y = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        let response = f32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
-        pts.push(Point2f::new(x, y));
-        responses.push(response);
-    }
-    Ok((pts, responses))
-}
 
 /// Loads BetterGI's raw binary `*_SIFT.kp.bin` coordinates along with each keypoint's quantized
 /// `angle` (`u8`, `256 == 360°`, bytes `[12..16]`) for North-Up angular pre-filtering.
@@ -95,6 +50,35 @@ pub fn load_keypoints_with_angle_bin(
     Ok((pts, angles))
 }
 
+/// Loads BetterGI's raw binary `*_SIFT.kp.bin` coordinates along with each keypoint's `response`
+/// (bytes `[16..20]`) and quantized `angle` (`u8`, bytes `[12..16]`).
+pub fn load_keypoints_with_response_and_angle_bin(
+    kp_path: impl AsRef<Path>,
+) -> Result<(Vec<Point2f>, Vec<f32>, Vec<u8>), CvError> {
+    const KP_RECORD_BYTES: usize = 28;
+    let bytes = fs::read(kp_path)?;
+    if bytes.is_empty() || bytes.len() % KP_RECORD_BYTES != 0 {
+        return Err(CvError::InvalidImage(format!(
+            "KeyPoint 二进制大小 {} 不是 {KP_RECORD_BYTES} 的整数倍",
+            bytes.len(),
+        )));
+    }
+    let count = bytes.len() / KP_RECORD_BYTES;
+    let mut pts = Vec::with_capacity(count);
+    let mut responses = Vec::with_capacity(count);
+    let mut angles = Vec::with_capacity(count);
+    for chunk in bytes.as_chunks::<KP_RECORD_BYTES>().0 {
+        let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let y = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let angle_deg = f32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+        let response = f32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
+        pts.push(Point2f::new(x, y));
+        responses.push(response);
+        angles.push(hivf::angle_deg_to_u8(angle_deg));
+    }
+    Ok((pts, responses, angles))
+}
+
 pub fn load_descriptors_png_u8(mat_path: impl AsRef<Path>) -> Result<Mat, CvError> {
     let path_str = mat_path.as_ref().to_string_lossy();
     let img = imread(&*path_str, IMREAD_GRAYSCALE)?;
@@ -104,13 +88,6 @@ pub fn load_descriptors_png_u8(mat_path: impl AsRef<Path>) -> Result<Mat, CvErro
         )));
     }
     Ok(img)
-}
-
-pub fn load_descriptors_png(mat_path: impl AsRef<Path>) -> Result<Mat, CvError> {
-    let img = load_descriptors_png_u8(mat_path)?;
-    let mut f32_mat = Mat::default();
-    img.convert_to(&mut f32_mat, CV_32FC1, 1.0, 0.0)?;
-    Ok(f32_mat)
 }
 
 fn detect_png_dimensions(path: &Path) -> Option<(u32, u32)> {
@@ -183,7 +160,7 @@ pub(self) fn fit_translation_scale_ransac(
     let mut best_err_sum = f64::INFINITY;
     let mut best_model: Option<(f64, f64, f64)> = None;
 
-    let mut evaluate_pair = |i: usize, j: usize, best_inliers: &mut usize, best_err_sum: &mut f64, best_model: &mut Option<(f64, f64, f64)>| {
+    let evaluate_pair = |i: usize, j: usize, best_inliers: &mut usize, best_err_sum: &mut f64, best_model: &mut Option<(f64, f64, f64)>| {
         let (sx0, sy0) = src[i];
         let (sx1, sy1) = src[j];
         let dsx = sx1 - sx0;

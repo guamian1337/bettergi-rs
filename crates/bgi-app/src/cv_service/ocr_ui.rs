@@ -106,19 +106,6 @@ impl CvOcrServices {
         }
     }
 
-    pub(crate) fn detect_auto_eat_step(
-        &self,
-        bytes: &[u8],
-        width: u32,
-        height: u32,
-        is_bgr24: bool,
-    ) -> bgi_task::AutoEatObservation {
-        with_frame_bgr_view(bytes, width, height, is_bgr24, |frame| {
-            Ok(self.detect_auto_eat_from_bgr(frame))
-        })
-        .unwrap_or_default()
-    }
-
     pub(crate) fn detect_auto_skip_option_target_from_bgr(
         &self,
         frame: &opencv::core::Mat,

@@ -222,13 +222,6 @@ pub struct SalvagePreviewReport {
     pub final_confirmation_authorized: bool,
 }
 
-impl SalvagePreviewReport {
-    pub fn to_json(&self) -> String {
-        // The report contains only primitive values, so serialization cannot fail.
-        serde_json::to_string(self).expect("salvage preview report is serializable")
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct SalvagePreviewStateMachine {
     config: SalvagePreviewConfig,

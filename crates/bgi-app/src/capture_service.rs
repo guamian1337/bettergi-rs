@@ -159,6 +159,7 @@ enum CaptureCmd {
     Close {
         reply: mpsc::SyncSender<Option<String>>,
     },
+    #[cfg(test)]
     IsOpen {
         reply: mpsc::SyncSender<bool>,
     },
@@ -236,6 +237,7 @@ pub(crate) struct CaptureService {
 }
 
 impl CaptureService {
+    #[cfg(test)]
     pub(crate) fn new(pool: Arc<FrameBufferPool>, hub: Arc<LatestFrameHub>) -> Self {
         Self::with_logger(pool, hub, None)
     }
@@ -270,10 +272,7 @@ impl CaptureService {
         self.inner.leases.summary()
     }
 
-    pub(crate) fn hub(&self) -> &Arc<LatestFrameHub> {
-        &self.inner.hub
-    }
-
+    #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
         let (reply, rx) = mpsc::sync_channel(1);
         if self.inner.tx.send(CaptureCmd::IsOpen { reply }).is_err() {
@@ -562,6 +561,7 @@ fn run_owner_loop(
                 let diag = close_active(&mut active, logger.as_ref());
                 let _ = reply.send(diag);
             }
+            #[cfg(test)]
             CaptureCmd::IsOpen { reply } => {
                 let _ = reply.send(active.is_some());
             }

@@ -146,6 +146,10 @@ pub struct CoreConfig {
     /// 大地图滚轮缩放每格间隔（毫秒，范围 [0, 50]，默认 15ms 对齐 C# 原版）。即时生效。
     #[serde(default = "default_map_zoom_wheel_interval_ms")]
     pub map_zoom_wheel_interval_ms: u64,
+    /// OpenCV 并行线程数：0=系统默认（自动），1=禁用并行线程池（单线程顺序执行，降低 ConcRT 自旋开销），
+    /// 2/4 或其他正整数=指定线程数（上限 64）。`cv::setNumThreads` 非线程安全，修改后需重启生效。
+    #[serde(default)]
+    pub opencv_threads: i32,
     #[serde(default)]
     pub enable_e_skill_classify: bool,
     #[serde(default)]
@@ -343,6 +347,7 @@ impl Default for CoreConfig {
             gemini_tp_op_delay_scale: default_gemini_tp_delay_scale(),
             gemini_tp_recog_delay_scale: default_gemini_tp_delay_scale(),
             map_zoom_wheel_interval_ms: default_map_zoom_wheel_interval_ms(),
+            opencv_threads: 0,
             enable_e_skill_classify: false,
             task_limits: TaskLimitsConfig::default(),
             fishing_dry_run: true,

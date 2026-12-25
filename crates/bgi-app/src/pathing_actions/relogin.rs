@@ -1,10 +1,8 @@
 //! 退出重登与千星奇域循环动作。
 
-use std::time::Duration;
-
 use bgi_input as input;
 use bgi_pathing::PathingHost;
-use bgi_task::fight::io::{FightIo, FightLogLevel, fight_vk};
+use bgi_task::fight::io::FightLogLevel;
 
 use crate::pathing_host::CorePathingHost;
 

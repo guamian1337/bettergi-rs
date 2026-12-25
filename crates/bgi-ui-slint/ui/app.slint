@@ -766,23 +766,13 @@ export component AppWindow inherits Window {
             if root.active-tab == 0 : HomePage {
                 width: 100%; height: 100%;
                 capturer-active: ShellStore.capturer-active;
-                capturer-starting: ShellStore.capturer-starting;
                 task-busy: ShellStore.task-busy;
-                triggers-active: ShellStore.triggers-active;
-                raw-input-active: ShellStore.raw-input-active;
                 status-summary: ShellStore.status-summary;
                 selected-window-label: ShellStore.selected-window-label;
                 active-task-label: ShellStore.active-task-label;
                 capture-fps-text: ShellStore.capture-fps-text;
-                emergency-stop-hotkey: ShellStore.emergency-stop-hotkey;
-                toggle-capturer => { ShellStore.toggle-capturer(); }
-                emergency-stop => { ShellStore.emergency-stop(); }
                 open-logs-tab => { root.active-tab = 9; }
-                open-pathing-tab => { root.active-tab = 6; }
-                open-groups-tab => { root.active-tab = 4; }
-                open-scripts-tab => { root.active-tab = 5; }
                 open-repo-tab => { root.active-tab = 3; }
-                open-hotkeys-tab => { root.active-tab = 8; }
             }
 
             if root.active-tab == 1 : TriggersPage {
@@ -886,7 +876,6 @@ export component AppWindow inherits Window {
                 raw-input-active: ShellStore.raw-input-active;
                 raw-input-error: ShellStore.raw-input-error;
                 last-raw-key: ShellStore.last-raw-key;
-                any-hotkey-capturing: ShellStore.any-hotkey-capturing;
             }
 
             if root.active-tab == 9 : LogsPage {
@@ -908,7 +897,6 @@ export component AppWindow inherits Window {
                     Palette.color-scheme = v ? ColorScheme.dark : ColorScheme.light;
                     ShellStore.toggle-theme(v);
                 }
-                open-hotkeys-tab => { root.active-tab = 8; }
             }
                 }
             }

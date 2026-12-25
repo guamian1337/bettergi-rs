@@ -157,7 +157,6 @@ pub(super) fn open_standalone_js_modal(w: &AppWindow, st: &mut UiState, folder: 
     };
     let fields = build_modal_fields(&js.controls, &mut values);
     st.settings_modal = Some(SettingsEditModal {
-        title: format!("JS 脚本参数 · {}", js.name),
         target: SettingsModalTarget::StandaloneJs {
             folder_name: js.folder_name.clone(),
         },
@@ -213,7 +212,6 @@ pub(super) fn open_group_project_modal(w: &AppWindow, st: &mut UiState, group: &
         format!("编辑任务合集项目 · {}", proj.name)
     };
     st.settings_modal = Some(SettingsEditModal {
-        title: title.clone(),
         target: SettingsModalTarget::GroupProject {
             group: group.to_string(),
             index,
@@ -261,7 +259,6 @@ pub(super) fn build_modal_fields(
                 .map(|s| SharedString::from(s.as_str()))
                 .collect();
             JsSettingField {
-                name: SharedString::from(c.name.as_str()),
                 control_type: SharedString::from(c.control_type.as_str()),
                 label: SharedString::from(if c.label.is_empty() {
                     c.name.as_str()

@@ -68,15 +68,6 @@ pub fn normalize_repo_rel_path(raw: &str) -> String {
         .to_string()
 }
 
-pub fn is_path_subscribed(rel_path: &str, subscribed: &[String]) -> bool {
-    subscribed.iter().any(|sub| {
-        sub == rel_path
-            || (rel_path.len() > sub.len()
-                && rel_path.starts_with(sub.as_str())
-                && rel_path.as_bytes()[sub.len()] == b'/')
-    })
-}
-
 pub fn path_mapper_target_dir(user_dir: &Path, category: &str) -> Option<PathBuf> {
     match category.to_ascii_lowercase().as_str() {
         "pathing" => Some(user_dir.join("AutoPathing")),

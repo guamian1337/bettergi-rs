@@ -61,10 +61,6 @@ impl PathRecorder {
         &self.task
     }
 
-    pub fn into_task(self) -> PathingTaskFile {
-        self.task
-    }
-
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), PathingError> {
         self.task.save_to_file(path)
     }

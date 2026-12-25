@@ -278,16 +278,6 @@ fn handle_confirm_dialog_accept(
                 CoreCommand::DeleteScriptGroup { name },
             );
         }
-        PendingConfirmAction::RemoveGroupProject { group, index } => {
-            let mut st = super::try_borrow_state!(
-                st,
-                "shell.confirm_dialog_accept.remove_group_project"
-            );
-            st.send_cmd(
-                "移除合集项目",
-                CoreCommand::RemoveScriptGroupProject { group, index },
-            );
-        }
         PendingConfirmAction::ResetRepo => {
             let mut st =
                 super::try_borrow_state!(st, "shell.confirm_dialog_accept.reset_repo");

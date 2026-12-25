@@ -6,9 +6,6 @@ use bgi_control::{CoreEndpoint, UiSnapshot};
 
 pub(crate) use crate::capture_service::{ActionSettle, CaptureService, CaptureTarget};
 
-/// 兼容旧命名的别名：现已升级为单一所有权 `CaptureService`（内部无 `Mutex<CapturerBackend>`）。
-pub(crate) type ActiveCapturer = CaptureService;
-
 pub(crate) struct CapturePaceState {
     window_start: Instant,
     window_frames: u64,

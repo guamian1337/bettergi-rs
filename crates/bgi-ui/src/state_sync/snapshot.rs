@@ -260,7 +260,6 @@ fn apply_triggers_and_tasks_badges(
     set_str_if_changed!(w.global::<ShellStore>(), get_path_badge, set_path_badge, snap.paths.len().to_string());
     set_if_changed!(&w.global::<HomeStore>(), get_path_count, set_path_count, snap.paths.len() as i32);
     set_if_changed!(&w.global::<HomeStore>(), get_group_count, set_group_count, snap.script_groups.len() as i32);
-    set_if_changed!(&w.global::<HomeStore>(), get_js_script_count, set_js_script_count, snap.js_scripts.len() as i32);
 
     // Mask overlay live status summary
     set_str_if_changed!(&w.global::<TriggersStore>(), get_mask_overlay_status, set_mask_overlay_status, format_mask_overlay_status(snap));
@@ -426,7 +425,6 @@ fn apply_repo_snapshot(
 ) {
     set_if_changed!(&w.global::<RepoStore>(), get_repo_ready, set_repo_ready, snap.repo_catalog.repo_ready);
     set_if_changed!(&w.global::<RepoStore>(), get_repo_updating, set_repo_updating, snap.repo_catalog.updating);
-    set_str_if_changed!(&w.global::<RepoStore>(), get_repo_folder_name, set_repo_folder_name, snap.repo_catalog.repo_folder_name.as_str());
     set_str_if_changed!(&w.global::<RepoStore>(), get_repo_time, set_repo_time, format_compact_timestamp(snap.repo_catalog.repo_time.as_str()));
     set_str_if_changed!(&w.global::<RepoStore>(), get_repo_progress_text, set_repo_progress_text, snap.repo_catalog.progress_text.as_str());
     set_if_changed!(&w.global::<RepoStore>(), get_repo_updatable_count, set_repo_updatable_count, i32::try_from(snap.repo_catalog.updatable_count).unwrap_or(i32::MAX));

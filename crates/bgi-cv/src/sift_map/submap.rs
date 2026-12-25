@@ -1,19 +1,20 @@
 ﻿use std::fs;
 use std::path::{Path, PathBuf};
 
-use opencv::core::{self, DMatch, KeyPoint, Mat, MatTraitConst, Point2f, Size, Vector};
-use opencv::features2d::{BFMatcher, Feature2DTrait, SIFT};
+use opencv::core::{self, KeyPoint, Mat, MatTraitConst, Size, Vector};
+use opencv::features2d::{Feature2DTrait, SIFT};
 use opencv::imgcodecs::{IMREAD_GRAYSCALE, imread};
 use opencv::imgproc::{self, INTER_AREA, INTER_CUBIC, INTER_NEAREST};
-use opencv::prelude::{DescriptorMatcherTrait, DescriptorMatcherTraitConst, KeyPointTraitConst};
+use opencv::prelude::KeyPointTraitConst;
 
 use crate::CvError;
 use crate::orientation::MiniMapPreprocessor;
 use crate::teyvat_minimap::MiniMapMatchOutput;
 use super::bigmap::BigMapRectMatch;
 use super::coord::{SceneMapKind, SubMapSpec, TeyvatCoordTransform};
-use super::minimap::{MiniMapSiftLayer, rootsift_f32_inplace, solve_minimap_sift_homography};
-use super::{fit_translation_scale_ransac, load_descriptors_png_u8, load_keypoint_points_bin};
+use super::hivf::angle_deg_to_u8;
+use super::minimap::{MiniMapSiftLayer, extract_query_u7_and_angles, solve_minimap_sift_fit};
+use super::{fit_translation_scale_ransac, load_descriptors_png_u8, load_keypoints_with_angle_bin};
 
 /// 非提瓦特子地图统一 SIFT 定位器（同时支持大地图与小地图，覆盖渊下宫/层岩/旧日之海/远古圣山/空之神殿/霜月）。
 ///
@@ -30,7 +31,6 @@ pub struct SubMapSiftMatcher {
     preprocessor: MiniMapPreprocessor,
     sift: opencv::core::Ptr<SIFT>,
     minimap_sift: opencv::core::Ptr<SIFT>,
-    bf_matcher: opencv::core::Ptr<BFMatcher>,
 }
 
 impl SubMapSiftMatcher {
@@ -43,7 +43,6 @@ impl SubMapSiftMatcher {
         })?;
         let sift = SIFT::create(0, 3, 0.04, 10.0, 1.6, false)?;
         let minimap_sift = SIFT::create(0, 3, 0.025, 10.0, 1.6, false)?;
-        let bf_matcher = BFMatcher::create(core::NORM_L2, false)?;
         Ok(Self {
             kind,
             spec,
@@ -54,7 +53,6 @@ impl SubMapSiftMatcher {
             preprocessor: MiniMapPreprocessor::new()?,
             sift,
             minimap_sift,
-            bf_matcher,
         })
     }
 
@@ -104,7 +102,7 @@ impl SubMapSiftMatcher {
                 layer
                     .train_pts
                     .iter()
-                    .filter(|pt| pt.x >= min_x && pt.x <= max_x && pt.y >= min_y && pt.y <= max_y)
+                    .filter(|pt| pt[0] >= min_x && pt[0] <= max_x && pt[1] >= min_y && pt[1] <= max_y)
                     .count()
             })
             .unwrap_or(0)
@@ -155,13 +153,14 @@ impl SubMapSiftMatcher {
 
         precomputed.sort_by(|a, b| b.0.cmp(&a.0));
         for (floor, kp_path, mat_path) in precomputed {
-            let pts = load_keypoint_points_bin(&kp_path)?;
+            let (pts, angles) = load_keypoints_with_angle_bin(&kp_path)?;
             let desc = load_descriptors_png_u8(&mat_path)?;
             if pts.len() == desc.rows() as usize && !pts.is_empty() {
                 loaded_floors.insert(floor);
                 layers.push(MiniMapSiftLayer::from_features(
                     floor,
                     pts,
+                    angles,
                     desc,
                     self.spec.rows,
                     self.spec.cols,
@@ -188,14 +187,17 @@ impl SubMapSiftMatcher {
                 continue;
             }
             let mut pts = Vec::with_capacity(kps.len());
+            let mut angles = Vec::with_capacity(kps.len());
             for kp in kps.iter() {
                 pts.push(kp.pt());
+                angles.push(angle_deg_to_u8(kp.angle()));
             }
             if pts.len() == desc.rows() as usize {
                 loaded_floors.insert(floor);
                 layers.push(MiniMapSiftLayer::from_features(
                     floor,
                     pts,
+                    angles,
                     desc,
                     self.spec.rows,
                     self.spec.cols,
@@ -279,31 +281,24 @@ impl SubMapSiftMatcher {
                 self.kind.as_str()
             )));
         }
-        rootsift_f32_inplace(&mut query_desc)?;
+        let mut q_pts = Vec::new();
+        let mut q_angles = Vec::new();
+        let (q_u7, q_norms) =
+            extract_query_u7_and_angles(&query_kps, &query_desc, &mut q_pts, &mut q_angles)?;
 
         let mut best_match: Option<BigMapRectMatch> = None;
         let mut last_err = None;
+        let mut src_pts: Vec<(f64, f64)> = Vec::new();
+        let mut dst_pts: Vec<(f64, f64)> = Vec::new();
         for layer_idx in 0..self.layers.len() {
-            let mut knn_matches = Vector::<Vector<DMatch>>::new();
-            {
-                let flann = self.layers[layer_idx].ensure_global_flann()?;
-                flann.knn_match_def(&query_desc, &mut knn_matches, 2)?;
-            }
-            let train_pts = &self.layers[layer_idx].train_pts;
-            let mut src_pts: Vec<(f64, f64)> = Vec::new();
-            let mut dst_pts: Vec<(f64, f64)> = Vec::new();
-            for pair in knn_matches.iter() {
-                if pair.len() == 2 {
-                    let m0 = pair.get(0)?;
-                    let m1 = pair.get(1)?;
-                    if m0.distance < 0.75 * m1.distance {
-                        let qp = query_kps.get(m0.query_idx as usize)?.pt();
-                        let tp = train_pts[m0.train_idx as usize];
-                        src_pts.push((qp.x as f64, qp.y as f64));
-                        dst_pts.push((tp.x as f64, tp.y as f64));
-                    }
-                }
-            }
+            self.layers[layer_idx].match_global_ratio(
+                &q_pts,
+                &q_angles,
+                &q_u7,
+                &q_norms,
+                &mut src_pts,
+                &mut dst_pts,
+            );
             let good_count = src_pts.len();
             if good_count < 7 {
                 last_err = Some(format!("有效 SIFT 匹配点不足 ({good_count} < 7)"));
@@ -450,7 +445,10 @@ impl SubMapSiftMatcher {
         if query_kps.len() < 7 || query_desc.empty() {
             return Ok(None);
         }
-        rootsift_f32_inplace(&mut query_desc)?;
+        let mut q_pts = Vec::new();
+        let mut q_angles = Vec::new();
+        let (q_u7, q_norms) =
+            extract_query_u7_and_angles(&query_kps, &query_desc, &mut q_pts, &mut q_angles)?;
 
         let mut order: Vec<usize> = (0..self.layers.len()).collect();
         if let Some(prev_idx) = self.prev_layer_idx
@@ -459,44 +457,48 @@ impl SubMapSiftMatcher {
             order.swap(0, pos);
         }
 
+        let mut src_pts = Vec::new();
+        let mut dst_pts = Vec::new();
         for layer_idx in order {
             let matched = if let Some((px, py)) = prev_world {
                 let (img_x, img_y) = self.coord.game_to_image(px, py);
-                let mut knn = Vector::<Vector<DMatch>>::new();
-                let pts = self.layers[layer_idx].match_block_knn(
+                let block_len = self.layers[layer_idx].match_block_ratio(
                     img_x,
                     img_y,
-                    &query_desc,
-                    &self.bf_matcher,
-                    &mut knn,
-                )?;
-                if pts.len() >= 7 && !knn.is_empty() {
-                    solve_minimap_sift_homography(
-                        &query_kps,
-                        pts,
-                        &knn,
+                    &q_pts,
+                    &q_angles,
+                    &q_u7,
+                    &q_norms,
+                    &mut src_pts,
+                    &mut dst_pts,
+                );
+                if block_len >= 7 {
+                    solve_minimap_sift_fit(
+                        &src_pts,
+                        &dst_pts,
                         SIFT_QUERY_SIZE as f32,
                         self.coord,
                         2.0,
-                    )?
+                    )
                 } else {
                     None
                 }
             } else {
-                let mut knn = Vector::<Vector<DMatch>>::new();
-                {
-                    let flann = self.layers[layer_idx].ensure_global_flann()?;
-                    flann.knn_match_def(&query_desc, &mut knn, 2)?;
-                }
-                let pts = &self.layers[layer_idx].train_pts;
-                solve_minimap_sift_homography(
-                    &query_kps,
-                    pts,
-                    &knn,
+                self.layers[layer_idx].match_global_ratio(
+                    &q_pts,
+                    &q_angles,
+                    &q_u7,
+                    &q_norms,
+                    &mut src_pts,
+                    &mut dst_pts,
+                );
+                solve_minimap_sift_fit(
+                    &src_pts,
+                    &dst_pts,
                     SIFT_QUERY_SIZE as f32,
                     self.coord,
                     2.0,
-                )?
+                )
             };
 
             if let Some((game_x, game_y, confidence)) = matched {

@@ -509,15 +509,6 @@ impl WgcCapturer {
         )
     }
 
-    /// Captures cropped client frame packed directly as tight `BGR24` bytes.
-    pub fn capture_bgr(
-        &mut self,
-        pool: &FrameBufferPool,
-    ) -> Result<(u32, u32, PooledBuffer), CaptureError> {
-        let (w, h, buf, _) = self.capture_bgr_ex(pool, false)?;
-        Ok((w, h, buf))
-    }
-
     /// Captures full frame in BGR24 via ping-pong double-buffered GPU readback
     /// (`D3D11_MAP_FLAG_DO_NOT_WAIT`), falling back to synchronous wait on cold-start.
     /// Returns `(width, height, buffer, reused)`.
@@ -986,20 +977,6 @@ impl WgcCapturer {
         } else {
             Err(CaptureError::FrameNotReady)
         }
-    }
-
-    /// Captures a cropped client sub-rectangle `(x, y, width, height)` packed directly as `BGR24`,
-    /// bypassing soft throttling via a dedicated small ROI staging buffer.
-    pub fn capture_bgr_roi(
-        &mut self,
-        pool: &FrameBufferPool,
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-    ) -> Result<(u32, u32, PooledBuffer), CaptureError> {
-        let (w, h, buf, _, _) = self.capture_bgr_roi_meta(pool, x, y, width, height)?;
-        Ok((w, h, buf))
     }
 
     pub fn capture_bgr_roi_meta(

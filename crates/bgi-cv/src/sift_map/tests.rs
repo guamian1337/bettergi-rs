@@ -84,17 +84,14 @@ fn loads_real_teyvat_2048_minimap_sift_and_blocks() {
 
     // 验证至冬目标坐标 (6940.2, 8730.3) 附近在 2048 分块特征库中具备足够特征点。
     let (img_x, img_y) = localizer.coord.game_to_image(6940.2, 8730.3);
-    let (pts, desc) = localizer.layers[0].block_for_image_pos(img_x, img_y).unwrap();
+    let block_kps = localizer.layers[0].block_keypoint_count_for_image_pos(img_x, img_y);
     eprintln!(
-        "[2048 SIFT] loaded {} layers in {}ms, block around Snezhnaya (6940.2, 8730.3) has {} kps, desc={}x{}",
+        "[2048 SIFT] loaded {} layers in {}ms, block around Snezhnaya (6940.2, 8730.3) has {} kps",
         layer_count,
         load_ms,
-        pts.len(),
-        desc.rows(),
-        desc.cols(),
+        block_kps,
     );
-    assert!(pts.len() > 100, "expected SIFT keypoints near Snezhnaya, got {}", pts.len());
-    assert_eq!(pts.len(), desc.rows() as usize);
+    assert!(block_kps > 100, "expected SIFT keypoints near Snezhnaya, got {}", block_kps);
 
     let mapback1 = dir.join("MapBack_1_gray.webp");
     if mapback1.is_file() {

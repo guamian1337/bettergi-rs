@@ -35,6 +35,15 @@ pub(super) fn ocr_backend_to_idx(backend: &str) -> i32 {
     }
 }
 
+pub(super) fn opencv_threads_to_idx(threads: i32) -> i32 {
+    match threads {
+        1 => 1,
+        2 => 2,
+        4 => 3,
+        _ => 0,
+    }
+}
+
 pub(super) fn teleport_mode_to_idx(mode: &str) -> i32 {
     match mode.trim().to_ascii_lowercase().as_str() {
         "gemini" => 1,
@@ -454,6 +463,10 @@ pub(super) fn hydrate_config_drafts(w: &AppWindow, cfg: &CoreConfig, prev: Optio
     sync_field!(prev, |p: &CoreConfig| p.ocr_backend != cfg.ocr_backend, {
         w.global::<SettingsStore>().set_ocr_backend_idx(ocr_backend_to_idx(&cfg.ocr_backend));
     });
+    sync_field!(prev, |p: &CoreConfig| p.opencv_threads != cfg.opencv_threads, {
+        w.global::<SettingsStore>()
+            .set_opencv_threads_idx(opencv_threads_to_idx(cfg.opencv_threads));
+    });
     sync_field!(prev, |p: &CoreConfig| p.teleport_mode != cfg.teleport_mode, {
         w.global::<SettingsStore>().set_teleport_mode_idx(teleport_mode_to_idx(&cfg.teleport_mode));
     });
@@ -598,6 +611,18 @@ mod tests {
                 map_zoom_wheel_speed_to_idx(ms),
                 idx,
                 "round-trip failed for idx={idx} (ms={ms})"
+            );
+        }
+    }
+
+    #[test]
+    fn opencv_threads_round_trips_for_all_presets() {
+        for idx in 0..=3 {
+            let threads = crate::callbacks::opencv_threads_from_idx(idx);
+            assert_eq!(
+                opencv_threads_to_idx(threads),
+                idx,
+                "round-trip failed for idx={idx} (threads={threads})"
             );
         }
     }

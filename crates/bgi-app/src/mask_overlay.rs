@@ -138,7 +138,6 @@ impl Drop for CachedDib {
 /// `MaskOverlay`. `IMaskWindowHost` + `SoftwareMaskRenderer`。
 pub struct MaskOverlay {
     hwnd: HWND,
-    mode: MaskOverlayMode,
     renderer: SoftwareMaskRenderer,
     pixmap_cache: ReusablePixmap,
     dib_cache: CachedDib,
@@ -165,7 +164,7 @@ impl MaskOverlay {
     /// 创建透明遮罩窗口（不显示）。`board` 与业务共享。
     pub fn create(
         board: Arc<MaskDrawingBoard>,
-        mode: MaskOverlayMode,
+        _mode: MaskOverlayMode,
         owner: Option<HWND>,
     ) -> Result<Self, String> {
         let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }
@@ -228,7 +227,6 @@ impl MaskOverlay {
 
         let overlay = Self {
             hwnd,
-            mode,
             renderer,
             pixmap_cache: ReusablePixmap::new(),
             dib_cache: CachedDib::default(),
@@ -261,14 +259,6 @@ impl MaskOverlay {
         Ok(overlay)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn hwnd(&self) -> HWND {
-        self.hwnd
-    }
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn mode(&self) -> MaskOverlayMode {
-        self.mode
-    }
     pub fn board(&self) -> &Arc<MaskDrawingBoard> {
         &self.board
     }

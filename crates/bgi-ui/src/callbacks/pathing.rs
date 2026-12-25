@@ -6,7 +6,7 @@ use slint::{ComponentHandle, Model};
 
 use crate::state_sync::{sync_js_scripts_to_window, sync_paths_to_window, ProjectKind};
 use crate::{AppWindow, NavTab, PathingStore, PendingConfirmAction, ScriptsStore, UiState};
-use super::{open_confirm_dialog, parse_u32, parse_u64, project_kind_wire_name};
+use super::{open_confirm_dialog, parse_u32, parse_u64, resolve_target_group};
 
 
 pub(super) fn wire_pathing(
@@ -112,18 +112,6 @@ pub(super) fn wire_pathing(
     }
     {
         let st = state.clone();
-        window.global::<PathingStore>().on_select_path(move |file_path| {
-            let mut st = super::try_borrow_state!(st, "pathing.select_path");
-            st.send_cmd_silent(
-                "选择追踪路线",
-                CoreCommand::SelectPath {
-                    file_path: file_path.to_string(),
-                },
-            );
-        });
-    }
-    {
-        let st = state.clone();
         let w_weak = window.as_weak();
         window.global::<PathingStore>().on_add_path_to_group(move |file_path| {
             let mut st = super::try_borrow_state!(st, "pathing.add_path_to_group");
@@ -154,7 +142,7 @@ pub(super) fn wire_pathing(
                 "路线加入任务合集",
                 CoreCommand::AddScriptGroupProject {
                     group,
-                    project_type: project_kind_wire_name(ProjectKind::Pathing).to_string(),
+                    project_type: ProjectKind::Pathing.as_str().to_string(),
                     folder_name,
                     name,
                 },
@@ -195,7 +183,7 @@ pub(super) fn wire_pathing(
                     let file_path = item.file_path.to_string();
                     let (folder_name, name) = split_path_folder_and_name(&file_path);
                     batch_items.push(bgi_control::BatchScriptGroupProject {
-                        project_type: project_kind_wire_name(ProjectKind::Pathing).to_string(),
+                        project_type: ProjectKind::Pathing.as_str().to_string(),
                         folder_name,
                         name,
                         js_script_settings: None,
@@ -303,22 +291,6 @@ pub(super) fn wire_pathing(
 
 const BATCH_ADD_CONFIRM_THRESHOLD: usize = 20;
 
-fn resolve_target_group(
-    ui_target: &str,
-    selected_group: &str,
-    first_existing_group: Option<&str>,
-) -> String {
-    if !ui_target.is_empty() {
-        ui_target.to_string()
-    } else if !selected_group.is_empty() {
-        selected_group.to_string()
-    } else if let Some(first) = first_existing_group {
-        first.to_string()
-    } else {
-        "默认合集".to_string()
-    }
-}
-
 fn split_path_folder_and_name(file_path: &str) -> (String, String) {
     file_path
         .rsplit_once('/')
@@ -334,26 +306,7 @@ fn format_batch_add_confirm_msg(added: usize, group: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        format_batch_add_confirm_msg, resolve_target_group, split_path_folder_and_name,
-    };
-
-    #[test]
-    fn resolve_target_group_follows_priority_and_default() {
-        assert_eq!(
-            resolve_target_group("UI目标", "当前合集", Some("首个合集")),
-            "UI目标"
-        );
-        assert_eq!(
-            resolve_target_group("", "当前合集", Some("首个合集")),
-            "当前合集"
-        );
-        assert_eq!(
-            resolve_target_group("", "", Some("首个合集")),
-            "首个合集"
-        );
-        assert_eq!(resolve_target_group("", "", None), "默认合集");
-    }
+    use super::{format_batch_add_confirm_msg, split_path_folder_and_name};
 
     #[test]
     fn split_path_folder_and_name_handles_unix_windows_and_bare_names() {

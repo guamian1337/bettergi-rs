@@ -1,8 +1,5 @@
 //! 角色采集动作（普通拾取、纳西妲扫码采集、元素采集）。
 
-use std::time::Duration;
-
-use bgi_input as input;
 use bgi_pathing::PathingHost;
 use bgi_task::fight::avatar::CombatAvatarTable;
 use bgi_task::fight::engine::{execute_once, try_switch, use_skill, wait_skill_cd};
@@ -14,7 +11,7 @@ use crate::combat_vision::avatars_from_team;
 use crate::fight_host::recognize_team_with_retry;
 use crate::pathing_host::CorePathingHost;
 
-use super::{cancelled, log, mouse_middle_click};
+use super::{cancelled, log};
 
 pub(crate) fn run_pick_up_collect(
     host: &mut CorePathingHost,

@@ -92,7 +92,6 @@ impl GroupStore {
     }
 
     /// 原子写：临时文件 + rename，复用 `config_store.rs` 的模式。
-    #[allow(dead_code)]
     pub fn save(&self, group: &ScriptGroup) -> Result<(), String> {
         fs::create_dir_all(&self.dir).map_err(|e| format!("创建配置组目录失败: {e}"))?;
         let path = self.dir.join(format!("{}.json", group.name));
@@ -463,14 +462,4 @@ pub fn one_dragon_to_script_group(cfg: &bgi_control::OneDragonConfig, index: i32
         projects,
         ..Default::default()
     }
-}
-
-/// HashMap 兼容 C# 的按名索引（保留给后续优先级插队使用）。
-#[allow(dead_code)]
-pub fn groups_by_name(groups: &[ScriptGroup]) -> HashMap<String, usize> {
-    groups
-        .iter()
-        .enumerate()
-        .map(|(i, g)| (g.name.clone(), i))
-        .collect()
 }

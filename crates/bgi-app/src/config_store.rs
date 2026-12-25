@@ -8,7 +8,6 @@ use bgi_control::CoreConfig;
 
 static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
 static CUSTOM_DATA_DIR: OnceLock<bool> = OnceLock::new();
-static ACTIVE_PROFILE: OnceLock<Option<String>> = OnceLock::new();
 
 pub fn sanitize_profile_name(name: &str) -> String {
     let cleaned: String = name
@@ -35,20 +34,18 @@ pub fn init_data_dir(profile: Option<&str>, data_dir: Option<&str>) {
     let env_dir = std::env::var("BGI_DATA_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let (root, is_custom, prof_label) = if let Some(dir) = data_dir.filter(|s| !s.trim().is_empty())
-    {
-        (PathBuf::from(dir.trim()), true, profile.map(sanitize_profile_name))
+    let (root, is_custom) = if let Some(dir) = data_dir.filter(|s| !s.trim().is_empty()) {
+        (PathBuf::from(dir.trim()), true)
     } else if let Some(dir) = env_dir {
-        (PathBuf::from(dir.trim()), true, profile.map(sanitize_profile_name))
+        (PathBuf::from(dir.trim()), true)
     } else if let Some(name) = profile.filter(|s| !s.trim().is_empty()) {
         let safe = sanitize_profile_name(name);
-        (app_root().join("profiles").join(&safe), true, Some(safe))
+        (app_root().join("profiles").join(&safe), true)
     } else {
-        (app_root(), false, None)
+        (app_root(), false)
     };
     let _ = DATA_ROOT.set(root);
     let _ = CUSTOM_DATA_DIR.set(is_custom);
-    let _ = ACTIVE_PROFILE.set(prof_label);
 }
 
 pub fn data_root() -> PathBuf {
@@ -57,11 +54,6 @@ pub fn data_root() -> PathBuf {
 
 pub fn has_custom_data_dir() -> bool {
     CUSTOM_DATA_DIR.get().copied().unwrap_or(false)
-}
-
-#[allow(dead_code)]
-pub fn active_profile_label() -> Option<String> {
-    ACTIVE_PROFILE.get().cloned().flatten()
 }
 
 pub fn app_root() -> PathBuf {

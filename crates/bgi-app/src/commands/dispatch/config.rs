@@ -346,6 +346,21 @@ pub(super) async fn try_handle(
             );
             Ok(())
         }
+        CoreCommand::SetOpenCvThreads(threads) => {
+            let normalized = crate::normalize_opencv_threads(threads);
+            snapshot.config.opencv_threads = normalized;
+            let label = if normalized == 0 {
+                "auto（系统默认）".to_string()
+            } else {
+                format!("{normalized} 线程")
+            };
+            core.emit_log(
+                LogLevel::Info,
+                "Config",
+                format!("OpenCV 并行线程数已设为: {label}（重启生效）"),
+            );
+            Ok(())
+        }
         CoreCommand::SetEnableESkillClassify(enabled) => {
             snapshot.config.enable_e_skill_classify = enabled;
             core.emit_log(

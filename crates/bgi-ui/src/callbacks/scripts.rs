@@ -6,7 +6,7 @@ use slint::{ComponentHandle, Model};
 
 use crate::state_sync::ProjectKind;
 use crate::{AppWindow, PathingStore, ScriptsStore, UiState};
-use super::{open_standalone_js_modal, project_kind_wire_name};
+use super::{open_standalone_js_modal, resolve_target_group};
 
 
 pub(super) fn wire_scripts(
@@ -77,7 +77,7 @@ pub(super) fn wire_scripts(
                 .upgrade()
                 .map(|w| w.global::<PathingStore>().get_path_target_group().trim().to_string())
                 .unwrap_or_default();
-            let group = resolve_script_target_group(
+            let group = resolve_target_group(
                 &ui_target,
                 &st.selected_group_name,
                 st.last_snapshot.script_groups.first().map(|g| g.name.as_str()),
@@ -106,7 +106,7 @@ pub(super) fn wire_scripts(
                 "加入任务合集",
                 CoreCommand::AddScriptGroupProject {
                     group,
-                    project_type: project_kind_wire_name(ProjectKind::Javascript).to_string(),
+                    project_type: ProjectKind::Javascript.as_str().to_string(),
                     folder_name: folder.to_string(),
                     name,
                 },
@@ -120,7 +120,7 @@ pub(super) fn wire_scripts(
             let Some(w) = w_weak.upgrade() else { return };
             let mut st = super::try_borrow_state!(st, "scripts.add_all_filtered_js_to_group");
             let ui_target = w.global::<PathingStore>().get_path_target_group().trim().to_string();
-            let group = resolve_script_target_group(
+            let group = resolve_target_group(
                 &ui_target,
                 &st.selected_group_name,
                 st.last_snapshot.script_groups.first().map(|g| g.name.as_str()),
@@ -153,7 +153,7 @@ pub(super) fn wire_scripts(
                         .map(|s| s.name.clone())
                         .unwrap_or_else(|| item.name.to_string());
                     batch_items.push(bgi_control::BatchScriptGroupProject {
-                        project_type: project_kind_wire_name(ProjectKind::Javascript).to_string(),
+                        project_type: ProjectKind::Javascript.as_str().to_string(),
                         folder_name: folder,
                         name: raw_name,
                         js_script_settings: None,
@@ -208,22 +208,6 @@ pub(super) fn wire_scripts(
 
 }
 
-fn resolve_script_target_group(
-    ui_target: &str,
-    selected_group: &str,
-    first_existing_group: Option<&str>,
-) -> String {
-    if !ui_target.is_empty() {
-        ui_target.to_string()
-    } else if !selected_group.is_empty() {
-        selected_group.to_string()
-    } else if let Some(first) = first_existing_group {
-        first.to_string()
-    } else {
-        "默认合集".to_string()
-    }
-}
-
 fn normalize_recording_name(name: &str) -> Option<String> {
     let trimmed = name.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -239,23 +223,7 @@ fn format_batch_add_js_toast(added: usize, group: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        format_batch_add_js_toast, normalize_recording_name, resolve_script_target_group,
-    };
-
-    #[test]
-    fn resolve_script_target_group_follows_priority_and_default() {
-        assert_eq!(
-            resolve_script_target_group("目标", "已选", Some("首个")),
-            "目标"
-        );
-        assert_eq!(
-            resolve_script_target_group("", "已选", Some("首个")),
-            "已选"
-        );
-        assert_eq!(resolve_script_target_group("", "", Some("首个")), "首个");
-        assert_eq!(resolve_script_target_group("", "", None), "默认合集");
-    }
+    use super::{format_batch_add_js_toast, normalize_recording_name};
 
     #[test]
     fn normalize_recording_name_trims_and_maps_blank_to_none() {

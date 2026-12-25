@@ -391,6 +391,7 @@ struct RingSample {
     weight_norm: f32,
     inner_weight_norm: f32,
     alpha1_inv_scale: f32,
+    inv_one_minus_alpha_scaled: f32,
 }
 
 /// 小地图视角物理边界识别器（移植自 PR #4024 `PredictRotationCartesian`）。
@@ -476,6 +477,7 @@ impl CameraOrientationCalculator {
                 weight_norm: w / denom,
                 inner_weight_norm: w_in / inner_denom,
                 alpha1_inv_scale: a1_inv,
+                inv_one_minus_alpha_scaled: a1_inv / oma.max(0.1),
             });
         }
 
@@ -527,147 +529,228 @@ impl CameraOrientationCalculator {
         let lut = &self.exp_lut;
         let lut_scale_div3 = LUT_SCALE / 3.0;
 
-        // Pass 1: 物理下界违背度 + 1D 逆 Alpha 直方图 + 切向边缘梯度打分
-        for s in &self.samples {
-            let bin = s.theta_bin as usize;
-            let sy = s.y as usize;
-            let sx = s.x as usize;
-            let center_off = sy * src_stride + sx * channels;
-            let cb = src_bytes[center_off] as f32;
-            let cg = src_bytes[center_off + 1] as f32;
-            let cr = src_bytes[center_off + 2] as f32;
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        fn accumulate_passes(
+            samples: &[RingSample],
+            lut: &[f32; LUT_SIZE],
+            lut_scale_div3: f32,
+            src_bytes: &[u8],
+            src_stride: usize,
+            channels: usize,
+            mask_bytes: &[u8],
+            mask_stride: usize,
+            has_mask: bool,
+            score_l: &mut [f32; THETA_LENGTH],
+            score_r: &mut [f32; THETA_LENGTH],
+            valid_weights: &mut [f32; THETA_LENGTH],
+            viol: &mut [f32; THETA_LENGTH],
+            gen_ray: &mut [f32; THETA_LENGTH],
+            hist_out: &mut [f32; GRAY_BINS],
+            hist_in: &mut [f32; GRAY_BINS],
+        ) {
+            // Pass 1: 物理下界违背度 + 1D 逆 Alpha 直方图 + 切向边缘梯度打分
+            for s in samples {
+                let bin = s.theta_bin as usize;
+                let sy = s.y as usize;
+                let sx = s.x as usize;
+                let center_off = sy * src_stride + sx * channels;
+                let cb = src_bytes[center_off] as f32;
+                let cg = src_bytes[center_off + 1] as f32;
+                let cr = src_bytes[center_off + 2] as f32;
 
-            if s.inner_weight_norm > 0.0
-                && (!has_mask || mask_bytes[sy * mask_stride + sx] == 0)
-            {
-                let gray_raw = 0.114 * cb + 0.587 * cg + 0.299 * cr;
+                if s.inner_weight_norm > 0.0
+                    && (!has_mask || mask_bytes[sy * mask_stride + sx] == 0)
+                {
+                    let gray_raw = 0.114 * cb + 0.587 * cg + 0.299 * cr;
+                    let v_out = (gray_raw * s.alpha1_inv_scale).clamp(0.0, 255.0);
+                    let v_in = (gray_raw - s.white_alpha) * s.inv_one_minus_alpha_scaled;
+
+                    let min_c = cb.min(cg).min(cr);
+                    let min_c_out = (min_c * s.alpha1_inv_scale).clamp(0.0, 255.0);
+                    let min_expected = s.white_alpha * VIOLATION_ALPHA_SCALE;
+                    if min_c_out < min_expected {
+                        viol[bin] +=
+                            ((min_expected - min_c_out) * (1.0 / 255.0)) * s.inner_weight_norm;
+                    }
+
+                    let b_out = ((v_out * (1.0 / 8.0)) as usize).min(GRAY_BINS - 1);
+                    hist_out[b_out] += s.inner_weight_norm;
+                    if v_in >= 0.0 {
+                        let b_in = ((v_in * (1.0 / 8.0)) as usize).min(GRAY_BINS - 1);
+                        hist_in[b_in] += s.inner_weight_norm;
+                    }
+                }
+
+                let ym = s.ym as usize;
+                let xm = s.xm as usize;
+                let yp = s.yp as usize;
+                let xp = s.xp as usize;
+                if has_mask
+                    && (mask_bytes[ym * mask_stride + xm] != 0
+                        || mask_bytes[yp * mask_stride + xp] != 0)
+                {
+                    continue;
+                }
+
+                let w = s.weight_norm;
+                valid_weights[bin] += w;
+
+                let left_off = center_off - channels;
+                let right_off = center_off + channels;
+                let up_off = center_off - src_stride;
+                let down_off = center_off + src_stride;
+
+                let gx = ((src_bytes[right_off] as i32)
+                    + ((src_bytes[right_off + 1] as i32) << 1)
+                    + (src_bytes[right_off + 2] as i32)
+                    - (src_bytes[left_off] as i32)
+                    - ((src_bytes[left_off + 1] as i32) << 1)
+                    - (src_bytes[left_off + 2] as i32)) as f32;
+                let gy = ((src_bytes[down_off] as i32)
+                    + ((src_bytes[down_off + 1] as i32) << 1)
+                    + (src_bytes[down_off + 2] as i32)
+                    - (src_bytes[up_off] as i32)
+                    - ((src_bytes[up_off + 1] as i32) << 1)
+                    - (src_bytes[up_off + 2] as i32)) as f32;
+
+                let gt = -gx * s.uy + gy * s.ux;
+                let gr = gx * s.ux + gy * s.uy;
+                let gt2 = gt * gt;
+                let denom = gt2 + gr * gr + 1e-4;
+                if gt2 < MIN_PURITY * denom {
+                    continue;
+                }
+
+                let off_m = ym * src_stride + xm * channels;
+                let off_p = yp * src_stride + xp * channels;
+                let bm = src_bytes[off_m] as f32;
+                let gm = src_bytes[off_m + 1] as f32;
+                let rm = src_bytes[off_m + 2] as f32;
+                let bp = src_bytes[off_p] as f32;
+                let gp = src_bytes[off_p + 1] as f32;
+                let rp = src_bytes[off_p + 2] as f32;
+
+                let e0 = ((bp - bm).abs() + (gp - gm).abs() + (rp - rm).abs()) * lut_scale_div3;
+                let idx0 = e0 as usize;
+                let p0 = if idx0 < LUT_SIZE { lut[idx0] } else { 0.0 };
+
+                let oma = s.one_minus_alpha;
+                let wa = s.white_alpha;
+                if gt > 0.0 {
+                    let e_l = ((bp - (oma * bm + wa)).abs()
+                        + (gp - (oma * gm + wa)).abs()
+                        + (rp - (oma * rm + wa)).abs())
+                        * lut_scale_div3;
+                    let idx_l = e_l as usize;
+                    let p_l = if idx_l < LUT_SIZE { lut[idx_l] } else { 0.0 };
+                    if p_l > p0 {
+                        let purity = gt2 / denom;
+                        score_l[bin] += (p_l - p0) * purity * w;
+                    }
+                } else {
+                    let e_r = ((bm - (oma * bp + wa)).abs()
+                        + (gm - (oma * gp + wa)).abs()
+                        + (rm - (oma * rp + wa)).abs())
+                        * lut_scale_div3;
+                    let idx_r = e_r as usize;
+                    let p_r = if idx_r < LUT_SIZE { lut[idx_r] } else { 0.0 };
+                    if p_r > p0 {
+                        let purity = gt2 / denom;
+                        score_r[bin] += (p_r - p0) * purity * w;
+                    }
+                }
+            }
+
+            // Pass 2: 1D 32-bin 逆 Alpha 区域生成一致性投票
+            for s in samples {
+                if s.inner_weight_norm <= 0.0 {
+                    continue;
+                }
+                let sy = s.y as usize;
+                let sx = s.x as usize;
+                if has_mask && mask_bytes[sy * mask_stride + sx] != 0 {
+                    continue;
+                }
+                let center_off = sy * src_stride + sx * channels;
+                let gray_raw = 0.114 * (src_bytes[center_off] as f32)
+                    + 0.587 * (src_bytes[center_off + 1] as f32)
+                    + 0.299 * (src_bytes[center_off + 2] as f32);
                 let v_out = (gray_raw * s.alpha1_inv_scale).clamp(0.0, 255.0);
-                let v_in = ((gray_raw - s.white_alpha) / s.one_minus_alpha.max(0.1))
-                    * s.alpha1_inv_scale;
+                let v_in = (gray_raw - s.white_alpha) * s.inv_one_minus_alpha_scaled;
 
-                let min_c = cb.min(cg).min(cr);
-                let min_c_out = (min_c * s.alpha1_inv_scale).clamp(0.0, 255.0);
-                let min_expected = s.white_alpha * VIOLATION_ALPHA_SCALE;
-                if min_c_out < min_expected {
-                    viol[bin] += ((min_expected - min_c_out) * (1.0 / 255.0)) * s.inner_weight_norm;
-                }
-
-                let b_out = ((v_out * (1.0 / 8.0)) as usize).min(GRAY_BINS - 1);
-                hist_out[b_out] += s.inner_weight_norm;
-                if v_in >= 0.0 {
+                let vote = if v_in < 0.0 {
+                    -1.0
+                } else if v_out > 250.0 {
+                    0.5
+                } else {
+                    let b_out = ((v_out * (1.0 / 8.0)) as usize).min(GRAY_BINS - 1);
                     let b_in = ((v_in * (1.0 / 8.0)) as usize).min(GRAY_BINS - 1);
-                    hist_in[b_in] += s.inner_weight_norm;
-                }
-            }
-
-            let ym = s.ym as usize;
-            let xm = s.xm as usize;
-            let yp = s.yp as usize;
-            let xp = s.xp as usize;
-            if has_mask
-                && (mask_bytes[ym * mask_stride + xm] != 0
-                    || mask_bytes[yp * mask_stride + xp] != 0)
-            {
-                continue;
-            }
-
-            let w = s.weight_norm;
-            valid_weights[bin] += w;
-
-            let left_off = center_off - channels;
-            let right_off = center_off + channels;
-            let up_off = center_off - src_stride;
-            let down_off = center_off + src_stride;
-
-            let gx = ((src_bytes[right_off] as i32)
-                + ((src_bytes[right_off + 1] as i32) << 1)
-                + (src_bytes[right_off + 2] as i32)
-                - (src_bytes[left_off] as i32)
-                - ((src_bytes[left_off + 1] as i32) << 1)
-                - (src_bytes[left_off + 2] as i32)) as f32;
-            let gy = ((src_bytes[down_off] as i32)
-                + ((src_bytes[down_off + 1] as i32) << 1)
-                + (src_bytes[down_off + 2] as i32)
-                - (src_bytes[up_off] as i32)
-                - ((src_bytes[up_off + 1] as i32) << 1)
-                - (src_bytes[up_off + 2] as i32)) as f32;
-
-            let gt = -gx * s.uy + gy * s.ux;
-            let gr = gx * s.ux + gy * s.uy;
-            let gt2 = gt * gt;
-            let purity = gt2 / (gt2 + gr * gr + 1e-4);
-            if purity < MIN_PURITY {
-                continue;
-            }
-
-            let off_m = ym * src_stride + xm * channels;
-            let off_p = yp * src_stride + xp * channels;
-            let bm = src_bytes[off_m] as f32;
-            let gm = src_bytes[off_m + 1] as f32;
-            let rm = src_bytes[off_m + 2] as f32;
-            let bp = src_bytes[off_p] as f32;
-            let gp = src_bytes[off_p + 1] as f32;
-            let rp = src_bytes[off_p + 2] as f32;
-
-            let e0 = ((bp - bm).abs() + (gp - gm).abs() + (rp - rm).abs()) * lut_scale_div3;
-            let idx0 = e0 as usize;
-            let p0 = if idx0 < LUT_SIZE { lut[idx0] } else { 0.0 };
-
-            let oma = s.one_minus_alpha;
-            let wa = s.white_alpha;
-            if gt > 0.0 {
-                let e_l = ((bp - (oma * bm + wa)).abs()
-                    + (gp - (oma * gm + wa)).abs()
-                    + (rp - (oma * rm + wa)).abs())
-                    * lut_scale_div3;
-                let idx_l = e_l as usize;
-                let p_l = if idx_l < LUT_SIZE { lut[idx_l] } else { 0.0 };
-                if p_l > p0 {
-                    score_l[bin] += (p_l - p0) * purity * w;
-                }
-            } else {
-                let e_r = ((bm - (oma * bp + wa)).abs()
-                    + (gm - (oma * gp + wa)).abs()
-                    + (rm - (oma * rp + wa)).abs())
-                    * lut_scale_div3;
-                let idx_r = e_r as usize;
-                let p_r = if idx_r < LUT_SIZE { lut[idx_r] } else { 0.0 };
-                if p_r > p0 {
-                    score_r[bin] += (p_r - p0) * purity * w;
-                }
+                    let p_out = hist_out[b_out];
+                    let p_in = hist_in[b_in];
+                    (p_in - p_out) / (p_in + p_out + 1e-3)
+                };
+                gen_ray[s.theta_bin as usize] += vote * s.inner_weight_norm;
             }
         }
 
-        // Pass 2: 1D 32-bin 逆 Alpha 区域生成一致性投票
-        for s in &self.samples {
-            if s.inner_weight_norm <= 0.0 {
-                continue;
-            }
-            let sy = s.y as usize;
-            let sx = s.x as usize;
-            if has_mask && mask_bytes[sy * mask_stride + sx] != 0 {
-                continue;
-            }
-            let center_off = sy * src_stride + sx * channels;
-            let gray_raw = 0.114 * (src_bytes[center_off] as f32)
-                + 0.587 * (src_bytes[center_off + 1] as f32)
-                + 0.299 * (src_bytes[center_off + 2] as f32);
-            let v_out = (gray_raw * s.alpha1_inv_scale).clamp(0.0, 255.0);
-            let v_in =
-                ((gray_raw - s.white_alpha) / s.one_minus_alpha.max(0.1)) * s.alpha1_inv_scale;
-
-            let vote = if v_in < 0.0 {
-                -1.0
-            } else if v_out > 250.0 {
-                0.5
-            } else {
-                let b_out = ((v_out * (1.0 / 8.0)) as usize).min(GRAY_BINS - 1);
-                let b_in = ((v_in * (1.0 / 8.0)) as usize).min(GRAY_BINS - 1);
-                let p_out = hist_out[b_out];
-                let p_in = hist_in[b_in];
-                (p_in - p_out) / (p_in + p_out + 1e-3)
-            };
-            gen_ray[s.theta_bin as usize] += vote * s.inner_weight_norm;
+        if channels == 3 {
+            accumulate_passes(
+                &self.samples,
+                lut,
+                lut_scale_div3,
+                src_bytes,
+                src_stride,
+                3,
+                mask_bytes,
+                mask_stride,
+                has_mask,
+                &mut score_l,
+                &mut score_r,
+                &mut valid_weights,
+                &mut viol,
+                &mut gen_ray,
+                &mut hist_out,
+                &mut hist_in,
+            );
+        } else if channels == 4 {
+            accumulate_passes(
+                &self.samples,
+                lut,
+                lut_scale_div3,
+                src_bytes,
+                src_stride,
+                4,
+                mask_bytes,
+                mask_stride,
+                has_mask,
+                &mut score_l,
+                &mut score_r,
+                &mut valid_weights,
+                &mut viol,
+                &mut gen_ray,
+                &mut hist_out,
+                &mut hist_in,
+            );
+        } else {
+            accumulate_passes(
+                &self.samples,
+                lut,
+                lut_scale_div3,
+                src_bytes,
+                src_stride,
+                channels,
+                mask_bytes,
+                mask_stride,
+                has_mask,
+                &mut score_l,
+                &mut score_r,
+                &mut valid_weights,
+                &mut viol,
+                &mut gen_ray,
+                &mut hist_out,
+                &mut hist_in,
+            );
         }
 
         if has_mask {

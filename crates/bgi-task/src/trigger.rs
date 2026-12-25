@@ -152,16 +152,6 @@ impl TriggerDispatcher {
         }
     }
 
-    pub fn with_shared_state(
-        mut self,
-        leases: TriggerLeaseRegistry,
-        pauses: PauseController,
-    ) -> Self {
-        self.leases = leases;
-        self.pauses = pauses;
-        self
-    }
-
     pub fn mode(&self) -> TriggerMode {
         self.mode
     }

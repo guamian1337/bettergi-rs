@@ -12,7 +12,6 @@ software = ["dep:tiny-skia", "dep:ab_glyph", "dep:image"]
 serde.workspace = true
 serde_json = "1"
 thiserror.workspace = true
-tokio.workspace = true
 image = { workspace = true, optional = true }
 tiny-skia = { workspace = true, optional = true }
 ab_glyph = { workspace = true, optional = true }

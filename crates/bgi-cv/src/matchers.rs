@@ -1,10 +1,11 @@
 use opencv::core::{
-    self, CV_8UC1, CV_32F, CV_64F, CV_64FC1, Mat, MatTraitConst, MatTraitConstManual,
+    self, CV_8UC1, CV_32F, CV_64FC1, Mat, MatTraitConst, MatTraitConstManual,
     MatTraitManual, NORM_L2SQR, Point, Point2f, Rect, Scalar, Size, Vector,
 };
 use opencv::imgproc::{
     self, TM_CCOEFF, TM_CCOEFF_NORMED, TM_CCORR, TM_CCORR_NORMED, TM_SQDIFF, TM_SQDIFF_NORMED,
 };
+#[cfg(test)]
 use opencv::prelude::MatExprTraitConst;
 
 use crate::CvError;

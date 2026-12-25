@@ -337,20 +337,6 @@ impl OneDragonStepKind {
         }
     }
 
-    pub fn all_builtin() -> &'static [Self] {
-        &[
-            Self::ClaimMail,
-            Self::CraftCondensedResin,
-            Self::Expedition,
-            Self::AutoDomain,
-            Self::AutoBoss,
-            Self::AutoStygian,
-            Self::AutoLeyLine,
-            Self::ClaimDailyRewards,
-            Self::SereniteaPot,
-        ]
-    }
-
     pub fn default_name(&self) -> String {
         match self {
             Self::ClaimMail => "领取邮件".to_string(),
@@ -643,8 +629,6 @@ pub struct ScriptRepoConfig {
     pub auto_update_subscribed: bool,
     #[serde(default)]
     pub last_update_epoch_secs: u64,
-    #[serde(default)]
-    pub hint_dot_visible: bool,
 }
 
 impl Default for ScriptRepoConfig {
@@ -654,7 +638,6 @@ impl Default for ScriptRepoConfig {
             custom_repo_url: String::new(),
             auto_update_subscribed: false,
             last_update_epoch_secs: 0,
-            hint_dot_visible: false,
         }
     }
 }

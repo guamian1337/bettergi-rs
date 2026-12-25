@@ -481,16 +481,6 @@ impl Trigger for AutoFishingTrigger {
     }
 }
 
-#[allow(dead_code)]
-pub(super) fn install_builtin_triggers(auto_skip: bool, auto_eat: bool) -> Vec<Box<dyn Trigger>> {
-    install_builtin_triggers_with_settings(
-        auto_skip,
-        auto_eat,
-        Arc::new(AutoSkipRuntimeSettings::default()),
-        Arc::new(AutoEatRuntimeSettings::default()),
-    )
-}
-
 pub(crate) fn validate_options(options: &Value) -> Result<(), RuntimeError> {
     parse_options(options).map(|_| ())
 }

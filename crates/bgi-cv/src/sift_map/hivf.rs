@@ -210,6 +210,21 @@ impl HIvfIndex {
         assert_eq!(angles.len(), n);
         assert_eq!(raw_desc_u8.len(), n * SIFT_DIM);
         let (desc, norms) = quantize_u8_rows_to_u7(raw_desc_u8);
+        Self::build_from_u7(pts, angles, desc, norms, k1, k2)
+    }
+
+    pub fn build_from_u7(
+        pts: &[[f32; 2]],
+        angles: &[u8],
+        desc: Vec<[u8; SIFT_DIM]>,
+        norms: Vec<u32>,
+        k1: usize,
+        k2: usize,
+    ) -> Self {
+        let n = pts.len();
+        assert_eq!(angles.len(), n);
+        assert_eq!(desc.len(), n);
+        assert_eq!(norms.len(), n);
         let k1 = k1.max(1).min(n.max(1));
         let k2 = k2.max(1);
         let threads = thread::available_parallelism()
@@ -382,7 +397,6 @@ impl HIvfIndex {
         }
     }
 
-    #[cfg(test)]
     #[inline]
     pub fn len(&self) -> usize {
         self.perm_pts.len()
@@ -485,6 +499,50 @@ impl HIvfIndex {
                 out_src.push((qp[0] as f64, qp[1] as f64));
                 out_dst.push((tp[0] as f64, tp[1] as f64));
             }
+        }
+    }
+}
+
+/// 针对小型局部块（`< 1024` 点）直接执行 `u7` 量化 + 可选方向角预过滤的精确 2-NN 比值检验，
+/// 避免构建小型 `HIvfIndex` 或 OpenCV `BFMatcher` 堆分配。
+#[allow(clippy::too_many_arguments)]
+pub fn match_ratio_brute_u7(
+    train_pts: &[[f32; 2]],
+    train_angles: &[u8],
+    train_u7: &[[u8; SIFT_DIM]],
+    train_norms: &[u32],
+    query_pts: &[[f32; 2]],
+    query_angles: &[u8],
+    query_u7: &[[u8; SIFT_DIM]],
+    query_norms: &[u32],
+    max_angle_diff_u8: u8,
+    ratio_sq_num: u64,
+    ratio_sq_den: u64,
+    out_src: &mut Vec<(f64, f64)>,
+    out_dst: &mut Vec<(f64, f64)>,
+) {
+    out_src.clear();
+    out_dst.clear();
+    let use_angle = max_angle_diff_u8 < 128;
+    for i in 0..query_u7.len() {
+        let q = &query_u7[i];
+        let qn = query_norms[i];
+        let q_ang = query_angles[i];
+        let mut top2 = Top2::default();
+        for idx in 0..train_u7.len() {
+            if use_angle && circ_dist_u8(q_ang, train_angles[idx]) > max_angle_diff_u8 {
+                continue;
+            }
+            let d = (qn + train_norms[idx])
+                .saturating_sub(dot_128_u32(q, &train_u7[idx]) << 1);
+            top2.push(d, idx as u32);
+        }
+        if top2.d1 < u32::MAX && (top2.d0 as u64) * ratio_sq_den < (top2.d1 as u64) * ratio_sq_num
+        {
+            let qp = query_pts[i];
+            let tp = train_pts[top2.idx0 as usize];
+            out_src.push((qp[0] as f64, qp[1] as f64));
+            out_dst.push((tp[0] as f64, tp[1] as f64));
         }
     }
 }

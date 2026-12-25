@@ -49,19 +49,9 @@ impl CaptureDeliveryMode {
     }
 }
 
-/// Immutable frame snapshot published through `ArcSwap` for zero-copy multi-consumer reads.
-pub struct SharedFrame {
-    pub seq: u64,
-    pub width: u32,
-    pub height: u32,
-    pub format: PixelFormat,
-    pub data: PooledBuffer,
-}
-
 /// Combined `ArcSwap` (latest-frame sharing) + `tokio::sync::watch` (async wakeup)
 /// + `Condvar` (blocking causal-freshness wait for sync task threads) hub.
 pub struct LatestFrameHub {
-    latest: ArcSwapOption<SharedFrame>,
     latest_view: ArcSwapOption<FrameView>,
     seq_tx: watch::Sender<u64>,
     notify_seq: Mutex<u64>,
@@ -72,26 +62,11 @@ impl LatestFrameHub {
     pub fn new() -> Self {
         let (seq_tx, _seq_rx) = watch::channel(0u64);
         Self {
-            latest: ArcSwapOption::empty(),
             latest_view: ArcSwapOption::empty(),
             seq_tx,
             notify_seq: Mutex::new(0),
             notify_cv: Condvar::new(),
         }
-    }
-
-    pub fn publish(&self, frame: SharedFrame) {
-        let seq = frame.seq;
-        self.latest.store(Some(Arc::new(frame)));
-        self.seq_tx.send_replace(seq);
-        if let Ok(mut guard) = self.notify_seq.lock() {
-            *guard = (*guard).max(seq);
-            self.notify_cv.notify_all();
-        }
-    }
-
-    pub fn load(&self) -> Option<Arc<SharedFrame>> {
-        self.latest.load_full()
     }
 
     pub fn publish_arc_view(&self, view: Arc<FrameView>) {
@@ -104,12 +79,14 @@ impl LatestFrameHub {
         }
     }
 
+    #[cfg(test)]
     pub fn publish_view(&self, view: FrameView) {
         self.publish_arc_view(Arc::new(view));
     }
 
     /// Raw latest `FrameView` snapshot. Prefer `load_passive` (for passive observers)
     /// or `load_after_action` / `wait_after_action` (for action-observe loops).
+    #[cfg(test)]
     pub fn load_view(&self) -> Option<Arc<FrameView>> {
         self.latest_view.load_full()
     }
@@ -200,7 +177,6 @@ impl LatestFrameHub {
     }
 
     pub fn clear(&self) {
-        self.latest.store(None);
         self.latest_view.store(None);
     }
 }
@@ -638,23 +614,23 @@ mod tests {
         let hub = LatestFrameHub::new();
         let rx = hub.subscribe();
         assert_eq!(*rx.borrow(), 0);
-        assert!(hub.load().is_none());
+        assert!(hub.load_view().is_none());
 
         let pool = FrameBufferPool::new(1);
-        hub.publish(SharedFrame {
-            seq: 42,
-            width: 2,
-            height: 2,
-            format: PixelFormat::Bgr24,
-            data: pool.checkout_copy(&[1; 12]),
-        });
+        hub.publish_view(FrameView::from_full_frame(
+            42,
+            0,
+            2,
+            2,
+            PixelFormat::Bgr24,
+            pool.checkout_copy(&[1; 12]),
+        ));
         assert_eq!(*rx.borrow(), 42);
-        let snap = hub.load().expect("latest frame present");
+        let snap = hub.load_view().expect("latest frame present");
         assert_eq!(snap.seq, 42);
-        assert_eq!(snap.data.len(), 12);
+        assert_eq!(snap.data_len(), 12);
 
         hub.clear();
-        assert!(hub.load().is_none());
         assert!(hub.load_view().is_none());
     }
 

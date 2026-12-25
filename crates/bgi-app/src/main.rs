@@ -137,6 +137,26 @@ fn configure_slint_backend(force_software: bool, configured_mode: &str) -> Slint
     SlintBackendDecision::Configured { backend, reason }
 }
 
+pub(crate) fn normalize_opencv_threads(threads: i32) -> i32 {
+    if threads <= 0 {
+        0
+    } else {
+        threads.min(64)
+    }
+}
+
+fn configure_opencv_threads(threads: i32) -> (i32, Option<Result<i32, String>>) {
+    let normalized = normalize_opencv_threads(threads);
+    if normalized == 0 {
+        return (0, None);
+    }
+    // Must be called on the main thread before spawning worker threads; cv::setNumThreads is not thread-safe.
+    let res = opencv::core::set_num_threads(normalized)
+        .and_then(|()| opencv::core::get_num_threads())
+        .map_err(|e| e.message);
+    (normalized, Some(res))
+}
+
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -156,6 +176,7 @@ fn main() {
     pathing_host::set_live_map_zoom_wheel_interval_ms(initial_config.map_zoom_wheel_interval_ms);
     let backend_decision =
         configure_slint_backend(cli.software_ui, &initial_config.ui_render_mode);
+    let opencv_threads_decision = configure_opencv_threads(initial_config.opencv_threads);
     let initial_snapshot = UiSnapshot {
         config: initial_config,
         ..UiSnapshot::default()
@@ -169,6 +190,18 @@ fn main() {
         SlintBackendDecision::Configured { backend, reason } => {
             tracing::info!("已选择 Slint 后端 SLINT_BACKEND={backend}（原因：{reason}）");
         }
+    }
+    match &opencv_threads_decision {
+        (0, None) => {
+            tracing::info!("OpenCV 并行线程数: auto（系统默认）");
+        }
+        (n, Some(Ok(actual))) => {
+            tracing::info!("OpenCV 并行线程数已设为: {n}（实际 get_num_threads()={actual}）");
+        }
+        (n, Some(Err(err))) => {
+            tracing::warn!("设置 OpenCV 并行线程数 ({n}) 失败: {err}");
+        }
+        _ => {}
     }
     if initial_snapshot.config.telemetry_jsonl_enabled
         && let Some(store) = telemetry::global_store()

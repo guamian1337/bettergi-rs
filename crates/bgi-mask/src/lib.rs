@@ -40,6 +40,7 @@ impl Rgba {
     pub const BLACK: Self = Self::new(0, 0, 0, 255); // C# `Default` text Black
     pub const WHITE: Self = Self::new(255, 255, 255, 255);
     pub const LIME_GREEN: Self = Self::new(50, 205, 50, 255); // C# AvatarRecognition `_targetPen` LimeGreen
+    #[cfg(test)]
     pub fn premultiplied(self) -> [u8; 4] {
         let a = self.a as u32;
         [
@@ -281,10 +282,6 @@ pub trait MaskSink: Send + Sync {
     fn clear(&self, group: &MaskGroup);
     /// C# `ClearAll`.
     fn clear_all(&self);
-    /// `set` 单 shape。C# `Set(group, shape)` 扩展。
-    fn set_one(&self, group: MaskGroup, shape: MaskShape) {
-        self.set(group, vec![shape]);
-    }
     /// C# `Scope(group)`.
     fn scope(&self, group: MaskGroup) -> MaskScope<'_>
     where
@@ -389,35 +386,6 @@ impl MaskDrawingBoard {
         drop(guard);
         self.wake();
         true
-    }
-    /// 设置样式/开关后重绘。
-    pub fn set_style(&self, style: MaskStyle) -> bool {
-        self.publish(|s| {
-            if s.style == style {
-                return false;
-            }
-            s.style = style;
-            true
-        })
-    }
-    pub fn set_show_recognition(&self, show: bool) -> bool {
-        self.publish(|s| {
-            if s.show_recognition == show {
-                return false;
-            }
-            s.show_recognition = show;
-            true
-        })
-    }
-    pub fn set_metrics(&self, metrics: MaskMetrics, target: PxSize) -> bool {
-        self.publish(|s| {
-            if s.metrics == metrics && s.target == target {
-                return false;
-            }
-            s.metrics = metrics;
-            s.target = target;
-            true
-        })
     }
     /// 按 `(kind, prefix)` 原子清理同前缀的遮罩组（如 `combat.`、`script.`、`JsMask_`）。
     pub fn clear_prefix(&self, kind: MaskKind, prefix: &str) -> bool {
@@ -555,11 +523,6 @@ pub struct OffscreenImage {
     pub png: Vec<u8>,
 }
 impl OffscreenImage {
-    /// `image::RgbaImage`.
-    #[cfg(feature = "software")]
-    pub fn to_rgba_image(&self) -> image::RgbaImage {
-        image::RgbaImage::from_raw(self.width, self.height, self.rgba.clone()).unwrap_or_default()
-    }
     pub fn save_png(&self, path: impl AsRef<std::path::Path>) -> Result<(), MaskError> {
         std::fs::write(path, &self.png)?;
         Ok(())
@@ -583,63 +546,12 @@ pub enum PxFormat {
     Bgra8,
 }
 
-/// `RenderTarget`. 窗口 vs 离屏。
-pub enum RenderTarget {
-    /// `wgpu::Surface` 窗口（方案 A1）。renderer 内部处理 `get_current_texture`。
-    Window,
-    /// `wgpu::TextureView` 离屏（`COPY_SRC` + readback 由调用方/`render_offscreen` 负责）。
-    Offscreen,
-}
-
 /// C# `MaskWindowLayerMetrics` / `MaskWindowDrawingLayer` 常量。
 pub mod csharp {
-    /// C# `MaskWindowDrawingStyle.DefaultStroke` = `(Red, 2)`.
-    pub const DEFAULT_STROKE_THICKNESS_DIP: f32 = 2.0;
-    /// C# `MaskWindowDrawingStyle.Default` text = `(Black, 36)`.
-    pub const DEFAULT_TEXT_FONT_SIZE_PX: f32 = 36.0;
-    /// C# `MaskWindowConfig.DefaultOverlayWindowBackgroundColor` `#01000000`.
-    pub const OVERLAY_WINDOW_BACKGROUND: Rgba = Rgba::new(0, 0, 0, 1);
-    /// C# `MaskWindowConfig.DefaultTransparentColor` `#00000000`.
-    pub const TRANSPARENT_COLOR: Rgba = Rgba::TRANSPARENT;
-    /// C# `MaskWindowConfig.DefaultPanelBorderColor` `#33000000`.
-    pub const PANEL_BORDER_COLOR: Rgba = Rgba::new(0, 0, 0, 51);
-    /// C# `MaskWindowConfig.DefaultRecognitionStrokeColor` Red.
-    pub const RECOGNITION_STROKE_COLOR: Rgba = Rgba::RED;
-    /// C# `MaskWindowConfig.DefaultRecognitionTextColor` Black.
-    pub const RECOGNITION_TEXT_COLOR: Rgba = Rgba::BLACK;
     /// C# `MaskWindowDrawingLayer` text badge ratios (26 base; 6/2/5).
-    pub const BADGE_BASE: f32 = 26.0;
     pub const BADGE_PADDING_X_RATIO: f32 = 6.0 / 26.0;
     pub const BADGE_PADDING_Y_RATIO: f32 = 2.0 / 26.0;
     pub const BADGE_RADIUS_RATIO: f32 = 5.0 / 26.0;
-    /// C# `MaskWindowConfig.MinCrosshairLineWidth` .. `MaxCrosshair*`.
-    pub const MIN_CROSSHAIR_LINE_WIDTH: i32 = 1;
-    pub const MAX_CROSSHAIR_LINE_WIDTH: i32 = 100;
-    pub const MIN_CROSSHAIR_SIZE: i32 = 1;
-    pub const MAX_CROSSHAIR_SIZE: i32 = 1000;
-    pub const MIN_CROSSHAIR_GAP: i32 = 0;
-    pub const MAX_CROSSHAIR_GAP: i32 = 1000;
-    /// `MaskWindowConfig.DefaultOverlayMonoFontFamily`.
-    pub const DEFAULT_OVERLAY_MONO_FONT_FAMILY: &str =
-        "Cascadia Mono, Consolas, Courier New, monospace, MiSans";
-    /// C# `MaskWindowDrawingLayer.MaxCacheSize` = 256.
-    pub const PEN_BRUSH_CACHE_MAX: usize = 256;
-    /// bgi `BASE_WIDTH/HEIGHT`, `INDEX_MATCH_THRESHOLD`, `P_MATCH_THRESHOLD`, `ARROW_BINARY_THRESHOLD`,
-    /// `INDEX_VERTICAL_DISTANCE`, `GRASS_DEW_OFFSET`, `CLASSIFY_CONFIDENCE`, `QIN_OR_COSTUME_CONFIDENCE`.
-    pub const BASE_WIDTH: i32 = 1920;
-    pub const BASE_HEIGHT: i32 = 1080;
-    pub const INDEX_MATCH_THRESHOLD: f64 = 0.8;
-    pub const P_MATCH_THRESHOLD: f64 = 0.785;
-    pub const ARROW_BINARY_THRESHOLD: u8 = 200;
-    pub const INDEX_VERTICAL_DISTANCE: f64 = 96.0;
-    pub const GRASS_DEW_OFFSET: i32 = 14;
-    pub const CLASSIFY_CONFIDENCE: f32 = 0.7;
-    pub const QIN_OR_COSTUME_CONFIDENCE: f32 = 0.51;
-    /// C# `AvatarRecognition` `_targetPen` LimeGreen, 2.
-    pub const TARGET_PEN_COLOR: Rgba = Rgba::LIME_GREEN;
-    pub const TARGET_PEN_THICKNESS_DIP: f32 = 2.0;
-
-    use super::Rgba;
 }
 
 /// `asset_scale`. C# `SystemInfo.AssetScale` / bgi `asset_scale`: `min(w/1920, h/1080, 1.0)`.

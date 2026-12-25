@@ -6,7 +6,7 @@ use slint::{ComponentHandle, SharedString};
 
 use crate::state_sync::sync_repo_entries_to_window;
 use crate::{AppWindow, PathingStore, PendingConfirmAction, RepoStore, UiState};
-use super::open_confirm_dialog;
+use super::{open_confirm_dialog, resolve_target_group};
 
 
 pub(super) fn wire_repo(
@@ -159,7 +159,7 @@ pub(super) fn wire_repo(
                 return;
             }
             let ui_target = target_group.trim().to_string();
-            let group = resolve_subscribe_target_group(
+            let group = resolve_target_group(
                 &ui_target,
                 &st.selected_group_name,
                 st.last_snapshot.script_groups.first().map(|g| g.name.as_str()),
@@ -257,22 +257,6 @@ fn normalize_repo_uri(uri: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn resolve_subscribe_target_group(
-    ui_target: &str,
-    selected_group: &str,
-    first_existing_group: Option<&str>,
-) -> String {
-    if !ui_target.is_empty() {
-        ui_target.to_string()
-    } else if !selected_group.is_empty() {
-        selected_group.to_string()
-    } else if let Some(first) = first_existing_group {
-        first.to_string()
-    } else {
-        "默认合集".to_string()
-    }
-}
-
 fn format_unsubscribe_delete_msg(path: &str) -> String {
     format!("将取消订阅「{path}」并删除对应的本地文件，确定继续吗？")
 }
@@ -281,7 +265,6 @@ fn format_unsubscribe_delete_msg(path: &str) -> String {
 mod tests {
     use super::{
         format_unsubscribe_delete_msg, normalize_repo_uri, repo_channel_from_idx,
-        resolve_subscribe_target_group,
     };
 
     #[test]
@@ -304,17 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_subscribe_target_group_respects_priority_chain() {
-        assert_eq!(
-            resolve_subscribe_target_group("目标", "已选", Some("首个")),
-            "目标"
-        );
-        assert_eq!(
-            resolve_subscribe_target_group("", "已选", Some("首个")),
-            "已选"
-        );
-        assert_eq!(resolve_subscribe_target_group("", "", Some("首个")), "首个");
-        assert_eq!(resolve_subscribe_target_group("", "", None), "默认合集");
+    fn format_unsubscribe_delete_msg_contains_path() {
         assert!(format_unsubscribe_delete_msg("pathing/a.json").contains("pathing/a.json"));
     }
 }

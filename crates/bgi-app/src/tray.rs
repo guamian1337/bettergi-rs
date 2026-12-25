@@ -14,7 +14,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, GetCursorPos, HICON, ICON_BIG, ICON_SMALL, ICONINFO,
+    DestroyMenu, DestroyWindow, GetCursorPos, HICON, ICONINFO,
     IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
     PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_COMMAND, WM_DESTROY,
@@ -189,25 +189,6 @@ impl TrayHost {
         write_nid_tip(&mut nid, &tip);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-        }
-    }
-
-    pub fn apply_window_icons(&self, target_hwnd: HWND) {
-        if !self.hicon.is_invalid() {
-            unsafe {
-                let _ = PostMessageW(
-                    Some(target_hwnd),
-                    windows::Win32::UI::WindowsAndMessaging::WM_SETICON,
-                    WPARAM(ICON_BIG as usize),
-                    LPARAM(self.hicon.0 as isize),
-                );
-                let _ = PostMessageW(
-                    Some(target_hwnd),
-                    windows::Win32::UI::WindowsAndMessaging::WM_SETICON,
-                    WPARAM(ICON_SMALL as usize),
-                    LPARAM(self.hicon.0 as isize),
-                );
-            }
         }
     }
 }

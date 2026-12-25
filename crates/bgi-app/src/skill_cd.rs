@@ -516,60 +516,6 @@ pub fn extract_e_cooldown_crop_from_view(
     })
 }
 
-/// 仅从原始帧字节复制 tiny `e_cooldown` BGR ROI（约 41x18），避免整帧转换/克隆开销。
-pub fn extract_e_cooldown_crop_from_raw(
-    bytes: &[u8],
-    width: u32,
-    height: u32,
-    is_bgr24: bool,
-) -> Option<SkillCdCropData> {
-    let r = e_cooldown_roi_for_size(width as i32, height as i32)?;
-    let channels = if is_bgr24 { 3usize } else { 4usize };
-    let expected = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(channels)?;
-    if bytes.len() < expected {
-        return None;
-    }
-    let src_type = if is_bgr24 { CV_8UC3 } else { CV_8UC4 };
-    let full = unsafe {
-        Mat::new_rows_cols_with_data_unsafe(
-            height as i32,
-            width as i32,
-            src_type,
-            bytes.as_ptr() as *mut std::ffi::c_void,
-            opencv::core::Mat_AUTO_STEP,
-        )
-    }
-    .ok()?;
-    let roi = Mat::roi(&full, r).ok()?;
-    let bgr = if is_bgr24 {
-        roi.try_clone().ok()?
-    } else {
-        let mut dst = Mat::default();
-        imgproc::cvt_color(
-            &roi,
-            &mut dst,
-            imgproc::COLOR_BGRA2BGR,
-            0,
-            opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
-        )
-        .ok()?;
-        dst
-    };
-    let bytes = bgr.data_bytes().ok()?;
-    Some(SkillCdCropData {
-        bgr: bytes.to_vec(),
-        width: r.width,
-        height: r.height,
-    })
-}
-
-pub fn extract_e_cooldown_crop_from_bgr(bgr: &Mat) -> Option<Mat> {
-    let r = e_cooldown_roi_for_size(bgr.cols(), bgr.rows())?;
-    Mat::roi(bgr, r).ok()?.try_clone().ok()
-}
-
 fn ocr_masked_cooldown(cv: &CvOcrServices, mask_gray: &Mat) -> Option<f64> {
     let mut mask_bgr = Mat::default();
     imgproc::cvt_color(
@@ -625,11 +571,6 @@ pub fn ocr_e_cooldown_from_crop(cv: &CvOcrServices, crop: &Mat) -> Option<f64> {
     )
     .ok()?;
     ocr_masked_cooldown(cv, &bgr_mask)
-}
-
-pub fn ocr_e_cooldown_from_bgr(cv: &CvOcrServices, bgr: &Mat) -> Option<f64> {
-    let crop = extract_e_cooldown_crop_from_bgr(bgr)?;
-    ocr_e_cooldown_from_crop(cv, &crop)
 }
 
 fn clear_overlay(board: &MaskDrawingBoard) {

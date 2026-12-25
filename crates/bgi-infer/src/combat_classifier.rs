@@ -87,7 +87,6 @@ struct LoadedModel {
 /// `Assets/Model/Common`). Inference methods require exclusive access because an
 /// ONNX Runtime session is not concurrently runnable.
 pub struct CombatClassifier {
-    model_dir: PathBuf,
     avatar: LoadedModel,
     e: Option<LoadedModel>,
     q: LoadedModel,
@@ -119,7 +118,6 @@ impl CombatClassifier {
             None
         };
         Ok(Self {
-            model_dir,
             avatar,
             e,
             q,
@@ -208,27 +206,11 @@ impl CombatClassifier {
         res
     }
 
-    pub fn model_dir(&self) -> &Path {
-        &self.model_dir
-    }
-
-    pub fn avatar_model(&self) -> &CombatModelInfo {
-        &self.avatar.info
-    }
-
-    pub fn e_model(&self) -> Option<&CombatModelInfo> {
-        self.e.as_ref().map(|model| &model.info)
-    }
-
-    pub fn q_model(&self) -> &CombatModelInfo {
-        &self.q.info
-    }
-
     pub fn model_info(&self, kind: CombatModelKind) -> Option<&CombatModelInfo> {
         match kind {
-            CombatModelKind::Avatar => Some(self.avatar_model()),
-            CombatModelKind::E => self.e_model(),
-            CombatModelKind::Q => Some(self.q_model()),
+            CombatModelKind::Avatar => Some(&self.avatar.info),
+            CombatModelKind::E => self.e.as_ref().map(|model| &model.info),
+            CombatModelKind::Q => Some(&self.q.info),
         }
     }
 
@@ -1133,15 +1115,15 @@ mod tests {
             return;
         };
         let mut avatar_q_only = CombatClassifier::load(&model_dir, false).unwrap();
-        assert!(avatar_q_only.e_model().is_none());
+        assert!(avatar_q_only.model_info(CombatModelKind::E).is_none());
         assert!(avatar_q_only.labels(CombatModelKind::E).is_none());
         let image = Mat::new_rows_cols_with_default(64, 64, CV_8UC3, Scalar::all(0.0)).unwrap();
         assert!(avatar_q_only.classify_e(&image).is_err());
 
         let mut classifier = CombatClassifier::load(&model_dir, true).unwrap();
-        assert!(matches!(classifier.avatar_model().class_count, 162 | 164));
-        assert_eq!(classifier.e_model().unwrap().class_count, 1106);
-        assert_eq!(classifier.q_model().class_count, 6);
+        assert!(matches!(classifier.model_info(CombatModelKind::Avatar).unwrap().class_count, 162 | 164));
+        assert_eq!(classifier.model_info(CombatModelKind::E).unwrap().class_count, 1106);
+        assert_eq!(classifier.model_info(CombatModelKind::Q).unwrap().class_count, 6);
         assert!(
             classifier
                 .labels(CombatModelKind::E)
@@ -1166,7 +1148,7 @@ mod tests {
         for (result, count) in [
             (
                 classifier.classify_avatar(&image).unwrap(),
-                classifier.avatar_model().class_count,
+                classifier.model_info(CombatModelKind::Avatar).unwrap().class_count,
             ),
             (classifier.classify_e(&image).unwrap(), 1106),
             (classifier.classify_q(&image).unwrap(), 6),

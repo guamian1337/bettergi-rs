@@ -138,16 +138,12 @@ fn bottom_anchored_rect(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CombatRois {
-    pub team: Rect,
-    pub team_no_index: Rect,
     pub index_search: Rect,
     pub arrow_search: Rect,
     pub player_marker: Rect,
     pub host_marker: Rect,
-    pub e_skill: Rect,
     pub e_cooldown: Rect,
     pub e_classify: Rect,
-    pub q_skill: Rect,
     pub q_classify: Rect,
 }
 
@@ -171,16 +167,12 @@ pub fn combat_rois(width: i32, height: i32, scale: f64) -> Result<CombatRois, Cv
         csharp_trunc(f64::from(height) / 7.0),
     );
     Ok(CombatRois {
-        team: right_anchored_rect(width, 355.0, 220.0, 355.0, 465.0, scale)?,
-        team_no_index: right_anchored_rect(width, 355.0, 220.0, 270.0, 465.0, scale)?,
         index_search: right_anchored_rect(width, 65.0, 155.0, 35.0, 600.0, scale)?,
         arrow_search: right_anchored_rect(width, 240.0, 155.0, 210.0, 600.0, scale)?,
         player_marker,
         host_marker,
-        e_skill: bottom_anchored_rect(width, height, 267.0, 132.0, 77.0, 77.0, scale)?,
         e_cooldown: bottom_anchored_rect(width, height, 241.0, 97.0, 41.0, 18.0, scale)?,
         e_classify: bottom_anchored_rect(width, height, 262.0, 130.0, 82.0, 82.0, scale)?,
-        q_skill: bottom_anchored_rect(width, height, 157.0, 165.0, 110.0, 110.0, scale)?,
         q_classify: bottom_anchored_rect(width, height, 172.0, 166.0, 137.0, 137.0, scale)?,
     })
 }

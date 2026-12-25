@@ -112,7 +112,6 @@ pub(crate) fn sync_script_groups_to_window(w: &AppWindow, st: &mut UiState, snap
                     folder_name: SharedString::from(p.folder_name.as_str()),
                     enabled: p.enabled,
                     run_num: p.run_num,
-                    has_settings: is_js,
                 }
             })
             .collect();
@@ -317,8 +316,6 @@ pub(crate) fn sync_paths_to_window(
     for p in &snap.paths {
         p.file_path.hash(&mut paths_hasher);
         p.name.hash(&mut paths_hasher);
-        p.waypoint_count.hash(&mut paths_hasher);
-        p.supported_count.hash(&mut paths_hasher);
         p.skipped_actions.hash(&mut paths_hasher);
     }
     let paths_hash = paths_hasher.finish();
@@ -454,10 +451,7 @@ pub(crate) fn sync_paths_to_window(
             file_path: SharedString::from(p.file_path.as_str()),
             folder: SharedString::from(dir),
             in_target_group: in_group,
-            waypoint_count: p.waypoint_count as i32,
-            supported_count: p.supported_count as i32,
             skipped_text: SharedString::from(format_skipped_actions(&p.skipped_actions)),
-            selected: false,
             active: p.file_path == active,
         })
         })

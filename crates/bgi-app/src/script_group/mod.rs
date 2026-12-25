@@ -155,16 +155,6 @@ impl ScriptGroupConfig {
             .map(CompletionSkipRule::from_value)
             .unwrap_or_default()
     }
-
-    /// 一期只读取保留，优先级插队调度未启用（见方案文档）。
-    #[allow(dead_code)]
-    pub fn pre_execution_priority(&self) -> PreExecutionPriority {
-        self.pathing_config
-            .get("preExecutionPriorityConfig")
-            .cloned()
-            .map(PreExecutionPriority::from_value)
-            .unwrap_or_default()
-    }
 }
 
 /// 对应 C# `PathingPartyTaskCycleConfig`（`PathingPartyTaskCycleConfig.cs:10-68`）。
@@ -250,34 +240,6 @@ impl CompletionSkipRule {
     pub fn is_valid(&self) -> bool {
         let boundary_ok = (0..=23).contains(&self.boundary_time);
         (boundary_ok || self.last_run_gap_seconds >= 0) && self.enable
-    }
-}
-
-/// 对应 C# `PreExecutionPriorityConfig`（`PreExecutionPriorityConfig.cs:7-24`）。
-/// 一期只保留读取，调度不启用。
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default)]
-pub struct PreExecutionPriority {
-    pub enabled: bool,
-    pub group_names: Vec<String>,
-    pub max_retry_count: u32,
-}
-
-impl PreExecutionPriority {
-    fn from_value(v: Value) -> Self {
-        Self {
-            enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(false),
-            group_names: v
-                .get("groupNames")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect(),
-            max_retry_count: v.get("maxRetryCount").and_then(Value::as_u64).unwrap_or(1) as u32,
-        }
     }
 }
 

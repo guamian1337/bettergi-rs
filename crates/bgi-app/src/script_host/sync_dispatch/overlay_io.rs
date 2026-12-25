@@ -19,7 +19,6 @@ impl CoreHostKernel {
                     "log.debug" => LogLevel::Debug,
                     _ => LogLevel::Info,
                 };
-                self.log_calls.fetch_add(1, Ordering::Relaxed);
                 self.log_pub.emit(level, "Script", message);
                 Ok(Value::Null)
             }

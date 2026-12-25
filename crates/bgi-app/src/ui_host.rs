@@ -162,21 +162,6 @@ impl UiHost {
         }
         sync_on_main_thread(true);
     }
-
-    #[allow(dead_code)]
-    pub fn hide(&self) {
-        MAIN_UI_RUNTIME.with(|slot| {
-            let Ok(mut guard) = slot.try_borrow_mut() else {
-                tracing::warn!("UiHost::hide 检测到 MAIN_UI_RUNTIME 重入借用，跳过几何保存");
-                return;
-            };
-            if let Some(rt) = guard.as_mut() {
-                save_window_geometry_if_normal(&self.window, rt);
-                rt.preview_gate.set_preview_consumer_active(false);
-            }
-        });
-        let _ = self.window.hide();
-    }
 }
 
 impl Drop for UiHost {

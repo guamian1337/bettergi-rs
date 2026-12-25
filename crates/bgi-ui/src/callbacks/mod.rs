@@ -6,7 +6,9 @@ mod script_group;
 mod scripts;
 mod settings;
 #[cfg(test)]
-pub(crate) use settings::{gemini_delay_scale_from_idx, map_zoom_wheel_interval_from_idx};
+pub(crate) use settings::{
+    gemini_delay_scale_from_idx, map_zoom_wheel_interval_from_idx, opencv_threads_from_idx,
+};
 mod shell;
 mod tasks;
 mod triggers;
@@ -86,8 +88,20 @@ pub(super) fn parse_salvage_max_star(s: &str) -> Result<u8, &'static str> {
     }
 }
 
-pub(super) fn project_kind_wire_name(kind: crate::state_sync::ProjectKind) -> &'static str {
-    kind.as_str()
+pub(super) fn resolve_target_group(
+    ui_target: &str,
+    selected_group: &str,
+    first_existing_group: Option<&str>,
+) -> String {
+    if !ui_target.is_empty() {
+        ui_target.to_string()
+    } else if !selected_group.is_empty() {
+        selected_group.to_string()
+    } else if let Some(first) = first_existing_group {
+        first.to_string()
+    } else {
+        "默认合集".to_string()
+    }
 }
 
 pub(super) fn open_confirm_dialog(
@@ -115,20 +129,24 @@ mod tests {
 
     use bgi_control::{CoreCommand, UiSnapshot, create_control_bus};
 
-    use super::project_kind_wire_name;
+    use super::resolve_target_group;
     use crate::UiState;
-    use crate::state_sync::ProjectKind;
 
     #[test]
-    fn project_kind_wire_name_round_trips_with_parse() {
-        for kind in [
-            ProjectKind::Pathing,
-            ProjectKind::Javascript,
-            ProjectKind::KeyMouse,
-            ProjectKind::Other,
-        ] {
-            assert_eq!(ProjectKind::parse(project_kind_wire_name(kind)), kind);
-        }
+    fn resolve_target_group_follows_priority_and_default() {
+        assert_eq!(
+            resolve_target_group("UI目标", "当前合集", Some("首个合集")),
+            "UI目标"
+        );
+        assert_eq!(
+            resolve_target_group("", "当前合集", Some("首个合集")),
+            "当前合集"
+        );
+        assert_eq!(
+            resolve_target_group("", "", Some("首个合集")),
+            "首个合集"
+        );
+        assert_eq!(resolve_target_group("", "", None), "默认合集");
     }
 
     #[test]

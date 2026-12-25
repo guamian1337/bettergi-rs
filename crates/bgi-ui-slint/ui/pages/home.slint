@@ -6,24 +6,14 @@ export component HomePage inherits Flickable {
     content-width: self.width;
     content-height: home-col.preferred-height;
     in property <bool> capturer-active;
-    in property <bool> capturer-starting: false;
     in property <bool> task-busy: false;
-    in property <bool> triggers-active;
-    in property <bool> raw-input-active;
     in property <string> status-summary;
     in property <string> selected-window-label;
     in property <string> active-task-label;
     in property <string> capture-fps-text;
-    in property <string> emergency-stop-hotkey: "";
 
-    callback toggle-capturer();
-    callback emergency-stop();
     callback open-logs-tab();
-    callback open-pathing-tab();
-    callback open-groups-tab();
-    callback open-scripts-tab();
     callback open-repo-tab();
-    callback open-hotkeys-tab();
 
     home-col := VerticalLayout {
         width: parent.width;

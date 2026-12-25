@@ -65,7 +65,7 @@ pub use expedition_recognition::{
     EXPEDITION_MAX_ATTEMPTS, EXPEDITION_REQUIRED_STABLE_SAMPLES, ExpeditionPageState,
     ExpeditionRecognitionStability, ExpeditionRecognitionState,
 };
-pub use fault::{Fault, FaultBoundary, FaultInjector};
+pub use fault::{FaultBoundary, FaultInjector};
 pub use fishing::{
     FishingAction, FishingBar, FishingConfig, FishingController, FishingObservation, FishingRect,
 };
@@ -115,22 +115,7 @@ pub use weapon_recognition::{
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct TaskId(pub u64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct RunId(pub u64);
-
 #[derive(
     Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
 pub struct Generation(pub u64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FlowSignal {
-    Retry,
-    RetryNoCount,
-    NormalEnd,
-    Handled,
-    Cancelled,
-}

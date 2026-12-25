@@ -41,7 +41,6 @@ enum YoloLayout {
 }
 
 pub struct WorldDetector {
-    model_path: PathBuf,
     input_name: String,
     output_name: String,
     input_size: usize,
@@ -65,9 +64,9 @@ impl WorldDetector {
         ort_dll_path: Option<PathBuf>,
         min_confidence: f32,
     ) -> Result<Self, InferError> {
-        let model_path = model_path.as_ref().to_path_buf();
+        let model_path = model_path.as_ref();
         let env = get_or_init_ort_env(ort_dll_path.as_deref())?;
-        let session = build_cpu_session(&env, &model_path, 2)
+        let session = build_cpu_session(&env, model_path, 2)
             .map_err(|error| {
                 InferError::Runtime(format!(
                     "加载 BgiWorld YOLO 模型 {} 失败: {error}",
@@ -77,7 +76,6 @@ impl WorldDetector {
         let (input_name, output_name, input_size, labels, layout) = validate_session(&session)?;
         let nchw_buf = vec![0.0f32; 3 * input_size * input_size];
         Ok(Self {
-            model_path,
             input_name,
             output_name,
             input_size,
@@ -87,14 +85,6 @@ impl WorldDetector {
             min_confidence: min_confidence.clamp(0.05, 0.99),
             nchw_buf,
         })
-    }
-
-    pub fn model_path(&self) -> &Path {
-        &self.model_path
-    }
-
-    pub fn labels(&self) -> &[String] {
-        &self.labels
     }
 
     pub fn detect_bgr(&mut self, bgr: &Mat) -> Result<Vec<WorldDetection>, InferError> {

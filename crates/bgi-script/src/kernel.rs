@@ -134,10 +134,6 @@ impl HandleScope {
         self.live.remove(&handle)
     }
 
-    pub fn release_value(&mut self, value: &HostValue) -> Option<bool> {
-        HostHandle::from_value(value).map(|h| self.release(h))
-    }
-
     pub fn is_live(&self, handle: HostHandle) -> bool {
         self.live.contains(&handle)
     }

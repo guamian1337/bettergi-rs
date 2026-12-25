@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 
-use bgi_cv::matchers::{extract_roi_bgr_from_bytes, frame_to_bgr_mat};
+use bgi_cv::matchers::extract_roi_bgr_from_bytes;
 use opencv::core::{
     self, BORDER_REPLICATE, CMP_GT, CV_8UC1, Mat, MatTraitConst, MatTraitConstManual, Point,
     Point2f, Rect, RotatedRect, Scalar, Size, Vector,
@@ -15,7 +15,7 @@ use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::value::TensorRef;
 
-use crate::{InferError, OcrRegion, OcrResult, OcrService};
+use crate::{InferError, OcrRegion, OcrResult};
 
 static ORT_ENV: OnceLock<Arc<Environment>> = OnceLock::new();
 
@@ -287,10 +287,6 @@ impl PaddleOcrEngine {
         }
     }
 
-    pub fn backend(&self) -> OcrBackend {
-        self.backend
-    }
-
     pub fn set_backend(&mut self, backend: OcrBackend) {
         if self.backend != backend {
             self.backend = backend;
@@ -510,29 +506,6 @@ impl PaddleOcrEngine {
         let res = self.recognize_bgr_mat(&contiguous)?;
         Ok((x0, y0, res))
     }
-
-    pub fn recognize_bgra_roi(
-        &mut self,
-        bgra: &[u8],
-        width: u32,
-        height: u32,
-        roi: NormalizedRoi,
-    ) -> Result<(i32, i32, OcrResult), InferError> {
-        self.recognize_frame_roi(bgra, width, height, false, roi)
-    }
-}
-
-impl OcrService for PaddleOcrEngine {
-    fn recognize_bgra(
-        &mut self,
-        bgra: &[u8],
-        width: u32,
-        height: u32,
-    ) -> Result<OcrResult, InferError> {
-        let bgr = frame_to_bgr_mat(bgra, width, height, false)?;
-        self.recognize_bgr_mat(&bgr)
-    }
-
 }
 
 struct DetBox {
@@ -582,16 +555,6 @@ fn det_resize_for_test(src: &Mat, limit_side_len: i32) -> Result<Mat, InferError
         .map_err(|e| InferError::Runtime(e.message))?;
     drop(padded);
     Ok(out)
-}
-
-fn mat_bgr_to_nchw_norm_into(
-    bgr: &Mat,
-    mean: [f32; 3],
-    std: [f32; 3],
-    scale: f32,
-    out: &mut Vec<f32>,
-) -> Result<(), InferError> {
-    mat_to_nchw_norm_into(bgr, mean, std, scale, out)
 }
 
 fn mat_to_nchw_norm_into(
@@ -700,7 +663,7 @@ fn run_det(
     let rw = resized.cols();
     let rh = resized.rows();
 
-    mat_bgr_to_nchw_norm_into(
+    mat_to_nchw_norm_into(
         &resized,
         [0.485, 0.456, 0.406],
         [0.229, 0.224, 0.225],

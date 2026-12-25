@@ -147,8 +147,6 @@ fn validate_session(session: &Session) -> Result<(), InferError> {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Letterbox {
-    source_width: u32,
-    source_height: u32,
     resized_width: i32,
     resized_height: i32,
     padding_x: i32,
@@ -172,8 +170,6 @@ impl Letterbox {
         let resized_width = ((width as f32 * fit).round() as i32).clamp(1, MODEL_SIZE as i32);
         let resized_height = ((height as f32 * fit).round() as i32).clamp(1, MODEL_SIZE as i32);
         Ok(Self {
-            source_width: width,
-            source_height: height,
             resized_width,
             resized_height,
             padding_x: (MODEL_SIZE as i32 - resized_width) / 2,

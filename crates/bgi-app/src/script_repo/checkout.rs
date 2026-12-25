@@ -275,14 +275,6 @@ fn restore_saved_files(backup_dir: &Path, dest_script_dir: &Path) {
     }
 }
 
-/// 对齐 C# `ResolveScriptDependencies`：扫描 JS 文件中的 `packages/...` 引用并从仓库补齐。
-pub fn resolve_js_dependencies(repo_dir: &Path, dest_script_dir: &Path) {
-    let git_repo = is_git_repo_mode(repo_dir)
-        .then(|| open_git_repo(repo_dir).ok())
-        .flatten();
-    resolve_js_dependencies_inner(repo_dir, git_repo.as_ref(), dest_script_dir);
-}
-
 fn resolve_js_dependencies_inner(
     repo_dir: &Path,
     git_repo: Option<&Repository>,

@@ -38,8 +38,6 @@ struct LayerManifestItem {
     #[serde(default = "default_scale")]
     scale: f32,
     #[serde(default)]
-    name: String,
-    #[serde(default)]
     left: f32,
     #[serde(default)]
     top: f32,
@@ -55,7 +53,6 @@ pub struct TemplateMapLayer {
     pub layer_id: String,
     pub floor: i32,
     pub scale: f32,
-    pub name: String,
     pub left: f32,
     pub top: f32,
     coarse_matcher: FastSqDiffMatcher,
@@ -515,7 +512,6 @@ impl TeyvatMiniMapLocalizer {
                 layer_id: job.item.layer_id.clone(),
                 floor: job.item.floor,
                 scale: job.item.scale,
-                name: job.item.name.clone(),
                 left: job.item.left,
                 top: job.item.top,
                 coarse_matcher,

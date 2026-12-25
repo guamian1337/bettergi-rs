@@ -65,18 +65,9 @@ impl NavTab {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UiShellAction {
-    None,
-    HideToTray,
-    QuitApp,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) enum PendingConfirmAction {
     DeleteGroup { name: String },
-    #[allow(dead_code)]
-    RemoveGroupProject { group: String, index: i32 },
     ResetRepo,
     UnsubscribeDeleteLocal { rel_path: String },
     ResetAllHotkeys,
@@ -102,8 +93,6 @@ pub(crate) enum SettingsModalTarget {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SettingsEditModal {
-    #[allow(dead_code)]
-    pub title: String,
     pub target: SettingsModalTarget,
     pub controls: Vec<JsSettingControlSummary>,
     pub values: serde_json::Value,
@@ -120,7 +109,6 @@ pub(crate) enum PendingCommandMeta {
 const PENDING_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct PendingReply {
-    pub _cmd_id: u64,
     pub label: String,
     pub silent_on_ok: bool,
     pub meta: PendingCommandMeta,
@@ -144,7 +132,6 @@ pub(crate) struct UiState {
     pub raw_keys: VecDeque<String>,
     pub raw_keys_ver: u64,
     pub last_raw_keys_ver: u64,
-    pub next_cmd_id: u64,
     pub pending_replies: Vec<PendingReply>,
     pub status_toast: Option<StatusToast>,
     pub capturer_starting: bool,
@@ -198,7 +185,6 @@ impl UiState {
             raw_keys: VecDeque::with_capacity(MAX_RAW_KEY_HISTORY),
             raw_keys_ver: 0,
             last_raw_keys_ver: u64::MAX,
-            next_cmd_id: 1,
             pending_replies: Vec::new(),
             status_toast: None,
             capturer_starting: false,
@@ -291,11 +277,8 @@ impl UiState {
             }
             _ => PendingCommandMeta::None,
         };
-        let cmd_id = self.next_cmd_id;
-        self.next_cmd_id = self.next_cmd_id.wrapping_add(1);
         match self.client.send_cmd(cmd) {
             Ok(rx) => self.pending_replies.push(PendingReply {
-                _cmd_id: cmd_id,
                 label,
                 silent_on_ok,
                 meta,
@@ -673,7 +656,6 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         st.pending_repo_paths.insert("js/demo".to_string());
         st.pending_replies.push(PendingReply {
-            _cmd_id: 1,
             label: "订阅资源".to_string(),
             silent_on_ok: false,
             meta: PendingCommandMeta::RepoPaths(vec!["js/demo".to_string()]),
@@ -702,7 +684,6 @@ mod tests {
         let (_tx, rx) = oneshot::channel();
         st.pending_repo_paths.insert("pathing/a.json".to_string());
         st.pending_replies.push(PendingReply {
-            _cmd_id: 2,
             label: "更新订阅".to_string(),
             silent_on_ok: false,
             meta: PendingCommandMeta::RepoPaths(vec!["pathing/a.json".to_string()]),
@@ -726,7 +707,6 @@ mod tests {
         // Silent ok -> sets auto_saved_until without normal toast
         let (tx_ok, rx_ok) = oneshot::channel();
         st.pending_replies.push(PendingReply {
-            _cmd_id: 3,
             label: "保存设置".to_string(),
             silent_on_ok: true,
             meta: PendingCommandMeta::None,
@@ -743,7 +723,6 @@ mod tests {
         drop(tx_closed);
         st.capturer_starting = true;
         st.pending_replies.push(PendingReply {
-            _cmd_id: 4,
             label: "启动抓屏".to_string(),
             silent_on_ok: false,
             meta: PendingCommandMeta::CapturerToggle,

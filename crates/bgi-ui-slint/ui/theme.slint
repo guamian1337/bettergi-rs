@@ -14,8 +14,6 @@ export enum IconName {
     refresh,
     chevron-down,
     chevron-right,
-    arrow-up,
-    arrow-down,
     trash,
     settings,
     folder,
@@ -132,10 +130,7 @@ export struct PathItem {
     name: string,
     file-path: string,
     folder: string,
-    waypoint-count: int,
-    supported-count: int,
     skipped-text: string,
-    selected: bool,
     active: bool,
     in-target-group: bool,
 }
@@ -155,7 +150,6 @@ export struct GroupProjectItem {
     folder-name: string,
     enabled: bool,
     run-num: int,
-    has-settings: bool,
 }
 
 export struct JsScriptItem {
@@ -176,7 +170,6 @@ export struct RepoItem {
     version: string,
     author: string,
     description: string,
-    last-updated: string,
     has-update: bool,
     subscribed: bool,
     pending: bool,
@@ -211,7 +204,6 @@ export struct OneDragonStepRow {
 }
 
 export struct JsSettingField {
-    name: string,
     control-type: string,
     label: string,
     str-val: string,

@@ -849,6 +849,3 @@ fn kazuha_qin_pickup(
     Ok(())
 }
 
-#[allow(dead_code)]
-fn unused_table_witness(_: &CombatAvatarTable) {}
-

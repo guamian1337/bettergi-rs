@@ -24,6 +24,7 @@ const MAX_ANGLE_ERROR: f32 = 1.0;
 #[derive(Debug, Clone)]
 pub struct FishingMatcher {
     exit_fishing: Mat,
+    #[allow(dead_code)]
     wait_bite: Mat,
     lift_rod: Mat,
 }
@@ -77,10 +78,6 @@ impl FishingMatcher {
 
         let in_fishing =
             matches_template_in_roi(&gray, &self.exit_fishing, EXIT_ROI, scale, EXIT_THRESHOLD)?;
-        // Keep the wait-bite check alongside lift-rod for diagnostics. It is not
-        // a bite signal: only the lift prompt or OCR advances the state machine.
-        let _wait_bite =
-            matches_template_in_roi(&gray, &self.wait_bite, PROMPT_ROI, scale, PROMPT_THRESHOLD)?;
         let lift_rod =
             matches_template_in_roi(&gray, &self.lift_rod, PROMPT_ROI, scale, PROMPT_THRESHOLD)?;
         let bar = detect_fishing_bar(full_bgr)?;

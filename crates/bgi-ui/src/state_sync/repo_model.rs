@@ -109,7 +109,7 @@ impl Model for RepoFilteredModel {
         if !e.parent_folder.is_empty() {
             meta_parts.push(e.parent_folder.clone());
         }
-        let is_js = ProjectKind::from_repo_category(&e.category) == ProjectKind::Javascript;
+        let is_js = ProjectKind::parse(&e.category) == ProjectKind::Javascript;
         let (display_name, display_desc) = if is_js {
             format_js_display_and_desc(
                 format_repo_display_name(e.name.as_str()),
@@ -129,7 +129,6 @@ impl Model for RepoFilteredModel {
             version: SharedString::from(format_repo_version(e.version.as_str())),
             author: SharedString::from(e.author.as_str()),
             description: SharedString::from(display_desc),
-            last_updated: SharedString::from(e.last_updated.as_str()),
             has_update: e.has_update,
             subscribed: e.subscribed,
             pending: inner.pending_paths.contains(&e.rel_path),
@@ -509,7 +508,7 @@ mod tests {
             category: category.to_string(),
             parent_folder: parent_folder.to_string(),
             name: name.to_string(),
-            is_dir: ProjectKind::from_repo_category(category) == ProjectKind::Javascript,
+            is_dir: ProjectKind::parse(category) == ProjectKind::Javascript,
             version: "1.0.0".to_string(),
             author: "Alice".to_string(),
             description: description.to_string(),

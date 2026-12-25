@@ -279,7 +279,6 @@ pub struct CoreHostKernel {
     router: bgi_script::ModuleRouter,
     timers: Mutex<Vec<TriggerLease>>,
     native_triggers: Mutex<HashMap<String, TriggerLease>>,
-    log_calls: AtomicU64,
     notification_cfg: Mutex<NotificationConfig>,
     allow_js_notification: bool,
     http_allowed_urls: Vec<String>,
@@ -331,7 +330,6 @@ impl CoreHostKernel {
             router,
             timers: Mutex::new(Vec::new()),
             native_triggers: Mutex::new(HashMap::new()),
-            log_calls: AtomicU64::new(0),
             notification_cfg: Mutex::new(NotificationConfig::default()),
             allow_js_notification,
             http_allowed_urls,
@@ -390,11 +388,6 @@ impl CoreHostKernel {
         );
         self.runtime = Some(runtime);
         self
-    }
-
-    #[allow(dead_code)]
-    pub fn log_calls(&self) -> u64 {
-        self.log_calls.load(Ordering::Relaxed)
     }
 
     fn runtime(&self) -> Result<&Arc<ScriptHostRuntime>, HostError> {

@@ -1092,7 +1092,6 @@ impl PathingHost for CorePathingHost {
                 self.mode,
                 self.cancel.as_ref(),
                 &self.capturer,
-                self.pool.as_ref(),
                 self.cv_ocr.as_ref(),
                 &self.pauses,
                 Box::new(move |level, message| {

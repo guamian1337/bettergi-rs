@@ -9,8 +9,6 @@ global BgiIcons {
         if name == IconName.refresh       { return @image-url("icons/refresh.svg"); }
         if name == IconName.chevron-down  { return @image-url("icons/chevron-down.svg"); }
         if name == IconName.chevron-right { return @image-url("icons/chevron-right.svg"); }
-        if name == IconName.arrow-up      { return @image-url("icons/arrow-up.svg"); }
-        if name == IconName.arrow-down    { return @image-url("icons/arrow-down.svg"); }
         if name == IconName.trash         { return @image-url("icons/trash.svg"); }
         if name == IconName.settings      { return @image-url("icons/settings.svg"); }
         if name == IconName.folder        { return @image-url("icons/folder.svg"); }
@@ -900,25 +898,6 @@ export component BgiSubTab inherits Rectangle {
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
-    }
-}
-
-export component BgiLegendItem inherits HorizontalLayout {
-    in property <IconName> icon;
-    in property <string> label;
-    spacing: 4px;
-    alignment: center;
-    BgiIcon {
-        name: root.icon;
-        size: 11px;
-        tint: Theme.text-muted;
-        y: (parent.height - self.height) / 2;
-    }
-    Text {
-        text: root.label;
-        font-size: Theme.font-caption;
-        color: Theme.text-muted;
-        vertical-alignment: center;
     }
 }
 

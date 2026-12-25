@@ -64,10 +64,6 @@ impl ProjectKind {
         }
     }
 
-    pub(crate) fn from_repo_category(raw: &str) -> Self {
-        Self::parse(raw)
-    }
-
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Pathing => "Pathing",
@@ -143,7 +139,7 @@ pub(super) fn path_parent_dir(file_path: &str) -> &str {
 }
 
 pub(super) fn repo_category_label(raw: &str) -> &str {
-    ProjectKind::from_repo_category(raw)
+    ProjectKind::parse(raw)
         .repo_category_label()
         .unwrap_or(raw)
 }
@@ -301,10 +297,10 @@ pub(super) fn format_repo_version(raw: &str) -> String {
 
 pub(super) fn repo_matches_category(e: &RepoEntrySummary, cat: i32) -> bool {
     match cat {
-        1 => ProjectKind::from_repo_category(&e.category) == ProjectKind::Pathing,
-        2 => ProjectKind::from_repo_category(&e.category) == ProjectKind::Javascript,
-        3 => ProjectKind::from_repo_category(&e.category) == ProjectKind::Combat,
-        4 => ProjectKind::from_repo_category(&e.category) == ProjectKind::Tcg,
+        1 => ProjectKind::parse(&e.category) == ProjectKind::Pathing,
+        2 => ProjectKind::parse(&e.category) == ProjectKind::Javascript,
+        3 => ProjectKind::parse(&e.category) == ProjectKind::Combat,
+        4 => ProjectKind::parse(&e.category) == ProjectKind::Tcg,
         5 => e.subscribed,
         6 => e.has_update,
         7 => !e.subscribed,
@@ -541,7 +537,7 @@ mod js_format_tests {
         assert_eq!(ProjectKind::parse("OneDragon"), ProjectKind::OneDragon);
         assert_eq!(ProjectKind::parse("unknown"), ProjectKind::Other);
 
-        assert_eq!(ProjectKind::from_repo_category("JS").as_str(), "Javascript");
+        assert_eq!(ProjectKind::parse("JS").as_str(), "Javascript");
         assert_eq!(ProjectKind::Pathing.repo_category_label(), Some("地图追踪"));
         assert_eq!(ProjectKind::Javascript.repo_category_label(), Some("自动化脚本"));
         assert_eq!(ProjectKind::Combat.repo_category_label(), Some("战斗策略"));

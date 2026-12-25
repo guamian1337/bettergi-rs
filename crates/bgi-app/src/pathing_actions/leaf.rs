@@ -1,13 +1,12 @@
 //! 须弥四叶印上下视角抓取动作。
 
-use bgi_input as input;
 use bgi_pathing::PathingHost;
-use bgi_task::fight::io::{FightIo, FightLogLevel, fight_vk};
+use bgi_task::fight::io::{FightLogLevel, fight_vk};
 use opencv::core::{MatTraitConst, Vec3b};
 
 use crate::pathing_host::CorePathingHost;
 
-use super::{cancelled, frame_or_none, log, mouse_middle_click};
+use super::{cancelled, frame_or_none, log};
 
 pub(crate) fn run_up_down_grab_leaf(
     host: &mut CorePathingHost,

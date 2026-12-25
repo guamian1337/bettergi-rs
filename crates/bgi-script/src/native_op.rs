@@ -109,15 +109,6 @@ pub struct FrameOcrArgs {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct FindTemplateOptions {
-    #[serde(default)]
-    pub roi: Option<Roi>,
-    #[serde(default)]
-    pub threshold: Option<f64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FrameFindTemplateArgs {
     pub frame_id: u64,
     pub template_path: String,

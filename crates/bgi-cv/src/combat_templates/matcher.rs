@@ -230,42 +230,6 @@ fn match_gray_multi_in_roi(
     Ok(matches)
 }
 
-/// Gray `TM_CCOEFF_NORMED` best match. When `binary_threshold` is set, the
-/// search source is thresholded exactly as C# `ImageRegion.GetTemplateMatchSource`.
-pub fn match_template_gray(
-    image: &Mat,
-    template: &Mat,
-    threshold_score: f64,
-    binary_threshold: Option<u8>,
-) -> Result<Option<CombatTemplateMatch>, CvError> {
-    Ok(match_gray_multi_in_roi(
-        image,
-        template,
-        Rect::new(0, 0, image.cols(), image.rows()),
-        threshold_score,
-        1,
-        binary_threshold,
-    )?
-    .into_iter()
-    .next())
-}
-
-pub fn match_template_gray_multi(
-    image: &Mat,
-    template: &Mat,
-    threshold_score: f64,
-    max_count: usize,
-) -> Result<Vec<CombatTemplateMatch>, CvError> {
-    match_gray_multi_in_roi(
-        image,
-        template,
-        Rect::new(0, 0, image.cols(), image.rows()),
-        threshold_score,
-        max_count,
-        None,
-    )
-}
-
 #[derive(Debug, Clone)]
 pub struct CombatTemplateMatcher {
     pub(super) index: [Mat; 4],
@@ -288,29 +252,6 @@ impl CombatTemplateMatcher {
             p: decode_gray_png(P_PNG, "P")?,
             one_p: decode_gray_png(ONE_P_PNG, "OneP")?,
             confirm: decode_gray_png(CONFIRM_PNG, "Confirm")?,
-        })
-    }
-
-    /// Useful for deterministic tests and alternate asset pipelines.
-    pub fn from_grayscale_templates(
-        index: [Mat; 4],
-        arrow: Mat,
-        p: Mat,
-        one_p: Mat,
-    ) -> Result<Self, CvError> {
-        for (slot, template) in index.iter().enumerate() {
-            require_gray(template, &format!("Index{}", slot + 1))?;
-        }
-        require_gray(&arrow, "CurrentAvatarThreshold")?;
-        require_gray(&p, "P")?;
-        require_gray(&one_p, "OneP")?;
-        let confirm = decode_gray_png(CONFIRM_PNG, "Confirm")?;
-        Ok(Self {
-            index,
-            arrow,
-            p,
-            one_p,
-            confirm,
         })
     }
 

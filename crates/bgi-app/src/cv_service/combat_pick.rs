@@ -79,11 +79,6 @@ impl CvOcrServices {
         f(classifier)
     }
 
-    pub(crate) fn clone_combat_matcher(&self) -> Result<CombatTemplateMatcher, String> {
-        let mut infer = self.infer.lock().unwrap();
-        Ok(self.ensure_combat_matcher_locked(&mut infer)?.clone())
-    }
-
     /// 静默识别当前出战队伍角色名（1~4 号位）及当前场上槽位，供后台技能 CD 兜底与初始激活槽同步。
     pub(crate) fn detect_skill_cd_team_step(
         &self,

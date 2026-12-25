@@ -1,15 +1,12 @@
 //! 周围拾取与基础移动动作。
 
-use std::time::Duration;
-
-use bgi_input as input;
 use bgi_pathing::PathingHost;
 use bgi_task::circular_motion::CircularMotionCalculator;
-use bgi_task::fight::io::{FightIo, FightLogLevel, fight_vk};
+use bgi_task::fight::io::fight_vk;
 
 use crate::pathing_host::CorePathingHost;
 
-use super::{cancelled, log, mouse_middle_click};
+use super::cancelled;
 
 pub(crate) fn run_pick_around(
     host: &mut CorePathingHost,

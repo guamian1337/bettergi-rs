@@ -232,10 +232,6 @@ impl ScreenProbe {
         ));
         Self { best, hit }
     }
-
-    pub fn hit_at(&self) -> Option<(i32, i32)> {
-        self.hit.map(|(x, y, _)| (x, y))
-    }
 }
 
 /// Per-template scores for the five screens that must all be absent to call a frame gameplay.

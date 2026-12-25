@@ -284,35 +284,6 @@ impl CvOcrServices {
         }))
     }
 
-    pub(crate) fn locate_minimap_step_ex(
-        &self,
-        full_bgr: &opencv::core::Mat,
-        prev_override: Option<(f32, f32)>,
-        include_motion: bool,
-    ) -> Result<Option<MinimapObservation>, String> {
-        let minimap_bgr = extract_minimap_bgr(full_bgr).map_err(|e| e.to_string())?;
-        let Some(m) = self.locate_minimap_from_bgr(&minimap_bgr, prev_override)? else {
-            return Ok(None);
-        };
-        let motion = if include_motion {
-            let mut tpl = self.templates.lock().unwrap();
-            self.ensure_ui_matcher_locked(&mut tpl)?
-                .detect_motion_status(full_bgr)
-                .map(map_motion_status)
-                .unwrap_or(MotionStatus::Normal)
-        } else {
-            MotionStatus::Normal
-        };
-        Ok(Some(MinimapObservation {
-            game_x: m.game_x,
-            game_y: m.game_y,
-            confidence: m.confidence,
-            camera_angle: m.camera_angle,
-            camera_confidence: m.camera_confidence,
-            motion,
-        }))
-    }
-
     fn locate_minimap_from_bgr(
         &self,
         minimap_bgr: &opencv::core::Mat,

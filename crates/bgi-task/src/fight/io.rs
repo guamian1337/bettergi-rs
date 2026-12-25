@@ -183,7 +183,6 @@ pub mod fight_vk {
     pub const MOVE_BACKWARD: u16 = 0x53; // S
     pub const MOVE_LEFT: u16 = 0x41; // A
     pub const MOVE_RIGHT: u16 = 0x44; // D
-    pub const INTERACT: u16 = 0x46; // F
     pub const ESC: u16 = 0x1B; // Esc
 
     /// 切换队伍成员 1-5（数字键）。
@@ -320,11 +319,6 @@ pub trait FightIo {
     /// 已完成：左侧 UI 区域过滤（x ≤ 200*scale 的条目不返回）。
     fn find_blood_bars(&mut self) -> Vec<(i32, i32, i32, i32)> {
         Vec::new()
-    }
-
-    /// OCR 屏幕指定矩形（1080p 逻辑坐标，适配器缩放），无结果返回 None。
-    fn ocr_screen_text(&mut self, rect: (i32, i32, i32, i32)) -> Option<String> {
-        None
     }
 
     /// 当前出战角色 Q（元素爆发）就绪状态。Unknown 时引擎不按键，也不宣称成功。

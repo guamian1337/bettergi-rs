@@ -57,6 +57,14 @@ pub(super) fn wire_settings(
                         CoreCommand::SetOcrBackend(ocr_backend.to_string()),
                     );
                 }
+                let opencv_threads =
+                    opencv_threads_from_idx(w.global::<SettingsStore>().get_opencv_threads_idx());
+                if opencv_threads != cur_cfg.opencv_threads {
+                    st.send_cmd_silent(
+                        "设置 OpenCV 并行线程数",
+                        CoreCommand::SetOpenCvThreads(opencv_threads),
+                    );
+                }
                 let teleport_mode =
                     teleport_mode_from_idx(w.global::<SettingsStore>().get_teleport_mode_idx());
                 let cur_teleport_mode = cur_cfg.teleport_mode.trim().to_ascii_lowercase();
@@ -200,6 +208,15 @@ fn ocr_backend_from_idx(idx: i32) -> &'static str {
     }
 }
 
+pub(crate) fn opencv_threads_from_idx(idx: i32) -> i32 {
+    match idx {
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        _ => 0,
+    }
+}
+
 fn teleport_mode_from_idx(idx: i32) -> &'static str {
     match idx {
         1 => "gemini",
@@ -231,8 +248,8 @@ fn delay_scales_changed(op_scale: f32, cur_op: f32, recog_scale: f32, cur_recog:
 mod tests {
     use super::{
         delay_scales_changed, gemini_delay_scale_from_idx, map_zoom_wheel_interval_from_idx,
-        ocr_backend_from_idx, teleport_mode_from_idx, ui_render_mode_from_idx,
-        wgc_readback_mode_from_idx,
+        ocr_backend_from_idx, opencv_threads_from_idx, teleport_mode_from_idx,
+        ui_render_mode_from_idx, wgc_readback_mode_from_idx,
     };
 
     #[test]
@@ -273,6 +290,16 @@ mod tests {
         assert_eq!(map_zoom_wheel_interval_from_idx(3), 4);
         assert_eq!(map_zoom_wheel_interval_from_idx(4), 0);
         assert_eq!(map_zoom_wheel_interval_from_idx(99), 15);
+    }
+
+    #[test]
+    fn opencv_threads_from_idx_maps_expected_presets() {
+        assert_eq!(opencv_threads_from_idx(0), 0);
+        assert_eq!(opencv_threads_from_idx(1), 1);
+        assert_eq!(opencv_threads_from_idx(2), 2);
+        assert_eq!(opencv_threads_from_idx(3), 4);
+        assert_eq!(opencv_threads_from_idx(-1), 0);
+        assert_eq!(opencv_threads_from_idx(99), 0);
     }
 }
 
