@@ -51,10 +51,9 @@ impl CoreHostKernel {
         if key.starts_with("file.") {
             return self.dispatch_file_ops(method, key, &args);
         }
-        if matches!(
-            key,
-            "captureGameRegion" | "imageRegion.new" | "recognitionObject.templateMatch"
-        ) || key.starts_with("mat.")
+        if matches!(key, "captureGameRegion" | "imageRegion.new")
+            || key.starts_with("recognitionObject.")
+            || key.starts_with("mat.")
             || key.starts_with("cv2.")
         {
             return self.dispatch_cv_ops(method, key, &args);
