@@ -232,11 +232,44 @@ where
 pub(super) fn resolve_under(root: &Path, raw: &str) -> Result<PathBuf, HostError> {
     let relative = bgi_script::safe_relative(raw)
         .ok_or_else(|| HostError::Io(format!("非法脚本路径: {raw}")))?;
-    let path = root.join(relative);
-    if !path.starts_with(root) {
+    let candidate = root.join(&relative);
+    if !candidate.starts_with(root) {
         return Err(HostError::Io(format!("路径越界: {raw}")));
     }
-    Ok(path)
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if candidate.exists() || candidate.is_symlink() {
+        let canonical = std::fs::canonicalize(&candidate)
+            .map_err(|e| HostError::Io(format!("无法规范化路径 {raw}: {e}")))?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(HostError::Io(format!("路径越界（符号链接）: {raw}")));
+        }
+        return Ok(canonical);
+    }
+    // 目标尚不存在（如 file.writeText 新文件）：规范化最近存在的祖先目录，防止父目录 symlink/junction 逃逸。
+    let mut ancestor = candidate.as_path();
+    let mut tail = Vec::new();
+    while !ancestor.exists() {
+        if let Some(name) = ancestor.file_name() {
+            tail.push(name.to_os_string());
+        }
+        match ancestor.parent() {
+            Some(p) if !p.as_os_str().is_empty() => ancestor = p,
+            _ => break,
+        }
+    }
+    if ancestor.exists() {
+        let canonical_ancestor = std::fs::canonicalize(ancestor)
+            .map_err(|e| HostError::Io(format!("无法规范化目录 {}: {e}", ancestor.display())))?;
+        if !canonical_ancestor.starts_with(&canonical_root) {
+            return Err(HostError::Io(format!("路径越界（符号链接）: {raw}")));
+        }
+        let mut out = canonical_ancestor;
+        for part in tail.into_iter().rev() {
+            out.push(part);
+        }
+        return Ok(out);
+    }
+    Ok(candidate)
 }
 
 pub(super) fn write_text(path: PathBuf, text: String) -> Result<(), HostError> {
@@ -359,5 +392,49 @@ pub(super) fn link_cts_cancel(
         }
     });
     (combined, done)
+}
+
+#[cfg(test)]
+mod path_sandbox_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_under_allows_new_files_and_blocks_traversal_and_junction_escape() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("bgi-sandbox-{}-{nonce}", std::process::id()));
+        let root = base.join("project");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+
+        assert!(resolve_under(&root, "../outside/secret.txt").is_err());
+        assert!(resolve_under(&root, "C:/Windows/win.ini").is_err());
+        let new_file = resolve_under(&root, "records/sub/out.json").unwrap();
+        assert!(new_file.ends_with(Path::new("records").join("sub").join("out.json")));
+
+        #[cfg(windows)]
+        {
+            let link = root.join("escape_link");
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &outside.to_string_lossy(),
+                ])
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                assert!(resolve_under(&root, "escape_link/secret.txt").is_err());
+                assert!(resolve_under(&root, "escape_link/new_dir/out.json").is_err());
+                let _ = std::fs::remove_dir(&link);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 

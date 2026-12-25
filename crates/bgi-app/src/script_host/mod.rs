@@ -192,22 +192,17 @@ impl ScriptHostRuntime {
     }
 
     fn template(&self, relative: &str) -> Result<Mat, HostError> {
-        let path = self.resolve_asset(relative);
+        let safe_rel = bgi_script::safe_relative(relative)
+            .ok_or_else(|| HostError::Io(format!("非法模板相对路径: {relative}")))?;
+        let path = self.resolve_asset(&safe_rel.to_string_lossy());
         let mut cache = self.template_cache.lock().unwrap();
         if let Some(mat) = cache.get(&path) {
             return mat
                 .try_clone()
                 .map_err(|e| HostError::Runtime("template".into(), e.to_string()));
         }
-        let mat = imgcodecs::imread(path.to_string_lossy().as_ref(), imgcodecs::IMREAD_COLOR)
-            .map_err(|e| HostError::Runtime("template".into(), e.to_string()))?;
-        if mat.empty() {
-            return Err(HostError::Io(format!(
-                "模板不存在或无法读取: {}",
-                path.display()
-            )));
-        }
-        cache.insert(path, mat.try_clone().map_err(cv_runtime)?);
+        let (loaded_path, mat) = load_template_mat_from_roots(&self.assets_dir, relative)?;
+        cache.insert(loaded_path, mat.try_clone().map_err(cv_runtime)?);
         Ok(mat)
     }
 
@@ -573,5 +568,66 @@ impl HostKernel for CoreHostKernel {
 
     fn api_manifest(&self) -> Vec<bgi_script::ModuleManifest> {
         self.router.api_manifest()
+    }
+}
+
+fn load_template_mat_from_roots(
+    assets_dir: &Path,
+    relative: &str,
+) -> Result<(PathBuf, Mat), HostError> {
+    let safe_rel = bgi_script::safe_relative(relative)
+        .ok_or_else(|| HostError::Io(format!("非法模板相对路径: {relative}")))?;
+    let in_assets = assets_dir.join(&safe_rel);
+    let path = if in_assets.exists() {
+        in_assets
+    } else {
+        assets_dir
+            .parent()
+            .unwrap_or(assets_dir)
+            .join(&safe_rel)
+    };
+    let bytes = std::fs::read(&path)
+        .map_err(|e| HostError::Io(format!("模板不存在或无法读取 ({}): {e}", path.display())))?;
+    let mat = imgcodecs::imdecode(
+        &opencv::core::Vector::<u8>::from_slice(&bytes),
+        imgcodecs::IMREAD_COLOR,
+    )
+    .map_err(|e| HostError::Runtime("template".into(), e.to_string()))?;
+    if mat.empty() {
+        return Err(HostError::Io(format!(
+            "模板解码失败: {}",
+            path.display()
+        )));
+    }
+    Ok((path, mat))
+}
+
+#[cfg(test)]
+mod template_path_tests {
+    use super::*;
+
+    #[test]
+    fn load_template_mat_supports_chinese_paths_and_blocks_traversal() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "bgi-tpl-中文测试-{}-{nonce}",
+            std::process::id()
+        ));
+        let assets_dir = root.join("assets");
+        let img_path = assets_dir.join("Templates/图标测试.png");
+        std::fs::create_dir_all(img_path.parent().unwrap()).unwrap();
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]));
+        img.save(&img_path).unwrap();
+
+        assert!(load_template_mat_from_roots(&assets_dir, "../escape.png").is_err());
+        assert!(load_template_mat_from_roots(&assets_dir, "C:/Windows/win.ini").is_err());
+        let (_p, mat) =
+            load_template_mat_from_roots(&assets_dir, "Templates/图标测试.png").unwrap();
+        assert_eq!(mat.cols(), 4);
+        assert_eq!(mat.rows(), 4);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

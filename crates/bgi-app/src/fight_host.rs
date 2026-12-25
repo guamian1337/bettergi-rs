@@ -916,32 +916,60 @@ enum ResolvedStrategy {
     Json(JsonCombatStrategy),
 }
 
-/// 解析战斗策略路径（对齐 C# `AutoFightParam.ResolveStrategyPath`：无后缀时优先 `.json`，未命中回退 `.txt`）。
-fn resolve_strategy(strategy_name: &str) -> Result<ResolvedStrategy, String> {
-    let root = resolve_strategy_root();
-    let trimmed = strategy_name.trim();
-    if trimmed.is_empty() || trimmed == "根据队伍自动选择" {
-        return read_and_parse(&root).map(ResolvedStrategy::Txt);
-    }
+fn resolve_strategy_path_in(
+    root: &std::path::Path,
+    trimmed: &str,
+    allow_external_absolute: bool,
+) -> Result<PathBuf, String> {
     let direct = PathBuf::from(trimmed);
+    if direct.is_absolute() {
+        if allow_external_absolute && direct.is_file() {
+            return Ok(direct);
+        }
+        return Err(format!("不允许使用外部绝对策略路径: {trimmed}"));
+    }
+    let Some(rel) = bgi_script::safe_relative(trimmed) else {
+        return Err(format!("非法战斗策略路径: {trimmed}"));
+    };
     let lower = trimmed.to_ascii_lowercase();
-    let path = if direct.is_file() {
-        direct
-    } else {
-        let with_root = root.join(trimmed);
+    let candidate = {
+        let with_root = root.join(&rel);
         if with_root.is_file() {
             with_root
         } else if !lower.ends_with(".json") && !lower.ends_with(".txt") {
-            let json_cand = root.join(format!("{trimmed}.json"));
+            let json_cand = root.join(format!("{}.json", rel.to_string_lossy()));
             if json_cand.is_file() {
                 json_cand
             } else {
-                root.join(format!("{trimmed}.txt"))
+                root.join(format!("{}.txt", rel.to_string_lossy()))
             }
         } else {
             with_root
         }
     };
+    if !candidate.starts_with(root) {
+        return Err(format!("战斗策略路径越界: {trimmed}"));
+    }
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if candidate.exists() {
+        let canonical = std::fs::canonicalize(&candidate)
+            .map_err(|e| format!("无法规范化战斗策略路径 {trimmed}: {e}"))?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(format!("战斗策略路径越界（符号链接）: {trimmed}"));
+        }
+        return Ok(canonical);
+    }
+    Ok(candidate)
+}
+
+/// 解析战斗策略路径（对齐 C# `AutoFightParam.ResolveStrategyPath`：无后缀时优先 `.json`，未命中回退 `.txt`）。
+fn resolve_strategy(strategy_name: &str, allow_external_absolute: bool) -> Result<ResolvedStrategy, String> {
+    let root = resolve_strategy_root();
+    let trimmed = strategy_name.trim();
+    if trimmed.is_empty() || trimmed == "根据队伍自动选择" {
+        return read_and_parse(&root).map(ResolvedStrategy::Txt);
+    }
+    let path = resolve_strategy_path_in(&root, trimmed, allow_external_absolute)?;
     if path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -966,12 +994,21 @@ pub(crate) fn run_fight_with_config(
     cfg: &AutoFightConfig,
     strategy_override: Option<&str>,
 ) -> Result<(), String> {
+    run_fight_with_config_inner(host, cfg, strategy_override, true)
+}
+
+fn run_fight_with_config_inner(
+    host: &mut CorePathingHost,
+    cfg: &AutoFightConfig,
+    strategy_override: Option<&str>,
+    allow_external_absolute: bool,
+) -> Result<(), String> {
     let _combat_mask_guard = crate::combat_vision::CombatMaskGuard;
     let strategy = strategy_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(cfg.strategy_name.as_str());
-    let resolved = resolve_strategy(strategy)?;
+    let resolved = resolve_strategy(strategy, allow_external_absolute)?;
     let param = build_fight_param(cfg);
     let result = match &resolved {
         ResolvedStrategy::Txt(bag) => run(host, &param, bag)?,
@@ -1000,7 +1037,7 @@ pub(crate) fn run_domain_fight_with_config(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(cfg.strategy_name.as_str());
-    let resolved = resolve_strategy(strategy)?;
+    let resolved = resolve_strategy(strategy, true)?;
     let mut param = build_fight_param(cfg);
     param.finish_detect_enabled = false;
     param.domain_end_detect_enabled = true;
@@ -1020,13 +1057,20 @@ pub(crate) fn run_domain_fight_with_config(
     }
 }
 
-/// 独立任务入口：兼容旧参数签名，内部转发到完整 `AutoFightConfig` 执行路径。
+/// 独立任务入口（JS 脚本调用）：禁止策略路径逃逸 `User/AutoFight`。
 pub(crate) fn run_standalone_fight(
     host: &mut CorePathingHost,
     strategy_name: &str,
     timeout_secs: u64,
 ) -> Result<(), String> {
-    run_standalone_fight_with_config(host, &AutoFightConfig::default(), strategy_name, timeout_secs)
+    let mut cfg = AutoFightConfig::default();
+    if !strategy_name.trim().is_empty() {
+        cfg.strategy_name = strategy_name.trim().to_string();
+    }
+    if timeout_secs > 0 {
+        cfg.timeout_secs = timeout_secs;
+    }
+    run_fight_with_config_inner(host, &cfg, None, false)
 }
 
 /// 独立任务入口：兼容旧参数签名，同时合并完整 `AutoFightConfig`。
@@ -1076,4 +1120,42 @@ pub(crate) fn run_combat_script_action(
     }
     let mut team = avatars_from_team(&recognition);
     execute_once(host, &parsed, Some(&mut team.as_mut_slice()))
+}
+
+#[cfg(test)]
+mod strategy_path_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_strategy_path_in_blocks_js_escape_and_allows_valid_relative() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("bgi-fight-path-{}-{nonce}", std::process::id()));
+        let auto_fight = root.join("AutoFight");
+        let outside = root.join("secret.txt");
+        let team_file = auto_fight.join("sub/my_team.json");
+        std::fs::create_dir_all(team_file.parent().unwrap()).unwrap();
+        std::fs::write(&outside, "secret").unwrap();
+        std::fs::write(&team_file, "{}").unwrap();
+
+        // JS mode blocks traversal and absolute paths.
+        assert!(resolve_strategy_path_in(&auto_fight, "../secret.txt", false).is_err());
+        assert!(
+            resolve_strategy_path_in(&auto_fight, &outside.to_string_lossy(), false).is_err()
+        );
+        // Valid relative path without extension resolves to .json inside AutoFight.
+        let resolved = resolve_strategy_path_in(&auto_fight, "sub/my_team", false).unwrap();
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&team_file).unwrap()
+        );
+        // UI mode permits explicit absolute file, still blocks relative traversal.
+        assert!(
+            resolve_strategy_path_in(&auto_fight, &outside.to_string_lossy(), true).is_ok()
+        );
+        assert!(resolve_strategy_path_in(&auto_fight, "../secret.txt", true).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

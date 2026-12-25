@@ -155,6 +155,27 @@ pub(crate) fn load_auto_pick_config_with_options(
     config: &bgi_control::CoreConfig,
 ) -> Result<bgi_task::AutoPickConfig, String> {
     let assets = PathBuf::from(&config.assets_dir);
+    let user_dir = crate::config_store::user_dir();
+    load_auto_pick_config_from_dirs(&assets, &user_dir, config)
+}
+
+fn load_pick_lines(path: &std::path::Path) -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("读取拾取名单失败 {}: {e}", path.display()))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(ToOwned::to_owned)
+        .collect())
+}
+
+pub(crate) fn load_auto_pick_config_from_dirs(
+    assets: &std::path::Path,
+    user_dir: &std::path::Path,
+    config: &bgi_control::CoreConfig,
+) -> Result<bgi_task::AutoPickConfig, String> {
     let whitelist_path = assets.join("Config/Pick/default_pick_white_lists.json");
     let mut whitelist: Vec<String> = serde_json::from_slice(
         &std::fs::read(&whitelist_path)
@@ -162,27 +183,36 @@ pub(crate) fn load_auto_pick_config_with_options(
     )
     .map_err(|e| format!("解析默认拾取白名单失败: {e}"))?;
     let mut blacklist: Vec<String> = Vec::new();
-    let user_dir = crate::config_store::user_dir();
-    for (file_name, target_black, remove) in [
-        ("pick_whitelist_mode_pick_lists.txt", false, false),
-        ("pick_whitelist_mode_do_not_pick_lists.txt", false, true),
-        ("pick_blacklist_mode_do_not_pick_lists.txt", true, false),
+    for (file_name, remove) in [
+        ("pick_whitelist_mode_pick_lists.txt", false),
+        ("pick_whitelist_mode_do_not_pick_lists.txt", true),
     ] {
         let path = user_dir.join(file_name);
         if !path.is_file() {
             continue;
         }
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("读取拾取名单失败 {}: {e}", path.display()))?;
-        for item in text.lines().map(str::trim).filter(|item| !item.is_empty()) {
-            if target_black {
-                if !blacklist.iter().any(|existing| existing == item) {
-                    blacklist.push(item.to_string());
-                }
-            } else if remove {
-                whitelist.retain(|existing| existing != item);
-            } else if !whitelist.iter().any(|existing| existing == item) {
-                whitelist.push(item.to_string());
+        for item in load_pick_lines(&path)? {
+            if remove {
+                whitelist.retain(|existing| existing != &item);
+            } else if !whitelist.iter().any(|existing| existing == &item) {
+                whitelist.push(item);
+            }
+        }
+    }
+    // 对齐 C# BetterGI 文件名 `User\pick_black_lists.txt`；仅在其不存在时兼容旧 RS 名 `pick_blacklist_mode_do_not_pick_lists.txt`。
+    let csharp_blacklist_path = user_dir.join("pick_black_lists.txt");
+    let legacy_rs_blacklist_path = user_dir.join("pick_blacklist_mode_do_not_pick_lists.txt");
+    let blacklist_path = if csharp_blacklist_path.is_file() {
+        Some(csharp_blacklist_path)
+    } else if legacy_rs_blacklist_path.is_file() {
+        Some(legacy_rs_blacklist_path)
+    } else {
+        None
+    };
+    if let Some(path) = blacklist_path {
+        for item in load_pick_lines(&path)? {
+            if !blacklist.iter().any(|existing| existing == &item) {
+                blacklist.push(item);
             }
         }
     }
@@ -222,6 +252,85 @@ pub(crate) fn load_auto_pick_config(assets_dir: &str) -> Result<bgi_task::AutoPi
     let mut cfg = bgi_control::CoreConfig::default();
     cfg.assets_dir = assets_dir.to_string();
     load_auto_pick_config_with_options(&cfg)
+}
+
+#[cfg(test)]
+mod auto_pick_list_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("bgi_pick_lists_{tag}_{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn setup_assets(dir: &std::path::Path) {
+        let pick_dir = dir.join("Config/Pick");
+        std::fs::create_dir_all(&pick_dir).unwrap();
+        std::fs::write(
+            pick_dir.join("default_pick_white_lists.json"),
+            r#"["甜甜花","薄荷"]"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn loads_csharp_pick_black_lists_and_prefers_it_over_legacy_rs_name() {
+        let root = temp_dir("csharp");
+        let assets = root.join("assets");
+        let user_dir = root.join("User");
+        setup_assets(&assets);
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(
+            user_dir.join("pick_black_lists.txt"),
+            "\u{feff}日落果\n  松果  \n",
+        )
+        .unwrap();
+        std::fs::write(
+            user_dir.join("pick_blacklist_mode_do_not_pick_lists.txt"),
+            "旧项\n",
+        )
+        .unwrap();
+        std::fs::write(user_dir.join("pick_whitelist_mode_pick_lists.txt"), "霓裳花\n").unwrap();
+        std::fs::write(
+            user_dir.join("pick_whitelist_mode_do_not_pick_lists.txt"),
+            "薄荷\n",
+        )
+        .unwrap();
+
+        let cfg = bgi_control::CoreConfig::default();
+        let parsed = load_auto_pick_config_from_dirs(&assets, &user_dir, &cfg).unwrap();
+        assert_eq!(parsed.blacklist, vec!["日落果", "松果"]);
+        assert!(parsed.whitelist.iter().any(|x| x == "甜甜花"));
+        assert!(parsed.whitelist.iter().any(|x| x == "霓裳花"));
+        assert!(!parsed.whitelist.iter().any(|x| x == "薄荷"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn falls_back_to_legacy_rs_blacklist_when_csharp_file_absent() {
+        let root = temp_dir("legacy");
+        let assets = root.join("assets");
+        let user_dir = root.join("User");
+        setup_assets(&assets);
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(
+            user_dir.join("pick_blacklist_mode_do_not_pick_lists.txt"),
+            "\u{feff}树莓\n",
+        )
+        .unwrap();
+
+        let cfg = bgi_control::CoreConfig::default();
+        let parsed = load_auto_pick_config_from_dirs(&assets, &user_dir, &cfg).unwrap();
+        assert_eq!(parsed.blacklist, vec!["树莓"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 pub(crate) fn sync_standalone_auto_pick(

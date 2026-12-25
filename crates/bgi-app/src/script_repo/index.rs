@@ -61,11 +61,33 @@ pub fn add_subscribed_paths(
     Ok(merged)
 }
 
+/// 校验并归一化仓库相对路径，拒绝 `..`、盘符/冒号、NUL 字节及空路径。
+pub fn safe_repo_rel_path(raw: &str) -> Option<String> {
+    if raw.contains('\0') {
+        return None;
+    }
+    let trimmed = raw.trim().replace('\\', "/");
+    let trimmed = trimmed.trim_matches('/');
+    if trimmed.is_empty() || trimmed.contains(':') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => return None,
+            _ => parts.push(seg),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
 pub fn normalize_repo_rel_path(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
-        .trim_matches('/')
-        .to_string()
+    safe_repo_rel_path(raw).unwrap_or_default()
 }
 
 pub fn path_mapper_target_dir(user_dir: &Path, category: &str) -> Option<PathBuf> {
@@ -825,4 +847,38 @@ pub fn parse_subscription_uri(raw: &str) -> Result<Vec<String>, String> {
         return Err("订阅路径列表为空".to_string());
     }
     Ok(norm)
+}
+
+#[cfg(test)]
+mod path_safety_tests {
+    use super::*;
+
+    #[test]
+    fn safe_repo_rel_path_rejects_traversal_and_absolute_inputs() {
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../evil",
+            "js/../evil",
+            "a/../../b",
+            "C:/Windows/System32",
+            "C:\\Windows",
+            "js/foo:bar",
+            "js/bad\0name",
+            "js\\..\\outside",
+        ] {
+            assert_eq!(safe_repo_rel_path(bad), None, "expected reject for {bad:?}");
+            assert_eq!(normalize_repo_rel_path(bad), "", "expected empty for {bad:?}");
+        }
+        assert_eq!(
+            safe_repo_rel_path("/js\\my_script/"),
+            Some("js/my_script".to_string())
+        );
+        assert_eq!(
+            safe_repo_rel_path("pathing/蒙德/./route.json"),
+            Some("pathing/蒙德/route.json".to_string())
+        );
+    }
 }

@@ -8,7 +8,8 @@ use serde_json::Value;
 
 use super::index::{
     add_subscribed_paths, cleanup_subscribed_paths, clear_has_update_for_paths,
-    normalize_repo_rel_path, path_mapper_target_dir, read_subscribed_paths, write_subscribed_paths,
+    normalize_repo_rel_path, path_mapper_target_dir, read_subscribed_paths, safe_repo_rel_path,
+    write_subscribed_paths,
 };
 use super::updater::update_center_repo;
 use super::{active_repo_dir, is_git_repo_mode};
@@ -142,6 +143,29 @@ fn file_repo_content_root(repo_dir: &Path) -> PathBuf {
     }
 }
 
+fn resolve_safe_under(root: &Path, raw: &str) -> Option<PathBuf> {
+    let rel = safe_repo_rel_path(raw)?;
+    let dest = root.join(rel);
+    dest.starts_with(root).then_some(dest)
+}
+
+fn prune_empty_ancestors(mut dir: &Path, stop_at: &Path) {
+    while dir.starts_with(stop_at) {
+        match std::fs::remove_dir(dir) {
+            Ok(()) => {
+                if dir == stop_at {
+                    break;
+                }
+                let Some(parent) = dir.parent() else {
+                    break;
+                };
+                dir = parent;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 fn checkout_repo_rel_path(
     repo_dir: &Path,
     git_repo: Option<&Repository>,
@@ -149,7 +173,9 @@ fn checkout_repo_rel_path(
     dest_path: &Path,
     from_root_tree: bool,
 ) -> Result<bool, String> {
-    let rel = normalize_repo_rel_path(repo_rel_under_repo);
+    let Some(rel) = safe_repo_rel_path(repo_rel_under_repo) else {
+        return Err(format!("非法仓库相对路径: {repo_rel_under_repo}"));
+    };
     if let Some(repo) = git_repo {
         let git_spec = if from_root_tree {
             format!("HEAD:{rel}")
@@ -233,21 +259,24 @@ fn backup_saved_files(
     script_path: &str,
     dest_script_dir: &Path,
 ) -> Option<PathBuf> {
-    let saved_files = read_manifest_saved_files(repo_dir, git_repo, script_path);
+    let safe_script_path = safe_repo_rel_path(script_path)?;
+    let saved_files = read_manifest_saved_files(repo_dir, git_repo, &safe_script_path);
     if saved_files.is_empty() || !dest_script_dir.is_dir() {
         return None;
     }
-    let backup_dir = user_dir.join("Temp").join(script_path);
+    let temp_root = user_dir.join("Temp");
+    let backup_dir = temp_root.join(&safe_script_path);
     let _ = std::fs::remove_dir_all(&backup_dir);
     let mut backed_any = false;
     for raw in saved_files {
-        let trimmed = raw.trim().trim_start_matches(['/', '\\']);
-        if trimmed.is_empty() {
+        let Some(clean) = bgi_script::safe_relative(&raw) else {
+            continue;
+        };
+        let src = dest_script_dir.join(&clean);
+        let dst = backup_dir.join(&clean);
+        if !src.starts_with(dest_script_dir) || !dst.starts_with(&backup_dir) {
             continue;
         }
-        let clean = trimmed.trim_end_matches(['/', '\\']);
-        let src = dest_script_dir.join(clean);
-        let dst = backup_dir.join(clean);
         if src.is_dir() {
             if copy_dir(&src, &dst).is_ok() {
                 backed_any = true;
@@ -264,14 +293,21 @@ fn backup_saved_files(
     if backed_any {
         Some(backup_dir)
     } else {
+        if let Some(parent) = backup_dir.parent() {
+            prune_empty_ancestors(parent, &temp_root);
+        }
         None
     }
 }
 
-fn restore_saved_files(backup_dir: &Path, dest_script_dir: &Path) {
+fn restore_saved_files(user_dir: &Path, backup_dir: &Path, dest_script_dir: &Path) {
     if backup_dir.is_dir() {
         let _ = copy_dir(backup_dir, dest_script_dir);
         let _ = std::fs::remove_dir_all(backup_dir);
+    }
+    let temp_root = user_dir.join("Temp");
+    if let Some(parent) = backup_dir.parent() {
+        prune_empty_ancestors(parent, &temp_root);
     }
 }
 
@@ -354,10 +390,13 @@ fn resolve_js_dependencies_inner(
                 }
             }
 
-            let Some(pkg) = pkg_rel else {
+            let Some(pkg) = pkg_rel.and_then(|p| safe_repo_rel_path(&p)) else {
                 continue;
             };
             let dest_pkg = dest_script_dir.join(&pkg);
+            if !dest_pkg.starts_with(dest_script_dir) {
+                continue;
+            }
             if dest_pkg.exists() {
                 if dest_pkg
                     .extension()
@@ -472,7 +511,10 @@ pub fn checkout_paths_to_user(
         let Some(base_user_dir) = path_mapper_target_dir(user_dir, category) else {
             continue;
         };
-        let dest_path = base_user_dir.join(rest);
+        let Some(dest_path) = resolve_safe_under(&base_user_dir, rest) else {
+            fail_count += 1;
+            continue;
+        };
 
         let backup = if category.eq_ignore_ascii_case("js") {
             backup_saved_files(user_dir, repo_dir, git_repo.as_ref(), &path, &dest_path)
@@ -489,7 +531,7 @@ pub fn checkout_paths_to_user(
         match checkout_repo_rel_path(repo_dir, git_repo.as_ref(), &path, &dest_path, false) {
             Ok(true) => {
                 if let Some(bdir) = backup {
-                    restore_saved_files(&bdir, &dest_path);
+                    restore_saved_files(user_dir, &bdir, &dest_path);
                 }
                 if category.eq_ignore_ascii_case("js") && dest_path.is_dir() {
                     resolve_js_dependencies_inner(repo_dir, git_repo.as_ref(), &dest_path);
@@ -497,6 +539,9 @@ pub fn checkout_paths_to_user(
                 ok_count += 1;
             }
             Ok(false) | Err(_) => {
+                if let Some(bdir) = backup {
+                    restore_saved_files(user_dir, &bdir, &dest_path);
+                }
                 fail_count += 1;
             }
         }
@@ -570,8 +615,8 @@ pub fn unsubscribe_paths(
         for p in &remove_set {
             if let Some((cat, rest)) = p.split_once('/')
                 && let Some(base) = path_mapper_target_dir(user_dir, cat)
+                && let Some(local) = resolve_safe_under(&base, rest)
             {
-                let local = base.join(rest);
                 if local.is_dir() {
                     let _ = std::fs::remove_dir_all(&local);
                 } else if local.is_file() {
@@ -615,4 +660,73 @@ pub fn update_all_subscribed(
     clear_has_update_for_paths(&repo_dir, &valid);
     let _ = cleanup_subscribed_paths(user_dir, &repo_dir, &repo_folder_name);
     Ok((ok, fail))
+}
+
+#[cfg(test)]
+mod path_safety_tests {
+    use super::*;
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!("bgi-checkout-safe-{tag}-{}-{nonce}", std::process::id()))
+    }
+
+    #[test]
+    fn checkout_and_unsubscribe_block_traversal_and_preserve_outside_files() {
+        let root = test_dir("traversal");
+        let user_dir = root.join("User");
+        let repo_dir = root.join("Repo");
+        let sentinel = root.join("outside_keep.txt");
+        std::fs::create_dir_all(user_dir.join("JsScript")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("repo/js")).unwrap();
+        std::fs::write(&sentinel, "do-not-touch").unwrap();
+
+        let bad_paths = vec![
+            "js/../../outside_keep.txt".to_string(),
+            "js/C:/Windows/win.ini".to_string(),
+            "js/a/../../outside_keep.txt".to_string(),
+        ];
+        let (ok, _fail) = checkout_paths_to_user(&user_dir, &repo_dir, &bad_paths).unwrap();
+        assert_eq!(ok, 0);
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "do-not-touch");
+
+        // Even if a tampered subscription file already contains traversal paths, unsubscribe must not delete outside.
+        write_subscribed_paths(&user_dir, "bettergi-scripts-list", &bad_paths).unwrap();
+        let cfg = ScriptRepoConfig::default();
+        let _ = unsubscribe_paths(&root, &user_dir, &cfg, &bad_paths, true);
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "do-not-touch");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backup_and_restore_saved_files_rejects_traversal_and_cleans_temp_dirs() {
+        let root = test_dir("backup");
+        let user_dir = root.join("User");
+        let repo_dir = root.join("Repo");
+        let script_dir = user_dir.join("JsScript/demo");
+        let outside_secret = user_dir.join("core_config.json");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        std::fs::create_dir_all(repo_dir.join("repo/js/demo")).unwrap();
+        std::fs::write(&outside_secret, "{\"keep\":true}").unwrap();
+        std::fs::write(script_dir.join("user_data.json"), "{\"v\":1}").unwrap();
+        std::fs::write(
+            repo_dir.join("repo/js/demo/manifest.json"),
+            r#"{"saved_files":["user_data.json","../../core_config.json"]}"#,
+        )
+        .unwrap();
+
+        let backup = backup_saved_files(&user_dir, &repo_dir, None, "js/demo", &script_dir)
+            .expect("expected valid saved_files backup");
+        assert!(backup.join("user_data.json").is_file());
+        assert!(!backup.join("core_config.json").exists());
+        assert!(!user_dir.join("Temp/core_config.json").exists());
+
+        restore_saved_files(&user_dir, &backup, &script_dir);
+        assert!(script_dir.join("user_data.json").is_file());
+        assert!(!user_dir.join("Temp").exists(), "empty User/Temp chain should be pruned");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -11,34 +11,17 @@ pub(super) fn adjusted_unix_days(boundary_hour: i32) -> i64 {
     shifted.div_euclid(86_400)
 }
 
-/// 当前本地小时（0-23），取自 `SystemTime`，避免引入 chrono 依赖。
+/// 当前本地小时（0-23），复用 `logging::local_date_and_time()` 以跟随系统真实时区。
 pub(super) fn current_local_hour() -> u32 {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    // 本机时区按 GMT+8 识别；C# 用 DateTime.Now.Hour。这里用 UTC+8 与用户环境一致。
-    ((secs + 8 * 3600).rem_euclid(86_400) / 3600) as u32
+    let (_, time) = crate::logging::local_date_and_time();
+    time.get(..2)
+        .and_then(|hh| hh.parse::<u32>().ok())
+        .unwrap_or(0)
 }
 
 pub(super) fn local_date_stamp() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let days = (secs + 8 * 3600).div_euclid(86_400);
-    // civil_from_days（Howard Hinnant 算法）
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}{m:02}{d:02}")
+    let (date, _) = crate::logging::local_date_and_time();
+    date.replace('-', "")
 }
 
 const MAX_EXECUTION_RECORD_DAYS: usize = 30;
@@ -587,5 +570,19 @@ pub fn one_dragon_to_script_group(cfg: &bgi_control::OneDragonConfig, index: i32
         notify_on_complete: cfg.notify_on_complete,
         projects,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod time_format_tests {
+    use super::*;
+
+    #[test]
+    fn local_date_stamp_and_hour_use_logging_local_time_format() {
+        let stamp = local_date_stamp();
+        assert_eq!(stamp.len(), 8);
+        assert!(stamp.bytes().all(|b| b.is_ascii_digit()));
+        let hour = current_local_hour();
+        assert!(hour < 24);
     }
 }

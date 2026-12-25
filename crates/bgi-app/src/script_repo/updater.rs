@@ -224,6 +224,74 @@ fn refresh_repo_updated_json(repo_dir: &Path, old_repo_json: Option<&str>) {
     let _ = std::fs::write(updated_json_path, final_content);
 }
 
+struct TempDirGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.active && self.path.exists() {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn replace_dir_atomically(new_dir: &Path, target_dir: &Path) -> Result<(), String> {
+    if !new_dir.is_dir() {
+        return Err(format!("待替换的新目录不存在: {}", new_dir.display()));
+    }
+    if !target_dir.exists() {
+        return std::fs::rename(new_dir, target_dir).map_err(|e| {
+            format!(
+                "移动目录失败 ({} -> {}): {e}",
+                new_dir.display(),
+                target_dir.display()
+            )
+        });
+    }
+    let parent = target_dir
+        .parent()
+        .ok_or_else(|| format!("目标目录无父目录: {}", target_dir.display()))?;
+    let name = target_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let backup_dir = parent.join(format!(".{name}.bak_{nonce}"));
+    std::fs::rename(target_dir, &backup_dir).map_err(|e| {
+        format!(
+            "备份旧目录失败 ({} -> {}): {e}",
+            target_dir.display(),
+            backup_dir.display()
+        )
+    })?;
+    if let Err(err) = std::fs::rename(new_dir, target_dir) {
+        // 立即回滚旧目录，避免新目录就位失败导致仓库丢失。
+        let _ = std::fs::rename(&backup_dir, target_dir);
+        return Err(format!(
+            "替换目标目录失败 ({} -> {}): {err}",
+            new_dir.display(),
+            target_dir.display()
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&backup_dir);
+    Ok(())
+}
+
 /// 同步/更新中央脚本仓库（内置 `git2` / libgit2，零 `git.exe` / `tar.exe` 依赖）。
 /// 返回 `(仓库目录, 是否有新内容)`。
 pub fn update_center_repo(repos_dir: &Path, repo_url: &str) -> Result<(PathBuf, bool), String> {
@@ -236,8 +304,9 @@ pub fn update_center_repo(repos_dir: &Path, repo_url: &str) -> Result<(PathBuf, 
 
     // 如果 URL 指向 .zip，直接走 HTTP ZIP 下载并用纯 Rust zip crate 按 UTF-8 解压
     if url.to_ascii_lowercase().ends_with(".zip") {
-        let bytes = crate::http_client::http_get_bytes(url, 60_000)?;
         let temp_dir = repos_dir.join("Temp");
+        let _temp_guard = TempDirGuard::new(temp_dir.clone());
+        let bytes = crate::http_client::http_get_bytes(url, 60_000)?;
         std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
         let zip_path = temp_dir.join("repo_download.zip");
         std::fs::write(&zip_path, bytes).map_err(|e| e.to_string())?;
@@ -270,6 +339,7 @@ pub fn update_center_repo(repos_dir: &Path, repo_url: &str) -> Result<(PathBuf, 
             .unwrap_or_default()
             .as_millis();
         let temp_dir = repos_dir.join(format!("{folder_name}_temp_{nonce}"));
+        let mut temp_guard = TempDirGuard::new(temp_dir.clone());
         shallow_clone_repo_json_only(url, &temp_dir)?;
 
         let new_json = find_repo_json(&temp_dir)
@@ -281,14 +351,15 @@ pub fn update_center_repo(repos_dir: &Path, repo_url: &str) -> Result<(PathBuf, 
             .unwrap_or(0.0);
 
         if overlap >= 0.5 {
-            let _ = std::fs::remove_dir_all(&repo_dir);
-            std::fs::rename(&temp_dir, &repo_dir).map_err(|e| e.to_string())?;
+            replace_dir_atomically(&temp_dir, &repo_dir)?;
+            temp_guard.disarm();
             save_folder_mapping(repos_dir, url, &folder_name);
         } else {
             let base = derive_base_folder_name(url.trim_end_matches('/'));
             let unique = generate_unique_folder_name(repos_dir, &base);
             let new_repo_dir = repos_dir.join(&unique);
             std::fs::rename(&temp_dir, &new_repo_dir).map_err(|e| e.to_string())?;
+            temp_guard.disarm();
             repo_dir = new_repo_dir;
             save_folder_mapping(repos_dir, url, &unique);
         }
@@ -339,6 +410,7 @@ pub fn import_local_repo_zip(repos_dir: &Path, zip_path: &Path) -> Result<PathBu
     if temp_root.exists() {
         let _ = std::fs::remove_dir_all(&temp_root);
     }
+    let _temp_guard = TempDirGuard::new(temp_root.clone());
 
     let result = (|| -> Result<PathBuf, String> {
         extract_zip_utf8(zip_path, &unzip_dir)?;
@@ -389,17 +461,13 @@ pub fn import_local_repo_zip(repos_dir: &Path, zip_path: &Path) -> Result<PathBu
         let target_path = repos_dir.join(&target_folder);
         let old_content = load_effective_repo_json_path(&target_path)
             .and_then(|p| std::fs::read_to_string(p).ok());
-        if target_path.exists() {
-            let _ = std::fs::remove_dir_all(&target_path);
-        }
-        copy_dir_recursive(extracted_repo_dir, &target_path)?;
+        let staged_dir = temp_root.join("staged_repo");
+        copy_dir_recursive(extracted_repo_dir, &staged_dir)?;
+        replace_dir_atomically(&staged_dir, &target_path)?;
         refresh_repo_updated_json(&target_path, old_content.as_deref());
         Ok(target_path)
     })();
 
-    if temp_root.exists() {
-        let _ = std::fs::remove_dir_all(&temp_root);
-    }
     result
 }
 
@@ -414,4 +482,57 @@ pub fn reset_repo_dir(repos_dir: &Path, repo_url: Option<&str>) -> Result<(), St
         remove_folder_mapping(repos_dir, url);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod atomic_swap_tests {
+    use super::*;
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!("bgi-updater-{tag}-{}-{nonce}", std::process::id()))
+    }
+
+    #[test]
+    fn temp_dir_guard_cleans_on_drop_and_respects_disarm() {
+        let root = test_dir("guard");
+        let drop_target = root.join("remove_me");
+        let keep_target = root.join("keep_me");
+        std::fs::create_dir_all(&drop_target).unwrap();
+        std::fs::create_dir_all(&keep_target).unwrap();
+        {
+            let _g = TempDirGuard::new(drop_target.clone());
+        }
+        {
+            let mut g = TempDirGuard::new(keep_target.clone());
+            g.disarm();
+        }
+        assert!(!drop_target.exists());
+        assert!(keep_target.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replace_dir_atomically_preserves_old_on_failure_and_leaves_no_backup_on_success() {
+        let root = test_dir("swap");
+        let target = root.join("repo");
+        let missing = root.join("does_not_exist");
+        let new_dir = root.join("new_repo");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("version.txt"), "old").unwrap();
+
+        assert!(replace_dir_atomically(&missing, &target).is_err());
+        assert_eq!(std::fs::read_to_string(target.join("version.txt")).unwrap(), "old");
+
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::write(new_dir.join("version.txt"), "new").unwrap();
+        replace_dir_atomically(&new_dir, &target).unwrap();
+        assert_eq!(std::fs::read_to_string(target.join("version.txt")).unwrap(), "new");
+        assert!(!new_dir.exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

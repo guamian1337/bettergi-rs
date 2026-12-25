@@ -68,7 +68,25 @@ static GLOBAL: MiMalloc = MiMalloc;
 static GLOBAL: std::alloc::System = std::alloc::System;
 
 const OVERLAY_SYNC_TIMER_ID: usize = 9001;
-const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\BetterGI_RS_SingleInstance";
+
+fn single_instance_mutex_name(data_root: &std::path::Path) -> String {
+    let canonical = std::fs::canonicalize(data_root).unwrap_or_else(|_| data_root.to_path_buf());
+    let mut norm = canonical.to_string_lossy().replace('/', "\\");
+    if let Some(stripped) = norm.strip_prefix("\\\\?\\") {
+        norm = stripped.to_string();
+    }
+    while norm.len() > 3 && norm.ends_with('\\') {
+        norm.pop();
+    }
+    let lowered = norm.to_ascii_lowercase();
+    // FNV-1a 64-bit hash: stable across runs & Rust versions.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in lowered.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("Local\\BetterGI_RS_SingleInstance_{hash:016x}")
+}
 
 struct SingleInstanceGuard(HANDLE);
 
@@ -205,14 +223,15 @@ fn main() {
 
     let cli = parse_cli_args();
     config_store::init_data_dir(cli.profile.as_deref(), cli.data_dir.as_deref());
-    let (_single_instance, single_instance_err) = if !config_store::has_custom_data_dir() {
-        match acquire_single_instance_mutex(SINGLE_INSTANCE_MUTEX_NAME) {
+    let mutex_name = single_instance_mutex_name(&config_store::data_root());
+    let (_single_instance, single_instance_err) =
+        match acquire_single_instance_mutex(&mutex_name) {
             SingleInstanceResult::Acquired(guard) => (Some(guard), None),
             SingleInstanceResult::AlreadyExists => {
                 unsafe {
                     let _ = MessageBoxW(
                         None,
-                        w!("BetterGI-RS 已在运行中，请查看系统托盘图标。\n如需多开，请传入 --profile 或 --data-dir 参数。"),
+                        w!("当前数据目录已有 BetterGI-RS 实例在运行中，请查看系统托盘图标。\n如需多开，请传入不同的 --profile 或 --data-dir 参数。"),
                         w!("BetterGI-RS"),
                         MB_OK | MB_ICONINFORMATION,
                     );
@@ -220,10 +239,7 @@ fn main() {
                 return;
             }
             SingleInstanceResult::Error(err) => (None, Some(err)),
-        }
-    } else {
-        (None, None)
-    };
+        };
     config_store::ensure_app_directories_and_migrate();
     let persisted_config_path = config_store::config_path();
     let (initial_config, config_load_error) =
@@ -918,6 +934,15 @@ mod mask_hud_tests {
             acquire_single_instance_mutex(&name),
             SingleInstanceResult::Acquired(_)
         ));
+    }
+
+    #[test]
+    fn single_instance_mutex_name_isolates_distinct_profiles_and_normalizes_separators() {
+        let a1 = single_instance_mutex_name(std::path::Path::new(r"D:\bgi\profiles\acc1\"));
+        let a2 = single_instance_mutex_name(std::path::Path::new("d:/bgi/profiles/ACC1"));
+        let b = single_instance_mutex_name(std::path::Path::new(r"D:\bgi\profiles\acc2"));
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b);
     }
 }
 mod script_host;

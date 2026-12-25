@@ -366,13 +366,28 @@ pub(crate) fn run_use_redeem_code(
     Ok(redeemed)
 }
 
-/// 定位 `AutoBoss` 路径目录，并可按名称返回传送点（若存在 `tp.json` 对应点位或 Boss 路径文件）。
+/// 定位 `AutoBoss` 路径文件（对齐 C# `AutoBoss/Assets/Pathing` 平铺布局：`<boss_name>前往.json`，
+/// 特殊 Boss 回退 `<boss_name>强制传送.json`；跳过 `*键鼠前往.json` 宏文件；兼容旧式子目录）。
 fn find_boss_path_files(assets_dir: &Path, boss_name: &str) -> Vec<PathBuf> {
-    let dir = resolve_game_task_dir(assets_dir)
+    let boss_name = boss_name.trim();
+    if boss_name.is_empty() {
+        return Vec::new();
+    }
+    let base = resolve_game_task_dir(assets_dir)
         .join("AutoBoss")
         .join("Assets")
-        .join("Pathing")
-        .join(boss_name);
+        .join("Pathing");
+
+    let primary = base.join(format!("{boss_name}前往.json"));
+    if primary.is_file() {
+        return vec![primary];
+    }
+    let force_tp = base.join(format!("{boss_name}强制传送.json"));
+    if force_tp.is_file() {
+        return vec![force_tp];
+    }
+
+    let dir = base.join(boss_name);
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
@@ -380,9 +395,13 @@ fn find_boss_path_files(assets_dir: &Path, boss_name: &str) -> Vec<PathBuf> {
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| {
-            p.extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| !n.contains("键鼠"))
         })
         .collect();
     files.sort();
@@ -1131,5 +1150,33 @@ mod tests {
         assert!(run_one_dragon_shell("cmd.exe", "echo hi & whoami").is_err());
         assert!(run_one_dragon_shell("foo|bar", "").is_err());
         assert!(run_one_dragon_shell("foo\nbar", "").is_err());
+    }
+
+    #[test]
+    fn find_boss_path_files_matches_builtin_flat_assets() {
+        let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        for boss in [
+            "急冻树",
+            "无相之火",
+            "兆载永劫龙兽",
+            "纯水精灵",
+            "超重型陆巡舰·机动战垒",
+            "蕴光月守宫",
+        ] {
+            let paths = find_boss_path_files(&assets_dir, boss);
+            assert!(
+                !paths.is_empty(),
+                "未找到 Boss「{boss}」的内置路线文件"
+            );
+            let name = paths[0].file_name().and_then(|s| s.to_str()).unwrap_or("");
+            assert!(
+                !name.contains("键鼠"),
+                "不得将键鼠宏作为寻路 JSON 返回: {name}"
+            );
+            bgi_pathing::load_path_file(&paths[0])
+                .unwrap_or_else(|e| panic!("解析 Boss 路线失败 {}: {e}", paths[0].display()));
+        }
+        assert!(find_boss_path_files(&assets_dir, "").is_empty());
+        assert!(find_boss_path_files(&assets_dir, "不存在的Boss").is_empty());
     }
 }

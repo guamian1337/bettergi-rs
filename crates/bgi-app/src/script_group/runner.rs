@@ -598,18 +598,20 @@ impl GroupRunner {
 
     /// 解析 Pathing 项目到实际文件：优先 folder/name 拼接，再尝试直接文件名。
     fn resolve_pathing(&self, relative: &str) -> Result<String, String> {
+        let safe_rel = bgi_script::safe_relative(relative)
+            .ok_or_else(|| format!("非法路径文件引用: {relative}"))?;
         // 路径根目录来自 config；这里通过 store 目录反推 user 目录再取配置不现实，
         // 因此由 core 侧注入 base 目录（见 set_pathing_root）。
         let root = self
             .pathing_root
             .as_deref()
             .ok_or_else(|| "未设置路径根目录".to_string())?;
-        let candidate = Path::new(root).join(relative);
+        let candidate = Path::new(root).join(&safe_rel);
         if candidate.exists() {
             return Ok(candidate.to_string_lossy().to_string());
         }
         // 尝试在根目录下递归查找同名文件
-        let file_name = Path::new(relative)
+        let file_name = safe_rel
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(relative);
@@ -725,3 +727,33 @@ pub enum Step {
 }
 
 pub(super) const STANDALONE_JS_SETTINGS_FILE: &str = "settings.user.json";
+
+#[cfg(test)]
+mod pathing_resolve_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_pathing_rejects_traversal_and_absolute_paths() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("bgi-runner-path-{}-{nonce}", std::process::id()));
+        let pathing = root.join("AutoPathing");
+        let outside = root.join("outside.json");
+        let inside = pathing.join("蒙德/route.json");
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, "{}").unwrap();
+        std::fs::write(&inside, "{}").unwrap();
+
+        let mut runner = GroupRunner::new(&root);
+        runner.set_pathing_root(pathing.to_string_lossy().into_owned());
+        assert!(runner.resolve_pathing("../outside.json").is_err());
+        assert!(runner.resolve_pathing("C:/Windows/win.ini").is_err());
+        assert_eq!(
+            PathBuf::from(runner.resolve_pathing("蒙德/route.json").unwrap()),
+            inside
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

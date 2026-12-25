@@ -28,22 +28,40 @@ pub fn sanitize_profile_name(name: &str) -> String {
     }
 }
 
+/// Resolves per-instance data root against `app_root`.
+/// Relative `--data-dir` / `BGI_DATA_DIR` values are anchored to `app_root` instead of process CWD.
+fn resolve_data_root(
+    base_app_root: &Path,
+    profile: Option<&str>,
+    data_dir: Option<&str>,
+    env_data_dir: Option<&str>,
+) -> (PathBuf, bool) {
+    let anchor = |raw: &str| {
+        let p = PathBuf::from(raw.trim());
+        if p.is_absolute() {
+            p
+        } else {
+            base_app_root.join(p)
+        }
+    };
+    if let Some(dir) = data_dir.filter(|s| !s.trim().is_empty()) {
+        (anchor(dir), true)
+    } else if let Some(dir) = env_data_dir.filter(|s| !s.trim().is_empty()) {
+        (anchor(dir), true)
+    } else if let Some(name) = profile.filter(|s| !s.trim().is_empty()) {
+        let safe = sanitize_profile_name(name);
+        (base_app_root.join("profiles").join(&safe), true)
+    } else {
+        (base_app_root.to_path_buf(), false)
+    }
+}
+
 /// Initializes per-instance data root for `User/` and `log/`.
 /// Precedence: `--data-dir` > `BGI_DATA_DIR` > `--profile <name>` > `app_root()`.
 pub fn init_data_dir(profile: Option<&str>, data_dir: Option<&str>) {
-    let env_dir = std::env::var("BGI_DATA_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let (root, is_custom) = if let Some(dir) = data_dir.filter(|s| !s.trim().is_empty()) {
-        (PathBuf::from(dir.trim()), true)
-    } else if let Some(dir) = env_dir {
-        (PathBuf::from(dir.trim()), true)
-    } else if let Some(name) = profile.filter(|s| !s.trim().is_empty()) {
-        let safe = sanitize_profile_name(name);
-        (app_root().join("profiles").join(&safe), true)
-    } else {
-        (app_root(), false)
-    };
+    let env_dir = std::env::var("BGI_DATA_DIR").ok();
+    let (root, is_custom) =
+        resolve_data_root(&app_root(), profile, data_dir, env_dir.as_deref());
     let _ = DATA_ROOT.set(root);
     let _ = CUSTOM_DATA_DIR.set(is_custom);
 }
@@ -110,6 +128,47 @@ pub(crate) fn migrate_legacy_execution_records(user_dir: &Path, log_dir: &Path) 
     copy_dir_if_missing(&legacy_dir, &unified_dir);
 }
 
+fn migrate_legacy_user_dir(exe_dir: &Path, root: &Path, udir: &Path) {
+    if exe_dir == root {
+        return;
+    }
+    let legacy_user = exe_dir.join("User");
+    let new_cfg = udir.join("core_config.json");
+    if !legacy_user.is_dir() || new_cfg.exists() {
+        return;
+    }
+    for folder in [
+        "ScriptGroup",
+        "JsScript",
+        "KeyMouseScript",
+        "AutoFight",
+        "AutoPathing",
+        "AutoGeniusInvokation",
+        "Subscriptions",
+    ] {
+        copy_dir_if_missing(&legacy_user.join(folder), &udir.join(folder));
+    }
+    for file_name in ["core_config.json", "next_scheduled_task.json"] {
+        let src = legacy_user.join(file_name);
+        let dst = udir.join(file_name);
+        if src.is_file() && !dst.exists() {
+            let _ = fs::copy(&src, &dst);
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&legacy_user) {
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("pick_") && name.ends_with(".txt") {
+                let src = entry.path();
+                let dst = udir.join(&name);
+                if src.is_file() && !dst.exists() {
+                    let _ = fs::copy(&src, &dst);
+                }
+            }
+        }
+    }
+}
+
 pub fn ensure_app_directories_and_migrate() {
     let root = app_root();
     let udir = user_dir();
@@ -132,40 +191,48 @@ pub fn ensure_app_directories_and_migrate() {
     if !has_custom_data_dir()
         && let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
-        && exe_dir != root
     {
-        let legacy_user = exe_dir.join("User");
-        let new_cfg = udir.join("core_config.json");
-        if legacy_user.is_dir() && !new_cfg.exists() {
-            for folder in ["ScriptGroup", "JsScript", "KeyMouseScript", "AutoFight"] {
-                copy_dir_if_missing(&legacy_user.join(folder), &udir.join(folder));
-            }
-            let legacy_cfg = legacy_user.join("core_config.json");
-            if legacy_cfg.is_file() {
-                let _ = fs::copy(&legacy_cfg, &new_cfg);
-            }
+        migrate_legacy_user_dir(exe_dir, &root, &udir);
+    }
+}
+
+fn is_external_repo_or_csharp_path(raw: &str) -> bool {
+    Path::new(raw).components().any(|comp| match comp {
+        std::path::Component::Normal(s) => {
+            let lower = s.to_string_lossy().to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "better-genshin-impact" | "bettergi-scripts-list" | "bgi_publish"
+            )
+        }
+        _ => false,
+    })
+}
+
+fn sanitize_external_paths_with_roots(config: &mut CoreConfig, root: &Path, udir: &Path) {
+    let pathing_trimmed = config.pathing_dir.trim();
+    if pathing_trimmed.is_empty()
+        || is_external_repo_or_csharp_path(pathing_trimmed)
+        || !Path::new(pathing_trimmed).is_dir()
+    {
+        let own_pathing = udir.join("AutoPathing");
+        let _ = fs::create_dir_all(&own_pathing);
+        config.pathing_dir = own_pathing.to_string_lossy().into_owned();
+    }
+    let assets_trimmed = config.assets_dir.trim();
+    if assets_trimmed.is_empty()
+        || is_external_repo_or_csharp_path(assets_trimmed)
+        || !Path::new(assets_trimmed).is_dir()
+    {
+        let own_assets = root.join("assets");
+        if own_assets.is_dir() {
+            config.assets_dir = own_assets.to_string_lossy().into_owned();
         }
     }
 }
 
 pub fn sanitize_external_paths(config: &mut CoreConfig) {
-    let is_external = |p: &str| {
-        let lower = p.to_ascii_lowercase();
-        lower.contains("better-genshin-impact")
-            || lower.contains("bettergi-scripts-list")
-            || lower.contains("bgi_publish")
-    };
-    if config.pathing_dir.trim().is_empty() || is_external(&config.pathing_dir) {
-        let own_pathing = user_dir().join("AutoPathing");
-        let _ = fs::create_dir_all(&own_pathing);
-        config.pathing_dir = own_pathing.to_string_lossy().into_owned();
-    }
-    if config.assets_dir.trim().is_empty() || is_external(&config.assets_dir) {
-        let own_assets = app_root().join("assets");
-        if own_assets.is_dir() {
-            config.assets_dir = own_assets.to_string_lossy().into_owned();
-        }
-    }
+    sanitize_external_paths_with_roots(config, &app_root(), &user_dir());
 }
 
 pub fn load_config(path: &Path) -> Result<CoreConfig, String> {
@@ -406,5 +473,109 @@ mod tests {
             existing_today
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_data_root_anchors_relative_paths_to_app_root() {
+        let base = test_dir("anchor_root");
+        let (rel_cli, is_custom) = resolve_data_root(&base, None, Some("inst/a"), None);
+        assert!(is_custom);
+        assert_eq!(rel_cli, base.join("inst/a"));
+
+        let (rel_env, is_custom_env) = resolve_data_root(&base, None, None, Some("env_data"));
+        assert!(is_custom_env);
+        assert_eq!(rel_env, base.join("env_data"));
+
+        let abs_dir = base.join("abs_data");
+        let abs_str = abs_dir.to_string_lossy().into_owned();
+        let (abs_out, _) = resolve_data_root(&base, None, Some(&abs_str), None);
+        assert_eq!(abs_out, abs_dir);
+
+        let (default_out, default_custom) = resolve_data_root(&base, None, None, None);
+        assert!(!default_custom);
+        assert_eq!(default_out, base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_legacy_user_dir_copies_all_missing_dirs_and_files() {
+        let root = test_dir("legacy_user_migrate");
+        let exe_dir = root.join("target").join("debug");
+        let legacy_user = exe_dir.join("User");
+        let new_user = root.join("User");
+        for sub in [
+            "ScriptGroup",
+            "JsScript",
+            "KeyMouseScript",
+            "AutoFight",
+            "AutoPathing",
+            "AutoGeniusInvokation",
+            "Subscriptions",
+        ] {
+            fs::create_dir_all(legacy_user.join(sub)).unwrap();
+            fs::write(legacy_user.join(sub).join("keep.txt"), sub).unwrap();
+        }
+        fs::write(legacy_user.join("core_config.json"), "{}").unwrap();
+        fs::write(legacy_user.join("next_scheduled_task.json"), "{}").unwrap();
+        fs::write(legacy_user.join("pick_black_lists.txt"), "日落果\n").unwrap();
+        fs::write(legacy_user.join("pick_whitelist_mode_pick_lists.txt"), "薄荷\n").unwrap();
+
+        migrate_legacy_user_dir(&exe_dir, &root, &new_user);
+
+        for sub in [
+            "ScriptGroup",
+            "JsScript",
+            "KeyMouseScript",
+            "AutoFight",
+            "AutoPathing",
+            "AutoGeniusInvokation",
+            "Subscriptions",
+        ] {
+            assert_eq!(
+                fs::read_to_string(new_user.join(sub).join("keep.txt")).unwrap(),
+                sub
+            );
+        }
+        assert!(new_user.join("core_config.json").is_file());
+        assert!(new_user.join("next_scheduled_task.json").is_file());
+        assert!(new_user.join("pick_black_lists.txt").is_file());
+        assert!(new_user.join("pick_whitelist_mode_pick_lists.txt").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_external_paths_matches_components_and_recovers_missing_dirs() {
+        let root = test_dir("sanitize_paths");
+        let udir = root.join("User");
+        let own_assets = root.join("assets");
+        let custom_dir = root.join("my_better-genshin-impact_fork");
+        let custom_assets = root.join("my_bgi_publish_assets");
+        fs::create_dir_all(&own_assets).unwrap();
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::create_dir_all(&custom_assets).unwrap();
+
+        // 1) 目录名仅含子串但不是独立路径组件，且真实存在 -> 必须保留。
+        let mut cfg = CoreConfig::default();
+        cfg.pathing_dir = custom_dir.to_string_lossy().into_owned();
+        cfg.assets_dir = custom_assets.to_string_lossy().into_owned();
+        sanitize_external_paths_with_roots(&mut cfg, &root, &udir);
+        assert_eq!(cfg.pathing_dir, custom_dir.to_string_lossy());
+        assert_eq!(cfg.assets_dir, custom_assets.to_string_lossy());
+
+        // 2) 绿色目录搬移后原绝对路径不存在 -> 回退当前 app_root/user_dir。
+        cfg.pathing_dir = root.join("moved_away_pathing").to_string_lossy().into_owned();
+        cfg.assets_dir = root.join("moved_away_assets").to_string_lossy().into_owned();
+        sanitize_external_paths_with_roots(&mut cfg, &root, &udir);
+        assert_eq!(cfg.pathing_dir, udir.join("AutoPathing").to_string_lossy());
+        assert_eq!(cfg.assets_dir, own_assets.to_string_lossy());
+
+        // 3) 独立路径组件命中外部仓名 -> 即使目录存在也重置回自有目录。
+        let ext_dir = root.join("better-genshin-impact").join("AutoPathing");
+        fs::create_dir_all(&ext_dir).unwrap();
+        cfg.pathing_dir = ext_dir.to_string_lossy().into_owned();
+        sanitize_external_paths_with_roots(&mut cfg, &root, &udir);
+        assert_eq!(cfg.pathing_dir, udir.join("AutoPathing").to_string_lossy());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
