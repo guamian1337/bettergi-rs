@@ -131,6 +131,7 @@ pub enum CoreCommand {
         timeout_secs: u64,
     },
     SetTelemetryJsonlEnabled(bool),
+    SetDebugSaveWaypointScreenshots(bool),
     OpenTracesDir,
     SetAutoCookIntervalMs(u64),
     SetAutoCookStopOnRecover(bool),

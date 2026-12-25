@@ -492,6 +492,20 @@ pub(super) async fn try_handle(
             );
             Ok(())
         }
+        CoreCommand::SetDebugSaveWaypointScreenshots(enabled) => {
+            snapshot.config.debug_save_waypoint_screenshots = enabled;
+            crate::pathing_host::set_debug_save_waypoint_screenshots(enabled);
+            core.emit_log(
+                LogLevel::Info,
+                "Pathing",
+                if enabled {
+                    "已开启到达点位保存全屏截图（log/waypoints/）"
+                } else {
+                    "已关闭到达点位保存全屏截图"
+                },
+            );
+            Ok(())
+        }
         CoreCommand::OpenTracesDir => {
             let dir = crate::telemetry::open_traces_dir()?;
             core.emit_log(

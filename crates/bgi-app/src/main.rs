@@ -282,6 +282,9 @@ fn main() {
     {
         store.set_jsonl_enabled(true);
     }
+    pathing_host::set_debug_save_waypoint_screenshots(
+        initial_snapshot.config.debug_save_waypoint_screenshots,
+    );
     if let Some(error) = config_load_error {
         core_endpoint.emit_log(
             bgi_control::LogLevel::Error,

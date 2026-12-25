@@ -73,6 +73,16 @@ pub(crate) enum PathingEvent {
     },
 }
 
+static DEBUG_SAVE_WAYPOINT_SCREENSHOTS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_debug_save_waypoint_screenshots(enabled: bool) {
+    DEBUG_SAVE_WAYPOINT_SCREENSHOTS.store(enabled, Ordering::Release);
+}
+
+pub(crate) fn debug_save_waypoint_screenshots() -> bool {
+    DEBUG_SAVE_WAYPOINT_SCREENSHOTS.load(Ordering::Acquire)
+}
+
 pub(crate) struct CorePathingHost {
     pub task_id: u64,
     pub hwnd: isize,
@@ -1134,6 +1144,61 @@ impl PathingHost for CorePathingHost {
             current_index,
             total_points,
         });
+    }
+
+    fn on_waypoint_reached(
+        &mut self,
+        route_name: &str,
+        index: usize,
+        _total: usize,
+        x: f64,
+        y: f64,
+        action: &str,
+        kind: &str,
+    ) {
+        if !debug_save_waypoint_screenshots() {
+            return;
+        }
+        let frame = match self.capture_raw_frame() {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                self.on_log(
+                    LogLevel::Warn,
+                    format!("[调试] 点位 wp{index} ({kind}/{action}) 截图跳过：暂无可用帧"),
+                );
+                return;
+            }
+            Err(err) => {
+                self.on_log(
+                    LogLevel::Warn,
+                    format!("[调试] 点位 wp{index} ({kind}/{action}) 抓图失败: {err}"),
+                );
+                return;
+            }
+        };
+        match crate::logging::save_waypoint_image(
+            route_name,
+            index,
+            x,
+            y,
+            frame.width,
+            frame.height,
+            frame.format.is_bgr24(),
+            frame.data.as_slice(),
+        ) {
+            Ok(path) => {
+                self.on_log(
+                    LogLevel::Info,
+                    format!("[调试] 已保存点位 wp{index} 截图: {}", path.display()),
+                );
+            }
+            Err(err) => {
+                self.on_log(
+                    LogLevel::Warn,
+                    format!("[调试] 保存点位 wp{index} 截图失败: {err}"),
+                );
+            }
+        }
     }
 
     fn on_log(&mut self, level: LogLevel, message: String) {

@@ -462,6 +462,12 @@ export component SettingsPage inherits VerticalLayout {
                         checked <=> SettingsStore.telemetry-jsonl-enabled;
                         toggled(v) => { SettingsStore.toggle-telemetry(v); }
                     }
+                    BgiToggleRow {
+                        title: "到达点位保存全屏截图（调试）";
+                        description: "寻路每次到达点位时保存全屏 PNG 到 log/waypoints/，用于排查漏采";
+                        checked <=> SettingsStore.debug-save-waypoint-screenshots;
+                        toggled(v) => { SettingsStore.toggle-debug-waypoint-screenshots(v); }
+                    }
                     HorizontalLayout {
                         spacing: 8px;
                         alignment: end;

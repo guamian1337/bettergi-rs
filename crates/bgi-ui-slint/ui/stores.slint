@@ -318,6 +318,7 @@ export global SettingsStore {
     in-out property <int> map-zoom-wheel-speed-idx: 1;
     in-out property <bool> enable-e-skill-classify: false;
     in-out property <bool> telemetry-jsonl-enabled: false;
+    in-out property <bool> debug-save-waypoint-screenshots: false;
     in-out property <string> runtime-metrics-summary: "";
     in-out property <string> limit-reward-clicks: "30";
     in-out property <string> limit-reward-timeout: "30000";
@@ -343,6 +344,7 @@ export global SettingsStore {
     in-out property <string> notify-telegram-chat-id: "";
     callback save-general-settings();
     callback toggle-telemetry(bool);
+    callback toggle-debug-waypoint-screenshots(bool);
     callback open-traces-dir();
     callback export-diagnostic-bundle();
     callback save-task-limits();

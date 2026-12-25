@@ -129,6 +129,103 @@ pub fn failed_dir_path() -> PathBuf {
     log_dir_path().join("failed")
 }
 
+pub fn waypoints_dir_path() -> PathBuf {
+    log_dir_path().join("waypoints")
+}
+
+/// 清洗用于文件名的路线名称（保留中文/字母数字/下划线/连字符，替换 Windows 非法字符）。
+pub fn sanitize_filename_component(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', ' ', '_']);
+    if trimmed.is_empty() {
+        "route".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Saves a full-screen debug PNG on waypoint arrival into `data_root()/log/waypoints/`.
+#[allow(clippy::too_many_arguments)]
+pub fn save_waypoint_image(
+    route_name: &str,
+    waypoint_index: usize,
+    x: f64,
+    y: f64,
+    width: u32,
+    height: u32,
+    is_bgr24: bool,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    save_waypoint_image_in_dir(
+        &waypoints_dir_path(),
+        route_name,
+        waypoint_index,
+        x,
+        y,
+        width,
+        height,
+        is_bgr24,
+        bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_waypoint_image_in_dir(
+    dir: &Path,
+    route_name: &str,
+    waypoint_index: usize,
+    x: f64,
+    y: f64,
+    width: u32,
+    height: u32,
+    is_bgr24: bool,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    if width == 0 || height == 0 {
+        return Err(format!("无效分辨率 {width}x{height}，跳过保存"));
+    }
+    let bpp = if is_bgr24 { 3 } else { 4 };
+    let expected = (width as usize) * (height as usize) * bpp;
+    if bytes.len() < expected {
+        return Err(format!(
+            "像素缓冲不足 ({width}x{height} bpp={bpp}, 期望 {expected}, 实际 {})",
+            bytes.len()
+        ));
+    }
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("创建点位截图目录失败 ({}): {e}", dir.display()))?;
+    let st = unsafe { GetLocalTime() };
+    let safe_route = sanitize_filename_component(route_name);
+    let filename = format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}_{:03}-{safe_route}-wp{waypoint_index}-{x:.0}_{y:.0}.png",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
+    );
+    let path = dir.join(filename);
+    let px_count = (width as usize) * (height as usize);
+    let mut rgb = Vec::with_capacity(px_count * 3);
+    for px in bytes[..expected].chunks_exact(bpp) {
+        rgb.push(px[2]);
+        rgb.push(px[1]);
+        rgb.push(px[0]);
+    }
+    let img = RgbImage::from_raw(width, height, rgb)
+        .ok_or_else(|| format!("构建 PNG 图像失败 ({width}x{height})"))?;
+    img.save(&path)
+        .map_err(|e| format!("保存点位截图出错 ({}): {e}", path.display()))?;
+    Ok(path)
+}
+
 /// Saves a failed CV/capture frame as RGB PNG into `<exe_dir>/log/failed/` and prunes old snapshots.
 pub fn save_failed_image(
     tag: &str,
@@ -837,6 +934,37 @@ mod tests {
         assert_eq!(logs[2].level, LogLevel::Error);
         assert_eq!(logs[2].target, "Core");
         assert_eq!(logs[2].message, "manual error");
+    }
+
+    #[test]
+    fn save_waypoint_image_sanitizes_name_and_writes_png() {
+        assert_eq!(sanitize_filename_component(r#"a/b:c*d?"e<f>g|h"#), "a_b_c_d__e_f_g_h");
+        assert_eq!(sanitize_filename_component("   "), "route");
+        let dir = std::env::temp_dir().join(format!(
+            "bgi-wp-shot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let bgr = vec![10u8, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        let path = save_waypoint_image_in_dir(
+            &dir,
+            "01/妖精绿艾:测试",
+            3,
+            4011.5,
+            10020.8,
+            2,
+            2,
+            true,
+            &bgr,
+        )
+        .expect("should write waypoint png");
+        assert!(path.is_file());
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(name.contains("01_妖精绿艾_测试-wp3-4012_10021.png"), "got {name}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

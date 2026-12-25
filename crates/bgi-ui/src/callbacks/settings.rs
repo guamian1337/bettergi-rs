@@ -91,6 +91,18 @@ pub(super) fn wire_settings(
     }
     {
         let st = state.clone();
+        window
+            .global::<SettingsStore>()
+            .on_toggle_debug_waypoint_screenshots(move |v| {
+                let mut st = super::try_borrow_state!(st, "settings.toggle_debug_waypoint_screenshots");
+                st.send_cmd_silent(
+                    "点位截图调试开关",
+                    CoreCommand::SetDebugSaveWaypointScreenshots(v),
+                );
+            });
+    }
+    {
+        let st = state.clone();
         window.global::<SettingsStore>().on_open_traces_dir(move || {
             let mut st = super::try_borrow_state!(st, "settings.open_traces_dir");
             st

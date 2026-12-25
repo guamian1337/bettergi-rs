@@ -104,6 +104,9 @@ pub struct CoreConfig {
     /// 全量结构化因果遥测 JSONL 录制开关（默认关闭；失败因果树黑匣子始终自动导出）。
     #[serde(default)]
     pub telemetry_jsonl_enabled: bool,
+    /// 调试开关：寻路每次到达点位时保存全屏 PNG 到 `log/waypoints/`（默认关闭，零开销）。
+    #[serde(default)]
+    pub debug_save_waypoint_screenshots: bool,
     /// 失去焦点时自动激活游戏窗口（对齐 C# OtherConfig.RestoreFocusOnLostEnabled，
     /// 默认 false = 软暂停等待切回）。
     #[serde(default)]
@@ -313,6 +316,7 @@ impl Default for CoreConfig {
             auto_fight_strategy: String::new(),
             auto_fight: AutoFightConfig::default(),
             telemetry_jsonl_enabled: false,
+            debug_save_waypoint_screenshots: false,
             restore_focus_on_lost: false,
             auto_cook_interval_ms: default_auto_cook_interval(),
             auto_cook_stop_on_recover: true,

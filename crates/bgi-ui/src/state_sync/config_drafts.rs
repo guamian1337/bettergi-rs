@@ -488,6 +488,14 @@ pub(super) fn hydrate_config_drafts(w: &AppWindow, cfg: &CoreConfig, prev: Optio
             w.global::<SettingsStore>().set_telemetry_jsonl_enabled(cfg.telemetry_jsonl_enabled);
         }
     );
+    sync_field!(
+        prev,
+        |p: &CoreConfig| p.debug_save_waypoint_screenshots != cfg.debug_save_waypoint_screenshots,
+        {
+            w.global::<SettingsStore>()
+                .set_debug_save_waypoint_screenshots(cfg.debug_save_waypoint_screenshots);
+        }
+    );
 
     sync_field!(prev, |p: &CoreConfig| p.task_limits != cfg.task_limits, {
         w.global::<SettingsStore>().set_limit_reward_clicks(SharedString::from(

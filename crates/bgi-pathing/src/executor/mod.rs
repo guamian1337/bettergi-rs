@@ -298,6 +298,19 @@ pub trait PathingHost {
     fn release_all_keys(&mut self);
     fn on_progress(&mut self, current_index: usize, total_points: usize);
     fn on_checkpoint(&mut self, _checkpoint: &PathingCheckpoint) {}
+    /// 每次到达点位时触发（用于调试保存全屏截图；默认空实现零开销）。
+    #[allow(clippy::too_many_arguments)]
+    fn on_waypoint_reached(
+        &mut self,
+        _route_name: &str,
+        _index: usize,
+        _total: usize,
+        _x: f64,
+        _y: f64,
+        _action: &str,
+        _kind: &str,
+    ) {
+    }
     fn on_log(&mut self, level: LogLevel, message: String);
     /// 当前寻路/传送目标场景地图名（如 `"Teyvat"` / `"Enkanomiya"` / `"TheChasm"` 等）。
     fn active_map_name(&self) -> &str {
@@ -478,6 +491,15 @@ impl PathExecutor {
                         break;
                     }
                     wp_span.record("ok", true);
+                    guard.host.on_waypoint_reached(
+                        task_name,
+                        item.index + 1,
+                        total,
+                        wp.x,
+                        wp.y,
+                        wp.action.as_deref().unwrap_or(""),
+                        wp.waypoint_type.as_str(),
+                    );
                     seg_prev_meta = Some((wp.waypoint_type.clone(), wp.action.clone()));
                 }
                 match outcome {
