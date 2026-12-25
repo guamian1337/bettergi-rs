@@ -240,17 +240,6 @@ pub(super) async fn try_handle(
             );
             Ok(())
         }
-        CoreCommand::SetMapGrayMode(mode) => {
-            ensure_task_inactive(snapshot)?;
-            let _ = mode;
-            snapshot.config.map_gray_mode = "sparse".to_string();
-            core.emit_log(
-                LogLevel::Info,
-                "Config",
-                "小地图灰度图已统一为 0.5x 稀疏 LZ4 瓦片模式，旧模式设置已忽略".to_string(),
-            );
-            Ok(())
-        }
         CoreCommand::SetUiRenderMode(mode) => {
             let normalized = mode.trim().to_ascii_lowercase();
             if !matches!(normalized.as_str(), "auto" | "gpu" | "cpu") {

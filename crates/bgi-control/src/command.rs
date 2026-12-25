@@ -133,7 +133,6 @@ pub enum CoreCommand {
     SetAssetsDir(String),
     SetPreferredProcess(String),
     SetRestoreFocusOnLost(bool),
-    SetMapGrayMode(String),
     SetUiRenderMode(String),
     SetWgcReadbackMode(String),
     SetOcrBackend(String),

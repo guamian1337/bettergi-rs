@@ -114,9 +114,6 @@ pub struct CoreConfig {
     pub auto_cook_stop_on_recover: bool,
     #[serde(default = "default_auto_cook_timeout")]
     pub auto_cook_timeout_ms: u64,
-    /// 已弃用，保留字段仅用于平滑兼容旧配置文件反序列化（内部已统一为 0.5x 稀疏瓦片）。
-    #[serde(default = "default_map_gray_mode")]
-    pub map_gray_mode: String,
     /// 界面渲染模式："auto"=本地 GPU (`winit-skia`) / RDP 远程会话 CPU (`winit-skia-software`)（默认），
     /// "gpu"=强制 GPU (`winit-skia`)，"cpu"=强制 CPU 软件渲染 (`winit-skia-software`)。
     /// 环境变量 `SLINT_BACKEND` 优先级高于此配置，修改后需重启生效。
@@ -266,10 +263,6 @@ fn default_auto_cook_timeout() -> u64 {
     120_000
 }
 
-fn default_map_gray_mode() -> String {
-    "sparse".to_string()
-}
-
 fn default_ui_render_mode() -> String {
     "auto".to_string()
 }
@@ -338,7 +331,6 @@ impl Default for CoreConfig {
             auto_cook_interval_ms: default_auto_cook_interval(),
             auto_cook_stop_on_recover: true,
             auto_cook_timeout_ms: default_auto_cook_timeout(),
-            map_gray_mode: default_map_gray_mode(),
             ui_render_mode: "auto".to_string(),
             wgc_readback_mode: "auto".to_string(),
             capture_delivery_mode: default_capture_delivery_mode(),
