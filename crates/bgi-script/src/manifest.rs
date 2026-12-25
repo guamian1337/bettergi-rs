@@ -149,9 +149,8 @@ pub fn safe_relative(relative: &str) -> Option<PathBuf> {
 }
 
 /// 一个 `settings.json` 控件。
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 #[serde(default, rename_all = "snake_case")]
-#[derive(Default)]
 pub struct SettingsControl {
     pub name: String,
     #[serde(rename = "type")]
@@ -159,12 +158,16 @@ pub struct SettingsControl {
     pub label: String,
     pub default: Option<Value>,
     pub options: Vec<String>,
+    /// `cascade-select` 二级联动选项映射（父选项 → 子选项列表）。
+    #[serde(alias = "cascadeOptions")]
+    pub cascade_options: BTreeMap<String, Vec<String>>,
 }
 
 impl SettingsControl {
     /// 按 C# 的语义推导默认值：
     /// `input-text` → `default` 或空串；`select` → `default`（须在 options 内）或第一项；
-    /// `checkbox` → `default` 或 false；`multi-checkbox` → `default` 或空数组；`separator` 无值。
+    /// `checkbox` → `default` 或 false；`multi-checkbox` → `default` 或空数组；
+    /// `cascade-select` → `default` 或首个父选项；`separator` 无值。
     pub fn default_value(&self) -> Option<Value> {
         match self.control_type.as_str() {
             "input-text" => Some(self.default.clone().unwrap_or(Value::String(String::new()))),
@@ -192,6 +195,19 @@ impl SettingsControl {
                     .clone()
                     .filter(|v| v.is_array())
                     .unwrap_or_else(|| Value::Array(Vec::new())),
+            ),
+            "cascade-select" => Some(
+                self.default
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .map(|s| Value::String(s.to_string()))
+                    .or_else(|| {
+                        self.cascade_options
+                            .keys()
+                            .next()
+                            .map(|k| Value::String(k.clone()))
+                    })
+                    .unwrap_or_else(|| Value::String(String::new())),
             ),
             "separator" => None,
             other => {
@@ -262,6 +278,27 @@ mod tests {
         assert_eq!(manifest.bgi_version.as_deref(), Some("0.46.0"));
         assert!(!manifest.allow_js_notification);
         assert_eq!(manifest.authors[0].name, "mno");
+    }
+
+    #[test]
+    fn parses_separator_multi_checkbox_and_cascade_select_controls() {
+        let json = r#"[
+  { "type": "separator", "label": "基础配置" },
+  { "name": "targets", "type": "multi-checkbox", "label": "目标", "options": ["A", "B", "C"], "default": ["A", "C"] },
+  { "name": "region", "type": "cascade-select", "label": "区域", "cascade_options": { "蒙德": ["星落湖", "风起地"], "璃月": ["璃月港"] }, "default": "璃月" }
+]"#;
+        let controls = parse_settings_ui(json).unwrap();
+        assert_eq!(controls.len(), 3);
+        assert_eq!(controls[0].control_type, "separator");
+        assert_eq!(controls[0].default_value(), None);
+        assert_eq!(controls[1].control_type, "multi-checkbox");
+        assert_eq!(controls[1].options, vec!["A", "B", "C"]);
+        assert_eq!(controls[2].control_type, "cascade-select");
+        assert_eq!(controls[2].cascade_options["蒙德"], vec!["星落湖", "风起地"]);
+        let defaults = settings_defaults(&controls);
+        assert!(!defaults.contains_key(""));
+        assert_eq!(defaults["targets"], serde_json::json!(["A", "C"]));
+        assert_eq!(defaults["region"], serde_json::json!("璃月"));
     }
 
     #[test]

@@ -160,6 +160,8 @@ pub(super) async fn run_core_loop(
 
     let repos_dir = crate::config_store::repos_dir();
     let (repo_tx, mut repo_rx) = mpsc::unbounded_channel::<RepoAsyncResult>();
+    let (repo_progress_tx, mut repo_progress_rx) = mpsc::unbounded_channel::<String>();
+    let repo_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
         let rdir = repos_dir.clone();
         let udir = user_dir.clone();
@@ -453,6 +455,13 @@ pub(super) async fn run_core_loop(
                 core.publish_snapshot(Arc::new(snapshot.clone()));
                 SelectAction::None
             }
+            Some(progress_msg) = repo_progress_rx.recv() => {
+                if snapshot.repo_catalog.updating {
+                    snapshot.repo_catalog.progress_text = progress_msg;
+                    core.publish_snapshot(Arc::new(snapshot.clone()));
+                }
+                SelectAction::None
+            }
             Some((scanned_dir, scanned_paths, elapsed_ms)) = path_scan_rx.recv() => {
                 if scanned_dir == snapshot.config.pathing_dir {
                     snapshot.paths = scanned_paths;
@@ -513,6 +522,8 @@ pub(super) async fn run_core_loop(
                         &user_dir,
                         &repos_dir,
                         &repo_tx,
+                        &repo_progress_tx,
+                        &repo_cancel,
                         &mut group_runner,
                         &mut km_recorder,
                         &persisted_config_path,

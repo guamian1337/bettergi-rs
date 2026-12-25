@@ -30,6 +30,8 @@ pub(super) async fn handle_import_dir(
         user_dir,
         repos_dir,
         repo_tx,
+        repo_progress_tx,
+        repo_cancel,
         group_runner,
         km_recorder,
         persisted_config_path,

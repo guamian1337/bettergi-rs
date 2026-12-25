@@ -83,7 +83,11 @@ pub(crate) fn group_command_action(cmd: &CoreCommand) -> Option<String> {
                         Some(format!("remove:{group}/{index}"))
                     }
                     CoreCommand::SetScriptRepoConfig(_) => Some("set_repo_cfg".to_string()),
+                    CoreCommand::SetRepoDeleteLocalOnUnsub(_) => {
+                        Some("set_repo_delete_local".to_string())
+                    }
                     CoreCommand::UpdateScriptRepo => Some("update_repo".to_string()),
+                    CoreCommand::CancelUpdateCenterRepo => Some("cancel_update_repo".to_string()),
                     CoreCommand::BrowseImportRepoZip => Some("browse_import_repo_zip".to_string()),
                     CoreCommand::ImportRepoZip { .. } => Some("import_repo_zip".to_string()),
                     CoreCommand::ResetScriptRepo => Some("reset_repo".to_string()),
@@ -118,6 +122,8 @@ pub(super) struct GroupCommandCtx<'a> {
     pub(super) user_dir: &'a PathBuf,
     pub(super) repos_dir: &'a PathBuf,
     pub(super) repo_tx: &'a mpsc::UnboundedSender<RepoAsyncResult>,
+    pub(super) repo_progress_tx: &'a mpsc::UnboundedSender<String>,
+    pub(super) repo_cancel: &'a Arc<std::sync::atomic::AtomicBool>,
     pub(super) group_runner: &'a mut GroupRunner,
     pub(super) km_recorder: &'a mut crate::quick_tasks::KeyMouseRecorder,
     pub(super) persisted_config_path: &'a PathBuf,
@@ -147,6 +153,8 @@ pub(super) async fn handle_group_command(
     user_dir: &PathBuf,
     repos_dir: &PathBuf,
     repo_tx: &mpsc::UnboundedSender<RepoAsyncResult>,
+    repo_progress_tx: &mpsc::UnboundedSender<String>,
+    repo_cancel: &Arc<std::sync::atomic::AtomicBool>,
     group_runner: &mut GroupRunner,
     km_recorder: &mut crate::quick_tasks::KeyMouseRecorder,
     persisted_config_path: &PathBuf,
@@ -173,6 +181,8 @@ pub(super) async fn handle_group_command(
         user_dir,
         repos_dir,
         repo_tx,
+        repo_progress_tx,
+        repo_cancel,
         group_runner,
         km_recorder,
         persisted_config_path,
@@ -193,6 +203,8 @@ pub(super) async fn handle_group_command(
         }
         CoreCommand::StartJsScript { .. }
         | CoreCommand::StartKeyMouseScript { .. }
+        | CoreCommand::RenameKeyMouseScript { .. }
+        | CoreCommand::DeleteKeyMouseScript { .. }
         | CoreCommand::StartKeyMouseRecording
         | CoreCommand::StopKeyMouseRecording { .. }
         | CoreCommand::StartOneDragon(_)
@@ -209,6 +221,7 @@ pub(super) async fn handle_group_command(
         | CoreCommand::AddScriptGroupProject { .. }
         | CoreCommand::BatchAddScriptGroupProjects { .. }
         | CoreCommand::ToggleScriptGroupProject { .. }
+        | CoreCommand::SetAllScriptGroupProjectsEnabled { .. }
         | CoreCommand::MoveScriptGroupProject { .. }
         | CoreCommand::UpdateScriptGroupProject { .. }
         | CoreCommand::UpdateScriptGroupOptions { .. }
@@ -216,6 +229,7 @@ pub(super) async fn handle_group_command(
         CoreCommand::OpenReposDir
         | CoreCommand::SetScriptRepoConfig(_)
         | CoreCommand::UpdateScriptRepo
+        | CoreCommand::CancelUpdateCenterRepo
         | CoreCommand::BrowseImportRepoZip
         | CoreCommand::ImportRepoZip { .. }
         | CoreCommand::ResetScriptRepo

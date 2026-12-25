@@ -30,6 +30,8 @@ pub(super) async fn handle_repo(
         user_dir,
         repos_dir,
         repo_tx,
+        repo_progress_tx,
+        repo_cancel,
         group_runner,
         km_recorder,
         persisted_config_path,
@@ -79,21 +81,40 @@ pub(super) async fn handle_repo(
             });
             Ok(())
         }
+        CoreCommand::CancelUpdateCenterRepo => {
+            repo_cancel.store(true, std::sync::atomic::Ordering::Release);
+            if snapshot.repo_catalog.updating {
+                snapshot.repo_catalog.progress_text = "正在取消仓库更新...".to_string();
+                core.emit_log(LogLevel::Info, "ScriptRepo", "已请求取消脚本仓库更新");
+            }
+            Ok(())
+        }
         CoreCommand::UpdateScriptRepo => {
             if snapshot.repo_catalog.updating {
                 return Err("仓库正在更新中，请稍候".to_string());
             }
             let url = crate::script_repo::resolve_repo_url(&snapshot.config.script_repo)
                 .ok_or_else(|| "请先在脚本仓库页面填写有效的自定义仓库 URL".to_string())?;
+            repo_cancel.store(false, std::sync::atomic::Ordering::Release);
             snapshot.repo_catalog.updating = true;
-            snapshot.repo_catalog.progress_text = "正在拉取脚本仓库索引...".to_string();
+            snapshot.repo_catalog.progress_text = "正在连接脚本仓库...".to_string();
             let rdir = repos_dir.clone();
             let udir = user_dir.clone();
             let cfg = snapshot.config.script_repo.clone();
             let rtx = repo_tx.clone();
+            let ptx = repo_progress_tx.clone();
+            let cancel_flag = Arc::clone(repo_cancel);
             tokio::spawn(async move {
                 let res = tokio::task::spawn_blocking(move || {
-                    let upd = crate::script_repo::updater::update_center_repo(&rdir, &url);
+                    let on_progress = |msg: &str| {
+                        let _ = ptx.send(msg.to_string());
+                    };
+                    let upd = crate::script_repo::updater::update_center_repo_with_progress(
+                        &rdir,
+                        &url,
+                        &cancel_flag,
+                        &on_progress,
+                    );
                     let cat = crate::script_repo::index::build_repo_catalog_snapshot(
                         &rdir,
                         &udir,

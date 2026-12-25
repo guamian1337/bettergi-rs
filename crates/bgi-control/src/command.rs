@@ -315,6 +315,7 @@ pub enum CoreCommand {
     SetScriptRepoConfig(ScriptRepoConfig),
     SetRepoDeleteLocalOnUnsub(bool),
     UpdateScriptRepo,
+    CancelUpdateCenterRepo,
     BrowseImportRepoZip,
     ImportRepoZip {
         path: String,
