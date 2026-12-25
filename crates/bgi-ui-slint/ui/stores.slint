@@ -52,11 +52,11 @@ export global RepoStore {
     callback subscribe-repo-dir(string); // path-key
     callback subscribe-entry(string);
     callback subscribe-entry-to-group(string, string);
-    callback unsubscribe-entry(string);
     callback toggle-repo-item-selected(string, bool);
     callback clear-repo-selection();
     callback batch-subscribe-selected(bool); // bool = also add to target group
     callback request-unsubscribe(string, string); // (rel-path, display-name)
+    callback request-unsubscribe-dir(string, string); // (path-key, display-name)
     callback confirm-unsubscribe(string, bool); // (rel-path, delete-local)
 }
 

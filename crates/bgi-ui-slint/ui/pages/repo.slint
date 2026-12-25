@@ -292,6 +292,16 @@ export component RepoPage inherits VerticalLayout {
                             y: (parent.height - self.height) / 2;
                         }
                         Rectangle { horizontal-stretch: 1; }
+                        if item.subscribed-count > 0 : BgiButton {
+                            label: "取消订阅";
+                            tooltip: "取消订阅此文件夹下的全部已订阅项";
+                            variant: ButtonVariant.ghost-danger;
+                            compact: true;
+                            enabled: !RepoStore.repo-updating;
+                            muted: !(dir-touch.has-hover || self.hovered);
+                            y: (parent.height - self.height) / 2;
+                            clicked => { RepoStore.request-unsubscribe-dir(item.path-key, item.name); }
+                        }
                         BgiButton {
                             label: "订阅";
                             tooltip: "订阅此文件夹下的全部内容";

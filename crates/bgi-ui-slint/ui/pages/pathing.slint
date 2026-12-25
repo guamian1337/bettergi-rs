@@ -1,6 +1,6 @@
 import { Theme, ButtonVariant, IconName } from "../theme.slint";
 import { PathingStore } from "../stores.slint";
-import { BgiButton, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiBadge, BgiEmptyState, BgiSearchInput, BgiIcon } from "../components.slint";
+import { BgiButton, BgiCollapsibleCard, BgiInputRow, BgiBadge, BgiEmptyState, BgiSearchInput, BgiIcon } from "../components.slint";
 import { ListView } from "std-widgets.slint";
 
 export component PathingPage inherits VerticalLayout {
@@ -13,11 +13,8 @@ export component PathingPage inherits VerticalLayout {
     spacing: 8px;
 
     BgiCollapsibleCard {
-        title: "路线目录与寻路选项";
-        subtitle: "循环 " + PathingStore.pathing-runs + " 次 · 间隔 " + PathingStore.pathing-loop-delay-ms + " 毫秒"
-                  + (PathingStore.pathing-auto-pick ? " · 寻路自动拾取" : "")
-                  + (PathingStore.pathing-wait-loading ? " · 传送等加载" : "")
-                  + (PathingStore.pathing-dir != "" ? (" · " + PathingStore.pathing-dir) : "");
+        title: "路线目录";
+        subtitle: PathingStore.pathing-dir != "" ? PathingStore.pathing-dir : "使用默认路线目录";
         expanded: false;
 
         BgiInputRow {
@@ -36,29 +33,6 @@ export component PathingPage inherits VerticalLayout {
             BgiButton { label: "导入路线"; compact: true; y: (parent.height - self.height) / 2; clicked => { PathingStore.browse-import-paths(); } }
             BgiButton { label: "刷新"; compact: true; has-icon: true; icon-name: IconName.refresh; y: (parent.height - self.height) / 2; clicked => { PathingStore.refresh-paths(); } }
             Rectangle { horizontal-stretch: 1; }
-        }
-
-        HorizontalLayout {
-            spacing: 16px;
-            BgiInputRow { width: 148px; label: "循环次数"; label-width: 68px; input-width: 72px; text <=> PathingStore.pathing-runs; edited(_) => { PathingStore.save-pathing-options(); } accepted(_) => { PathingStore.save-pathing-options(); } }
-            BgiInputRow { width: 186px; label: "间隔 (毫秒)"; label-width: 82px; input-width: 96px; text <=> PathingStore.pathing-loop-delay-ms; edited(_) => { PathingStore.save-pathing-options(); } accepted(_) => { PathingStore.save-pathing-options(); } }
-            Rectangle { horizontal-stretch: 1; }
-        }
-        VerticalLayout {
-            spacing: 4px;
-            max-width: 560px;
-            BgiToggleRow {
-                title: "传送后等待加载画面";
-                description: "传送锚点后自动等待白屏读条结束再开始移动";
-                checked <=> PathingStore.pathing-wait-loading;
-                toggled(_) => { PathingStore.save-pathing-options(); }
-            }
-            BgiToggleRow {
-                title: "寻路时启用自动拾取";
-                description: "跑图途经采集物与掉落物时自动触发拾取";
-                checked <=> PathingStore.pathing-auto-pick;
-                toggled(_) => { PathingStore.save-pathing-options(); }
-            }
         }
     }
 

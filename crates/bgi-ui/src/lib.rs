@@ -69,7 +69,6 @@ impl NavTab {
 pub(crate) enum PendingConfirmAction {
     DeleteGroup { name: String },
     ResetRepo,
-    UnsubscribeDeleteLocal { rel_path: String },
     ResetAllHotkeys,
     ArtifactSalvageExecute { max_star: u8 },
     BatchAddPathsToGroup {

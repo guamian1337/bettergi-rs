@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use bgi_control::{CoreCommand, ScriptRepoConfig};
+use bgi_control::{CoreCommand, RepoEntrySummary, ScriptRepoConfig};
 use slint::{ComponentHandle, SharedString};
 
 use crate::state_sync::sync_repo_entries_to_window;
@@ -279,50 +279,6 @@ pub(super) fn wire_repo(
     {
         let st = state.clone();
         let w_weak = window.as_weak();
-        window.global::<RepoStore>().on_unsubscribe_entry(move |rel_path| {
-            let path = rel_path.to_string();
-            let delete_local = w_weak
-                .upgrade()
-                .map(|w| w.global::<RepoStore>().get_repo_delete_local_on_unsub())
-                .unwrap_or(false);
-            if delete_local {
-                if let Some(w) = w_weak.upgrade() {
-                    let mut st = super::try_borrow_state!(st, "repo.unsubscribe_entry");
-                    open_confirm_dialog(
-                        &w,
-                        &mut st,
-                        PendingConfirmAction::UnsubscribeDeleteLocal {
-                            rel_path: path.clone(),
-                        },
-                        "确认取消订阅并删除本地文件",
-                        &format_unsubscribe_delete_msg(&path),
-                        "确认删除",
-                        true,
-                    );
-                }
-                return;
-            }
-            let mut st = super::try_borrow_state!(st, "repo.unsubscribe_entry");
-            if !st.pending_repo_paths.insert(path.clone()) {
-                return;
-            }
-            st.repo_pending_version = st.repo_pending_version.wrapping_add(1);
-            st.send_cmd(
-                "取消订阅",
-                CoreCommand::UnsubscribeRepoPaths {
-                    paths: vec![path],
-                    delete_local: false,
-                },
-            );
-            if let Some(w) = w_weak.upgrade() {
-                let snap = st.last_snapshot.clone();
-                sync_repo_entries_to_window(&w, &mut st, &snap, false);
-            }
-        });
-    }
-    {
-        let st = state.clone();
-        let w_weak = window.as_weak();
         window.global::<RepoStore>().on_toggle_repo_item_selected(move |rel_path, checked| {
             let path = rel_path.to_string();
             let mut st = super::try_borrow_state!(st, "repo.toggle_repo_item_selected");
@@ -428,30 +384,92 @@ pub(super) fn wire_repo(
     {
         let st = state.clone();
         let w_weak = window.as_weak();
-        window.global::<RepoStore>().on_confirm_unsubscribe(move |rel_path, delete_local| {
-            let path = rel_path.to_string();
+        window.global::<RepoStore>().on_request_unsubscribe_dir(move |path_key, display_name| {
+            let Some(w) = w_weak.upgrade() else { return };
+            let key = path_key.to_string();
+            let cat = w.global::<RepoStore>().get_repo_category_filter();
+            let count = {
+                let mut st = super::try_borrow_state!(st, "repo.request_unsubscribe_dir");
+                let paths = collect_subscribed_paths_in_dir(
+                    &st.last_snapshot.repo_catalog.entries,
+                    cat,
+                    &key,
+                );
+                if paths.is_empty() {
+                    st.set_toast(
+                        format!("目录「{}」下无已订阅条目", repo_dir_display_label(&key)),
+                        false,
+                    );
+                    return;
+                }
+                paths.len()
+            };
+            let delete_local = w.global::<RepoStore>().get_repo_delete_local_on_unsub();
+            let modal = w.global::<crate::ModalStore>();
+            modal.set_unsub_modal_rel_path(SharedString::from(format!("dir:{key}")));
+            modal.set_unsub_modal_name(SharedString::from(format!(
+                "{display_name}（共 {count} 项已订阅）"
+            )));
+            modal.set_unsub_modal_delete_local(delete_local);
+            modal.set_unsub_modal_open(true);
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<RepoStore>().on_confirm_unsubscribe(move |rel_path_or_dir, delete_local| {
+            let raw = rel_path_or_dir.to_string();
             let mut st = super::try_borrow_state!(st, "repo.confirm_unsubscribe");
-            if let Some(w) = w_weak.upgrade() {
+            let cat = if let Some(w) = w_weak.upgrade() {
                 w.global::<crate::ModalStore>().set_unsub_modal_open(false);
                 w.global::<RepoStore>().set_repo_delete_local_on_unsub(delete_local);
-            }
+                w.global::<RepoStore>().get_repo_category_filter()
+            } else {
+                0
+            };
             if st.last_snapshot.config.repo_delete_local_on_unsub != delete_local {
                 st.send_cmd_silent(
                     "保存取消订阅策略",
                     CoreCommand::SetRepoDeleteLocalOnUnsub(delete_local),
                 );
             }
-            if !st.pending_repo_paths.insert(path.clone()) {
-                return;
+            if let Some(dir_key) = raw.strip_prefix("dir:") {
+                let matched = collect_subscribed_paths_in_dir(
+                    &st.last_snapshot.repo_catalog.entries,
+                    cat,
+                    dir_key,
+                );
+                let paths: Vec<String> = matched
+                    .into_iter()
+                    .filter(|p| st.pending_repo_paths.insert(p.clone()))
+                    .collect();
+                if paths.is_empty() {
+                    return;
+                }
+                let count = paths.len();
+                let label = repo_dir_display_label(dir_key);
+                st.repo_pending_version = st.repo_pending_version.wrapping_add(1);
+                st.send_cmd_silent(
+                    "取消订阅",
+                    CoreCommand::UnsubscribeRepoPaths {
+                        paths,
+                        delete_local,
+                    },
+                );
+                st.set_toast(format!("正在取消订阅目录「{label}」下的 {count} 项..."), false);
+            } else {
+                if !st.pending_repo_paths.insert(raw.clone()) {
+                    return;
+                }
+                st.repo_pending_version = st.repo_pending_version.wrapping_add(1);
+                st.send_cmd(
+                    "取消订阅",
+                    CoreCommand::UnsubscribeRepoPaths {
+                        paths: vec![raw],
+                        delete_local,
+                    },
+                );
             }
-            st.repo_pending_version = st.repo_pending_version.wrapping_add(1);
-            st.send_cmd(
-                "取消订阅",
-                CoreCommand::UnsubscribeRepoPaths {
-                    paths: vec![path],
-                    delete_local,
-                },
-            );
             if let Some(w) = w_weak.upgrade() {
                 let snap = st.last_snapshot.clone();
                 sync_repo_entries_to_window(&w, &mut st, &snap, false);
@@ -460,6 +478,18 @@ pub(super) fn wire_repo(
     }
 
 
+}
+
+fn collect_subscribed_paths_in_dir(
+    entries: &[RepoEntrySummary],
+    cat: i32,
+    dir_key: &str,
+) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| e.subscribed && crate::state_sync::repo_entry_matches_dir_key(e, cat, dir_key))
+        .map(|e| e.rel_path.clone())
+        .collect()
 }
 
 fn repo_dir_display_label(key: &str) -> String {
@@ -497,15 +527,13 @@ fn normalize_repo_uri(uri: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn format_unsubscribe_delete_msg(path: &str) -> String {
-    format!("将取消订阅「{path}」并删除对应的本地文件，确定继续吗？")
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        format_unsubscribe_delete_msg, normalize_repo_uri, repo_channel_from_idx,
+        collect_subscribed_paths_in_dir, normalize_repo_uri, repo_channel_from_idx,
+        repo_dir_display_label,
     };
+    use bgi_control::RepoEntrySummary;
 
     #[test]
     fn repo_channel_from_idx_maps_known_and_fallback_channels() {
@@ -527,8 +555,51 @@ mod tests {
     }
 
     #[test]
-    fn format_unsubscribe_delete_msg_contains_path() {
-        assert!(format_unsubscribe_delete_msg("pathing/a.json").contains("pathing/a.json"));
+    fn collect_subscribed_paths_in_dir_scopes_only_subscribed_entries() {
+        let mk = |rel: &str, cat: &str, folder: &str, sub: bool| RepoEntrySummary {
+            rel_path: rel.to_string(),
+            category: cat.to_string(),
+            parent_folder: folder.to_string(),
+            name: rel.to_string(),
+            is_dir: false,
+            version: String::new(),
+            author: String::new(),
+            description: String::new(),
+            tags: Vec::new(),
+            last_updated: String::new(),
+            has_update: false,
+            subscribed: sub,
+        };
+        let entries = vec![
+            mk("pathing/蒙德/a.json", "Pathing", "蒙德", true),
+            mk("pathing/蒙德/b.json", "Pathing", "蒙德", false),
+            mk("pathing/蒙德/子夹/c.json", "Pathing", "蒙德/子夹", true),
+            mk("pathing/璃月/d.json", "Pathing", "璃月", true),
+            mk("js/AutoDaily", "JS", "", true),
+        ];
+
+        assert_eq!(
+            collect_subscribed_paths_in_dir(&entries, 0, "cat:pathing/蒙德"),
+            vec![
+                "pathing/蒙德/a.json".to_string(),
+                "pathing/蒙德/子夹/c.json".to_string(),
+            ]
+        );
+        assert_eq!(
+            collect_subscribed_paths_in_dir(&entries, 0, "cat:js"),
+            vec!["js/AutoDaily".to_string()]
+        );
+        assert_eq!(
+            collect_subscribed_paths_in_dir(&entries, 1, "蒙德"),
+            vec![
+                "pathing/蒙德/a.json".to_string(),
+                "pathing/蒙德/子夹/c.json".to_string(),
+            ]
+        );
+        assert!(collect_subscribed_paths_in_dir(&entries, 0, "cat:combat").is_empty());
+        assert_eq!(repo_dir_display_label("cat:pathing/蒙德"), "地图追踪/蒙德");
+        assert_eq!(repo_dir_display_label("cat:js"), "自动化脚本");
+        assert_eq!(repo_dir_display_label("蒙德"), "蒙德");
     }
 }
 

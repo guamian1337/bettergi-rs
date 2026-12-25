@@ -4,7 +4,7 @@ use std::rc::Rc;
 use bgi_control::{CoreCommand, GenshinStartConfig};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::state_sync::{sync_logs_to_window, sync_repo_entries_to_window};
+use crate::state_sync::sync_logs_to_window;
 use crate::{AppWindow, CommandPaletteItem, HomeStore, LogsStore, ModalStore, NavTab, ShellStore, PendingConfirmAction, Theme, UiState};
 use super::{
     build_auto_domain_config, build_auto_fight_config, build_one_dragon_config,
@@ -272,7 +272,7 @@ pub(super) fn wire_shell_and_home(
 
 fn handle_confirm_dialog_accept(
     st: &Rc<RefCell<UiState>>,
-    w_weak: &slint::Weak<AppWindow>,
+    _w_weak: &slint::Weak<AppWindow>,
     on_quit_cb: &Rc<dyn Fn()>,
     action: PendingConfirmAction,
 ) {
@@ -318,26 +318,6 @@ fn handle_confirm_dialog_accept(
                 },
             );
             st.set_toast(format!("已将 {count} 条路线批量加入合集「{group}」"), false);
-        }
-        PendingConfirmAction::UnsubscribeDeleteLocal { rel_path } => {
-            let mut st = super::try_borrow_state!(
-                st,
-                "shell.confirm_dialog_accept.unsubscribe_delete_local"
-            );
-            if st.pending_repo_paths.insert(rel_path.clone()) {
-                st.repo_pending_version = st.repo_pending_version.wrapping_add(1);
-                st.send_cmd(
-                    "取消订阅",
-                    CoreCommand::UnsubscribeRepoPaths {
-                        paths: vec![rel_path],
-                        delete_local: true,
-                    },
-                );
-                if let Some(w) = w_weak.upgrade() {
-                    let snap = st.last_snapshot.clone();
-                    sync_repo_entries_to_window(&w, &mut st, &snap, false);
-                }
-            }
         }
         PendingConfirmAction::ResetAllHotkeys => {
             let mut st = super::try_borrow_state!(
