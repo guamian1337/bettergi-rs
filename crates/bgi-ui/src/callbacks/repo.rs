@@ -72,7 +72,7 @@ pub(super) fn wire_repo(
         let w_weak = window.as_weak();
         window.global::<RepoStore>().on_subscribe_repo_dir(move |path_key| {
             let key = path_key.to_string();
-            let prefix = format!("{key}/");
+            let prefix_label = repo_dir_display_label(&key);
             let mut st = super::try_borrow_state!(st, "repo.subscribe_repo_dir");
             let cat = w_weak
                 .upgrade()
@@ -84,9 +84,8 @@ pub(super) fn wire_repo(
                 .entries
                 .iter()
                 .filter(|e| {
-                    crate::state_sync::repo_matches_category(e, cat)
-                        && !e.subscribed
-                        && (e.parent_folder == key || e.parent_folder.starts_with(&prefix))
+                    !e.subscribed
+                        && crate::state_sync::repo_entry_matches_dir_key(e, cat, &key)
                 })
                 .map(|e| e.rel_path.clone())
                 .collect();
@@ -95,19 +94,19 @@ pub(super) fn wire_repo(
                 .filter(|p| st.pending_repo_paths.insert(p.clone()))
                 .collect();
             if paths.is_empty() {
-                st.set_toast(format!("目录「{key}」下无未订阅条目"), false);
+                st.set_toast(format!("目录「{prefix_label}」下无未订阅条目"), false);
                 return;
             }
             let count = paths.len();
             st.repo_pending_version = st.repo_pending_version.wrapping_add(1);
             st.send_cmd_silent(
-                "整夹订阅",
+                "订阅",
                 CoreCommand::SubscribeRepoPaths {
                     paths,
                     add_to_group: None,
                 },
             );
-            st.set_toast(format!("正在订阅目录「{key}」下的 {count} 项..."), false);
+            st.set_toast(format!("正在订阅目录「{prefix_label}」下的 {count} 项..."), false);
             if let Some(w) = w_weak.upgrade() {
                 let snap = st.last_snapshot.clone();
                 sync_repo_entries_to_window(&w, &mut st, &snap, false);
@@ -461,6 +460,28 @@ pub(super) fn wire_repo(
     }
 
 
+}
+
+fn repo_dir_display_label(key: &str) -> String {
+    if let Some(rest) = key.strip_prefix("cat:") {
+        let (slug, sub) = match rest.split_once('/') {
+            Some((c, s)) => (c, Some(s)),
+            None => (rest, None),
+        };
+        let cat_name = match slug {
+            "pathing" => "地图追踪",
+            "js" => "自动化脚本",
+            "combat" => "战斗策略",
+            "tcg" => "七圣召唤",
+            other => other,
+        };
+        match sub {
+            Some(s) => format!("{cat_name}/{s}"),
+            None => cat_name.to_string(),
+        }
+    } else {
+        key.to_string()
+    }
 }
 
 fn repo_channel_from_idx(idx: i32) -> &'static str {

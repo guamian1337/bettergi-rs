@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bgi_control::{RepoEntrySummary, UiSnapshot};
-use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString};
 
 use crate::{AppWindow, RepoStore, RepoTreeRow, UiState};
 use super::{
@@ -52,24 +52,52 @@ enum RepoFlatItem {
     },
 }
 
+fn repo_category_group(raw: &str) -> (u8, &'static str, String) {
+    match ProjectKind::parse(raw) {
+        ProjectKind::Pathing => (0, "cat:pathing", "地图追踪".to_string()),
+        ProjectKind::Javascript => (1, "cat:js", "自动化脚本".to_string()),
+        ProjectKind::Combat => (2, "cat:combat", "战斗策略".to_string()),
+        ProjectKind::Tcg => (3, "cat:tcg", "七圣召唤".to_string()),
+        _ => (4, "cat:other", repo_category_label(raw).to_string()),
+    }
+}
+
+pub(crate) fn repo_entry_matches_dir_key(
+    e: &RepoEntrySummary,
+    cat_filter: i32,
+    dir_key: &str,
+) -> bool {
+    if !repo_matches_category(e, cat_filter) {
+        return false;
+    }
+    let norm_folder = e.parent_folder.replace('\\', "/");
+    if let Some(rest) = dir_key.strip_prefix("cat:") {
+        let (_, e_cat_key, _) = repo_category_group(e.category.as_str());
+        let (target_cat_slug, sub) = match rest.split_once('/') {
+            Some((c, s)) => (c, Some(s)),
+            None => (rest, None),
+        };
+        if format!("cat:{target_cat_slug}") != e_cat_key {
+            return false;
+        }
+        match sub {
+            None => true,
+            Some(sub_dir) => {
+                norm_folder == sub_dir || norm_folder.starts_with(&format!("{sub_dir}/"))
+            }
+        }
+    } else {
+        norm_folder == dir_key || norm_folder.starts_with(&format!("{dir_key}/"))
+    }
+}
+
 fn build_repo_flat_items(
     entries: &[RepoEntrySummary],
     indices: &[usize],
+    cat_filter: i32,
     expanded_dirs: &HashSet<String>,
     auto_expand: bool,
 ) -> Vec<RepoFlatItem> {
-    let mut root = RepoTreeNode::default();
-    for &idx in indices {
-        if let Some(e) = entries.get(idx) {
-            let parts: Vec<&str> = e
-                .parent_folder
-                .split(['/', '\\'])
-                .filter(|s| !s.is_empty())
-                .collect();
-            root.insert_leaf(&parts, idx);
-        }
-    }
-
     fn flatten(
         node: &RepoTreeNode,
         prefix: &str,
@@ -98,6 +126,52 @@ fn build_repo_flat_items(
         }
         for &entry_idx in &node.leaves {
             out.push(RepoFlatItem::Leaf { depth, entry_idx });
+        }
+    }
+
+    let group_by_category = !matches!(cat_filter, 1..=4);
+    if group_by_category {
+        let mut cat_buckets: BTreeMap<(u8, String, String), RepoTreeNode> = BTreeMap::new();
+        for &idx in indices {
+            if let Some(e) = entries.get(idx) {
+                let (order, key, label) = repo_category_group(e.category.as_str());
+                let parts: Vec<&str> = e
+                    .parent_folder
+                    .split(['/', '\\'])
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                cat_buckets
+                    .entry((order, key.to_string(), label))
+                    .or_default()
+                    .insert_leaf(&parts, idx);
+            }
+        }
+        let mut out = Vec::with_capacity(cat_buckets.len());
+        for ((_, cat_key, cat_label), node) in cat_buckets {
+            let expanded = auto_expand || expanded_dirs.contains(&cat_key);
+            out.push(RepoFlatItem::Dir {
+                depth: 0,
+                expanded,
+                child_count: node.total_leaves,
+                path_key: cat_key.clone(),
+                name: cat_label,
+            });
+            if expanded {
+                flatten(&node, &cat_key, 1, expanded_dirs, auto_expand, &mut out);
+            }
+        }
+        return out;
+    }
+
+    let mut root = RepoTreeNode::default();
+    for &idx in indices {
+        if let Some(e) = entries.get(idx) {
+            let parts: Vec<&str> = e
+                .parent_folder
+                .split(['/', '\\'])
+                .filter(|s| !s.is_empty())
+                .collect();
+            root.insert_leaf(&parts, idx);
         }
     }
 
@@ -493,6 +567,7 @@ pub(crate) fn sync_repo_entries_to_window(
     let rows = build_repo_flat_items(
         &snap.repo_catalog.entries,
         &indices,
+        cat,
         &st.expanded_repo_dirs,
         !query.is_empty(),
     );
@@ -628,38 +703,71 @@ mod tests {
     }
 
     #[test]
-    fn repo_tree_collapses_nested_dirs_and_auto_expands_on_search() {
+    fn repo_tree_groups_by_category_in_all_view_and_flattens_in_single_category() {
         let snap = sample_snapshot();
         let entries = &snap.repo_catalog.entries;
         let all = vec![0, 1, 2, 3];
 
-        // Collapsed: 2 dirs (惊喜牌组, 蒙德) + 2 root leaves (js, combat) = 4 rows
-        let collapsed = build_repo_flat_items(entries, &all, &HashSet::new(), false);
+        // 1. All-categories view (cat=0), default collapsed:
+        //    4 top-level category dirs (地图追踪, 自动化脚本, 战斗策略, 七圣召唤), NO root leaves!
+        let collapsed = build_repo_flat_items(entries, &all, 0, &HashSet::new(), false);
         assert_eq!(collapsed.len(), 4);
-        assert!(matches!(&collapsed[0], RepoFlatItem::Dir { name, depth: 0, expanded: false, .. } if name == "惊喜牌组"));
-        assert!(matches!(&collapsed[1], RepoFlatItem::Dir { name, depth: 0, expanded: false, .. } if name == "蒙德"));
-        assert!(matches!(&collapsed[2], RepoFlatItem::Leaf { depth: 0, entry_idx: 1 }));
-        assert!(matches!(&collapsed[3], RepoFlatItem::Leaf { depth: 0, entry_idx: 2 }));
+        assert!(matches!(&collapsed[0], RepoFlatItem::Dir { name, path_key, depth: 0, expanded: false, child_count: 1 } if name == "地图追踪" && path_key == "cat:pathing"));
+        assert!(matches!(&collapsed[1], RepoFlatItem::Dir { name, path_key, depth: 0, expanded: false, child_count: 1 } if name == "自动化脚本" && path_key == "cat:js"));
+        assert!(matches!(&collapsed[2], RepoFlatItem::Dir { name, path_key, depth: 0, expanded: false, child_count: 1 } if name == "战斗策略" && path_key == "cat:combat"));
+        assert!(matches!(&collapsed[3], RepoFlatItem::Dir { name, path_key, depth: 0, expanded: false, child_count: 1 } if name == "七圣召唤" && path_key == "cat:tcg"));
 
-        // Expanded 蒙德 only: adds 采集 (collapsed)
+        // 2. All-categories view, expand 地图追踪 & 自动化脚本 & 战斗策略:
+        //    JS & Combat appear as depth-1 leaves inside their category folders; Pathing shows 蒙德 at depth 1
         let mut exp = HashSet::new();
-        exp.insert("蒙德".to_string());
-        let step1 = build_repo_flat_items(entries, &all, &exp, false);
-        assert_eq!(step1.len(), 5);
-        assert!(matches!(&step1[2], RepoFlatItem::Dir { name, depth: 1, expanded: false, path_key, .. } if name == "采集" && path_key == "蒙德/采集"));
+        exp.insert("cat:pathing".to_string());
+        exp.insert("cat:js".to_string());
+        exp.insert("cat:combat".to_string());
+        let step1 = build_repo_flat_items(entries, &all, 0, &exp, false);
+        assert_eq!(step1.len(), 7);
+        assert!(matches!(&step1[1], RepoFlatItem::Dir { name, path_key, depth: 1, expanded: false, .. } if name == "蒙德" && path_key == "cat:pathing/蒙德"));
+        assert!(matches!(&step1[2], RepoFlatItem::Dir { name, depth: 0, expanded: true, .. } if name == "自动化脚本"));
+        assert!(matches!(&step1[3], RepoFlatItem::Leaf { depth: 1, entry_idx: 1 }));
+        assert!(matches!(&step1[4], RepoFlatItem::Dir { name, depth: 0, expanded: true, .. } if name == "战斗策略"));
+        assert!(matches!(&step1[5], RepoFlatItem::Leaf { depth: 1, entry_idx: 2 }));
 
-        // Auto-expand on search reveals leaf at depth 2
-        let searched = build_repo_flat_items(entries, &[0], &HashSet::new(), true);
-        assert_eq!(searched.len(), 3);
-        assert!(matches!(&searched[0], RepoFlatItem::Dir { depth: 0, expanded: true, .. }));
-        assert!(matches!(&searched[1], RepoFlatItem::Dir { depth: 1, expanded: true, .. }));
-        assert!(matches!(&searched[2], RepoFlatItem::Leaf { depth: 2, entry_idx: 0 }));
+        // 3. Single-category view (cat=1 Pathing): starts directly at 蒙德 (no redundant 地图追踪 wrapper)
+        let pathing_only = build_repo_flat_items(entries, &[0], 1, &HashSet::new(), false);
+        assert_eq!(pathing_only.len(), 1);
+        assert!(matches!(&pathing_only[0], RepoFlatItem::Dir { name, path_key, depth: 0, expanded: false, .. } if name == "蒙德" && path_key == "蒙德"));
+
+        // 4. Single-category view (cat=2 JS): renders flat depth-0 leaves directly
+        let js_only = build_repo_flat_items(entries, &[1], 2, &HashSet::new(), false);
+        assert_eq!(js_only.len(), 1);
+        assert!(matches!(&js_only[0], RepoFlatItem::Leaf { depth: 0, entry_idx: 1 }));
+
+        // 5. Auto-expand on search reveals category + nested subdirs + leaf (depth 3 in cat=0)
+        let searched = build_repo_flat_items(entries, &[0], 0, &HashSet::new(), true);
+        assert_eq!(searched.len(), 4);
+        assert!(matches!(&searched[0], RepoFlatItem::Dir { path_key, depth: 0, expanded: true, .. } if path_key == "cat:pathing"));
+        assert!(matches!(&searched[1], RepoFlatItem::Dir { path_key, depth: 1, expanded: true, .. } if path_key == "cat:pathing/蒙德"));
+        assert!(matches!(&searched[2], RepoFlatItem::Dir { path_key, depth: 2, expanded: true, .. } if path_key == "cat:pathing/蒙德/采集"));
+        assert!(matches!(&searched[3], RepoFlatItem::Leaf { depth: 3, entry_idx: 0 }));
+
+        // 6. Status filter multi-category view (cat=5 已订阅) also groups by category
+        let subscribed_view = build_repo_flat_items(entries, &[0, 1], 5, &HashSet::new(), false);
+        assert_eq!(subscribed_view.len(), 2);
+        assert!(matches!(&subscribed_view[0], RepoFlatItem::Dir { path_key, depth: 0, .. } if path_key == "cat:pathing"));
+        assert!(matches!(&subscribed_view[1], RepoFlatItem::Dir { path_key, depth: 0, .. } if path_key == "cat:js"));
+
+        // 7. repo_entry_matches_dir_key scopes accurately across cat:* and plain subdir keys
+        assert!(repo_entry_matches_dir_key(&entries[1], 0, "cat:js"));
+        assert!(!repo_entry_matches_dir_key(&entries[2], 0, "cat:js"));
+        assert!(repo_entry_matches_dir_key(&entries[0], 0, "cat:pathing/蒙德"));
+        assert!(!repo_entry_matches_dir_key(&entries[3], 0, "cat:pathing/蒙德"));
+        assert!(repo_entry_matches_dir_key(&entries[0], 1, "蒙德"));
+        assert!(!repo_entry_matches_dir_key(&entries[1], 2, "蒙德"));
     }
 
     #[test]
     fn repo_filtered_model_handles_pending_and_selection_in_place() {
         let snap = sample_snapshot();
-        let rows = build_repo_flat_items(&snap.repo_catalog.entries, &[1], &HashSet::new(), false);
+        let rows = build_repo_flat_items(&snap.repo_catalog.entries, &[1], 2, &HashSet::new(), false);
         let model = RepoFilteredModel {
             inner: RefCell::new(RepoModelInner {
                 snapshot: Arc::clone(&snap),

@@ -293,7 +293,8 @@ export component RepoPage inherits VerticalLayout {
                         }
                         Rectangle { horizontal-stretch: 1; }
                         BgiButton {
-                            label: "整夹订阅";
+                            label: "订阅";
+                            tooltip: "订阅此文件夹下的全部内容";
                             variant: dir-touch.has-hover || self.hovered ? ButtonVariant.soft-blue : ButtonVariant.ghost;
                             compact: true;
                             enabled: !RepoStore.repo-updating;

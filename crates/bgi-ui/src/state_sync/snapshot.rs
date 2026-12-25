@@ -330,7 +330,7 @@ fn apply_task_options_snapshot(
 fn apply_task_state_and_report_snapshot(
     w: &AppWindow,
     snap: &UiSnapshot,
-    prev: Option<&UiSnapshot>,
+    _prev: Option<&UiSnapshot>,
 ) {
     set_str_if_changed!(w.global::<ShellStore>(), get_active_task_label, set_active_task_label, format_task_label(snap));
 

@@ -29,12 +29,13 @@ use slint::{Color, SharedString};
 use crate::LogItem;
 
 pub(crate) use lists::{
-    build_pathing_tree_rows, sync_js_scripts_to_window, sync_paths_to_window,
+    sync_js_scripts_to_window, sync_paths_to_window,
     sync_script_groups_to_window, JsFilterKey, PathsFilterKey, ScriptGroupsKey,
 };
 pub(crate) use logs::{sync_logs_to_window, sync_raw_keys_to_window, LogFilterKey, LogsFilterKey};
 pub(crate) use repo_model::{
-    sync_repo_entries_to_window, RepoEntriesMeta, RepoFilterKey, RepoFilteredModel, RepoSubMeta,
+    repo_entry_matches_dir_key, sync_repo_entries_to_window, RepoEntriesMeta, RepoFilterKey,
+    RepoFilteredModel, RepoSubMeta,
 };
 
 pub(crate) const BUILTIN_DAILY_ITEMS: &[(&str, &str)] = &[
@@ -188,14 +189,6 @@ pub(super) fn matches_all_tokens_lower(hay_lower: &str, query_lower: &str) -> bo
     query_lower
         .split_whitespace()
         .all(|tok| hay_lower.contains(tok))
-}
-
-pub(super) fn repo_parent_group(parent_folder: &str) -> &str {
-    if parent_folder.is_empty() {
-        ""
-    } else {
-        parent_folder.split('/').next().unwrap_or(parent_folder)
-    }
 }
 
 pub(super) fn contains_cjk(s: &str) -> bool {
@@ -628,7 +621,6 @@ mod js_format_tests {
         assert_eq!(format_repo_version("20261222180500"), "2026-12-22");
         assert_eq!(path_parent_dir("a/b/c.json"), "a/b");
         assert_eq!(path_parent_dir(r"a\b\c.json"), r"a\b");
-        assert_eq!(repo_parent_group("蒙德/风龙废墟"), "蒙德");
 
         for action in [
             HotkeyAction::StartStopPathing,

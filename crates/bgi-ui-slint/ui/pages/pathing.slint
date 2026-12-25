@@ -201,7 +201,8 @@ export component PathingPage inherits VerticalLayout {
                         }
                         Rectangle { horizontal-stretch: 1; }
                         BgiButton {
-                            label: "整夹加入合集";
+                            label: "加入合集";
+                            tooltip: "将此文件夹下的全部路线加入合集";
                             variant: pdir-touch.has-hover || self.hovered ? ButtonVariant.soft-blue : ButtonVariant.ghost;
                             compact: true;
                             muted: !(pdir-touch.has-hover || self.hovered);
