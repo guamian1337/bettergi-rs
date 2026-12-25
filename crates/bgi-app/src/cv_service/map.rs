@@ -449,15 +449,16 @@ impl CvOcrServices {
     ) -> Result<Option<(bgi_pathing::BigMapProjection, usize)>, String> {
         let started = Instant::now();
         let mut setup_err = None;
-        let mut skipped_non_bigmap = false;
+        let mut skipped_ui_check = None;
         let res = bgi_cv::matchers::with_frame_bgr_view(
             bytes,
             width,
             height,
             is_bgr24,
             |full_bgr| {
-                if !bgi_cv::sift_map::BigMapSiftMatcher::is_bigmap_ui_visible(full_bgr) {
-                    skipped_non_bigmap = true;
+                let ui_check = bgi_cv::sift_map::BigMapSiftMatcher::inspect_bigmap_ui_visible(full_bgr);
+                if !ui_check.visible {
+                    skipped_ui_check = Some(ui_check);
                     return Err(bgi_cv::CvError::MatchFailed("not_bigmap_ui".into()));
                 }
                 let mut map = self.map.lock().unwrap();
@@ -484,15 +485,27 @@ impl CvOcrServices {
         if let Some(msg) = setup_err {
             return Err(msg);
         }
-        if skipped_non_bigmap {
-            self.log_pub.emit(
-                LogLevel::Debug,
-                "CV",
-                format!(
-                    "[大地图 SIFT] 预检未检测到完整大地图 UI（可能仍在主世界或地区抽屉已展开），已跳过 ({:.2}ms)",
-                    started.elapsed().as_secs_f32() * 1000.0
-                ),
+        if let Some(ui_check) = skipped_ui_check {
+            let msg = format!(
+                "[大地图 SIFT] 预检未检测到完整大地图 UI（bl_gear={:.2}, tr_close={:.2}, br_switch={:.2}, src={width}x{height}），已跳过 ({:.2}ms)",
+                ui_check.bl_gear,
+                ui_check.tr_close,
+                ui_check.br_switch,
+                started.elapsed().as_secs_f32() * 1000.0
             );
+            if save_on_fail {
+                self.record_failed_capture(
+                    "bigmap_ui_skip",
+                    &msg,
+                    bytes,
+                    width,
+                    height,
+                    is_bgr24,
+                    true,
+                );
+            } else {
+                self.log_pub.emit(LogLevel::Debug, "CV", msg);
+            }
             return Ok(None);
         }
         let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;

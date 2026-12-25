@@ -172,21 +172,27 @@ impl BigMapSiftMatcher {
     }
 
     /// 极轻量大地图 UI 预检（`< 0.05 ms`）：通过 1080p 缩放坐标下左下齿轮、右上关闭钮 `X`、
-    /// 右下切区钮三处固定米白按钮像素占比，拦截主世界误入帧与右侧地区抽屉展开帧。
+    /// 检测帧是否包含完整大地图 UI，并返回三处固定米白按钮实测像素占比。
     ///
-    /// 对单通道灰度测试图或非 16:9 裁剪测试图默认放行 (`true`)，避免影响离线单测。
-    pub fn is_bigmap_ui_visible(frame_bgr: &Mat) -> bool {
+    /// 对单通道灰度测试图、小图、非 16:9 裁剪图或 ROI 越界默认放行 (`visible: true`，占比记 `-1.0`)。
+    pub fn inspect_bigmap_ui_visible(frame_bgr: &Mat) -> BigMapUiCheck {
+        let bypass = BigMapUiCheck {
+            visible: true,
+            bl_gear: -1.0,
+            tr_close: -1.0,
+            br_switch: -1.0,
+        };
         if frame_bgr.channels() != 3 {
-            return true;
+            return bypass;
         }
         let w = frame_bgr.cols();
         let h = frame_bgr.rows();
         if w < 640 || h < 360 {
-            return true;
+            return bypass;
         }
         let aspect = w as f32 / h as f32;
         if (aspect - 16.0 / 9.0).abs() > 0.12 {
-            return true;
+            return bypass;
         }
         let sx = w as f32 / 1920.0;
         let sy = h as f32 / 1080.0;
@@ -233,19 +239,32 @@ impl BigMapSiftMatcher {
         };
 
         let Some(bl_gear) = cream_ratio(24, 1008, 70, 1054) else {
-            return true;
+            return bypass;
         };
         let Some(tr_close) = cream_ratio(1822, 28, 1868, 74) else {
-            return true;
+            return bypass;
         };
         let Some(br_switch) = cream_ratio(1822, 986, 1872, 1036) else {
-            return true;
+            return bypass;
         };
         // 实测 14/14 真大地图: bl_gear=0.37, tr_close=0.53~0.54, br_switch=0.37~0.39
         // 主世界误入帧: bl_gear=0.27~0.28, br_switch=0.07~0.18; 抽屉展开/无 HUD: 全 0.00
-        (0.31..=0.45).contains(&bl_gear)
+        let visible = (0.31..=0.45).contains(&bl_gear)
             && (0.45..=0.62).contains(&tr_close)
-            && (0.30..=0.46).contains(&br_switch)
+            && (0.30..=0.46).contains(&br_switch);
+        BigMapUiCheck {
+            visible,
+            bl_gear,
+            tr_close,
+            br_switch,
+        }
+    }
+
+    /// 右下切区钮三处固定米白按钮像素占比，拦截主世界误入帧与右侧地区抽屉展开帧。
+    ///
+    /// 对单通道灰度测试图或非 16:9 裁剪测试图默认放行 (`true`)，避免影响离线单测。
+    pub fn is_bigmap_ui_visible(frame_bgr: &Mat) -> bool {
+        Self::inspect_bigmap_ui_visible(frame_bgr).visible
     }
 
     fn run_sift_match_pass(
@@ -547,6 +566,14 @@ fn build_bigmap_ui_mask_480x270() -> Result<Mat, CvError> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BigMapUiCheck {
+    pub visible: bool,
+    pub bl_gear: f32,
+    pub tr_close: f32,
+    pub br_switch: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BigMapRectMatch {
     pub game_center_x: f32,
     pub game_center_y: f32,
@@ -589,5 +616,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(to_gray_for_bigmap(&bgra, &mut buf).unwrap().channels(), 1);
+    }
+
+    #[test]
+    fn inspect_bigmap_ui_visible_matches_bool_and_reports_ratios() {
+        let small =
+            Mat::new_rows_cols_with_default(16, 16, core::CV_8UC3, core::Scalar::all(0.0)).unwrap();
+        let small_check = BigMapSiftMatcher::inspect_bigmap_ui_visible(&small);
+        assert!(small_check.visible);
+        assert_eq!(
+            small_check.visible,
+            BigMapSiftMatcher::is_bigmap_ui_visible(&small)
+        );
+        assert_eq!(small_check.bl_gear, -1.0);
+
+        let dark =
+            Mat::new_rows_cols_with_default(1080, 1920, core::CV_8UC3, core::Scalar::all(0.0))
+                .unwrap();
+        let dark_check = BigMapSiftMatcher::inspect_bigmap_ui_visible(&dark);
+        assert!(!dark_check.visible);
+        assert_eq!(
+            dark_check.visible,
+            BigMapSiftMatcher::is_bigmap_ui_visible(&dark)
+        );
+        assert_eq!(dark_check.bl_gear, 0.0);
+        assert_eq!(dark_check.tr_close, 0.0);
+        assert_eq!(dark_check.br_switch, 0.0);
+
+        let white =
+            Mat::new_rows_cols_with_default(1080, 1920, core::CV_8UC3, core::Scalar::all(240.0))
+                .unwrap();
+        let white_check = BigMapSiftMatcher::inspect_bigmap_ui_visible(&white);
+        assert!(!white_check.visible);
+        assert_eq!(
+            white_check.visible,
+            BigMapSiftMatcher::is_bigmap_ui_visible(&white)
+        );
+        assert!((white_check.bl_gear - 1.0).abs() < 1e-5);
+        assert!((white_check.tr_close - 1.0).abs() < 1e-5);
+        assert!((white_check.br_switch - 1.0).abs() < 1e-5);
     }
 }

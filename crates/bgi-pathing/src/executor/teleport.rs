@@ -35,6 +35,27 @@ fn slider_client_pos(zoom: f32, width: u32, height: u32) -> (i32, i32) {
     (x, y)
 }
 
+/// 计算左侧缩放滑块拖拽起止点：当当前缩放贴近顶部/底部端点（`<= 1.05` 或 `>= 5.95`）时，
+/// 将拖拽起点向轨道内侧略微偏移（1080p 约 6px），避免贴边 `y=468`/`y=612` 脱手白拖。
+fn slider_drag_endpoints(
+    cur_zoom: f32,
+    target_zoom: f32,
+    width: u32,
+    height: u32,
+) -> ((i32, i32), (i32, i32)) {
+    let start_zoom = if cur_zoom <= 1.05 {
+        1.20
+    } else if cur_zoom >= 5.95 {
+        5.80
+    } else {
+        cur_zoom
+    };
+    (
+        slider_client_pos(start_zoom, width, height),
+        slider_client_pos(target_zoom, width, height),
+    )
+}
+
 enum AreaSwitchOutcome {
     Switched,
     StillInWorld,
@@ -154,8 +175,8 @@ impl TpTask {
         delay_ms: u64,
     ) -> Result<Option<BigMapObservation>, String> {
         if (target_zoom - cur_zoom).abs() >= 0.8 {
-            let (x1, y1) = slider_client_pos(cur_zoom, frame_width, frame_height);
-            let (x2, y2) = slider_client_pos(target_zoom, frame_width, frame_height);
+            let ((x1, y1), (x2, y2)) =
+                slider_drag_endpoints(cur_zoom, target_zoom, frame_width, frame_height);
             host.on_log(
                 LogLevel::Info,
                 format!(
@@ -646,9 +667,10 @@ impl TpTask {
         tp_x: f64,
         tp_y: f64,
     ) -> Result<BigMapObservation, String> {
+        let mut waited_post_open_fade = false;
         let mut tried_area_switch = false;
         let mut retried_open_m = false;
-        for attempt in 0..5 {
+        for attempt in 0..6 {
             if host.is_cancelled() {
                 return Err("已取消".to_string());
             }
@@ -704,6 +726,21 @@ impl TpTask {
             if attempt == 0 {
                 host.key_tap(VK_M, 50);
                 host.sleep_ms(850);
+                continue;
+            }
+
+            // 按 M 后首次复检未命中时，先补等 350ms 避开大地图开图淡入尾声，
+            // 避免急着点击右下角地区抽屉把已在目标附近的地图拉到默认国家中心。
+            if !waited_post_open_fade {
+                waited_post_open_fade = true;
+                host.on_log(
+                    LogLevel::Info,
+                    format!(
+                        "TpTask: 开图后首检未命中 (map={})，补等 350ms 等待大地图淡入后再重试",
+                        host.active_map_name()
+                    ),
+                );
+                host.sleep_ms(350);
                 continue;
             }
 
@@ -1045,7 +1082,7 @@ enum ConfirmPanelOutcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfirmPanelOutcome, TpTask, slider_client_pos};
+    use super::{ConfirmPanelOutcome, TpTask, slider_client_pos, slider_drag_endpoints};
     use crate::executor::{BigMapObservation, MinimapObservation, OcrHit, PathingHost};
     use bgi_control::LogLevel;
     use std::time::Instant;
@@ -1071,6 +1108,23 @@ mod tests {
         let (x2k, y2k) = slider_client_pos(1.0, 2560, 1440);
         assert_eq!(x2k, 63);
         assert_eq!(y2k, 624);
+    }
+
+    #[test]
+    fn slider_drag_endpoints_nudges_extreme_start_inward() {
+        let (top_start, top_end) = slider_drag_endpoints(1.01, 5.40, 1920, 1080);
+        assert_eq!(top_start, slider_client_pos(1.20, 1920, 1080));
+        assert!(top_start.1 > 468, "expected inward offset from y=468, got {}", top_start.1);
+        assert_eq!(top_end, slider_client_pos(5.40, 1920, 1080));
+
+        let (bot_start, bot_end) = slider_drag_endpoints(6.0, 2.40, 1920, 1080);
+        assert_eq!(bot_start, slider_client_pos(5.80, 1920, 1080));
+        assert!(bot_start.1 < 612, "expected inward offset from y=612, got {}", bot_start.1);
+        assert_eq!(bot_end, slider_client_pos(2.40, 1920, 1080));
+
+        let (mid_start, mid_end) = slider_drag_endpoints(3.0, 5.0, 1920, 1080);
+        assert_eq!(mid_start, slider_client_pos(3.0, 1920, 1080));
+        assert_eq!(mid_end, slider_client_pos(5.0, 1920, 1080));
     }
 
     #[test]
