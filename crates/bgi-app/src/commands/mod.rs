@@ -183,6 +183,22 @@ pub(crate) fn load_auto_pick_config_from_dirs(
     )
     .map_err(|e| format!("解析默认拾取白名单失败: {e}"))?;
     let mut blacklist: Vec<String> = Vec::new();
+    // 对齐 C# AutoPickTrigger.cs:130-134：黑名单模式先加载默认黑名单 `default_pick_black_lists.json`（含「称赞」等非采集交互）。
+    if config.auto_pick_mode == bgi_control::AutoPickListMode::Blacklist {
+        let default_blacklist_path = assets.join("Config/Pick/default_pick_black_lists.json");
+        if default_blacklist_path.is_file() {
+            let defaults: Vec<String> = serde_json::from_slice(
+                &std::fs::read(&default_blacklist_path).map_err(|e| {
+                    format!(
+                        "读取默认拾取黑名单失败 {}: {e}",
+                        default_blacklist_path.display()
+                    )
+                })?,
+            )
+            .map_err(|e| format!("解析默认拾取黑名单失败: {e}"))?;
+            blacklist.extend(defaults);
+        }
+    }
     for (file_name, remove) in [
         ("pick_whitelist_mode_pick_lists.txt", false),
         ("pick_whitelist_mode_do_not_pick_lists.txt", true),

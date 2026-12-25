@@ -725,7 +725,7 @@ impl TpTask {
 
             if attempt == 0 {
                 host.key_tap(VK_M, 50);
-                host.sleep_ms(850);
+                host.sleep_ms(1050);
                 continue;
             }
 

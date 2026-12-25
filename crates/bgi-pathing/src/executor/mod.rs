@@ -544,6 +544,24 @@ impl PathExecutor {
             }
         }
 
+        // 对齐 C# PathExecutor.cs:193-210 的传送前 1s 拾取缓冲，覆盖任务合集跨路线衔接：
+        // 若最后一个点位不是传送点且未执行自带等待的采集/战斗动作，结束前停顿 1s 再切下一条按 M。
+        if let Some((last_type, last_action)) = prev_wp_meta.as_ref() {
+            let last_act = last_action.as_deref().map(str::trim);
+            let skip_delay = last_type == "teleport"
+                || matches!(
+                    last_act,
+                    Some("fight" | "nahida_collect" | "pick_around")
+                );
+            if !skip_delay && !guard.host.is_cancelled() {
+                guard.host.on_log(
+                    LogLevel::Debug,
+                    "路线收尾等待 1000ms（给末点 AutoPick 留出窗口）".to_string(),
+                );
+                guard.host.sleep_ms(1000);
+            }
+        }
+
         guard.host.on_log(
             LogLevel::Info,
             format!("PathExecutor:「{task_name}」全部执行完成"),

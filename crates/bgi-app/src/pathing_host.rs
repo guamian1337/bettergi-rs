@@ -551,6 +551,18 @@ impl PathingHost for CorePathingHost {
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(None);
         };
+        if frame.data.is_empty() || frame.width == 0 || frame.height == 0 {
+            self.on_log(
+                LogLevel::Debug,
+                format!(
+                    "TpTask: 抓到空帧 ({}x{}, {} 字节)，跳过本次大地图识别并重试",
+                    frame.width,
+                    frame.height,
+                    frame.data.len()
+                ),
+            );
+            return Ok(None);
+        }
         let guard = &self.cv_ocr;
         guard
             .locate_bigmap_step(
@@ -571,6 +583,9 @@ impl PathingHost for CorePathingHost {
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(None);
         };
+        if frame.data.is_empty() || frame.width == 0 || frame.height == 0 {
+            return Ok(None);
+        }
         let guard = &self.cv_ocr;
         guard
             .locate_bigmap_step_with_save(
