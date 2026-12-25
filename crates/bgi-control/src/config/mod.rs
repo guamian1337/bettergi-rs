@@ -184,6 +184,9 @@ pub struct CoreConfig {
     pub notification: NotificationConfig,
     #[serde(default)]
     pub script_repo: ScriptRepoConfig,
+    /// 取消订阅仓库条目时是否默认同时删除本地文件（默认 false，向后兼容旧配置）。
+    #[serde(default)]
+    pub repo_delete_local_on_unsub: bool,
     #[serde(default)]
     pub genshin_start: GenshinStartConfig,
     pub hotkeys: Vec<HotkeyBinding>,
@@ -343,6 +346,7 @@ impl Default for CoreConfig {
             window_height: None,
             notification: NotificationConfig::default(),
             script_repo: ScriptRepoConfig::default(),
+            repo_delete_local_on_unsub: false,
             genshin_start: GenshinStartConfig::default(),
             hotkeys: Self::default_hotkeys(),
         }

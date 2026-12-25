@@ -296,6 +296,34 @@ impl GroupRunner {
         Ok(())
     }
 
+    /// 原子地切换组内全部项目的启用/禁用状态（仅在有变更时执行单次落盘），返回实际变更项数。
+    pub fn set_all_projects_enabled(
+        &mut self,
+        group_name: &str,
+        enabled: bool,
+    ) -> Result<usize, String> {
+        if self.is_running() && self.group_name == group_name {
+            return Err("无法修改正在运行的配置组".into());
+        }
+        let pos = self
+            .groups
+            .iter()
+            .position(|g| g.name == group_name)
+            .ok_or_else(|| format!("找不到配置组「{group_name}」"))?;
+        let target_status = if enabled { "Enabled" } else { "Disabled" };
+        let mut changed = 0usize;
+        for project in &mut self.groups[pos].projects {
+            if project.status != target_status {
+                project.status = target_status.to_string();
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.store.save(&self.groups[pos])?;
+        }
+        Ok(changed)
+    }
+
     /// 移动单个项目到目标索引位置，并重排 #1..#N 序号。
     pub fn move_project(
         &mut self,

@@ -118,6 +118,27 @@ pub(super) async fn handle_execution(
                 }
             }
         }
+        CoreCommand::RenameKeyMouseScript { old_name, new_name } => {
+            let final_name =
+                crate::script_group::rename_key_mouse_script(user_dir, old_name, new_name)?;
+            snapshot.key_mouse_scripts = crate::script_group::list_key_mouse_scripts(user_dir);
+            core.emit_log(
+                LogLevel::Info,
+                "KeyMouseRecord",
+                format!("已重命名键鼠脚本「{old_name}」->「{final_name}」"),
+            );
+            Ok(())
+        }
+        CoreCommand::DeleteKeyMouseScript { name } => {
+            crate::script_group::delete_key_mouse_script(user_dir, name)?;
+            snapshot.key_mouse_scripts = crate::script_group::list_key_mouse_scripts(user_dir);
+            core.emit_log(
+                LogLevel::Info,
+                "KeyMouseRecord",
+                format!("已删除键鼠脚本「{name}」"),
+            );
+            Ok(())
+        }
         CoreCommand::StartKeyMouseRecording => {
             if km_recorder.is_active() {
                 Err("键鼠宏正在录制中".to_string())

@@ -240,6 +240,18 @@ pub(super) async fn try_handle(
             );
             Ok(())
         }
+        CoreCommand::SetRepoDeleteLocalOnUnsub(enabled) => {
+            snapshot.config.repo_delete_local_on_unsub = enabled;
+            core.emit_log(
+                LogLevel::Info,
+                "ScriptRepo",
+                format!(
+                    "取消订阅时同时删除本地文件: {}",
+                    if enabled { "开启" } else { "关闭" }
+                ),
+            );
+            Ok(())
+        }
         CoreCommand::SetUiRenderMode(mode) => {
             let normalized = mode.trim().to_ascii_lowercase();
             if !matches!(normalized.as_str(), "auto" | "gpu" | "cpu") {

@@ -197,6 +197,13 @@ pub enum CoreCommand {
     StartKeyMouseScript {
         name: String,
     },
+    RenameKeyMouseScript {
+        old_name: String,
+        new_name: String,
+    },
+    DeleteKeyMouseScript {
+        name: String,
+    },
     StartQuickSereniteaPot,
     StartQuickBuy,
     StartQuickForge,
@@ -276,6 +283,11 @@ pub enum CoreCommand {
         index: i32,
         enabled: bool,
     },
+    /// 配置组：原子地全部启用或全部禁用组内项目（单次落盘与单次快照推送）。
+    SetAllScriptGroupProjectsEnabled {
+        group: String,
+        enabled: bool,
+    },
     /// 配置组：移动项目顺序并重排序号。
     MoveScriptGroupProject {
         group: String,
@@ -301,6 +313,7 @@ pub enum CoreCommand {
     },
     StopPathing,
     SetScriptRepoConfig(ScriptRepoConfig),
+    SetRepoDeleteLocalOnUnsub(bool),
     UpdateScriptRepo,
     BrowseImportRepoZip,
     ImportRepoZip {

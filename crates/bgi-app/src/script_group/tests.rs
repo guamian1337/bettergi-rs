@@ -516,3 +516,26 @@ fn json_execution_record_store_uses_unified_log_dir_and_recovers_corrupt_file() 
     assert_eq!(store.recent_records(7).len(), 1);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn set_all_projects_enabled_updates_atomically_and_returns_changed_count() {
+    let dir = temp_dir("batch-enable");
+    let mut runner = GroupRunner::new(&dir);
+    runner.create_group("日常").unwrap();
+    runner.add_project("日常", "Pathing", "a", "r1.json").unwrap();
+    runner.add_project("日常", "Pathing", "b", "r2.json").unwrap();
+    runner.add_project("日常", "Pathing", "c", "r3.json").unwrap();
+    runner.toggle_project("日常", 2, false).unwrap();
+
+    // 2 enabled + 1 disabled -> enabling all changes exactly 1.
+    assert_eq!(runner.set_all_projects_enabled("日常", true).unwrap(), 1);
+    assert_eq!(runner.set_all_projects_enabled("日常", true).unwrap(), 0);
+    // Disabling all changes all 3.
+    assert_eq!(runner.set_all_projects_enabled("日常", false).unwrap(), 3);
+
+    let reloaded = GroupRunner::new(&dir);
+    let summary = reloaded.summaries().into_iter().find(|g| g.name == "日常").unwrap();
+    assert_eq!(summary.project_count, 3);
+    assert_eq!(summary.enabled_count, 0);
+    let _ = fs::remove_dir_all(&dir);
+}

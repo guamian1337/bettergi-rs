@@ -34,6 +34,12 @@ pub(crate) fn group_command_action(cmd: &CoreCommand) -> Option<String> {
                     CoreCommand::StartKeyMouseScript { name } => {
                         Some(format!("start_km:{name}"))
                     }
+                    CoreCommand::RenameKeyMouseScript { old_name, new_name } => {
+                        Some(format!("rename_km:{old_name}->{new_name}"))
+                    }
+                    CoreCommand::DeleteKeyMouseScript { name } => {
+                        Some(format!("delete_km:{name}"))
+                    }
                     CoreCommand::StartKeyMouseRecording => Some("start_km_rec".to_string()),
                     CoreCommand::StopKeyMouseRecording { .. } => Some("stop_km_rec".to_string()),
                     CoreCommand::StartOneDragon(_) => Some("start_one_dragon".to_string()),
@@ -58,6 +64,9 @@ pub(crate) fn group_command_action(cmd: &CoreCommand) -> Option<String> {
                     }
                     CoreCommand::ToggleScriptGroupProject { group, index, .. } => {
                         Some(format!("toggle:{group}/{index}"))
+                    }
+                    CoreCommand::SetAllScriptGroupProjectsEnabled { group, enabled } => {
+                        Some(format!("toggle_all:{group}:{enabled}"))
                     }
                     CoreCommand::MoveScriptGroupProject {
                         group,

@@ -120,6 +120,18 @@ pub(super) fn handle_crud(
             .map(|_| {
                 snapshot.script_groups = group_runner.summaries();
             }),
+        CoreCommand::SetAllScriptGroupProjectsEnabled { group, enabled } => group_runner
+            .set_all_projects_enabled(group, *enabled)
+            .map(|changed| {
+                snapshot.script_groups = group_runner.summaries();
+                let verb = if *enabled { "启用" } else { "禁用" };
+                let msg = if changed > 0 {
+                    format!("已全部{verb}配置组「{group}」的 {changed} 个项目")
+                } else {
+                    format!("配置组「{group}」所有项目均已{verb}")
+                };
+                core.emit_log(LogLevel::Info, "ScriptGroup", msg);
+            }),
         CoreCommand::MoveScriptGroupProject {
             group,
             index,

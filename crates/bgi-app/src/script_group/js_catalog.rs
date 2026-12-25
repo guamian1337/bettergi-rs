@@ -304,6 +304,58 @@ pub fn load_standalone_js(user_dir: &Path, folder_name: &str) -> Result<(PathBuf
     ))
 }
 
+fn safe_key_mouse_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['/', '\\', ':', '\0'])
+        || trimmed.contains("..")
+        || trimmed == "."
+    {
+        return Err(format!("非法键鼠脚本文件名: {raw}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 重命名 `User/KeyMouseScript/` 下的键鼠宏文件（防路径穿越与覆盖），返回最终文件名。
+pub fn rename_key_mouse_script(
+    user_dir: &Path,
+    old_name: &str,
+    new_name: &str,
+) -> Result<String, String> {
+    let old_safe = safe_key_mouse_name(old_name)?;
+    let mut new_safe = safe_key_mouse_name(new_name)?;
+    if old_safe.to_ascii_lowercase().ends_with(".json")
+        && !new_safe.to_ascii_lowercase().ends_with(".json")
+    {
+        new_safe.push_str(".json");
+    }
+    if old_safe == new_safe {
+        return Ok(new_safe);
+    }
+    let root = user_dir.join("KeyMouseScript");
+    let old_path = root.join(&old_safe);
+    if !old_path.is_file() {
+        return Err(format!("找不到键鼠脚本: {old_safe}"));
+    }
+    let new_path = root.join(&new_safe);
+    if new_path.exists() {
+        return Err(format!("目标键鼠脚本已存在: {new_safe}"));
+    }
+    fs::rename(&old_path, &new_path)
+        .map_err(|e| format!("重命名键鼠脚本失败 ({old_safe} -> {new_safe}): {e}"))?;
+    Ok(new_safe)
+}
+
+/// 删除 `User/KeyMouseScript/` 下的键鼠宏文件（防路径穿越）。
+pub fn delete_key_mouse_script(user_dir: &Path, name: &str) -> Result<(), String> {
+    let safe = safe_key_mouse_name(name)?;
+    let path = user_dir.join("KeyMouseScript").join(&safe);
+    if !path.is_file() {
+        return Err(format!("找不到键鼠脚本: {safe}"));
+    }
+    fs::remove_file(&path).map_err(|e| format!("删除键鼠脚本失败 ({safe}): {e}"))
+}
+
 /// 扫描 `User/KeyMouseScript` 下的键鼠宏 JSON 文件列表。
 pub fn list_key_mouse_scripts(user_dir: &Path) -> Vec<String> {
     let root = user_dir.join("KeyMouseScript");
@@ -361,4 +413,39 @@ pub(super) fn find_file_recursive(root: &Path, name: &str, max_depth: usize) -> 
         }
     }
     None
+}
+
+#[cfg(test)]
+mod key_mouse_manage_tests {
+    use super::*;
+
+    #[test]
+    fn rename_and_delete_key_mouse_script_enforces_safety_and_preserves_json_ext() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("bgi-km-manage-{}-{nonce}", std::process::id()));
+        let km_dir = root.join("KeyMouseScript");
+        let outside = root.join("outside.json");
+        fs::create_dir_all(&km_dir).unwrap();
+        fs::write(&outside, "{}").unwrap();
+        fs::write(km_dir.join("old.json"), "[]").unwrap();
+        fs::write(km_dir.join("exists.json"), "[]").unwrap();
+
+        assert!(rename_key_mouse_script(&root, "../outside.json", "x.json").is_err());
+        assert!(rename_key_mouse_script(&root, "old.json", "../escape").is_err());
+        assert!(rename_key_mouse_script(&root, "old.json", "exists").is_err());
+        assert!(delete_key_mouse_script(&root, "../outside.json").is_err());
+        assert!(outside.is_file());
+
+        let renamed = rename_key_mouse_script(&root, "old.json", "renamed").unwrap();
+        assert_eq!(renamed, "renamed.json");
+        assert!(!km_dir.join("old.json").exists());
+        assert!(km_dir.join("renamed.json").is_file());
+
+        delete_key_mouse_script(&root, "renamed.json").unwrap();
+        assert!(!km_dir.join("renamed.json").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

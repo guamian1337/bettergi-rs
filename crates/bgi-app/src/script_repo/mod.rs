@@ -25,7 +25,7 @@ pub fn resolve_repo_url(cfg: &ScriptRepoConfig) -> Option<String> {
     match cfg.selected_channel.trim() {
         "" | "CNB" => Some(CHANNEL_CNB_URL.to_string()),
         "GitHub" => Some(CHANNEL_GITHUB_URL.to_string()),
-        "自定义" => {
+        "Custom" | "自定义" => {
             let u = cfg.custom_repo_url.trim();
             if u.is_empty() || u == "https://example.com/custom-repo" {
                 None
@@ -138,4 +138,36 @@ pub fn find_repo_json(repo_dir: &Path) -> Option<PathBuf> {
         return Some(nested);
     }
     None
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_repo_url_handles_cnb_github_custom_and_fallback() {
+        let mut cfg = ScriptRepoConfig::default();
+        cfg.selected_channel = "".into();
+        assert_eq!(resolve_repo_url(&cfg).as_deref(), Some(CHANNEL_CNB_URL));
+        cfg.selected_channel = "CNB".into();
+        assert_eq!(resolve_repo_url(&cfg).as_deref(), Some(CHANNEL_CNB_URL));
+        cfg.selected_channel = "GitHub".into();
+        assert_eq!(resolve_repo_url(&cfg).as_deref(), Some(CHANNEL_GITHUB_URL));
+
+        for ch in ["Custom", "自定义"] {
+            cfg.selected_channel = ch.into();
+            cfg.custom_repo_url = "".into();
+            assert_eq!(resolve_repo_url(&cfg), None);
+            cfg.custom_repo_url = "https://example.com/custom-repo".into();
+            assert_eq!(resolve_repo_url(&cfg), None);
+            cfg.custom_repo_url = "https://git.example.org/me/scripts.git".into();
+            assert_eq!(
+                resolve_repo_url(&cfg).as_deref(),
+                Some("https://git.example.org/me/scripts.git")
+            );
+        }
+
+        cfg.selected_channel = "Unknown".into();
+        assert_eq!(resolve_repo_url(&cfg).as_deref(), Some(CHANNEL_CNB_URL));
+    }
 }
