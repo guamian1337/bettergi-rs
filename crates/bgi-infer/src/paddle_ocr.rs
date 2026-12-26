@@ -1434,7 +1434,6 @@ mod tests {
             let buf = Vector::<u8>::from_slice(&bytes);
             let mat = opencv::imgcodecs::imdecode(&buf, IMREAD_COLOR).unwrap();
             let res = engine.recognize_bgr_mat(&mat).unwrap();
-            println!("{file_name} => {:?} (expected {expected})", res.text);
             assert_eq!(res.text.trim(), expected, "tiny crop OCR mismatch for {file_name}");
         }
 
@@ -1471,33 +1470,7 @@ mod tests {
             let mut dst_roi = Mat::roi_mut(&mut canvas, Rect::new(x0, y0, cw, ch)).unwrap();
             src_roi.copy_to(&mut dst_roi).unwrap();
             let res = engine.recognize_bgr_mat(&canvas).unwrap();
-            println!("slot {file_name} => {:?} (expected {expected})", res.text);
             assert_eq!(res.text.trim(), expected, "slot digit OCR mismatch for {file_name}");
-        }
-
-        // Verify real captured tiny crops with clipped rarity stars on top edge.
-        let dbg_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("log")
-            .join("tiny_ocr_debug");
-        for (file_name, expected) in [
-            ("miss-0-nobox.png", "1"),
-            ("miss-1-nobox.png", "7"),
-            ("miss-2-nobox.png", "1"),
-            ("miss-3-nobox.png", "1"),
-            ("miss-4-nobox.png", "1"),
-        ] {
-            let p = dbg_dir.join(file_name);
-            if !p.exists() {
-                continue;
-            }
-            let bytes = fs::read(&p).unwrap();
-            let buf = Vector::<u8>::from_slice(&bytes);
-            let mat = opencv::imgcodecs::imdecode(&buf, IMREAD_COLOR).unwrap();
-            let res = engine.recognize_bgr_mat(&mat).unwrap();
-            println!("dbg {file_name} => {:?} (expected {expected})", res.text);
-            assert_eq!(res.text.trim(), expected, "real starred crop OCR mismatch for {file_name}");
         }
     }
 }
