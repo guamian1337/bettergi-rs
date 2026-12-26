@@ -52,7 +52,208 @@ pub(super) struct LoopCtx<'a> {
     pub last_trigger_enqueue: &'a mut std::time::Instant,
     pub latest_frame_hub: &'a Arc<bgi_capture::LatestFrameHub>,
     pub auto_pick_matcher_cache: &'a Arc<Mutex<Option<bgi_cv::auto_pick_templates::AutoPickPromptMatcher>>>,
+    pub startup_cancelled: &'a mut bool,
+    pub finished_non_group_task_id: &'a mut Option<u64>,
     pub core: &'a CoreEndpoint,
+}
+
+enum StartupPhase {
+    Idle,
+    RunningOneDragon { task_id: u64 },
+    RunningGroups { remaining: VecDeque<String> },
+}
+
+struct StartupQueue {
+    phase: StartupPhase,
+    exit_after: bool,
+    quit_fn: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl StartupQueue {
+    fn new(exit_after: bool, quit_fn: Box<dyn FnOnce() + Send>) -> Self {
+        Self {
+            phase: StartupPhase::Idle,
+            exit_after,
+            quit_fn: Some(quit_fn),
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.phase = StartupPhase::Idle;
+    }
+
+    fn finish_and_maybe_exit(&mut self, core: &CoreEndpoint, reason: &str) {
+        self.phase = StartupPhase::Idle;
+        if self.exit_after
+            && let Some(quit) = self.quit_fn.take()
+        {
+            core.emit_log(
+                LogLevel::Info,
+                "CLI",
+                format!("{reason}，已按 --exit-after 请求退出"),
+            );
+            quit();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_startup_capture_ready(
+    snapshot: &mut UiSnapshot,
+    raw_hub: &Option<RawInputHub>,
+    capturer: &CaptureService,
+    pool: &Arc<FrameBufferPool>,
+    frame_seq: &mut u64,
+    dbg_seq: &mut u64,
+    pace: &mut CapturePaceState,
+    cv_ocr: &Arc<CvOcrServices>,
+    trigger_runtime: &mut TriggerRuntime,
+    active_pathing: &mut Option<ActiveTask>,
+    next_task_id: &mut u64,
+    pathing_tx: &mpsc::UnboundedSender<PathingEvent>,
+    game_loading: &mut crate::game_loading::GameLoadingSession,
+    core: &CoreEndpoint,
+) -> bool {
+    let was_capturing = snapshot.capturer_active;
+    match handle_command(
+        CoreCommand::SetCapturerActive(true),
+        snapshot,
+        raw_hub,
+        capturer,
+        pool,
+        frame_seq,
+        dbg_seq,
+        pace,
+        cv_ocr,
+        trigger_runtime,
+        active_pathing,
+        next_task_id,
+        pathing_tx,
+        core,
+    )
+    .await
+    {
+        Ok(()) => {
+            if !was_capturing && snapshot.capturer_active {
+                game_loading.start(
+                    snapshot.config.genshin_start.auto_enter_game_enabled,
+                    &snapshot.config.genshin_start.install_path,
+                );
+                if game_loading.is_active() {
+                    core.emit_log(
+                        LogLevel::Info,
+                        "GameLoading",
+                        "自动开门已就绪：将在 5 分钟内自动识别并点击进入游戏 / 空月祝福",
+                    );
+                }
+            }
+            crate::capture_host::sync_capturer_interval(snapshot, capturer, core);
+            core.publish_snapshot(Arc::new(snapshot.clone()));
+            true
+        }
+        Err(err) => {
+            core.emit_log(
+                LogLevel::Warn,
+                "CLI",
+                format!("自动化启动准备游戏窗口失败: {err}"),
+            );
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn advance_startup_groups(
+    startup_queue: &mut StartupQueue,
+    snapshot: &mut UiSnapshot,
+    raw_hub: &Option<RawInputHub>,
+    capturer: &CaptureService,
+    pool: &Arc<FrameBufferPool>,
+    frame_seq: &mut u64,
+    dbg_seq: &mut u64,
+    pace: &mut CapturePaceState,
+    cv_ocr: &Arc<CvOcrServices>,
+    trigger_runtime: &mut TriggerRuntime,
+    active_pathing: &mut Option<ActiveTask>,
+    active_script: &mut Option<ActiveScript>,
+    next_task_id: &mut u64,
+    group_task_id: &mut Option<u64>,
+    pathing_tx: &mpsc::UnboundedSender<PathingEvent>,
+    script_tx: &mpsc::UnboundedSender<ScriptFinished>,
+    dialog_tx: &mpsc::UnboundedSender<CoreCommand>,
+    core: &CoreEndpoint,
+    user_dir: &PathBuf,
+    repos_dir: &PathBuf,
+    repo_tx: &mpsc::UnboundedSender<RepoAsyncResult>,
+    repo_progress_tx: &mpsc::UnboundedSender<String>,
+    repo_cancel: &Arc<std::sync::atomic::AtomicBool>,
+    group_runner: &mut GroupRunner,
+    km_recorder: &mut crate::quick_tasks::KeyMouseRecorder,
+    persisted_config_path: &PathBuf,
+    previous_config: &CoreConfig,
+) {
+    loop {
+        let next_name = match &mut startup_queue.phase {
+            StartupPhase::RunningGroups { remaining } => remaining.pop_front(),
+            _ => return,
+        };
+        let Some(name) = next_name else {
+            core.emit_log(LogLevel::Info, "CLI", "配置组队列已全部执行完成");
+            startup_queue.finish_and_maybe_exit(core, "配置组队列已全部执行完成");
+            return;
+        };
+        core.emit_log(LogLevel::Info, "CLI", format!("按序启动配置组「{name}」"));
+        let cmd = CoreCommand::StartScriptGroup {
+            name: name.clone(),
+            from_index: None,
+        };
+        let res = group_commands::handle_group_command(
+            &cmd,
+            snapshot,
+            raw_hub,
+            capturer,
+            pool,
+            frame_seq,
+            dbg_seq,
+            pace,
+            cv_ocr,
+            trigger_runtime,
+            active_pathing,
+            active_script,
+            next_task_id,
+            group_task_id,
+            pathing_tx,
+            script_tx,
+            dialog_tx,
+            core,
+            user_dir,
+            repos_dir,
+            repo_tx,
+            repo_progress_tx,
+            repo_cancel,
+            group_runner,
+            km_recorder,
+            persisted_config_path,
+            previous_config,
+        )
+        .await;
+        core.publish_snapshot(Arc::new(snapshot.clone()));
+        match res {
+            Ok(()) => {
+                // 若该组为空/全跳过，group_runner 已同步结束，继续出队下一组。
+                if group_runner.is_running() || active_script.is_some() || active_pathing.is_some() {
+                    return;
+                }
+            }
+            Err(err) => {
+                core.emit_log(
+                    LogLevel::Warn,
+                    "CLI",
+                    format!("CLI 启动配置组「{name}」失败: {err}"),
+                );
+            }
+        }
+    }
 }
 
 enum SelectAction {
@@ -70,6 +271,8 @@ pub(super) async fn run_core_loop(
     mut core: CoreEndpoint,
     initial_snapshot: UiSnapshot,
     persisted_config_path: PathBuf,
+    startup: StartupRequest,
+    quit_fn: Box<dyn FnOnce() + Send>,
 ) {
     let mut snapshot = initial_snapshot;
 
@@ -301,8 +504,217 @@ pub(super) async fn run_core_loop(
     let auto_pick_matcher_cache = cv_ocr.auto_pick_matcher_cache();
 
     let (dialog_tx, mut dialog_rx) = mpsc::unbounded_channel::<CoreCommand>();
+    let supports_exit_after = matches!(
+        startup.action,
+        Some(StartupAction::StartOneDragon { .. } | StartupAction::StartGroups(_))
+    );
+    if startup.exit_after && !supports_exit_after {
+        core.emit_log(
+            LogLevel::Warn,
+            "CLI",
+            "--exit-after 仅配合 --start-one-dragon 或 --start-groups 生效，已忽略",
+        );
+    }
+    let mut startup_queue = StartupQueue::new(startup.exit_after && supports_exit_after, quit_fn);
+    let mut pending_startup_action = startup.action;
+    let mut startup_cancelled = false;
+    let mut finished_non_group_task_id: Option<u64> = None;
 
     loop {
+        if let Some(action) = pending_startup_action.take() {
+            match action {
+                StartupAction::StartCapture => {
+                    let _ = ensure_startup_capture_ready(
+                        &mut snapshot,
+                        &raw_hub,
+                        &capturer,
+                        &pool,
+                        &mut frame_seq,
+                        &mut dbg_seq,
+                        &mut pace,
+                        &cv_ocr,
+                        &mut trigger_runtime,
+                        &mut active_pathing,
+                        &mut next_task_id,
+                        &pathing_tx,
+                        &mut game_loading,
+                        &core,
+                    )
+                    .await;
+                }
+                StartupAction::StartOneDragon { config_name } => {
+                    let ready = ensure_startup_capture_ready(
+                        &mut snapshot,
+                        &raw_hub,
+                        &capturer,
+                        &pool,
+                        &mut frame_seq,
+                        &mut dbg_seq,
+                        &mut pace,
+                        &cv_ocr,
+                        &mut trigger_runtime,
+                        &mut active_pathing,
+                        &mut next_task_id,
+                        &pathing_tx,
+                        &mut game_loading,
+                        &core,
+                    )
+                    .await;
+                    if !ready {
+                        startup_queue.finish_and_maybe_exit(&core, "一条龙自动化启动中止");
+                    } else {
+                        let selected_cfg = if let Some(name) = config_name.as_deref() {
+                            if let Some(found) = snapshot.config.find_one_dragon_profile(name) {
+                                core.emit_log(
+                                    LogLevel::Info,
+                                    "CLI",
+                                    format!("已按名匹配一条龙方案「{}」", found.profile_name),
+                                );
+                                found.clone()
+                            } else {
+                                core.emit_log(
+                                    LogLevel::Warn,
+                                    "CLI",
+                                    format!(
+                                        "未找到一条龙方案「{name}」，回退使用当前激活方案「{}」",
+                                        snapshot.config.one_dragon.profile_name
+                                    ),
+                                );
+                                snapshot.config.one_dragon.clone()
+                            }
+                        } else {
+                            snapshot.config.one_dragon.clone()
+                        };
+                        let prev_cfg = snapshot.config.clone();
+                        let requested_id = next_task_id;
+                        let cmd = CoreCommand::StartOneDragon(selected_cfg);
+                        let res = group_commands::handle_group_command(
+                            &cmd,
+                            &mut snapshot,
+                            &raw_hub,
+                            &capturer,
+                            &pool,
+                            &mut frame_seq,
+                            &mut dbg_seq,
+                            &mut pace,
+                            &cv_ocr,
+                            &mut trigger_runtime,
+                            &mut active_pathing,
+                            &mut active_script,
+                            &mut next_task_id,
+                            &mut group_task_id,
+                            &pathing_tx,
+                            &script_tx,
+                            &dialog_tx,
+                            &core,
+                            &user_dir,
+                            &repos_dir,
+                            &repo_tx,
+                            &repo_progress_tx,
+                            &repo_cancel,
+                            &mut group_runner,
+                            &mut km_recorder,
+                            &persisted_config_path,
+                            &prev_cfg,
+                        )
+                        .await;
+                        core.publish_snapshot(Arc::new(snapshot.clone()));
+                        match res {
+                            Ok(()) => {
+                                startup_queue.phase = StartupPhase::RunningOneDragon {
+                                    task_id: requested_id,
+                                };
+                            }
+                            Err(err) => {
+                                core.emit_log(
+                                    LogLevel::Warn,
+                                    "CLI",
+                                    format!("CLI 启动一条龙失败: {err}"),
+                                );
+                                startup_queue.finish_and_maybe_exit(&core, "一条龙启动失败");
+                            }
+                        }
+                    }
+                }
+                StartupAction::StartGroups(names) => {
+                    let available = group_runner.summaries();
+                    let mut remaining = VecDeque::new();
+                    for name in names {
+                        if available.iter().any(|g| g.name == name) {
+                            remaining.push_back(name);
+                        } else {
+                            core.emit_log(
+                                LogLevel::Warn,
+                                "CLI",
+                                format!("CLI 启动跳过不存在的配置组「{name}」"),
+                            );
+                        }
+                    }
+                    if remaining.is_empty() {
+                        core.emit_log(
+                            LogLevel::Warn,
+                            "CLI",
+                            "CLI 启动未找到任何可执行的配置组",
+                        );
+                        startup_queue.finish_and_maybe_exit(&core, "未找到可执行配置组");
+                    } else {
+                        let ready = ensure_startup_capture_ready(
+                            &mut snapshot,
+                            &raw_hub,
+                            &capturer,
+                            &pool,
+                            &mut frame_seq,
+                            &mut dbg_seq,
+                            &mut pace,
+                            &cv_ocr,
+                            &mut trigger_runtime,
+                            &mut active_pathing,
+                            &mut next_task_id,
+                            &pathing_tx,
+                            &mut game_loading,
+                            &core,
+                        )
+                        .await;
+                        if !ready {
+                            startup_queue.finish_and_maybe_exit(&core, "配置组自动化启动中止");
+                        } else {
+                            let prev_cfg = snapshot.config.clone();
+                            startup_queue.phase = StartupPhase::RunningGroups { remaining };
+                            advance_startup_groups(
+                                &mut startup_queue,
+                                &mut snapshot,
+                                &raw_hub,
+                                &capturer,
+                                &pool,
+                                &mut frame_seq,
+                                &mut dbg_seq,
+                                &mut pace,
+                                &cv_ocr,
+                                &mut trigger_runtime,
+                                &mut active_pathing,
+                                &mut active_script,
+                                &mut next_task_id,
+                                &mut group_task_id,
+                                &pathing_tx,
+                                &script_tx,
+                                &dialog_tx,
+                                &core,
+                                &user_dir,
+                                &repos_dir,
+                                &repo_tx,
+                                &repo_progress_tx,
+                                &repo_cancel,
+                                &mut group_runner,
+                                &mut km_recorder,
+                                &persisted_config_path,
+                                &prev_cfg,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
         if active_pathing.is_none()
             && !snapshot.task_state.is_task_active()
             && trigger_runtime.has_pending_pathing()
@@ -440,13 +852,23 @@ pub(super) async fn run_core_loop(
                 if let Some((group_name, items)) = repo_res.add_to_group
                     && !items.is_empty()
                 {
-                    if let Ok(added) = group_runner.batch_add_projects(&group_name, &items) {
-                        snapshot.script_groups = group_runner.summaries();
-                        core.emit_log(
-                            LogLevel::Info,
-                            "ScriptGroup",
-                            format!("已同步将 {added} 项加入配置组「{group_name}」"),
-                        );
+                    group_runner.set_pathing_root(resolve_pathing_root(&snapshot));
+                    match group_runner.batch_add_projects(&group_name, &items) {
+                        Ok(added) => {
+                            snapshot.script_groups = group_runner.summaries();
+                            core.emit_log(
+                                LogLevel::Info,
+                                "ScriptGroup",
+                                format!("已同步将 {added} 项加入配置组「{group_name}」"),
+                            );
+                        }
+                        Err(err) => {
+                            core.emit_log(
+                                LogLevel::Warn,
+                                "ScriptGroup",
+                                format!("同步加入配置组「{group_name}」失败: {err}"),
+                            );
+                        }
                     }
                 }
                 if let Some((lvl, msg)) = repo_res.toast_log {
@@ -500,6 +922,15 @@ pub(super) async fn run_core_loop(
 
                 // 配置组 / 异步文件导入 / JS 脚本命令由本层处理。
                 if let Some(action) = group_commands::group_command_action(&env.cmd) {
+                    if matches!(
+                        env.cmd,
+                        CoreCommand::StopScriptGroup
+                            | CoreCommand::EmergencyStop
+                            | CoreCommand::StopActiveScript
+                    ) {
+                        startup_queue.cancel();
+                    }
+                    let prev_recording = snapshot.key_mouse_recording;
                     let result = group_commands::handle_group_command(
                         &env.cmd,
                         &mut snapshot,
@@ -533,11 +964,19 @@ pub(super) async fn run_core_loop(
                     if let Err(ref err) = result {
                         core.emit_log(LogLevel::Warn, "ScriptGroup", format!("{action} 失败: {err}"));
                     }
+                    let should_publish =
+                        result.is_ok() || snapshot.key_mouse_recording != prev_recording;
                     let _ = env.reply.send(result);
-                    core.publish_snapshot(Arc::new(snapshot.clone()));
+                    if should_publish {
+                        core.publish_snapshot(Arc::new(snapshot.clone()));
+                    }
                     continue;
                 }
 
+                let is_explicit_capture_start = matches!(
+                    env.cmd,
+                    CoreCommand::SetCapturerActive(true) | CoreCommand::LaunchGenshinGame
+                );
                 let mut result = handle_command(
                     env.cmd,
                     &mut snapshot,
@@ -574,16 +1013,18 @@ pub(super) async fn run_core_loop(
                     next_capture_at = tokio::time::Instant::now();
                 }
                 if !was_capturing && snapshot.capturer_active {
-                    game_loading.start(
-                        snapshot.config.genshin_start.auto_enter_game_enabled,
-                        &snapshot.config.genshin_start.install_path,
-                    );
-                    if game_loading.is_active() {
-                        core.emit_log(
-                            LogLevel::Info,
-                            "GameLoading",
-                            "自动开门已就绪：将在 5 分钟内自动识别并点击进入游戏 / 空月祝福",
+                    if is_explicit_capture_start {
+                        game_loading.start(
+                            snapshot.config.genshin_start.auto_enter_game_enabled,
+                            &snapshot.config.genshin_start.install_path,
                         );
+                        if game_loading.is_active() {
+                            core.emit_log(
+                                LogLevel::Info,
+                                "GameLoading",
+                                "自动开门已就绪：将在 5 分钟内自动识别并点击进入游戏 / 空月祝福",
+                            );
+                        }
                     }
                 } else if was_capturing && !snapshot.capturer_active {
                     game_loading.stop();
@@ -654,6 +1095,11 @@ pub(super) async fn run_core_loop(
         };
 
         if !matches!(select_action, SelectAction::None) {
+            let prev_cfg_for_startup = if matches!(startup_queue.phase, StartupPhase::RunningGroups { .. }) {
+                Some(snapshot.config.clone())
+            } else {
+                None
+            };
             let mut ctx = LoopCtx {
                 snapshot: &mut snapshot,
                 persisted_config_path: &persisted_config_path,
@@ -699,6 +1145,8 @@ pub(super) async fn run_core_loop(
                 last_trigger_enqueue: &mut last_trigger_enqueue,
                 latest_frame_hub: &latest_frame_hub,
                 auto_pick_matcher_cache: &auto_pick_matcher_cache,
+                startup_cancelled: &mut startup_cancelled,
+                finished_non_group_task_id: &mut finished_non_group_task_id,
                 core: &core,
             };
             match select_action {
@@ -728,6 +1176,58 @@ pub(super) async fn run_core_loop(
                         &mut ctx,
                     );
                 }
+            }
+            drop(ctx);
+            if startup_cancelled {
+                startup_cancelled = false;
+                startup_queue.cancel();
+            }
+            let finished_od_id = finished_non_group_task_id.take();
+            match &startup_queue.phase {
+                StartupPhase::Idle => {}
+                StartupPhase::RunningOneDragon { task_id }
+                    if finished_od_id == Some(*task_id) =>
+                {
+                    startup_queue.finish_and_maybe_exit(&core, "一条龙任务已完成");
+                }
+                StartupPhase::RunningGroups { .. }
+                    if !group_runner.is_running()
+                        && active_script.is_none()
+                        && active_pathing.is_none() =>
+                {
+                    let prev_cfg = prev_cfg_for_startup.unwrap_or_else(|| snapshot.config.clone());
+                    advance_startup_groups(
+                        &mut startup_queue,
+                        &mut snapshot,
+                        &raw_hub,
+                        &capturer,
+                        &pool,
+                        &mut frame_seq,
+                        &mut dbg_seq,
+                        &mut pace,
+                        &cv_ocr,
+                        &mut trigger_runtime,
+                        &mut active_pathing,
+                        &mut active_script,
+                        &mut next_task_id,
+                        &mut group_task_id,
+                        &pathing_tx,
+                        &script_tx,
+                        &dialog_tx,
+                        &core,
+                        &user_dir,
+                        &repos_dir,
+                        &repo_tx,
+                        &repo_progress_tx,
+                        &repo_cancel,
+                        &mut group_runner,
+                        &mut km_recorder,
+                        &persisted_config_path,
+                        &prev_cfg,
+                    )
+                    .await;
+                }
+                _ => {}
             }
         }
     }

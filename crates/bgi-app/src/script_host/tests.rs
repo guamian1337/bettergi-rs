@@ -249,3 +249,27 @@ async fn native_v2_sleep_cancel_and_unknown_trigger() {
         .unwrap_err();
     assert!(matches!(sleep_err, HostError::Cancelled), "{sleep_err:?}");
 }
+
+#[test]
+fn mat_get_reads_bgr_pixels_and_roi_and_rejects_oob() {
+    let (k, _) = kernel(&std::env::temp_dir());
+    let mat = Mat::new_rows_cols_with_default(4, 4, opencv::core::CV_8UC3, Scalar::new(11.0, 22.0, 33.0, 0.0)).unwrap();
+    let handle = k.alloc_mat("Mat", mat);
+    let px = k
+        .sync_call("mat.get", vec![handle.clone(), json!(1), json!(2)])
+        .unwrap();
+    assert_eq!(px, json!({ "Item0": 11, "Item1": 22, "Item2": 33 }));
+
+    let roi = k
+        .sync_call(
+            "mat.new",
+            vec![handle.clone(), json!({ "x": 1, "y": 1, "width": 2, "height": 2 })],
+        )
+        .unwrap();
+    let roi_px = k
+        .sync_call("mat.get", vec![roi.clone(), json!(0), json!(1)])
+        .unwrap();
+    assert_eq!(roi_px, json!({ "Item0": 11, "Item1": 22, "Item2": 33 }));
+    assert!(k.sync_call("mat.get", vec![roi, json!(2), json!(0)]).is_err());
+    assert!(k.sync_call("mat.get", vec![handle, json!(4), json!(0)]).is_err());
+}

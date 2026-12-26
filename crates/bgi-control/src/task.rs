@@ -5,8 +5,8 @@ use crate::config::{default_fishing_timeout, default_mining_max_shots, default_m
 /// Capture backend mode exposed cleanly in settings and UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum CaptureMode {
-    #[default]
     BitBlt,
+    #[default]
     Wgc,
     DwmSharedSurface,
 }

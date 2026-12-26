@@ -7,9 +7,9 @@ import {
 export global HomeStore {
     in property <int> path-count: 0;
     in property <int> group-count: 0;
-    in-out property <bool> linked-start-enabled: true;
-    in-out property <bool> auto-enter-game-enabled: true;
-    in-out property <bool> auto-disable-hdr: true;
+    in-out property <bool> linked-start-enabled: false;
+    in-out property <bool> auto-enter-game-enabled: false;
+    in-out property <bool> auto-disable-hdr: false;
     in-out property <string> genshin-install-path: "";
     in-out property <string> genshin-start-args: "";
     in property <[LogItem]> recent-logs: [];
@@ -140,6 +140,7 @@ export global LogsStore {
     in-out property <string> log-filter-text: "";
     in-out property <[LogItem]> filtered-logs: [];
     in property <string> log-count-text: "";
+    in property <int> log-total-count: 0;
     in property <int> log-dropped-count: 0;
 
     callback log-filter-changed();
@@ -200,7 +201,7 @@ export global TriggersStore {
 }
 
 export global TasksStore {
-    in-out property <[string]> fight-strategy-names: ["(自动按队伍选择)"];
+    in-out property <[string]> fight-strategy-names: ["自动按队伍选择"];
     in-out property <int> fight-strategy-idx: 0;
     in-out property <string> fight-team-names: "";
     in-out property <string> fight-timeout-secs: "120";
@@ -223,6 +224,8 @@ export global TasksStore {
     in-out property <string> stygian-rounds: "3";
     in-out property <bool> stygian-prefer-condensed: true;
     in-out property <string> one-dragon-profile: "默认日常";
+    in-out property <[string]> one-dragon-profile-names: [];
+    in-out property <int> one-dragon-profile-idx: 0;
     in-out property <bool> one-dragon-notify: true;
     in-out property <[OneDragonStepRow]> one-dragon-steps: [];
     in-out property <string> leyline-country: "蒙德";
@@ -252,6 +255,11 @@ export global TasksStore {
     callback remove-one-dragon-step(string); // step.id
     callback save-one-dragon();
     callback start-one-dragon();
+    callback select-one-dragon-profile(int);
+    callback create-one-dragon-profile(string);
+    callback duplicate-one-dragon-profile(string);
+    callback rename-one-dragon-profile(string);
+    callback delete-one-dragon-profile();
     callback save-leyline();
     callback start-leyline();
     callback start-one-key-expedition();
@@ -276,7 +284,7 @@ export global TasksStore {
 export global CaptureStore {
     in-out property <image> preview-image;
     in-out property <bool> preview-enabled: false;
-    in-out property <int> capture-mode-idx: 0;
+    in-out property <int> capture-mode-idx: 1;
     in-out property <bool> capture-no-render: false;
     in-out property <string> preview-fps: "10";
     in-out property <string> capture-stats-text: "";
@@ -311,10 +319,10 @@ export global SettingsStore {
     in-out property <string> preferred-process: "YuanShen.exe";
     in-out property <string> assets-dir: "";
     in-out property <bool> restore-focus-on-lost: false;
-    in-out property <int> ui-render-mode-idx: 0;
-    in-out property <int> wgc-readback-mode-idx: 0;
+    in-out property <int> ui-render-mode-idx: 1;
+    in-out property <int> wgc-readback-mode-idx: 1;
     in-out property <int> ocr-backend-idx: 0;
-    in-out property <int> opencv-threads-idx: 0;
+    in-out property <int> opencv-threads-idx: 2;
     in-out property <int> map-zoom-wheel-speed-idx: 1;
     in-out property <bool> enable-e-skill-classify: false;
     in-out property <bool> telemetry-jsonl-enabled: false;
@@ -379,7 +387,7 @@ export global ModalStore {
     // New / Rename / Duplicate ScriptGroup Modal
     in-out property <bool> group-name-modal-open: false;
     in property <string> group-name-modal-mode: "create"; // "create" | "rename" | "duplicate"
-    in property <string> group-name-modal-title: "新建任务合集";
+    in property <string> group-name-modal-title: "新建自由清单";
     in property <string> group-name-modal-target: "";
     in-out property <string> group-name-modal-draft: "";
     callback submit-group-name-modal(string, string, string); // (mode, target, new-name)
@@ -392,14 +400,28 @@ export global ModalStore {
 
     // In-Group "+ 添加项目" Multi-Select Picker Modal
     in-out property <bool> add-project-modal-open: false;
-    in-out property <int> add-project-modal-tab: 0; // 0=采集路线, 1=自动化脚本, 2=内置日常
+    in-out property <int> add-project-modal-tab: 0; // 0=采集路线, 1=自动化脚本, 2=内置日常, 3=子合集
     in-out property <string> add-project-modal-search: "";
     in-out property <int> add-project-modal-selected-count: 0;
     in property <[AddProjectCandidateItem]> add-project-modal-items: [];
+    in-out property <string> add-project-target-group: "";
+    in-out property <bool> add-project-only-unadded: false;
+    in-out property <string> add-project-result-text: "";
+    in-out property <int> add-project-tab0-selected-count: 0;
+    in-out property <int> add-project-tab1-selected-count: 0;
+    in-out property <int> add-project-tab2-selected-count: 0;
+    in-out property <int> add-project-tab3-selected-count: 0;
     callback open-add-project-modal();
     callback add-project-modal-filter-changed();
     callback toggle-add-project-item(string, bool);
     callback submit-add-project-modal();
+    callback toggle-add-project-dir(string);
+    callback toggle-add-project-dir-select(string);
+    callback select-all-visible-add-projects();
+    callback clear-add-project-selection();
+    callback toggle-add-project-only-unadded();
+    callback close-add-project-modal();
+    callback open-resources-from-add-project-modal();
 
     // ConfirmDialog
     in property <bool> confirm-dialog-open: false;
@@ -443,10 +465,12 @@ export global ShellStore {
     in property <string> path-badge: "0";
     in property <string> repo-badge: "";
     in property <bool> repo-has-dot: false;
-    in property <[string]> window-options: ["(自动/未选择)"];
+    in property <[string]> window-options: ["自动选择（未绑定）"];
     in-out property <int> selected-window-idx: 0;
     in property <string> toast-text: "";
     in property <bool> toast-is-error: false;
+    in-out property <string> toast-action-label: "";
+    in-out property <string> toast-secondary-label: "";
     in property <bool> has-preview: false;
 
     callback refresh-windows();
@@ -458,6 +482,8 @@ export global ShellStore {
     callback toggle-theme(bool);
     callback dismiss-toast();
     callback open-error-logs();
+    callback trigger-toast-action();
+    callback trigger-toast-secondary-action();
     callback show-info-toast(string);
     callback capture-single-frame();
 }

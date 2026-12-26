@@ -5,8 +5,8 @@ use std::sync::{Arc, OnceLock};
 
 use bgi_cv::matchers::extract_roi_bgr_from_bytes;
 use opencv::core::{
-    self, BORDER_REPLICATE, CMP_GT, CV_8UC1, Mat, MatTraitConst, MatTraitConstManual, Point,
-    Point2f, Rect, RotatedRect, Scalar, Size, Vector,
+    self, BORDER_CONSTANT, BORDER_REPLICATE, CMP_GT, CV_8UC1, Mat, MatTraitConst,
+    MatTraitConstManual, Point, Point2f, Rect, RotatedRect, Scalar, Size, Vector,
 };
 use opencv::imgproc::{self, CHAIN_APPROX_SIMPLE, INTER_CUBIC, INTER_LINEAR, RETR_LIST, fill_poly};
 use opencv::prelude::MatExprTraitConst;
@@ -693,12 +693,94 @@ fn run_opencv_dnn_nchw(
     Ok((shape, data))
 }
 
+/// 取图像四条最外圈边界像素的分通道中位数，作为小图 det 补边的背景色。
+/// 相比 `BORDER_REPLICATE`，可避免裁图边缘被星级/边框截断时把噪点拉成竖向条纹干扰 DBNet。
+fn median_border_scalar(src: &Mat) -> Result<Scalar, InferError> {
+    let w = src.cols();
+    let h = src.rows();
+    let ch = src.channels();
+    if w <= 0 || h <= 0 || (ch != 1 && ch != 3) {
+        return Ok(Scalar::default());
+    }
+    let count = (w as usize) * 2 + (h as usize) * 2;
+    let mut b_vals = Vec::with_capacity(count);
+    let mut g_vals = Vec::with_capacity(if ch == 3 { count } else { 0 });
+    let mut r_vals = Vec::with_capacity(if ch == 3 { count } else { 0 });
+
+    let mut push = |row: i32, col: i32| -> Result<(), InferError> {
+        if ch == 1 {
+            b_vals.push(*src.at_2d::<u8>(row, col).map_err(|e| InferError::Runtime(e.message))?);
+        } else {
+            let p = *src
+                .at_2d::<opencv::core::Vec3b>(row, col)
+                .map_err(|e| InferError::Runtime(e.message))?;
+            b_vals.push(p[0]);
+            g_vals.push(p[1]);
+            r_vals.push(p[2]);
+        }
+        Ok(())
+    };
+    for col in 0..w {
+        push(0, col)?;
+        push(h - 1, col)?;
+    }
+    for row in 0..h {
+        push(row, 0)?;
+        push(row, w - 1)?;
+    }
+
+    let median = |vals: &mut [u8]| -> f64 {
+        let mid = vals.len() / 2;
+        *vals.select_nth_unstable(mid).1 as f64
+    };
+    if ch == 1 {
+        Ok(Scalar::all(median(&mut b_vals)))
+    } else {
+        Ok(Scalar::new(
+            median(&mut b_vals),
+            median(&mut g_vals),
+            median(&mut r_vals),
+            0.0,
+        ))
+    }
+}
+
 fn run_det(
     backend: &mut ModelBackend,
     src_bgr: &Mat,
     nchw_buf: &mut Vec<f32>,
 ) -> Result<Vec<DetBox>, InferError> {
-    let resized = det_resize_for_test(src_bgr, 960)?;
+    const SMALL_CROP_PAD: i32 = 32;
+    let src_w = src_bgr.cols();
+    let src_h = src_bgr.rows();
+    let pad = if src_w < 96 || src_h < 64 {
+        SMALL_CROP_PAD
+    } else {
+        0
+    };
+    let padded_holder;
+    let det_src = if pad > 0 {
+        let bg = median_border_scalar(src_bgr)?;
+        let mut padded = Mat::default();
+        core::copy_make_border(
+            src_bgr,
+            &mut padded,
+            pad,
+            pad,
+            pad,
+            pad,
+            BORDER_CONSTANT,
+            bg,
+        )
+        .map_err(|e| InferError::Runtime(e.message))?;
+        padded_holder = padded;
+        &padded_holder
+    } else {
+        src_bgr
+    };
+    let det_w = det_src.cols();
+    let det_h = det_src.rows();
+    let resized = det_resize_for_test(det_src, 960)?;
     let rw = resized.cols();
     let rh = resized.rows();
 
@@ -738,7 +820,7 @@ fn run_det(
                 .reshape(1, out_h)
                 .map_err(|e| InferError::Runtime(e.message))?
                 .clone_pointee();
-            db_post_process(&pred, src_bgr.cols(), src_bgr.rows())?
+            db_post_process(&pred, det_w, det_h)?
         }
         ModelBackend::OpenCvDnn { det, .. } => {
             let (shape, data) = run_opencv_dnn_nchw(&mut det.0, nchw_buf.as_slice(), rh, rw)?;
@@ -752,9 +834,23 @@ fn run_det(
                 .reshape(1, out_h)
                 .map_err(|e| InferError::Runtime(e.message))?
                 .clone_pointee();
-            db_post_process(&pred, src_bgr.cols(), src_bgr.rows())?
+            db_post_process(&pred, det_w, det_h)?
         }
     };
+    if pad > 0 {
+        let pad_f = pad as f32;
+        let max_x = (src_w - 1).max(0) as f32;
+        let max_y = (src_h - 1).max(0) as f32;
+        for b in &mut boxes {
+            for p in &mut b.points {
+                p.x = (p.x - pad_f).clamp(0.0, max_x);
+                p.y = (p.y - pad_f).clamp(0.0, max_y);
+            }
+        }
+        boxes.retain(|b| {
+            dist_2f(b.points[0], b.points[1]) > 3.0 && dist_2f(b.points[0], b.points[3]) > 3.0
+        });
+    }
     sort_boxes(&mut boxes);
     Ok(boxes)
 }
@@ -801,7 +897,7 @@ fn db_post_process(pred: &Mat, src_w: i32, src_h: i32) -> Result<Vec<DetBox>, In
             continue;
         }
 
-        let score = box_score(&mini_box, pred)?;
+        let score = box_score_contour(&contour, pred)?;
         if score < BOX_SCORE_THRESH {
             continue;
         }
@@ -865,31 +961,34 @@ fn inflate_rect_box(pts: &Vector<Point2f>, distance: f32) -> Result<RotatedRect,
     Ok(rr)
 }
 
-fn box_score(box_pts: &[Point2f; 4], pred: &Mat) -> Result<f32, InferError> {
-    let xmin = box_pts
-        .iter()
-        .map(|p| p.x.floor() as i32)
-        .min()
-        .unwrap_or(0)
-        .clamp(0, pred.cols() - 1);
-    let xmax = box_pts
-        .iter()
-        .map(|p| p.x.ceil() as i32)
-        .max()
-        .unwrap_or(0)
-        .clamp(0, pred.cols() - 1);
-    let ymin = box_pts
-        .iter()
-        .map(|p| p.y.floor() as i32)
-        .min()
-        .unwrap_or(0)
-        .clamp(0, pred.rows() - 1);
-    let ymax = box_pts
-        .iter()
-        .map(|p| p.y.ceil() as i32)
-        .max()
-        .unwrap_or(0)
-        .clamp(0, pred.rows() - 1);
+/// 使用原始检测轮廓多边形计算置信度均值（对应 PaddleOCR `score_mode="slow"`）。
+/// 相比用 `minAreaRect` 外接框，避免窄小单字符（如 `"1"`）因外接框包入大量背景 0 值而虚假拉低分数。
+fn box_score_contour(contour: &Vector<Point>, pred: &Mat) -> Result<f32, InferError> {
+    if contour.is_empty() {
+        return Ok(0.0);
+    }
+    let mut xmin = i32::MAX;
+    let mut xmax = i32::MIN;
+    let mut ymin = i32::MAX;
+    let mut ymax = i32::MIN;
+    for i in 0..contour.len() {
+        let p = contour
+            .get(i)
+            .map_err(|e| InferError::Runtime(e.message))?;
+        xmin = xmin.min(p.x);
+        xmax = xmax.max(p.x);
+        ymin = ymin.min(p.y);
+        ymax = ymax.max(p.y);
+    }
+    let max_x = pred.cols() - 1;
+    let max_y = pred.rows() - 1;
+    if max_x < 0 || max_y < 0 {
+        return Ok(0.0);
+    }
+    xmin = xmin.clamp(0, max_x);
+    xmax = xmax.clamp(0, max_x);
+    ymin = ymin.clamp(0, max_y);
+    ymax = ymax.clamp(0, max_y);
 
     let w = (xmax - xmin + 1).max(1);
     let h = (ymax - ymin + 1).max(1);
@@ -898,9 +997,12 @@ fn box_score(box_pts: &[Point2f; 4], pred: &Mat) -> Result<f32, InferError> {
         .to_mat()
         .map_err(|e| InferError::Runtime(e.message))?;
 
-    let mut poly = Vector::<Point>::with_capacity(4);
-    for p in box_pts {
-        poly.push(Point::new((p.x as i32) - xmin, (p.y as i32) - ymin));
+    let mut poly = Vector::<Point>::with_capacity(contour.len());
+    for i in 0..contour.len() {
+        let p = contour
+            .get(i)
+            .map_err(|e| InferError::Runtime(e.message))?;
+        poly.push(Point::new(p.x - xmin, p.y - ymin));
     }
     let mut polys = Vector::<Vector<Point>>::new();
     polys.push(poly);
@@ -914,7 +1016,7 @@ fn box_score(box_pts: &[Point2f; 4], pred: &Mat) -> Result<f32, InferError> {
     )
     .map_err(|e| InferError::Runtime(e.message))?;
 
-    let crop = Mat::roi(pred, opencv::core::Rect::new(xmin, ymin, w, h))
+    let crop = Mat::roi(pred, Rect::new(xmin, ymin, w, h))
         .map_err(|e| InferError::Runtime(e.message))?;
     let mean = core::mean(&crop, &mask).map_err(|e| InferError::Runtime(e.message))?;
     Ok(mean[0] as f32)
@@ -1297,5 +1399,105 @@ mod tests {
             !rec_res.text.trim().is_empty(),
             "V6 rec-only output should not be empty"
         );
+    }
+
+    #[test]
+    fn recognizes_tiny_digit_crops_with_edge_padding() {
+        let root_buf = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("Model")
+            .join("PaddleOCR");
+        let Some(paths) = PaddleOcrPaths::from_model_root(&root_buf, None) else {
+            return;
+        };
+        let regions_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("User")
+            .join("JsScript")
+            .join("背包材料统计")
+            .join("user")
+            .join("regions");
+        let cases = [
+            ("unknown_1798302770836.png", "31"),
+            ("unknown_1798302770839.png", "20"),
+        ];
+        let mut engine = PaddleOcrEngine::new(paths);
+        for (file_name, expected) in cases {
+            let p = regions_dir.join(file_name);
+            if !p.exists() {
+                continue;
+            }
+            let bytes = fs::read(&p).unwrap();
+            let buf = Vector::<u8>::from_slice(&bytes);
+            let mat = opencv::imgcodecs::imdecode(&buf, IMREAD_COLOR).unwrap();
+            let res = engine.recognize_bgr_mat(&mat).unwrap();
+            println!("{file_name} => {:?} (expected {expected})", res.text);
+            assert_eq!(res.text.trim(), expected, "tiny crop OCR mismatch for {file_name}");
+        }
+
+        // Pure det+rec (no rec-only fallback) should now cleanly detect narrow single digits too.
+        let tpl_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("User")
+            .join("JsScript")
+            .join("背包材料统计")
+            .join("assets")
+            .join("regions");
+        for (file_name, expected) in [("1.png", "1"), ("7.png", "7"), ("5.png", "5"), ("11.png", "11")] {
+            let p = tpl_dir.join(file_name);
+            if !p.exists() {
+                continue;
+            }
+            let bytes = fs::read(&p).unwrap();
+            let buf = Vector::<u8>::from_slice(&bytes);
+            let tpl = opencv::imgcodecs::imdecode(&buf, IMREAD_COLOR).unwrap();
+            let px = *tpl.at_2d::<opencv::core::Vec3b>(0, 0).unwrap();
+            let mut canvas = Mat::new_rows_cols_with_default(
+                24,
+                62,
+                opencv::core::CV_8UC3,
+                Scalar::new(px[0] as f64, px[1] as f64, px[2] as f64, 0.0),
+            )
+            .unwrap();
+            let cw = tpl.cols().min(62);
+            let ch = tpl.rows().min(24);
+            let x0 = (62 - cw) / 2;
+            let y0 = (24 - ch) / 2;
+            let src_roi = Mat::roi(&tpl, Rect::new(0, 0, cw, ch)).unwrap();
+            let mut dst_roi = Mat::roi_mut(&mut canvas, Rect::new(x0, y0, cw, ch)).unwrap();
+            src_roi.copy_to(&mut dst_roi).unwrap();
+            let res = engine.recognize_bgr_mat(&canvas).unwrap();
+            println!("slot {file_name} => {:?} (expected {expected})", res.text);
+            assert_eq!(res.text.trim(), expected, "slot digit OCR mismatch for {file_name}");
+        }
+
+        // Verify real captured tiny crops with clipped rarity stars on top edge.
+        let dbg_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("log")
+            .join("tiny_ocr_debug");
+        for (file_name, expected) in [
+            ("miss-0-nobox.png", "1"),
+            ("miss-1-nobox.png", "7"),
+            ("miss-2-nobox.png", "1"),
+            ("miss-3-nobox.png", "1"),
+            ("miss-4-nobox.png", "1"),
+        ] {
+            let p = dbg_dir.join(file_name);
+            if !p.exists() {
+                continue;
+            }
+            let bytes = fs::read(&p).unwrap();
+            let buf = Vector::<u8>::from_slice(&bytes);
+            let mat = opencv::imgcodecs::imdecode(&buf, IMREAD_COLOR).unwrap();
+            let res = engine.recognize_bgr_mat(&mat).unwrap();
+            println!("dbg {file_name} => {:?} (expected {expected})", res.text);
+            assert_eq!(res.text.trim(), expected, "real starred crop OCR mismatch for {file_name}");
+        }
     }
 }

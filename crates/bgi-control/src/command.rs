@@ -234,6 +234,10 @@ pub enum CoreCommand {
     SetUseRedeemCodeConfig(UseRedeemCodeConfig),
     StartUseRedeemCode(UseRedeemCodeConfig),
     SetOneDragonConfig(OneDragonConfig),
+    SetOneDragonProfiles {
+        profiles: Vec<OneDragonConfig>,
+        active_name: String,
+    },
     StartOneDragon(OneDragonConfig),
     ProbeCharacterProfile,
     SetMapMaskConfig(MapMaskConfig),

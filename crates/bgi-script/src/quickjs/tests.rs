@@ -801,4 +801,96 @@ import { evil } from "../../outside.js";
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn classic_script_eval_exports_declarations_like_non_strict_js() {
+        let dir = std::env::temp_dir().join(format!("bgi-qjs-eval-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run = make_run(
+            &dir,
+            r#"
+eval("function safeReadHelper(x) { return 'ok:' + x; } var evalVar = 42;");
+(async function () {
+  const res = safeReadHelper(evalVar);
+  if (res !== "ok:42") throw new Error("unexpected: " + res);
+  return res;
+})()
+"#,
+        );
+        let kernel = Arc::new(EchoKernel::default());
+        let outcome = QuickJsEngine.run(&run, kernel).await.unwrap();
+        assert!(outcome.completed, "{outcome:?}");
+        assert_eq!(outcome.error, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compat_shim_supports_mat_empty_and_vec3b_get() {
+        struct MatPixelKernel;
+        impl HostKernel for MatPixelKernel {
+            fn sync_call(&self, method: &str, args: Vec<JsonValue>) -> Result<JsonValue, HostError> {
+                match canonical_method(method).as_str() {
+                    "file.readImageMatSync" => Ok(serde_json::json!({
+                        "$handle": 7, "$kind": "Mat", "width": 4, "height": 4, "cols": 4, "rows": 4
+                    })),
+                    "mat.get" => {
+                        assert_eq!(args[1], serde_json::json!(2));
+                        assert_eq!(args[2], serde_json::json!(1));
+                        Ok(serde_json::json!({ "Item0": 10, "Item1": 20, "Item2": 30 }))
+                    }
+                    _ => Ok(JsonValue::Null),
+                }
+            }
+            fn async_call(&self, _method: &str, _args: Vec<JsonValue>) -> crate::HostFuture {
+                Box::pin(std::future::ready(Ok(JsonValue::Null)))
+            }
+            fn drop_handle(&self, _handle: HostHandle) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("bgi-qjs-mat-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run = make_run(
+            &dir,
+            r#"
+(async function () {
+  const mat = file.ReadImageMatSync("x.png");
+  if (mat.empty()) throw new Error("expected non-empty mat");
+  if (mat.SrcMat.empty()) throw new Error("expected non-empty srcMat");
+  const px = mat.Get(OpenCvSharp.OpenCvSharp.Vec3b, 2, 1);
+  if (px.Item0 !== 10 || px.Item1 !== 20 || px.Item2 !== 30) {
+    throw new Error("unexpected pixel: " + JSON.stringify(px));
+  }
+  const px2 = mat.SrcMat.Get(OpenCvSharp.Vec3b, 2, 1);
+  if (px2.Item2 !== 30) throw new Error("srcMat.Get failed");
+  return "ok";
+})()
+"#,
+        );
+        let outcome = QuickJsEngine.run(&run, Arc::new(MatPixelKernel)).await.unwrap();
+        assert!(outcome.completed, "{outcome:?}");
+        assert_eq!(outcome.error, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn classic_script_var_settings_does_not_clobber_host_settings() {
+        let dir = std::env::temp_dir().join(format!("bgi-qjs-settings-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run = make_run(
+            &dir,
+            r#"
+var settings = [{ name: "schema" }];
+(async function () {
+  if (settings.foo !== "bar") {
+    throw new Error("host settings was clobbered: " + JSON.stringify(settings));
+  }
+  return "ok";
+})()
+"#,
+        );
+        let outcome = QuickJsEngine.run(&run, Arc::new(EchoKernel::default())).await.unwrap();
+        assert!(outcome.completed, "{outcome:?}");
+        assert_eq!(outcome.error, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

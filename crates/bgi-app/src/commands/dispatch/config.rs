@@ -2,6 +2,55 @@
 use crate::commands::*;
 use super::DispatchCtx;
 
+/// 开启自动辅助开关时尝试在后台自动启用抓帧（绝不触发联动启动游戏，无窗口时不报错）。
+async fn try_auto_enable_capturer_for_trigger(snapshot: &mut UiSnapshot, core: &CoreEndpoint) {
+    if snapshot.capturer_active {
+        return;
+    }
+    if snapshot.selected_window.is_none() {
+        let pref = snapshot.config.preferred_process.clone();
+        let list = match tokio::task::spawn_blocking(move || enumerate_candidate_windows(&pref)).await
+        {
+            Ok(wins) => wins,
+            Err(err) => {
+                core.emit_log(
+                    LogLevel::Warn,
+                    "Capture",
+                    format!("辅助已保存，探测游戏窗口失败: {err}"),
+                );
+                return;
+            }
+        };
+        snapshot.selected_window = list
+            .iter()
+            .find(|w| {
+                w.process_name
+                    .eq_ignore_ascii_case(&snapshot.config.preferred_process)
+                    || w.process_name.eq_ignore_ascii_case("YuanShen.exe")
+                    || w.process_name.eq_ignore_ascii_case("GenshinImpact.exe")
+            })
+            .cloned();
+        snapshot.available_windows = list;
+    }
+    if let Some(win) = &snapshot.selected_window {
+        snapshot.capturer_active = true;
+        core.emit_log(
+            LogLevel::Info,
+            "Capture",
+            format!(
+                "已随自动辅助后台开启抓帧 -> {} ({}x{})",
+                win.title, win.width, win.height
+            ),
+        );
+    } else {
+        core.emit_log(
+            LogLevel::Info,
+            "Capture",
+            "辅助已保存，打开原神后将自动生效",
+        );
+    }
+}
+
 #[allow(unused_variables)]
 pub(super) async fn try_handle(
     cmd: CoreCommand,
@@ -58,6 +107,9 @@ pub(super) async fn try_handle(
             ensure_task_inactive(snapshot)?;
             snapshot.config.pathing_auto_pick = enabled;
             sync_standalone_auto_pick(snapshot, trigger_runtime, core);
+            if enabled {
+                try_auto_enable_capturer_for_trigger(snapshot, core).await;
+            }
             Ok(())
         }
         CoreCommand::SetAutoPickOptions {
@@ -83,6 +135,9 @@ pub(super) async fn try_handle(
         CoreCommand::SetAutoSkipEnabled(enabled) => {
             snapshot.config.auto_skip = enabled;
             trigger_runtime.set_builtin_config(snapshot.config.auto_skip, snapshot.config.auto_eat);
+            if enabled {
+                try_auto_enable_capturer_for_trigger(snapshot, core).await;
+            }
             Ok(())
         }
         CoreCommand::SetAutoSkipOptions {
@@ -108,6 +163,9 @@ pub(super) async fn try_handle(
         CoreCommand::SetAutoEatEnabled(enabled) => {
             snapshot.config.auto_eat = enabled;
             trigger_runtime.set_builtin_config(snapshot.config.auto_skip, snapshot.config.auto_eat);
+            if enabled {
+                try_auto_enable_capturer_for_trigger(snapshot, core).await;
+            }
             Ok(())
         }
         CoreCommand::SetAutoEatOptions {
@@ -125,6 +183,9 @@ pub(super) async fn try_handle(
         CoreCommand::SetQuickTeleportEnabled(enabled) => {
             snapshot.config.quick_teleport = enabled;
             trigger_runtime.set_quick_teleport_enabled(enabled);
+            if enabled {
+                try_auto_enable_capturer_for_trigger(snapshot, core).await;
+            }
             Ok(())
         }
         CoreCommand::SetQuickTeleportOptions {
@@ -187,9 +248,13 @@ pub(super) async fn try_handle(
                 "AutoFishing",
                 format!("自动钓鱼实时触发器: {}", if enabled { "开启" } else { "关闭" }),
             );
+            if enabled {
+                try_auto_enable_capturer_for_trigger(snapshot, core).await;
+            }
             Ok(())
         }
         CoreCommand::SetSkillCdConfig(cfg) => {
+            let newly_enabled = !snapshot.config.skill_cd.enabled && cfg.enabled;
             snapshot.config.skill_cd = cfg;
             core.emit_log(
                 LogLevel::Info,
@@ -202,6 +267,9 @@ pub(super) async fn try_handle(
                     snapshot.config.skill_cd.gap,
                 ),
             );
+            if newly_enabled {
+                try_auto_enable_capturer_for_trigger(snapshot, core).await;
+            }
             Ok(())
         }
         CoreCommand::SetAssetsDir(dir) => {
@@ -254,9 +322,9 @@ pub(super) async fn try_handle(
         }
         CoreCommand::SetUiRenderMode(mode) => {
             let normalized = mode.trim().to_ascii_lowercase();
-            if !matches!(normalized.as_str(), "auto" | "gpu" | "cpu") {
+            if !matches!(normalized.as_str(), "auto" | "cpu") {
                 return Err(format!(
-                    "无效的界面渲染模式: {mode}（仅支持 auto、gpu 或 cpu）"
+                    "无效的界面渲染模式: {mode}（仅支持 auto 或 cpu）"
                 ));
             }
             snapshot.config.ui_render_mode = normalized.clone();
@@ -541,19 +609,40 @@ pub(super) async fn try_handle(
             Ok(())
         }
         CoreCommand::SetOneDragonConfig(cfg) => {
-            snapshot.config.one_dragon = cfg;
+            apply_one_dragon_config(&mut snapshot.config, cfg);
             core.emit_log(LogLevel::Info, "OneDragon", "已保存一条龙编排配置");
             Ok(())
         }
+        CoreCommand::SetOneDragonProfiles {
+            profiles,
+            active_name,
+        } => {
+            apply_one_dragon_profiles(&mut snapshot.config, profiles, &active_name)?;
+            core.emit_log(
+                LogLevel::Info,
+                "OneDragon",
+                format!(
+                    "已更新一条龙方案（共 {} 份，当前：{}）",
+                    snapshot.config.one_dragon_profiles.len(),
+                    snapshot.config.one_dragon.profile_name
+                ),
+            );
+            Ok(())
+        }
         CoreCommand::SetMapMaskConfig(cfg) => {
+            let newly_enabled = !snapshot.config.map_mask.enabled && cfg.enabled;
             if !cfg.enabled {
                 crate::overlay_features::clear_map_mask();
             }
             snapshot.config.map_mask = cfg;
             core.emit_log(LogLevel::Info, "MapMask", "已更新地图点位遮罩配置");
+            if newly_enabled {
+                try_auto_enable_capturer_for_trigger(snapshot, core).await;
+            }
             Ok(())
         }
         CoreCommand::SetHtmlMaskConfig(cfg) => {
+            let newly_enabled = !snapshot.config.html_mask.enabled && cfg.enabled;
             let size = snapshot
                 .selected_window
                 .as_ref()
@@ -562,6 +651,9 @@ pub(super) async fn try_handle(
             crate::overlay_features::sync_custom_html_mask(&cfg, size);
             snapshot.config.html_mask = cfg;
             core.emit_log(LogLevel::Info, "HtmlMask", "已更新自定义 HUD 遮罩配置");
+            if newly_enabled {
+                try_auto_enable_capturer_for_trigger(snapshot, core).await;
+            }
             Ok(())
         }
         CoreCommand::SetPictureInPictureEnabled(enabled) => {
@@ -886,4 +978,121 @@ fn export_diagnostic_bundle(snapshot: &UiSnapshot, core: &CoreEndpoint) -> Resul
     std::fs::write(&path, report)
         .map_err(|e| format!("写入诊断文件失败 ({}): {e}", path.display()))?;
     Ok(path)
+}
+
+fn apply_one_dragon_config(config: &mut bgi_control::CoreConfig, mut cfg: bgi_control::OneDragonConfig) {
+    let trimmed = cfg.profile_name.trim();
+    cfg.profile_name = if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else {
+        let fallback = config.one_dragon.profile_name.trim();
+        if fallback.is_empty() {
+            "默认日常".to_string()
+        } else {
+            fallback.to_string()
+        }
+    };
+    config.one_dragon = cfg;
+    config.normalize_one_dragon_profiles();
+}
+
+fn apply_one_dragon_profiles(
+    config: &mut bgi_control::CoreConfig,
+    profiles: Vec<bgi_control::OneDragonConfig>,
+    active_name: &str,
+) -> Result<(), String> {
+    if profiles.is_empty() {
+        return Err("至少需要保留一个一条龙方案".to_string());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(profiles.len());
+    let mut normalized = Vec::with_capacity(profiles.len());
+    for mut profile in profiles {
+        let trimmed = profile.profile_name.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("一条龙方案名称不能为空".to_string());
+        }
+        if !seen.insert(trimmed.clone()) {
+            return Err(format!("一条龙方案「{trimmed}」已存在"));
+        }
+        profile.profile_name = trimmed;
+        normalized.push(profile);
+    }
+    let active_trimmed = active_name.trim();
+    let Some(active) = normalized
+        .iter()
+        .find(|p| p.profile_name == active_trimmed)
+        .cloned()
+    else {
+        return Err(format!("找不到要激活的一条龙方案「{active_trimmed}」"));
+    };
+    config.one_dragon = active;
+    config.one_dragon_profiles = normalized;
+    Ok(())
+}
+
+#[cfg(test)]
+mod one_dragon_profile_tests {
+    use super::*;
+
+    fn profile(name: &str, notify: bool) -> bgi_control::OneDragonConfig {
+        bgi_control::OneDragonConfig {
+            profile_name: name.to_string(),
+            notify_on_complete: notify,
+            ..bgi_control::OneDragonConfig::default()
+        }
+    }
+
+    #[test]
+    fn set_one_dragon_profiles_validates_atomically() {
+        let mut cfg = bgi_control::CoreConfig::default();
+        let original = cfg.clone();
+
+        // 空列表拒绝
+        assert!(apply_one_dragon_profiles(&mut cfg, vec![], "默认日常").is_err());
+        // 空名拒绝
+        assert!(apply_one_dragon_profiles(&mut cfg, vec![profile("   ", true)], "默认日常").is_err());
+        // 重名拒绝
+        assert!(
+            apply_one_dragon_profiles(
+                &mut cfg,
+                vec![profile("日常", true), profile(" 日常 ", false)],
+                "日常",
+            )
+            .is_err()
+        );
+        // active_name 未命中拒绝
+        assert!(
+            apply_one_dragon_profiles(&mut cfg, vec![profile("日常", true)], "不存在").is_err()
+        );
+        // 全部失败都不污染原状态
+        assert_eq!(cfg.one_dragon, original.one_dragon);
+        assert_eq!(cfg.one_dragon_profiles, original.one_dragon_profiles);
+
+        // 合法集合原子更新并激活指定方案
+        apply_one_dragon_profiles(
+            &mut cfg,
+            vec![profile(" 主号 ", true), profile("小号", false)],
+            " 小号 ",
+        )
+        .unwrap();
+        assert_eq!(cfg.one_dragon.profile_name, "小号");
+        assert!(!cfg.one_dragon.notify_on_complete);
+        assert_eq!(cfg.one_dragon_profiles.len(), 2);
+        assert_eq!(cfg.one_dragon_profiles[0].profile_name, "主号");
+    }
+
+    #[test]
+    fn set_one_dragon_config_upserts_into_profiles_and_handles_empty_name() {
+        let mut cfg = bgi_control::CoreConfig::default();
+        apply_one_dragon_config(&mut cfg, profile("新方案", false));
+        assert_eq!(cfg.one_dragon.profile_name, "新方案");
+        assert_eq!(cfg.one_dragon_profiles.len(), 2);
+        assert_eq!(cfg.find_one_dragon_profile("新方案").unwrap().notify_on_complete, false);
+
+        // 空白名回退当前激活方案名并原地覆盖
+        apply_one_dragon_config(&mut cfg, profile("   ", true));
+        assert_eq!(cfg.one_dragon.profile_name, "新方案");
+        assert!(cfg.find_one_dragon_profile("新方案").unwrap().notify_on_complete);
+        assert_eq!(cfg.one_dragon_profiles.len(), 2);
+    }
 }

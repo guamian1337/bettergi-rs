@@ -1,26 +1,32 @@
 use crate::ShellStore;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use bgi_control::{
-    CvDebugResult, HotkeyAction, HotkeyBinding, ScriptGroupSummary,
+    CvDebugResult, HotkeyAction, HotkeyBinding, SalvagePreviewStopReason, ScriptGroupSummary,
     TaskState, UiSnapshot, WindowCandidate,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::{AppWindow, HomeStore, HotkeyItem, LeaseItem, OneDragonStepRow, PathingStore, RepoStore, ScriptsStore, UiState, CaptureStore, SettingsStore, TasksStore, TriggersStore};
+use crate::{
+    AddProjectCandidateItem, AddProjectSelection, AppWindow, CaptureStore, HomeStore, HotkeyItem,
+    LeaseItem, ModalStore, OneDragonStepRow, PathingStore, RepoStore, ScriptsStore, SettingsStore,
+    TasksStore, TriggersStore, UiState,
+};
 use super::{
-    avg_ms, compute_task_progress, format_compact_timestamp, format_mask_overlay_status,
+    avg_ms, compute_task_progress, format_compact_timestamp, format_js_display_and_desc,
+    format_mask_overlay_status, format_repo_display_name, format_repo_version,
     format_status_summary, format_task_label, hotkey_action_id, hydrate_config_drafts,
-    sync_js_scripts_to_window, sync_paths_to_window, sync_repo_entries_to_window,
-    sync_script_groups_to_window,
+    lists::{format_skipped_actions, split_relative_pathing_folder_and_name, strip_pathing_root},
+    matches_all_tokens, path_parent_dir, sync_js_scripts_to_window, sync_paths_to_window,
+    sync_repo_entries_to_window, sync_script_groups_to_window, ProjectKind, BUILTIN_DAILY_ITEMS,
 };
 
 fn format_window_title(selected: Option<&WindowCandidate>) -> String {
     match selected {
         Some(win) => format!(
-            "BetterGI-RS — {} [{}] (HWND 0x{:X})",
+            "BetterGI-RS — {} [{}]（HWND 0x{:X}）",
             win.title, win.process_name, win.hwnd
         ),
         None => "BetterGI-RS".to_string(),
@@ -30,7 +36,7 @@ fn format_window_title(selected: Option<&WindowCandidate>) -> String {
 fn format_selected_window_label(snap: &UiSnapshot) -> String {
     snap.selected_window
         .as_ref()
-        .map(|win| format!("{} ({}x{})", win.title, win.width, win.height))
+        .map(|win| format!("{}（{}×{}）", win.title, win.width, win.height))
         .unwrap_or_else(|| "未选择窗口".to_string())
 }
 
@@ -39,7 +45,7 @@ fn format_capture_fps_text(snap: &UiSnapshot) -> String {
         "待机中（等待触发）".to_string()
     } else {
         format!(
-            "{:.1} FPS ({:.1}ms)",
+            "{:.1} FPS · {:.1}ms",
             snap.capture_stats.measured_fps, snap.capture_stats.last_capture_ms
         )
     }
@@ -47,7 +53,7 @@ fn format_capture_fps_text(snap: &UiSnapshot) -> String {
 
 fn format_capture_stats_text(snap: &UiSnapshot) -> String {
     format!(
-        "{}x{} · {:.1} FPS · {:.1}ms · 共 {} 帧",
+        "{}×{} · {:.1} FPS · {:.1}ms · 已采集 {} 帧",
         snap.capture_stats.source_width,
         snap.capture_stats.source_height,
         snap.capture_stats.measured_fps,
@@ -84,7 +90,7 @@ fn format_repo_badge(snap: &UiSnapshot) -> (String, bool) {
 }
 
 fn build_window_selector_options(snap: &UiSnapshot) -> (Vec<String>, Vec<Option<isize>>, i32) {
-    let mut win_opts = vec!["(自动/未选择)".to_string()];
+    let mut win_opts = vec!["自动选择（未绑定）".to_string()];
     let mut hwnds = vec![None];
     let mut selected_idx = 0i32;
     let sel_hwnd = snap.selected_window.as_ref().map(|x| x.hwnd);
@@ -170,7 +176,7 @@ fn format_cv_debug_summary(cv: &CvDebugResult) -> String {
         None => "-".to_string(),
     };
     format!(
-        "来源: {} | 坐标: {} | 置信度: {} | 视角: {} | 朝向: {} | 耗时: {}",
+        "来源：{} · 坐标：{} · 置信度：{} · 视角：{} · 朝向：{} · 耗时：{}",
         cv.source_label,
         coord,
         fmt_f(cv.match_confidence, 2),
@@ -268,7 +274,7 @@ fn apply_task_options_snapshot(
             || p.fight_strategies != snap.fight_strategies
     });
     if strat_changed {
-        let mut strat_opts = vec![SharedString::from("(自动按队伍选择)")];
+        let mut strat_opts = vec![SharedString::from("自动按队伍选择")];
         let mut strat_idx = 0i32;
         for (i, name) in snap.fight_strategies.iter().enumerate() {
             strat_opts.push(SharedString::from(name.as_str()));
@@ -340,15 +346,36 @@ fn apply_task_state_and_report_snapshot(
     set_str_if_changed!(w.global::<ShellStore>(), get_task_progress_detail, set_task_progress_detail, progress_detail);
 
     if let Some(salv) = &snap.last_salvage_preview_report {
+        let failure_suffix = salv
+            .failure
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|msg| format!(" · 异常：{msg}"))
+            .unwrap_or_default();
         w.set_last_salvage_summary(SharedString::from(format!(
-            "扫描页数: {} | 候选分解: {} 件 | 跳过(锁:{}, 五星:{}, 空:{}) | 停止原因: {:?}",
+            "已扫描 {} 页 · 可分解 {} 件 · 跳过：锁定 {} / 五星 {} / 空位 {} · 停止原因：{}{}",
             salv.pages_seen,
             salv.candidates.len(),
             salv.skipped.locked,
             salv.skipped.five_star,
             salv.skipped.empty,
-            salv.stop_reason
+            format_salvage_stop_reason(salv.stop_reason),
+            failure_suffix
         )));
+    }
+}
+
+fn format_salvage_stop_reason(reason: Option<SalvagePreviewStopReason>) -> &'static str {
+    match reason {
+        None => "未记录",
+        Some(SalvagePreviewStopReason::Complete) => "已完成",
+        Some(SalvagePreviewStopReason::EmptyPage) => "当前页为空",
+        Some(SalvagePreviewStopReason::PageLimit) => "达到页数上限",
+        Some(SalvagePreviewStopReason::NoProgress) => "连续未发现新候选",
+        Some(SalvagePreviewStopReason::InteractionBudget) => "达到操作次数上限",
+        Some(SalvagePreviewStopReason::Failed) => "识别或操作失败",
+        Some(SalvagePreviewStopReason::Cancelled) => "已取消",
     }
 }
 
@@ -427,6 +454,583 @@ fn apply_groups_paths_and_scripts_snapshot(
     }) {
         sync_paths_to_window(w, st, snap, prev.is_none());
     }
+
+    if w.global::<ModalStore>().get_add_project_modal_open()
+        && prev.is_none_or(|p| {
+            p.paths != snap.paths
+                || p.js_scripts != snap.js_scripts
+                || p.script_groups != snap.script_groups
+                || p.config.pathing_dir != snap.config.pathing_dir
+        })
+    {
+        sync_add_project_modal_items(w, st, snap);
+    }
+}
+
+pub(crate) fn is_script_group_type(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "scriptgroup" | "group" | "配置组" | "子配置组"
+    )
+}
+
+pub(crate) struct TargetGroupIndex<'a> {
+    pub(crate) path_any_dir: HashSet<&'a str>,
+    pub(crate) path_exact_norm: HashSet<(String, &'a str)>,
+    pub(crate) path_exact_raw: HashSet<(&'a str, &'a str)>,
+    pub(crate) js_folders: HashSet<&'a str>,
+    pub(crate) js_names: HashSet<&'a str>,
+    pub(crate) builtins: HashSet<&'a str>,
+    pub(crate) child_groups: HashSet<&'a str>,
+}
+
+impl<'a> TargetGroupIndex<'a> {
+    pub(crate) fn from_group(group: Option<&'a ScriptGroupSummary>, pathing_dir: &str) -> Self {
+        let mut idx = Self {
+            path_any_dir: HashSet::new(),
+            path_exact_norm: HashSet::new(),
+            path_exact_raw: HashSet::new(),
+            js_folders: HashSet::new(),
+            js_names: HashSet::new(),
+            builtins: HashSet::new(),
+            child_groups: HashSet::new(),
+        };
+        let Some(g) = group else {
+            return idx;
+        };
+        for p in &g.projects {
+            if is_script_group_type(&p.project_type) {
+                if !p.name.is_empty() {
+                    idx.child_groups.insert(p.name.as_str());
+                }
+                continue;
+            }
+            match ProjectKind::parse(&p.project_type) {
+                ProjectKind::Pathing => {
+                    let display_name = format_repo_display_name(p.name.as_str());
+                    if p.folder_name.is_empty() {
+                        idx.path_any_dir.insert(p.name.as_str());
+                        idx.path_any_dir.insert(display_name);
+                    } else {
+                        let norm_folder = strip_pathing_root(p.folder_name.as_str(), pathing_dir);
+                        idx.path_exact_norm.insert((norm_folder.clone(), p.name.as_str()));
+                        idx.path_exact_norm.insert((norm_folder, display_name));
+                        idx.path_exact_raw.insert((p.folder_name.as_str(), p.name.as_str()));
+                        idx.path_exact_raw.insert((p.folder_name.as_str(), display_name));
+                    }
+                }
+                ProjectKind::Javascript => {
+                    if !p.folder_name.is_empty() {
+                        idx.js_folders.insert(p.folder_name.as_str());
+                    }
+                    if !p.name.is_empty() {
+                        idx.js_names.insert(p.name.as_str());
+                    }
+                }
+                ProjectKind::Builtin => {
+                    if !p.folder_name.is_empty() {
+                        idx.builtins.insert(p.folder_name.as_str());
+                    }
+                }
+                _ => {}
+            }
+        }
+        idx
+    }
+
+    pub(crate) fn is_path_added(&self, file_path: &str, name: &str, pathing_dir: &str) -> bool {
+        let raw_dir = path_parent_dir(file_path);
+        let (rel_dir, raw_fname) = split_relative_pathing_folder_and_name(file_path, pathing_dir);
+        let display_fname = format_repo_display_name(&raw_fname);
+        let display_name = format_repo_display_name(name);
+        if self.path_any_dir.contains(raw_fname.as_str())
+            || self.path_any_dir.contains(display_fname)
+            || self.path_any_dir.contains(name)
+            || self.path_any_dir.contains(display_name)
+        {
+            return true;
+        }
+        if self.path_exact_raw.contains(&(raw_dir, raw_fname.as_str()))
+            || self.path_exact_raw.contains(&(raw_dir, display_fname))
+            || self.path_exact_raw.contains(&(raw_dir, name))
+            || self.path_exact_raw.contains(&(raw_dir, display_name))
+        {
+            return true;
+        }
+        self.path_exact_norm.contains(&(rel_dir.clone(), raw_fname.as_str()))
+            || self.path_exact_norm.contains(&(rel_dir.clone(), display_fname))
+            || self.path_exact_norm.contains(&(rel_dir.clone(), name))
+            || self.path_exact_norm.contains(&(rel_dir, display_name))
+    }
+
+    pub(crate) fn is_js_added(&self, folder_name: &str, name: &str) -> bool {
+        self.js_folders.contains(folder_name) || self.js_names.contains(name)
+    }
+
+    pub(crate) fn is_builtin_added(&self, key: &str) -> bool {
+        self.builtins.contains(key)
+    }
+
+    pub(crate) fn is_child_group_added(&self, group_name: &str) -> bool {
+        self.child_groups.contains(group_name)
+    }
+
+    pub(crate) fn is_item_added(&self, tab: i32, id: &str, snap: &UiSnapshot) -> bool {
+        match tab {
+            1 => {
+                let js_name = snap
+                    .js_scripts
+                    .iter()
+                    .find(|s| s.folder_name == id)
+                    .map(|s| s.name.as_str())
+                    .unwrap_or(id);
+                self.is_js_added(id, js_name)
+            }
+            2 => self.is_builtin_added(id),
+            3 => self.is_child_group_added(id),
+            _ => {
+                let path_name = snap
+                    .paths
+                    .iter()
+                    .find(|p| p.file_path == id)
+                    .map(|p| p.name.as_str())
+                    .unwrap_or(id);
+                self.is_path_added(id, path_name, &snap.config.pathing_dir)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct AddProjectPathTreeNode {
+    subdirs: BTreeMap<String, AddProjectPathTreeNode>,
+    leaves: Vec<AddProjectCandidateItem>,
+    total_leaves: i32,
+    added_leaves: i32,
+    selected_leaves: i32,
+}
+
+impl AddProjectPathTreeNode {
+    fn insert_leaf(&mut self, parts: &[&str], row: AddProjectCandidateItem) {
+        self.total_leaves += 1;
+        if row.already_added {
+            self.added_leaves += 1;
+        }
+        if row.selected && !row.already_added {
+            self.selected_leaves += 1;
+        }
+        if let Some((first, rest)) = parts.split_first() {
+            self.subdirs
+                .entry((*first).to_string())
+                .or_default()
+                .insert_leaf(rest, row);
+        } else {
+            self.leaves.push(row);
+        }
+    }
+
+    fn collect_selectable_leaves(&self, out: &mut Vec<String>) {
+        for child in self.subdirs.values() {
+            child.collect_selectable_leaves(out);
+        }
+        for leaf in &self.leaves {
+            if !leaf.already_added {
+                out.push(leaf.id.to_string());
+            }
+        }
+    }
+
+    fn find_dir(&self, parts: &[&str]) -> Option<&Self> {
+        if let Some((first, rest)) = parts.split_first() {
+            self.subdirs.get(*first).and_then(|c| c.find_dir(rest))
+        } else {
+            Some(self)
+        }
+    }
+}
+
+fn build_add_project_path_tree(
+    snap: &UiSnapshot,
+    query_lower: &str,
+    index: &TargetGroupIndex<'_>,
+    only_unadded: bool,
+    selection: &AddProjectSelection,
+) -> (AddProjectPathTreeNode, usize, usize) {
+    let mut root = AddProjectPathTreeNode::default();
+    let total = snap.paths.len();
+    let mut shown = 0usize;
+    let pathing_dir = snap.config.pathing_dir.as_str();
+    for p in &snap.paths {
+        let rel_dir = strip_pathing_root(path_parent_dir(&p.file_path), pathing_dir);
+        let display_name = format_repo_display_name(p.name.as_str());
+        let already = index.is_path_added(&p.file_path, &p.name, pathing_dir);
+        if only_unadded && already {
+            continue;
+        }
+        if !query_lower.is_empty() {
+            let hay = format!("{} {} {} {}", display_name, p.name, rel_dir, p.file_path);
+            if !matches_all_tokens(&hay, query_lower) {
+                continue;
+            }
+        }
+        let skipped = format_skipped_actions(&p.skipped_actions);
+        let subtitle = match (rel_dir.is_empty(), skipped.is_empty()) {
+            (false, false) => format!("{rel_dir} · 跳过：{skipped}"),
+            (false, true) => rel_dir.clone(),
+            (true, false) => format!("跳过：{skipped}"),
+            (true, true) => String::new(),
+        };
+        let parts: Vec<&str> = rel_dir.split('/').filter(|s| !s.is_empty()).collect();
+        root.insert_leaf(
+            &parts,
+            AddProjectCandidateItem {
+                id: SharedString::from(p.file_path.as_str()),
+                name: SharedString::from(display_name),
+                subtitle: SharedString::from(subtitle),
+                category: SharedString::from("采集路线"),
+                selected: selection.contains(0, p.file_path.as_str()),
+                already_added: already,
+                is_dir: false,
+                depth: 0,
+                expanded: false,
+                child_count: 0,
+                selected_count: 0,
+                added_count: 0,
+            },
+        );
+        shown += 1;
+    }
+    (root, shown, total)
+}
+
+fn flatten_add_project_path_tree(
+    node: &AddProjectPathTreeNode,
+    prefix: &str,
+    depth: i32,
+    expanded_dirs: &HashSet<String>,
+    auto_expand: bool,
+    out: &mut Vec<AddProjectCandidateItem>,
+) {
+    for (dir_name, child) in &node.subdirs {
+        let path_key = if prefix.is_empty() {
+            dir_name.clone()
+        } else {
+            format!("{prefix}/{dir_name}")
+        };
+        let expanded = auto_expand || expanded_dirs.contains(&path_key);
+        let selectable = (child.total_leaves - child.added_leaves).max(0);
+        let all_selected = selectable > 0 && child.selected_leaves >= selectable;
+        let all_added = child.total_leaves > 0 && child.added_leaves >= child.total_leaves;
+        out.push(AddProjectCandidateItem {
+            id: SharedString::from(path_key.as_str()),
+            name: SharedString::from(dir_name.as_str()),
+            subtitle: SharedString::from(path_key.as_str()),
+            category: SharedString::from("采集路线"),
+            selected: all_selected,
+            already_added: all_added,
+            is_dir: true,
+            depth,
+            expanded,
+            child_count: child.total_leaves,
+            selected_count: child.selected_leaves,
+            added_count: child.added_leaves,
+        });
+        if expanded {
+            flatten_add_project_path_tree(child, &path_key, depth + 1, expanded_dirs, auto_expand, out);
+        }
+    }
+    for mut leaf in node.leaves.clone() {
+        leaf.depth = depth;
+        out.push(leaf);
+    }
+}
+
+pub(crate) fn build_add_project_dir_selectable_leaves(
+    snap: &UiSnapshot,
+    dir_id: &str,
+    query_lower: &str,
+    target_group_name: &str,
+    only_unadded: bool,
+) -> Vec<String> {
+    let target_group = snap
+        .script_groups
+        .iter()
+        .find(|g| g.name == target_group_name);
+    let index = TargetGroupIndex::from_group(target_group, &snap.config.pathing_dir);
+    let empty_sel = AddProjectSelection::default();
+    let (root, _, _) = build_add_project_path_tree(snap, query_lower, &index, only_unadded, &empty_sel);
+    let parts: Vec<&str> = dir_id.split('/').filter(|s| !s.is_empty()).collect();
+    let mut leaves = Vec::new();
+    if let Some(dir_node) = root.find_dir(&parts) {
+        dir_node.collect_selectable_leaves(&mut leaves);
+    }
+    leaves
+}
+
+pub(crate) fn toggle_add_project_dir_selection(
+    snap: &UiSnapshot,
+    dir_id: &str,
+    query_lower: &str,
+    target_group_name: &str,
+    only_unadded: bool,
+    selection: &mut AddProjectSelection,
+) -> Option<(bool, usize)> {
+    let selectable = build_add_project_dir_selectable_leaves(
+        snap,
+        dir_id,
+        query_lower,
+        target_group_name,
+        only_unadded,
+    );
+    if selectable.is_empty() {
+        return None;
+    }
+    let all_selected = selectable.iter().all(|id| selection.contains(0, id));
+    let mut affected = 0usize;
+    if all_selected {
+        for id in &selectable {
+            if selection.remove(0, id) {
+                affected += 1;
+            }
+        }
+        Some((false, affected))
+    } else {
+        for id in selectable {
+            if selection.insert(0, id) {
+                affected += 1;
+            }
+        }
+        Some((true, affected))
+    }
+}
+
+pub(crate) fn select_all_visible_add_projects_in_selection(
+    tab: i32,
+    visible_items: &[AddProjectCandidateItem],
+    selection: &mut AddProjectSelection,
+) -> usize {
+    let mut added = 0usize;
+    for item in visible_items {
+        if !item.is_dir && !item.already_added && selection.insert(tab, item.id.as_str()) {
+            added += 1;
+        }
+    }
+    added
+}
+
+pub(crate) fn build_add_project_candidate_items(
+    snap: &UiSnapshot,
+    tab: i32,
+    query_lower: &str,
+    target_group_name: &str,
+    only_unadded: bool,
+    expanded_dirs: &HashSet<String>,
+    selection: &AddProjectSelection,
+) -> (Vec<AddProjectCandidateItem>, String) {
+    let target_group = snap
+        .script_groups
+        .iter()
+        .find(|g| g.name == target_group_name);
+    let index = TargetGroupIndex::from_group(target_group, &snap.config.pathing_dir);
+    let mut items: Vec<AddProjectCandidateItem> = Vec::new();
+    let result_text = match tab {
+        1 => {
+            let total = snap.js_scripts.len();
+            for s in &snap.js_scripts {
+                let (display_name, clean_desc) =
+                    format_js_display_and_desc(s.name.as_str(), s.description.as_str());
+                let already = index.is_js_added(s.folder_name.as_str(), s.name.as_str());
+                if only_unadded && already {
+                    continue;
+                }
+                let ver = format_repo_version(s.version.as_str());
+                if !query_lower.is_empty()
+                    && !matches_all_tokens(
+                        &format!(
+                            "{} {} {} {} {}",
+                            display_name, s.name, s.folder_name, s.version, clean_desc
+                        ),
+                        query_lower,
+                    )
+                {
+                    continue;
+                }
+                let subtitle = match (ver.is_empty(), clean_desc.is_empty()) {
+                    (false, false) => format!("{ver} · {clean_desc}"),
+                    (false, true) => ver,
+                    (true, false) => clean_desc,
+                    (true, true) => String::new(),
+                };
+                items.push(AddProjectCandidateItem {
+                    id: SharedString::from(s.folder_name.as_str()),
+                    name: SharedString::from(display_name),
+                    subtitle: SharedString::from(subtitle),
+                    category: SharedString::from("自动化脚本"),
+                    selected: selection.contains(1, s.folder_name.as_str()),
+                    already_added: already,
+                    is_dir: false,
+                    depth: 0,
+                    expanded: false,
+                    child_count: 0,
+                    selected_count: 0,
+                    added_count: 0,
+                });
+            }
+            let shown = items.len();
+            if only_unadded {
+                format!("未添加 {shown} / 共 {total} 个脚本")
+            } else if !query_lower.is_empty() {
+                format!("匹配 {shown} / 共 {total} 个脚本")
+            } else {
+                format!("共 {total} 个脚本")
+            }
+        }
+        2 => {
+            let total = BUILTIN_DAILY_ITEMS.len();
+            for &(key, label) in BUILTIN_DAILY_ITEMS {
+                let already = index.is_builtin_added(key);
+                if only_unadded && already {
+                    continue;
+                }
+                if !query_lower.is_empty()
+                    && !matches_all_tokens(&format!("{key} {label}"), query_lower)
+                {
+                    continue;
+                }
+                items.push(AddProjectCandidateItem {
+                    id: SharedString::from(key),
+                    name: SharedString::from(label),
+                    subtitle: SharedString::from("内置日常动作"),
+                    category: SharedString::from("内置日常"),
+                    selected: selection.contains(2, key),
+                    already_added: already,
+                    is_dir: false,
+                    depth: 0,
+                    expanded: false,
+                    child_count: 0,
+                    selected_count: 0,
+                    added_count: 0,
+                });
+            }
+            let shown = items.len();
+            if only_unadded {
+                format!("未添加 {shown} / 共 {total} 项日常")
+            } else if !query_lower.is_empty() {
+                format!("匹配 {shown} / 共 {total} 项日常")
+            } else {
+                format!("共 {total} 项日常")
+            }
+        }
+        3 => {
+            let eligible: Vec<&ScriptGroupSummary> = snap
+                .script_groups
+                .iter()
+                .filter(|g| g.name != target_group_name)
+                .collect();
+            let total = eligible.len();
+            for g in eligible {
+                let already = index.is_child_group_added(g.name.as_str());
+                if only_unadded && already {
+                    continue;
+                }
+                if !query_lower.is_empty() && !matches_all_tokens(&g.name, query_lower) {
+                    continue;
+                }
+                items.push(AddProjectCandidateItem {
+                    id: SharedString::from(g.name.as_str()),
+                    name: SharedString::from(g.name.as_str()),
+                    subtitle: SharedString::from(format!("共 {} 项", g.project_count)),
+                    category: SharedString::from("子清单"),
+                    selected: selection.contains(3, g.name.as_str()),
+                    already_added: already,
+                    is_dir: false,
+                    depth: 0,
+                    expanded: false,
+                    child_count: 0,
+                    selected_count: 0,
+                    added_count: 0,
+                });
+            }
+            let shown = items.len();
+            if only_unadded {
+                format!("未添加 {shown} / 共 {total} 个子清单")
+            } else if !query_lower.is_empty() {
+                format!("匹配 {shown} / 共 {total} 个子清单")
+            } else {
+                format!("共 {total} 个子清单")
+            }
+        }
+        _ => {
+            let (root, shown, total) =
+                build_add_project_path_tree(snap, query_lower, &index, only_unadded, selection);
+            flatten_add_project_path_tree(
+                &root,
+                "",
+                0,
+                expanded_dirs,
+                !query_lower.is_empty(),
+                &mut items,
+            );
+            if only_unadded {
+                format!("未添加 {shown} / 共 {total} 条路线")
+            } else if !query_lower.is_empty() {
+                format!("匹配 {shown} / 共 {total} 条路线")
+            } else {
+                format!("共 {total} 条路线")
+            }
+        }
+    };
+    (items, result_text)
+}
+
+pub(crate) fn sync_add_project_modal_items(w: &AppWindow, st: &UiState, snap: &UiSnapshot) {
+    let modal = w.global::<ModalStore>();
+    let tab = modal.get_add_project_modal_tab();
+    let query_lower = modal.get_add_project_modal_search().to_lowercase();
+    let target_group_name = if st.add_project_target_group.is_empty() {
+        st.selected_group_name.as_str()
+    } else {
+        st.add_project_target_group.as_str()
+    };
+    let (items, result_text) = build_add_project_candidate_items(
+        snap,
+        tab,
+        &query_lower,
+        target_group_name,
+        st.add_project_only_unadded,
+        &st.add_project_expanded_dirs,
+        &st.add_project_selected,
+    );
+    let counts = st.add_project_selected.tab_counts();
+    set_str_if_changed!(
+        modal,
+        get_add_project_target_group,
+        set_add_project_target_group,
+        target_group_name
+    );
+    set_if_changed!(
+        modal,
+        get_add_project_only_unadded,
+        set_add_project_only_unadded,
+        st.add_project_only_unadded
+    );
+    set_str_if_changed!(
+        modal,
+        get_add_project_result_text,
+        set_add_project_result_text,
+        result_text
+    );
+    set_if_changed!(
+        modal,
+        get_add_project_modal_selected_count,
+        set_add_project_modal_selected_count,
+        st.add_project_selected.len() as i32
+    );
+    set_if_changed!(modal, get_add_project_tab0_selected_count, set_add_project_tab0_selected_count, counts[0]);
+    set_if_changed!(modal, get_add_project_tab1_selected_count, set_add_project_tab1_selected_count, counts[1]);
+    set_if_changed!(modal, get_add_project_tab2_selected_count, set_add_project_tab2_selected_count, counts[2]);
+    set_if_changed!(modal, get_add_project_tab3_selected_count, set_add_project_tab3_selected_count, counts[3]);
+    modal.set_add_project_modal_items(ModelRc::from(Rc::new(VecModel::from(items))));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -524,7 +1128,7 @@ fn apply_hotkeys_snapshot(
 
 fn format_runtime_metrics_summary(rm: &bgi_control::RuntimeMetricsSnapshot) -> String {
     format!(
-        "提交: {} | 完成: {} | 丢弃: {} | 截止命中率: {:.1}% | 队列平均延迟: {} us\n抓帧均值: {:.2}ms | 识别均值: {:.2}ms | 决策均值: {:.2}ms | 输入均值: {:.2}ms",
+        "提交：{} · 完成：{} · 丢弃：{} · 按时完成率：{:.1}% · 排队平均延迟：{} μs\n抓屏耗时：{:.2}ms · 识别耗时：{:.2}ms · 决策耗时：{:.2}ms · 输入耗时：{:.2}ms",
         rm.submitted,
         rm.completed,
         rm.dropped,
@@ -572,7 +1176,7 @@ fn apply_execution_gating(
             _ => {
                 w.set_salvage_can_execute(false);
                 w.set_salvage_validation_error(SharedString::from(
-                    "分解最高星级必须为 1 到 4 的整数",
+                    "分解最高星级必须是 1 到 4 的整数（不包含 5 星）",
                 ));
             }
         }
@@ -641,7 +1245,7 @@ mod tests {
         snap.capturer_active = true;
         assert_eq!(
             format_status_summary(&snap),
-            ("截图与触发活跃".to_string(), Color::from_rgb_u8(34, 197, 94))
+            ("辅助运行中".to_string(), Color::from_rgb_u8(34, 197, 94))
         );
 
         // 预览与错误状态
@@ -653,7 +1257,7 @@ mod tests {
         snap.task_state = TaskState::Error("连接超时".to_string());
         assert_eq!(
             format_status_summary(&snap),
-            ("错误: 连接超时".to_string(), Color::from_rgb_u8(220, 56, 56))
+            ("异常：连接超时".to_string(), Color::from_rgb_u8(220, 56, 56))
         );
 
         // 活跃脚本优先级高于 task_state
@@ -663,7 +1267,7 @@ mod tests {
             ("脚本 · AutoDomain".to_string(), Color::from_rgb_u8(34, 197, 94))
         );
 
-        // 任务合集进度优先级最高（project_index 为 1-based）
+        // 自由清单进度优先级最高（project_index 为 1-based）
         snap.script_group_progress = Some(ScriptGroupProgress {
             group_name: "每日一条龙".to_string(),
             project_name: "清心采集".to_string(),
@@ -674,7 +1278,7 @@ mod tests {
         assert_eq!(
             format_status_summary(&snap),
             (
-                "任务合集 · 每日一条龙 [2/4]".to_string(),
+                "自由清单 · 每日一条龙 [2/4]".to_string(),
                 Color::from_rgb_u8(56, 189, 248)
             )
         );
@@ -692,7 +1296,7 @@ mod tests {
             current_index: 3,
             total_points: 0,
         };
-        assert_eq!(compute_task_progress(&snap), (0.0, "蒙德路线 (3/0)".to_string()));
+        assert_eq!(compute_task_progress(&snap), (0.0, "蒙德路线（3/0）".to_string()));
 
         // current_index > total_points 钳制到 1.0
         snap.task_state = TaskState::Pathing {
@@ -701,7 +1305,7 @@ mod tests {
             current_index: 12,
             total_points: 10,
         };
-        assert_eq!(compute_task_progress(&snap), (1.0, "蒙德路线 (12/10)".to_string()));
+        assert_eq!(compute_task_progress(&snap), (1.0, "蒙德路线（12/10）".to_string()));
 
         // Stopping 正常比例
         snap.task_state = TaskState::Stopping {
@@ -712,11 +1316,11 @@ mod tests {
         };
         let (ratio, detail) = compute_task_progress(&snap);
         assert!((ratio - 0.25).abs() < 1e-6);
-        assert_eq!(detail, "璃月路线 (2/8)");
+        assert_eq!(detail, "璃月路线（2/8）");
 
         // script_group_progress 中 project_total == 0 安全保护（1-based）
         snap.script_group_progress = Some(ScriptGroupProgress {
-            group_name: "合集A".to_string(),
+            group_name: "清单A".to_string(),
             project_name: "脚本1".to_string(),
             project_index: 1,
             project_total: 0,
@@ -724,12 +1328,12 @@ mod tests {
         });
         assert_eq!(
             compute_task_progress(&snap),
-            (0.0, "任务合集「合集A」 1/0 · 脚本1 (第 1 次)".to_string())
+            (0.0, "自由清单「清单A」 1/0 · 脚本1（第 1 次）".to_string())
         );
 
         // script_group_progress 正常进度（1-based：第 2/4 项）
         snap.script_group_progress = Some(ScriptGroupProgress {
-            group_name: "合集A".to_string(),
+            group_name: "清单A".to_string(),
             project_name: "脚本2".to_string(),
             project_index: 2,
             project_total: 4,
@@ -737,7 +1341,7 @@ mod tests {
         });
         let (g_ratio, g_detail) = compute_task_progress(&snap);
         assert!((g_ratio - 0.25).abs() < 1e-6);
-        assert_eq!(g_detail, "任务合集「合集A」 2/4 · 脚本2 (第 3 次)");
+        assert_eq!(g_detail, "自由清单「清单A」 2/4 · 脚本2（第 3 次）");
     }
 
     #[test]
@@ -747,7 +1351,7 @@ mod tests {
         assert_eq!(format_selected_window_label(&snap), "未选择窗口");
         assert_eq!(
             build_window_selector_options(&snap),
-            (vec!["(自动/未选择)".to_string()], vec![None], 0)
+            (vec!["自动选择（未绑定）".to_string()], vec![None], 0)
         );
 
         let win1 = mk_window(0x1010, "窗口一", "proc_a.exe");
@@ -757,14 +1361,14 @@ mod tests {
 
         assert_eq!(
             format_window_title(snap.selected_window.as_ref()),
-            "BetterGI-RS — 原神 [YuanShen.exe] (HWND 0x20A0)"
+            "BetterGI-RS — 原神 [YuanShen.exe]（HWND 0x20A0）"
         );
-        assert_eq!(format_selected_window_label(&snap), "原神 (1920x1080)");
+        assert_eq!(format_selected_window_label(&snap), "原神（1920×1080）");
         assert_eq!(
             build_window_selector_options(&snap),
             (
                 vec![
-                    "(自动/未选择)".to_string(),
+                    "自动选择（未绑定）".to_string(),
                     "窗口一 [proc_a.exe]".to_string(),
                     "原神 [YuanShen.exe]".to_string(),
                 ],
@@ -822,7 +1426,7 @@ mod tests {
 
         // 未激活截图时即使 FPS=0 也显示数值
         snap.capturer_active = false;
-        assert_eq!(format_capture_fps_text(&snap), "0.0 FPS (0.0ms)");
+        assert_eq!(format_capture_fps_text(&snap), "0.0 FPS · 0.0ms");
 
         // 已激活截图且 FPS < 0.05 显示待机
         snap.capturer_active = true;
@@ -831,10 +1435,10 @@ mod tests {
         // 正常高帧率
         snap.capture_stats.measured_fps = 59.95;
         snap.capture_stats.last_capture_ms = 8.34;
-        assert_eq!(format_capture_fps_text(&snap), "60.0 FPS (8.3ms)");
+        assert_eq!(format_capture_fps_text(&snap), "60.0 FPS · 8.3ms");
         assert_eq!(
             format_capture_stats_text(&snap),
-            "1920x1080 · 60.0 FPS · 8.3ms · 共 42 帧"
+            "1920×1080 · 60.0 FPS · 8.3ms · 已采集 42 帧"
         );
     }
 
@@ -967,7 +1571,7 @@ mod tests {
         };
         assert_eq!(
             format_cv_debug_summary(&cv),
-            "来源: 小地图 | 坐标: - | 置信度: - | 视角: - | 朝向: - | 耗时: -"
+            "来源：小地图 · 坐标：- · 置信度：- · 视角：- · 朝向：- · 耗时：-"
         );
 
         // game_x Some + game_y None must still format coordinate as "-"
@@ -977,7 +1581,7 @@ mod tests {
         cv.camera_angle = Some(45.67);
         assert_eq!(
             format_cv_debug_summary(&cv),
-            "来源: 小地图 | 坐标: - | 置信度: 0.99 | 视角: 45.7 | 朝向: - | 耗时: -"
+            "来源：小地图 · 坐标：- · 置信度：0.99 · 视角：45.7 · 朝向：- · 耗时：-"
         );
 
         // Complete fields
@@ -986,7 +1590,7 @@ mod tests {
         cv.elapsed_ms = Some(12.5);
         assert_eq!(
             format_cv_debug_summary(&cv),
-            "来源: 小地图 | 坐标: (123.4, 678.9) | 置信度: 0.99 | 视角: 45.7 | 朝向: 180 | 耗时: 12.5 ms"
+            "来源：小地图 · 坐标：(123.4, 678.9) · 置信度：0.99 · 视角：45.7 · 朝向：180 · 耗时：12.5 ms"
         );
     }
 
@@ -1013,8 +1617,8 @@ mod tests {
     fn format_runtime_metrics_summary_handles_zero_and_active_samples() {
         let idle = bgi_control::RuntimeMetricsSnapshot::default();
         let idle_text = super::format_runtime_metrics_summary(&idle);
-        assert!(idle_text.contains("提交: 0 | 完成: 0 | 丢弃: 0 | 截止命中率: 0.0% | 队列平均延迟: 0 us"));
-        assert!(idle_text.contains("抓帧均值: 0.00ms | 识别均值: 0.00ms | 决策均值: 0.00ms | 输入均值: 0.00ms"));
+        assert!(idle_text.contains("提交：0 · 完成：0 · 丢弃：0 · 按时完成率：0.0% · 排队平均延迟：0 μs"));
+        assert!(idle_text.contains("抓屏耗时：0.00ms · 识别耗时：0.00ms · 决策耗时：0.00ms · 输入耗时：0.00ms"));
 
         let mut active = bgi_control::RuntimeMetricsSnapshot::default();
         active.submitted = 120;
@@ -1031,8 +1635,20 @@ mod tests {
         active.input.total_ms = 5.0;
         active.input.samples = 2;
         let active_text = super::format_runtime_metrics_summary(&active);
-        assert!(active_text.contains("提交: 120 | 完成: 118 | 丢弃: 2 | 截止命中率: 98.5% | 队列平均延迟: 450 us"));
-        assert!(active_text.contains("抓帧均值: 2.50ms | 识别均值: 15.00ms | 决策均值: 0.75ms | 输入均值: 2.50ms"));
+        assert!(active_text.contains("提交：120 · 完成：118 · 丢弃：2 · 按时完成率：98.5% · 排队平均延迟：450 μs"));
+        assert!(active_text.contains("抓屏耗时：2.50ms · 识别耗时：15.00ms · 决策耗时：0.75ms · 输入耗时：2.50ms"));
+    }
+
+    #[test]
+    fn format_salvage_stop_reason_maps_all_variants_to_chinese() {
+        assert_eq!(super::format_salvage_stop_reason(None), "未记录");
+        assert_eq!(super::format_salvage_stop_reason(Some(SalvagePreviewStopReason::Complete)), "已完成");
+        assert_eq!(super::format_salvage_stop_reason(Some(SalvagePreviewStopReason::EmptyPage)), "当前页为空");
+        assert_eq!(super::format_salvage_stop_reason(Some(SalvagePreviewStopReason::PageLimit)), "达到页数上限");
+        assert_eq!(super::format_salvage_stop_reason(Some(SalvagePreviewStopReason::NoProgress)), "连续未发现新候选");
+        assert_eq!(super::format_salvage_stop_reason(Some(SalvagePreviewStopReason::InteractionBudget)), "达到操作次数上限");
+        assert_eq!(super::format_salvage_stop_reason(Some(SalvagePreviewStopReason::Failed)), "识别或操作失败");
+        assert_eq!(super::format_salvage_stop_reason(Some(SalvagePreviewStopReason::Cancelled)), "已取消");
     }
 }
 

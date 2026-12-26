@@ -1,5 +1,5 @@
-import { Theme, ButtonVariant } from "../theme.slint";
-import { ScriptsStore, RepoStore } from "../stores.slint";
+import { Theme, ButtonVariant, IconName } from "../theme.slint";
+import { ScriptsStore, RepoStore, PathingStore } from "../stores.slint";
 import { BgiButton, BgiBadge, BgiSubTab, BgiSubTabBar } from "../components.slint";
 import { RepoPage } from "repo.slint";
 import { PathingPage } from "pathing.slint";
@@ -10,6 +10,11 @@ export component ResourcesPage inherits VerticalLayout {
     in-out property <int> sub-tab: 0;
     in property <string> current-group-name: "";
 
+    private property <bool> compact-header: root.width < 800px;
+    private property <bool> show-script-stop: ScriptsStore.active-script-name != "" && root.sub-tab != 2;
+    private property <bool> show-pathing-stop: PathingStore.pathing-running && root.sub-tab != 1;
+    private property <bool> has-context-strip: root.current-group-name != "" || root.show-script-stop || root.show-pathing-stop;
+
     callback select-sub-tab(int);
     callback open-uri-modal();
     callback open-category-tab(string);
@@ -19,51 +24,136 @@ export component ResourcesPage inherits VerticalLayout {
     padding-right: 14px;
     padding-top: 10px;
     padding-bottom: 12px;
-    spacing: 8px;
+    spacing: 10px;
 
-    HorizontalLayout {
-        spacing: 8px;
-        BgiSubTabBar {
-            y: (parent.height - self.height) / 2;
-            BgiSubTab {
-                label: RepoStore.repo-updatable-count > 0 ? ("在线仓库 (" + RepoStore.repo-updatable-count + ")") : "在线仓库";
-                active: root.sub-tab == 0;
-                clicked => { root.select-sub-tab(0); }
+    VerticalLayout {
+        spacing: 6px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            BgiSubTabBar {
+                y: (parent.height - self.height) / 2;
+                BgiSubTab {
+                    label: RepoStore.repo-updatable-count > 0 ? ("在线仓库（" + RepoStore.repo-updatable-count + "）") : "在线仓库";
+                    active: root.sub-tab == 0;
+                    clicked => { root.select-sub-tab(0); }
+                }
+                BgiSubTab {
+                    label: "采集路线";
+                    active: root.sub-tab == 1;
+                    clicked => { root.select-sub-tab(1); }
+                }
+                BgiSubTab {
+                    label: "自动化脚本";
+                    active: root.sub-tab == 2;
+                    clicked => { root.select-sub-tab(2); }
+                }
             }
-            BgiSubTab {
-                label: "采集路线";
-                active: root.sub-tab == 1;
-                clicked => { root.select-sub-tab(1); }
-            }
-            BgiSubTab {
-                label: "自动化脚本";
-                active: root.sub-tab == 2;
-                clicked => { root.select-sub-tab(2); }
-            }
-        }
-        Rectangle { horizontal-stretch: 1; }
-        if root.current-group-name != "" && root.width >= Theme.bp-compact : BgiBadge {
-            label: "加入目标：" + root.current-group-name;
-            text-color: Theme.text-secondary;
-            bg-color: Theme.bg-card-alt;
-            max-width: 220px;
-            y: (parent.height - self.height) / 2;
-        }
-        if ScriptsStore.active-script-name != "" && root.sub-tab != 2 : HorizontalLayout {
-            spacing: 6px;
-            BgiBadge {
-                label: "运行中: " + ScriptsStore.active-script-name;
-                max-width: 190px;
-                text-color: Theme.text-green;
-                bg-color: Theme.soft-green;
+            Rectangle { horizontal-stretch: 1; }
+
+            if !root.compact-header && root.current-group-name != "" && (!(root.show-script-stop && root.show-pathing-stop) || root.width >= Theme.bp-wide) : BgiBadge {
+                label: "目标清单：" + root.current-group-name;
+                text-color: Theme.text-secondary;
+                bg-color: Theme.bg-card-alt;
+                bordered: true;
+                max-width: root.width >= Theme.bp-wide ? 220px : 160px;
+                min-width: 0px;
                 y: (parent.height - self.height) / 2;
             }
-            BgiButton {
-                label: "停止脚本";
-                variant: ButtonVariant.danger;
-                compact: true;
+            if !root.compact-header && root.show-script-stop : HorizontalLayout {
+                spacing: 6px;
+                BgiBadge {
+                    label: "运行中：" + ScriptsStore.active-script-name;
+                    max-width: root.width >= Theme.bp-wide ? 190px : 140px;
+                    min-width: 0px;
+                    text-color: Theme.text-green;
+                    bg-color: Theme.soft-green;
+                    y: (parent.height - self.height) / 2;
+                }
+                BgiButton {
+                    label: "停止脚本";
+                    variant: ButtonVariant.danger;
+                    has-icon: true;
+                    icon-name: IconName.stop;
+                    compact: true;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { ScriptsStore.stop-active-script(); }
+                }
+            }
+            if !root.compact-header && root.show-pathing-stop : HorizontalLayout {
+                spacing: 6px;
+                BgiBadge {
+                    label: PathingStore.active-path-file != "" ? ("追踪中：" + PathingStore.active-path-file) : "正在执行地图追踪";
+                    max-width: root.width >= Theme.bp-wide ? 190px : 140px;
+                    min-width: 0px;
+                    text-color: Theme.text-green;
+                    bg-color: Theme.soft-green;
+                    y: (parent.height - self.height) / 2;
+                }
+                BgiButton {
+                    label: "停止追踪";
+                    variant: ButtonVariant.danger;
+                    has-icon: true;
+                    icon-name: IconName.stop;
+                    compact: true;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { PathingStore.stop-pathing(); }
+                }
+            }
+        }
+
+        // Narrow window (720px~800px): stack target/running context cleanly instead of squeezing tabs
+        if root.compact-header && root.has-context-strip : HorizontalLayout {
+            spacing: 8px;
+            if root.current-group-name != "" : BgiBadge {
+                label: "目标清单：" + root.current-group-name;
+                text-color: Theme.text-secondary;
+                bg-color: Theme.bg-card-alt;
+                bordered: true;
+                max-width: (root.show-script-stop || root.show-pathing-stop) ? 180px : 320px;
+                min-width: 0px;
                 y: (parent.height - self.height) / 2;
-                clicked => { ScriptsStore.stop-active-script(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if root.show-script-stop : HorizontalLayout {
+                spacing: 6px;
+                BgiBadge {
+                    label: "运行中：" + ScriptsStore.active-script-name;
+                    max-width: 160px;
+                    min-width: 0px;
+                    text-color: Theme.text-green;
+                    bg-color: Theme.soft-green;
+                    y: (parent.height - self.height) / 2;
+                }
+                BgiButton {
+                    label: "停止脚本";
+                    variant: ButtonVariant.danger;
+                    has-icon: true;
+                    icon-name: IconName.stop;
+                    compact: true;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { ScriptsStore.stop-active-script(); }
+                }
+            }
+            if !root.show-script-stop && root.show-pathing-stop : HorizontalLayout {
+                spacing: 6px;
+                BgiBadge {
+                    label: PathingStore.active-path-file != "" ? ("追踪中：" + PathingStore.active-path-file) : "正在执行地图追踪";
+                    max-width: 160px;
+                    min-width: 0px;
+                    text-color: Theme.text-green;
+                    bg-color: Theme.soft-green;
+                    y: (parent.height - self.height) / 2;
+                }
+                BgiButton {
+                    label: "停止追踪";
+                    variant: ButtonVariant.danger;
+                    has-icon: true;
+                    icon-name: IconName.stop;
+                    compact: true;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { PathingStore.stop-pathing(); }
+                }
             }
         }
     }
@@ -81,13 +171,11 @@ export component ResourcesPage inherits VerticalLayout {
         vertical-stretch: 1;
         embedded: true;
         open-repo-tab => { root.select-sub-tab(0); }
-        open-groups-tab(g) => { root.open-groups-tab(g); }
     }
 
     if root.sub-tab == 2 : ScriptsPage {
         vertical-stretch: 1;
         embedded: true;
-        open-groups-tab(g) => { root.open-groups-tab(g); }
         open-repo-tab => { root.select-sub-tab(0); }
     }
 }

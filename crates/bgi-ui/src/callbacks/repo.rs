@@ -24,14 +24,29 @@ pub(super) fn wire_repo(
                 let next_channel =
                     repo_channel_from_idx(w.global::<RepoStore>().get_repo_channel_idx())
                         .to_string();
-                let next_url = w.global::<RepoStore>().get_repo_custom_url().to_string();
-                let channel_changed = cfg.selected_channel != next_channel
-                    || (next_channel == "自定义" && cfg.custom_repo_url != next_url);
+                let next_url = w.global::<RepoStore>().get_repo_custom_url().trim().to_string();
+                let prev_channel = cfg.selected_channel.clone();
+                let channel_changed = prev_channel != next_channel;
+                let url_changed = cfg.custom_repo_url != next_url;
+                if !channel_changed && !url_changed {
+                    return;
+                }
+                let is_custom = next_channel == "自定义";
                 cfg.selected_channel = next_channel;
-                cfg.custom_repo_url = next_url;
-                st.send_cmd_silent("保存仓库配置", CoreCommand::SetScriptRepoConfig(cfg));
+                cfg.custom_repo_url = next_url.clone();
                 if channel_changed {
-                    st.set_toast("仓库线路已保存，请点击检查更新", false);
+                    let ok_msg = if is_custom && next_url.is_empty() {
+                        "已切换为自定义线路，请填写仓库地址后点击「检查更新」"
+                    } else {
+                        "仓库线路已保存，请点击「检查更新」"
+                    };
+                    st.send_cmd_with_ok_toast(
+                        "保存仓库线路",
+                        CoreCommand::SetScriptRepoConfig(cfg),
+                        ok_msg,
+                    );
+                } else {
+                    st.send_cmd_silent("保存自定义仓库地址", CoreCommand::SetScriptRepoConfig(cfg));
                 }
             }
         });
@@ -41,14 +56,14 @@ pub(super) fn wire_repo(
         window.global::<RepoStore>().on_update_repo(move || {
             let mut st = super::try_borrow_state!(st, "repo.update_repo");
             st
-                .send_cmd("更新仓库索引", CoreCommand::UpdateScriptRepo);
+                .send_cmd("检查仓库更新", CoreCommand::UpdateScriptRepo);
         });
     }
     {
         let st = state.clone();
         window.global::<RepoStore>().on_cancel_update_repo(move || {
             let mut st = super::try_borrow_state!(st, "repo.cancel_update_repo");
-            st.send_cmd("取消仓库更新", CoreCommand::CancelUpdateCenterRepo);
+            st.send_cmd("取消更新", CoreCommand::CancelUpdateCenterRepo);
         });
     }
     {
@@ -99,14 +114,15 @@ pub(super) fn wire_repo(
             }
             let count = paths.len();
             st.repo_pending_version = st.repo_pending_version.wrapping_add(1);
-            st.send_cmd_silent(
-                "订阅",
+            st.send_cmd_with_ok_toast(
+                "订阅目录资源",
                 CoreCommand::SubscribeRepoPaths {
                     paths,
                     add_to_group: None,
                 },
+                format!("已订阅目录「{prefix_label}」下的 {count} 项资源"),
             );
-            st.set_toast(format!("正在订阅目录「{prefix_label}」下的 {count} 项..."), false);
+            st.set_toast(format!("正在订阅目录「{prefix_label}」下的 {count} 项…"), false);
             if let Some(w) = w_weak.upgrade() {
                 let snap = st.last_snapshot.clone();
                 sync_repo_entries_to_window(&w, &mut st, &snap, false);
@@ -118,7 +134,7 @@ pub(super) fn wire_repo(
         window.global::<RepoStore>().on_update_all_subscribed(move || {
             let mut st = super::try_borrow_state!(st, "repo.update_all_subscribed");
             st
-                .send_cmd("更新已订阅脚本", CoreCommand::UpdateAllSubscribedScripts);
+                .send_cmd("更新已订阅资源", CoreCommand::UpdateAllSubscribedScripts);
         });
     }
     {
@@ -126,7 +142,7 @@ pub(super) fn wire_repo(
         window.global::<RepoStore>().on_browse_import_zip(move || {
             let mut st = super::try_borrow_state!(st, "repo.browse_import_zip");
             st
-                .send_cmd("导入仓库 ZIP", CoreCommand::BrowseImportRepoZip);
+                .send_cmd("导入本地资源包", CoreCommand::BrowseImportRepoZip);
         });
     }
     {
@@ -134,11 +150,11 @@ pub(super) fn wire_repo(
         window.global::<RepoStore>().on_import_repo_uri(move |uri| {
             let mut st = super::try_borrow_state!(st, "repo.import_repo_uri");
             let Some(trimmed) = normalize_repo_uri(&uri) else {
-                st.set_toast("请输入有效的分享链接", true);
+                st.set_toast("请输入有效的分享链接（不能为空）", true);
                 return;
             };
             st.send_cmd(
-                "导入订阅链接",
+                "导入分享链接",
                 CoreCommand::ImportSubscriptionUri { uri: trimmed },
             );
         });
@@ -148,7 +164,7 @@ pub(super) fn wire_repo(
         window.global::<RepoStore>().on_open_repos_dir(move || {
             let mut st = super::try_borrow_state!(st, "repo.open_repos_dir");
             st
-                .send_cmd("打开仓库目录", CoreCommand::OpenReposDir);
+                .send_cmd("打开本地仓库目录", CoreCommand::OpenReposDir);
         });
     }
     {
@@ -162,7 +178,7 @@ pub(super) fn wire_repo(
                     &mut st,
                     PendingConfirmAction::ResetRepo,
                     "确认重置索引缓存",
-                    "将重置本地仓库索引与缓存并重新拉取列表，已订阅的路线和脚本文件不会被删除。确定继续吗？",
+                    "将清空本地在线仓库索引缓存并重新拉取列表，已订阅的路线和脚本文件不会被删除。确定继续吗？",
                     "确认重置",
                     true,
                 );
@@ -218,7 +234,7 @@ pub(super) fn wire_repo(
             }
             st.repo_pending_version = st.repo_pending_version.wrapping_add(1);
             st.send_cmd(
-                "订阅仓库条目",
+                "订阅资源",
                 CoreCommand::SubscribeRepoPaths {
                     paths: vec![path],
                     add_to_group: None,
@@ -252,7 +268,7 @@ pub(super) fn wire_repo(
                 .any(|g| g.name == group);
             if !exists {
                 st.send_cmd_silent(
-                    "新建任务合集",
+                    "新建自由清单",
                     CoreCommand::CreateScriptGroup {
                         name: group.clone(),
                     },
@@ -260,13 +276,13 @@ pub(super) fn wire_repo(
             }
             st.repo_pending_version = st.repo_pending_version.wrapping_add(1);
             st.send_cmd_silent(
-                "订阅并加入合集",
+                "订阅并加入自由清单",
                 CoreCommand::SubscribeRepoPaths {
                     paths: vec![path],
                     add_to_group: Some(group.clone()),
                 },
             );
-            st.set_toast(format!("正在订阅并加入合集「{group}」..."), false);
+            st.set_toast(format!("正在下载并加入自由清单「{group}」…"), false);
             if let Some(w) = w_weak.upgrade() {
                 if w.global::<PathingStore>().get_path_target_group().is_empty() {
                     w.global::<PathingStore>().set_path_target_group(SharedString::from(group.as_str()));
@@ -338,7 +354,7 @@ pub(super) fn wire_repo(
                 let exists = st.last_snapshot.script_groups.iter().any(|g| g.name == group);
                 if !exists {
                     st.send_cmd_silent(
-                        "新建任务合集",
+                        "新建自由清单",
                         CoreCommand::CreateScriptGroup {
                             name: group.clone(),
                         },
@@ -350,17 +366,25 @@ pub(super) fn wire_repo(
             };
             let count = paths.len();
             st.repo_pending_version = st.repo_pending_version.wrapping_add(1);
-            st.send_cmd_silent(
-                "批量订阅",
-                CoreCommand::SubscribeRepoPaths {
-                    paths,
-                    add_to_group: target_group.clone(),
-                },
-            );
             if let Some(group) = target_group {
-                st.set_toast(format!("正在批量订阅 {count} 项并加入合集「{group}」..."), false);
+                st.send_cmd_silent(
+                    "订阅并加入自由清单",
+                    CoreCommand::SubscribeRepoPaths {
+                        paths,
+                        add_to_group: Some(group.clone()),
+                    },
+                );
+                st.set_toast(format!("正在下载并加入自由清单「{group}」…"), false);
             } else {
-                st.set_toast(format!("正在批量订阅 {count} 项..."), false);
+                st.send_cmd_with_ok_toast(
+                    "批量订阅资源",
+                    CoreCommand::SubscribeRepoPaths {
+                        paths,
+                        add_to_group: None,
+                    },
+                    format!("已批量订阅 {count} 项资源"),
+                );
+                st.set_toast(format!("正在批量订阅 {count} 项…"), false);
             }
             if let Some(w) = w_weak.upgrade() {
                 let snap = st.last_snapshot.clone();
@@ -449,14 +473,15 @@ pub(super) fn wire_repo(
                 let count = paths.len();
                 let label = repo_dir_display_label(dir_key);
                 st.repo_pending_version = st.repo_pending_version.wrapping_add(1);
-                st.send_cmd_silent(
-                    "取消订阅",
+                st.send_cmd_with_ok_toast(
+                    "取消订阅目录",
                     CoreCommand::UnsubscribeRepoPaths {
                         paths,
                         delete_local,
                     },
+                    format!("已取消订阅目录「{label}」下的 {count} 项资源"),
                 );
-                st.set_toast(format!("正在取消订阅目录「{label}」下的 {count} 项..."), false);
+                st.set_toast(format!("正在取消订阅目录「{label}」下的 {count} 项…"), false);
             } else {
                 if !st.pending_repo_paths.insert(raw.clone()) {
                     return;

@@ -46,7 +46,7 @@ export global Theme {
     out property <color> border-subtle: dark ? rgba(255, 255, 255, 0.11) : #cbd5e1;
     out property <color> border-hairline: dark ? rgba(255, 255, 255, 0.06) : rgba(15, 23, 42, 0.08);
     out property <color> border-divider: dark ? rgba(255, 255, 255, 0.06) : #e2e8f0;
-    out property <color> border-strong: dark ? #586b8a : #7b8ba1;
+    out property <color> border-strong: dark ? #647999 : #7b8ba1;
     out property <color> card-shadow: dark ? transparent : rgba(15, 23, 42, 0.06);
     out property <color> toast-shadow: dark ? rgba(0, 0, 0, 0.45) : rgba(15, 23, 42, 0.14);
     out property <color> modal-shadow: dark ? rgba(0, 0, 0, 0.45) : rgba(15, 23, 42, 0.22);
@@ -117,7 +117,6 @@ export global Theme {
     out property <length> bp-compact: 820px;
     out property <length> bp-medium: 900px;
     out property <length> bp-wide: 1020px;
-    out property <length> bp-xl: 1080px;
 
     out property <duration> anim-fast: 120ms;
     out property <duration> anim-base: 180ms;
@@ -175,6 +174,12 @@ export struct AddProjectCandidateItem {
     category: string,
     selected: bool,
     already-added: bool,
+    is-dir: bool,
+    depth: int,
+    expanded: bool,
+    child-count: int,
+    selected-count: int,
+    added-count: int,
 }
 
 export struct JsScriptItem {

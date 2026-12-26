@@ -20,23 +20,23 @@ pub(super) fn wire_settings(
             if let Some(w) = w_weak.upgrade() {
                 let mut st = super::try_borrow_state!(st, "settings.save_general_settings");
                 let cur_cfg = st.last_snapshot.config.clone();
-                let proc_name = w.global::<SettingsStore>().get_preferred_process().to_string();
-                if proc_name != cur_cfg.preferred_process {
-                    st.send_cmd_silent("设置首选进程", CoreCommand::SetPreferredProcess(proc_name));
+                let proc_name = w.global::<SettingsStore>().get_preferred_process().trim().to_string();
+                if !proc_name.is_empty() && proc_name != cur_cfg.preferred_process {
+                    st.send_cmd_silent("保存首选游戏进程", CoreCommand::SetPreferredProcess(proc_name));
                 }
-                let assets_dir = w.global::<SettingsStore>().get_assets_dir().to_string();
+                let assets_dir = w.global::<SettingsStore>().get_assets_dir().trim().to_string();
                 if assets_dir != cur_cfg.assets_dir {
-                    st.send_cmd_silent("设置资源目录", CoreCommand::SetAssetsDir(assets_dir));
+                    st.send_cmd_silent("保存资源目录", CoreCommand::SetAssetsDir(assets_dir));
                 }
                 let restore = w.global::<SettingsStore>().get_restore_focus_on_lost();
                 if restore != cur_cfg.restore_focus_on_lost {
-                    st.send_cmd_silent("设置失焦恢复", CoreCommand::SetRestoreFocusOnLost(restore));
+                    st.send_cmd_silent("保存失焦自动激活", CoreCommand::SetRestoreFocusOnLost(restore));
                 }
                 let render_mode = ui_render_mode_from_idx(w.global::<SettingsStore>().get_ui_render_mode_idx());
                 let cur_render_mode = cur_cfg.ui_render_mode.trim().to_ascii_lowercase();
                 if render_mode != cur_render_mode {
                     st.send_cmd_silent(
-                        "设置界面渲染模式",
+                        "保存界面渲染方式",
                         CoreCommand::SetUiRenderMode(render_mode.to_string()),
                     );
                 }
@@ -45,7 +45,7 @@ pub(super) fn wire_settings(
                 let cur_readback_mode = cur_cfg.wgc_readback_mode.trim().to_ascii_lowercase();
                 if readback_mode != cur_readback_mode {
                     st.send_cmd_silent(
-                        "设置 WGC 回读策略",
+                        "保存抓屏缓冲策略",
                         CoreCommand::SetWgcReadbackMode(readback_mode.to_string()),
                     );
                 }
@@ -53,7 +53,7 @@ pub(super) fn wire_settings(
                 let cur_ocr_backend = cur_cfg.ocr_backend.trim().to_ascii_lowercase();
                 if ocr_backend != cur_ocr_backend {
                     st.send_cmd_silent(
-                        "设置 OCR 推理后端",
+                        "保存文字识别引擎",
                         CoreCommand::SetOcrBackend(ocr_backend.to_string()),
                     );
                 }
@@ -61,7 +61,7 @@ pub(super) fn wire_settings(
                     opencv_threads_from_idx(w.global::<SettingsStore>().get_opencv_threads_idx());
                 if opencv_threads != cur_cfg.opencv_threads {
                     st.send_cmd_silent(
-                        "设置 OpenCV 并行线程数",
+                        "保存 OpenCV 并行线程数",
                         CoreCommand::SetOpenCvThreads(opencv_threads),
                     );
                 }
@@ -70,13 +70,13 @@ pub(super) fn wire_settings(
                 );
                 if zoom_wheel_ms != cur_cfg.map_zoom_wheel_interval_ms {
                     st.send_cmd_silent(
-                        "设置大地图滚轮缩放速度",
+                        "保存大地图滚轮速度",
                         CoreCommand::SetMapZoomWheelIntervalMs(zoom_wheel_ms),
                     );
                 }
                 let e_cls = w.global::<SettingsStore>().get_enable_e_skill_classify();
                 if e_cls != cur_cfg.enable_e_skill_classify {
-                    st.send_cmd_silent("设置 E 技能分类", CoreCommand::SetEnableESkillClassify(e_cls));
+                    st.send_cmd_silent("保存 E 技能冷却识别", CoreCommand::SetEnableESkillClassify(e_cls));
                 }
             }
         });
@@ -86,7 +86,7 @@ pub(super) fn wire_settings(
         window.global::<SettingsStore>().on_toggle_telemetry(move |v| {
             let mut st = super::try_borrow_state!(st, "settings.toggle_telemetry");
             st
-                .send_cmd_silent("遥测录制开关", CoreCommand::SetTelemetryJsonlEnabled(v));
+                .send_cmd_silent("切换全量诊断日志录制", CoreCommand::SetTelemetryJsonlEnabled(v));
         });
     }
     {
@@ -96,7 +96,7 @@ pub(super) fn wire_settings(
             .on_toggle_debug_waypoint_screenshots(move |v| {
                 let mut st = super::try_borrow_state!(st, "settings.toggle_debug_waypoint_screenshots");
                 st.send_cmd_silent(
-                    "点位截图调试开关",
+                    "切换点位截图保存",
                     CoreCommand::SetDebugSaveWaypointScreenshots(v),
                 );
             });
@@ -106,7 +106,7 @@ pub(super) fn wire_settings(
         window.global::<SettingsStore>().on_open_traces_dir(move || {
             let mut st = super::try_borrow_state!(st, "settings.open_traces_dir");
             st
-                .send_cmd("打开 Traces 目录", CoreCommand::OpenTracesDir);
+                .send_cmd("打开诊断目录", CoreCommand::OpenTracesDir);
         });
     }
     {
@@ -139,30 +139,34 @@ pub(super) fn wire_settings(
                 n.include_task_events = w.global::<SettingsStore>().get_notify_include_task_events();
                 n.server_time_offset_minutes = parse_i32(&w.global::<SettingsStore>().get_notify_server_tz_offset(), 480);
                 n.webhook_enabled = w.global::<SettingsStore>().get_notify_webhook_enabled();
-                n.webhook_endpoint = w.global::<SettingsStore>().get_notify_webhook_url().to_string();
+                n.webhook_endpoint = w.global::<SettingsStore>().get_notify_webhook_url().trim().to_string();
                 n.discord_enabled = w.global::<SettingsStore>().get_notify_discord_enabled();
-                n.discord_webhook_url = w.global::<SettingsStore>().get_notify_discord_url().to_string();
+                n.discord_webhook_url = w.global::<SettingsStore>().get_notify_discord_url().trim().to_string();
                 n.feishu_enabled = w.global::<SettingsStore>().get_notify_feishu_enabled();
-                n.feishu_webhook_url = w.global::<SettingsStore>().get_notify_feishu_url().to_string();
+                n.feishu_webhook_url = w.global::<SettingsStore>().get_notify_feishu_url().trim().to_string();
                 n.bark_enabled = w.global::<SettingsStore>().get_notify_bark_enabled();
-                n.bark_api_endpoint = w.global::<SettingsStore>().get_notify_bark_endpoint().to_string();
-                n.bark_device_keys = w.global::<SettingsStore>().get_notify_bark_keys().to_string();
+                n.bark_api_endpoint = w.global::<SettingsStore>().get_notify_bark_endpoint().trim().to_string();
+                n.bark_device_keys = w.global::<SettingsStore>().get_notify_bark_keys().trim().to_string();
                 n.telegram_enabled = w.global::<SettingsStore>().get_notify_telegram_enabled();
-                n.telegram_bot_token = w.global::<SettingsStore>().get_notify_telegram_token().to_string();
-                n.telegram_chat_id = w.global::<SettingsStore>().get_notify_telegram_chat_id().to_string();
-                st.send_cmd_silent("保存通知配置", CoreCommand::SetNotificationConfig(n));
+                n.telegram_bot_token = w.global::<SettingsStore>().get_notify_telegram_token().trim().to_string();
+                n.telegram_chat_id = w.global::<SettingsStore>().get_notify_telegram_chat_id().trim().to_string();
+                st.send_cmd_silent("保存通知设置", CoreCommand::SetNotificationConfig(n));
             }
         });
     }
     {
         let st = state.clone();
         window.global::<SettingsStore>().on_test_notification(move |ch| {
+            let channel = ch.trim().to_string();
             let mut st = super::try_borrow_state!(st, "settings.test_notification");
+            if channel.is_empty() {
+                st.set_toast("请先选择要测试的通知渠道", true);
+                return;
+            }
+            let display = notification_channel_label(&channel);
             st.send_cmd(
-                format!("测试通知 ({ch})"),
-                CoreCommand::TestNotification {
-                    channel: ch.to_string(),
-                },
+                format!("发送 {display} 测试通知"),
+                CoreCommand::TestNotification { channel },
             );
         });
     }
@@ -170,11 +174,21 @@ pub(super) fn wire_settings(
 
 }
 
+fn notification_channel_label(channel: &str) -> &str {
+    match channel.trim().to_ascii_lowercase().as_str() {
+        "webhook" => "Webhook",
+        "discord" => "Discord",
+        "feishu" => "飞书",
+        "bark" => "Bark",
+        "telegram" => "Telegram",
+        _ => channel.trim(),
+    }
+}
+
 fn ui_render_mode_from_idx(idx: i32) -> &'static str {
     match idx {
-        1 => "gpu",
-        2 => "cpu",
-        _ => "auto",
+        0 => "auto",
+        _ => "cpu",
     }
 }
 
@@ -221,9 +235,9 @@ mod tests {
 
     #[test]
     fn settings_mode_selectors_map_indices_and_fallbacks() {
-        assert_eq!(ui_render_mode_from_idx(1), "gpu");
-        assert_eq!(ui_render_mode_from_idx(2), "cpu");
-        assert_eq!(ui_render_mode_from_idx(99), "auto");
+        assert_eq!(ui_render_mode_from_idx(0), "auto");
+        assert_eq!(ui_render_mode_from_idx(1), "cpu");
+        assert_eq!(ui_render_mode_from_idx(99), "cpu");
         assert_eq!(wgc_readback_mode_from_idx(1), "sync");
         assert_eq!(wgc_readback_mode_from_idx(2), "pingpong");
         assert_eq!(wgc_readback_mode_from_idx(-1), "auto");

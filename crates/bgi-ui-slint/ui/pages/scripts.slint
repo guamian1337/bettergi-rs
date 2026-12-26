@@ -8,7 +8,6 @@ export component ScriptsPage inherits VerticalLayout {
 
     private property <bool> show-more: false;
 
-    callback open-groups-tab(string);
     callback open-repo-tab();
 
     padding: root.embedded ? 0px : 14px;
@@ -18,8 +17,9 @@ export component ScriptsPage inherits VerticalLayout {
         spacing: 8px;
         Rectangle { horizontal-stretch: 1; }
         BgiBadge {
-            label: "运行中: " + ScriptsStore.active-script-name;
+            label: "运行中：" + ScriptsStore.active-script-name;
             max-width: 220px;
+            min-width: 0px;
             text-color: Theme.text-green;
             bg-color: Theme.soft-green;
             y: (parent.height - self.height) / 2;
@@ -27,25 +27,28 @@ export component ScriptsPage inherits VerticalLayout {
         BgiButton {
             label: "停止脚本";
             variant: ButtonVariant.danger;
+            has-icon: true;
+            icon-name: IconName.stop;
             compact: true;
             y: (parent.height - self.height) / 2;
             clicked => { ScriptsStore.stop-active-script(); }
         }
     }
 
-    // Concise search bar + count + 全部加入合集 + collapsible ··· menu
+    // Concise search bar + collapsible ··· menu
     HorizontalLayout {
         spacing: 8px;
         BgiSearchInput {
             horizontal-stretch: 1;
             min-width: 120px;
+            y: (parent.height - self.height) / 2;
             text <=> ScriptsStore.js-search-filter;
-            placeholder: "搜索自动化脚本名称、目录或描述...";
+            placeholder: "搜索脚本名称、目录或简介…";
             edited(_) => { ScriptsStore.js-filter-changed(); }
             cleared => { ScriptsStore.js-filter-changed(); }
         }
         if ScriptsStore.js-search-filter != "" : BgiButton {
-            label: "清空";
+            label: "清空搜索";
             variant: ButtonVariant.ghost;
             compact: true;
             y: (parent.height - self.height) / 2;
@@ -54,27 +57,38 @@ export component ScriptsPage inherits VerticalLayout {
                 ScriptsStore.js-filter-changed();
             }
         }
-        if ScriptsStore.js-scripts.length > 0 : Text {
+        BgiButton {
+            label: "···";
+            variant: root.show-more ? ButtonVariant.soft-blue : ButtonVariant.subtle;
+            compact: true;
+            tooltip: "导入本地脚本、打开目录或刷新列表";
+            y: (parent.height - self.height) / 2;
+            clicked => { root.show-more = !root.show-more; }
+        }
+    }
+
+    if ScriptsStore.js-scripts.length > 0 : HorizontalLayout {
+        padding-left: 4px;
+        padding-right: 4px;
+        spacing: 8px;
+        Text {
             text: ScriptsStore.js-count-text != "" ? ScriptsStore.js-count-text : ("共 " + ScriptsStore.js-scripts.length + " 个");
             font-size: Theme.font-caption;
             color: Theme.text-muted;
             vertical-alignment: center;
+            overflow: elide;
+            min-width: 0px;
+            max-width: 180px;
         }
-        if ScriptsStore.js-scripts.length > 0 : BgiButton {
-            label: "全部加入合集";
+        BgiButton {
+            label: ScriptsStore.js-search-filter != "" ? "筛选结果全部加入自由清单" : "全部加入自由清单";
+            tooltip: "将当前列表中显示的全部脚本加入目标自由清单";
             variant: ButtonVariant.subtle;
             compact: true;
             y: (parent.height - self.height) / 2;
             clicked => { ScriptsStore.add-all-filtered-js-to-group(); }
         }
-        BgiButton {
-            label: "···";
-            variant: root.show-more ? ButtonVariant.soft-blue : ButtonVariant.subtle;
-            compact: true;
-            tooltip: "导入、打开目录或刷新";
-            y: (parent.height - self.height) / 2;
-            clicked => { root.show-more = !root.show-more; }
-        }
+        Rectangle { horizontal-stretch: 1; }
     }
 
     if root.show-more : Rectangle {
@@ -84,9 +98,10 @@ export component ScriptsPage inherits VerticalLayout {
         border-color: Theme.border-subtle;
         HorizontalLayout {
             padding: 8px;
-            spacing: 6px;
+            spacing: 8px;
             BgiButton {
-                label: "导入目录";
+                label: "导入本地脚本";
+                tooltip: "选择本地脚本文件夹并导入";
                 variant: ButtonVariant.subtle;
                 compact: true;
                 y: (parent.height - self.height) / 2;
@@ -96,8 +111,8 @@ export component ScriptsPage inherits VerticalLayout {
                 }
             }
             BgiButton {
-                label: "打开目录";
-                variant: ButtonVariant.ghost;
+                label: "打开脚本目录";
+                variant: ButtonVariant.subtle;
                 compact: true;
                 has-icon: true;
                 icon-name: IconName.folder;
@@ -108,8 +123,8 @@ export component ScriptsPage inherits VerticalLayout {
                 }
             }
             BgiButton {
-                label: "刷新";
-                variant: ButtonVariant.ghost;
+                label: "刷新列表";
+                variant: ButtonVariant.subtle;
                 compact: true;
                 has-icon: true;
                 icon-name: IconName.refresh;
@@ -140,13 +155,13 @@ export component ScriptsPage inherits VerticalLayout {
                     property <bool> row-active: row-touch.has-hover || add-btn.hovered || settings-btn.hovered || run-btn.hovered;
 
                     accessible-role: groupbox;
-                    accessible-label: item.name + (item.running ? "，运行中" : "") + (item.in-target-group ? "，已在合集" : "");
+                    accessible-label: item.name + (item.version != "" ? ("，版本 " + item.version) : "") + (item.running ? "，运行中" : "") + (item.in-target-group ? "，已在自由清单" : "");
                     x: 0px;
                     y: 0px;
                     width: parent.width - 6px;
                     height: 60px;
                     border-radius: Theme.radius-block;
-                    background: row-active ? Theme.bg-hover : Theme.bg-card;
+                    background: item.running ? Theme.soft-green : (row-active ? Theme.bg-hover : Theme.bg-card);
                     border-width: 1px;
                     border-color: item.running ? Theme.accent-green : Theme.border-subtle;
                     clip: true;
@@ -164,8 +179,8 @@ export component ScriptsPage inherits VerticalLayout {
                             HorizontalLayout {
                                 spacing: 6px;
                                 Text { text: item.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 0; }
-                                if item.version != "" : BgiBadge { label: "v" + item.version; text-color: Theme.text-secondary; bg-color: Theme.bg-card-alt; y: (parent.height - self.height) / 2; }
-                                if item.running : BgiBadge { label: "运行中"; text-color: Theme.text-green; bg-color: Theme.soft-green; y: (parent.height - self.height) / 2; }
+                                if item.version != "" : BgiBadge { label: "v" + item.version; max-width: 84px; text-color: Theme.text-secondary; bg-color: item.running ? Theme.bg-card : Theme.bg-card-alt; bordered: item.running; y: (parent.height - self.height) / 2; }
+                                if item.running : BgiBadge { label: "运行中"; max-width: 68px; text-color: Theme.text-green; bg-color: Theme.bg-card; bordered: true; y: (parent.height - self.height) / 2; }
                                 Rectangle { horizontal-stretch: 1; }
                             }
                             if item.description != "" : Text {
@@ -177,16 +192,17 @@ export component ScriptsPage inherits VerticalLayout {
                             }
                         }
                         HorizontalLayout {
-                            spacing: 4px;
+                            spacing: 6px;
                             alignment: center;
                             add-btn := BgiButton {
-                                label: item.in-target-group ? "已在合集" : "加入合集";
+                                label: item.in-target-group ? "已在自由清单" : "加入自由清单";
+                                tooltip: item.in-target-group ? "该脚本已在当前目标自由清单中" : "将此脚本加入当前目标自由清单";
                                 variant: item.in-target-group ? ButtonVariant.ghost : ButtonVariant.subtle;
                                 enabled: !item.in-target-group;
                                 has-icon: item.in-target-group;
                                 icon-name: IconName.check;
                                 compact: true;
-                                muted: !(row-active || item.in-target-group);
+                                muted: !row-active;
                                 y: (parent.height - self.height) / 2;
                                 clicked => { ScriptsStore.add-js-to-group(item.folder-name); }
                             }
@@ -229,9 +245,9 @@ export component ScriptsPage inherits VerticalLayout {
             spacing: 8px;
             BgiEmptyState {
                 title: ScriptsStore.js-search-filter != "" ? "未找到匹配的自动化脚本" : "暂无自动化脚本";
-                description: ScriptsStore.js-search-filter != "" ? "尝试清空搜索词。" : "可在在线仓库订阅脚本，或将脚本文件夹导入本地目录后刷新。";
+                description: ScriptsStore.js-search-filter != "" ? "请尝试更换关键词，或清空搜索查看全部脚本。" : "可前往「在线仓库」订阅脚本，或导入本地脚本文件夹后刷新列表。";
                 icon-name: ScriptsStore.js-search-filter != "" ? IconName.search : IconName.folder;
-                action-label: ScriptsStore.js-search-filter != "" ? "清除筛选" : "去在线仓库订阅";
+                action-label: ScriptsStore.js-search-filter != "" ? "清空搜索" : "前往在线仓库";
                 action-clicked => {
                     if ScriptsStore.js-search-filter != "" {
                         ScriptsStore.js-search-filter = "";
@@ -244,7 +260,7 @@ export component ScriptsPage inherits VerticalLayout {
             if ScriptsStore.js-search-filter == "" : HorizontalLayout {
                 alignment: center;
                 BgiButton {
-                    label: "或导入本地脚本目录";
+                    label: "导入本地脚本";
                     variant: ButtonVariant.ghost;
                     compact: true;
                     clicked => { ScriptsStore.browse-import-js(); }

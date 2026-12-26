@@ -282,11 +282,11 @@ pub struct GenshinStartConfig {
 impl Default for GenshinStartConfig {
     fn default() -> Self {
         Self {
-            linked_start_enabled: true,
-            auto_enter_game_enabled: true,
+            linked_start_enabled: false,
+            auto_enter_game_enabled: false,
             install_path: String::new(),
             start_args: String::new(),
-            auto_disable_hdr: true,
+            auto_disable_hdr: false,
         }
     }
 }

@@ -19,7 +19,7 @@ pub(super) fn wire_scripts(
         window.global::<ScriptsStore>().on_refresh_js_scripts(move || {
             let mut st = super::try_borrow_state!(st, "scripts.refresh_js_scripts");
             st
-                .send_cmd("刷新 JS 脚本", CoreCommand::RefreshJsScripts);
+                .send_cmd("刷新脚本列表", CoreCommand::RefreshJsScripts);
         });
     }
     {
@@ -27,7 +27,7 @@ pub(super) fn wire_scripts(
         window.global::<ScriptsStore>().on_open_js_dir(move || {
             let mut st = super::try_borrow_state!(st, "scripts.open_js_dir");
             st
-                .send_cmd("打开 JS 目录", CoreCommand::OpenJsScriptDir);
+                .send_cmd("打开脚本目录", CoreCommand::OpenJsScriptDir);
         });
     }
     {
@@ -35,7 +35,7 @@ pub(super) fn wire_scripts(
         window.global::<ScriptsStore>().on_browse_import_js(move || {
             let mut st = super::try_borrow_state!(st, "scripts.browse_import_js");
             st
-                .send_cmd("导入 JS 目录", CoreCommand::BrowseImportJsScriptDir);
+                .send_cmd("导入脚本文件夹", CoreCommand::BrowseImportJsScriptDir);
         });
     }
     {
@@ -43,7 +43,7 @@ pub(super) fn wire_scripts(
         window.global::<ScriptsStore>().on_start_js_script(move |folder| {
             let mut st = super::try_borrow_state!(st, "scripts.start_js_script");
             st.send_cmd(
-                "运行 JS 脚本",
+                "运行脚本",
                 CoreCommand::StartJsScript {
                     folder_name: folder.to_string(),
                 },
@@ -89,7 +89,7 @@ pub(super) fn wire_scripts(
                 .any(|g| g.name == group);
             if !exists {
                 st.send_cmd_silent(
-                    "新建任务合集",
+                    "新建自由清单",
                     CoreCommand::CreateScriptGroup {
                         name: group.clone(),
                     },
@@ -103,7 +103,7 @@ pub(super) fn wire_scripts(
                 .map(|s| s.name.clone())
                 .unwrap_or_else(|| folder.to_string());
             st.send_cmd(
-                "加入任务合集",
+                "加入自由清单",
                 CoreCommand::AddScriptGroupProject {
                     group,
                     project_type: ProjectKind::Javascript.as_str().to_string(),
@@ -132,7 +132,7 @@ pub(super) fn wire_scripts(
                 .any(|g| g.name == group);
             if !exists {
                 st.send_cmd_silent(
-                    "新建任务合集",
+                    "新建自由清单",
                     CoreCommand::CreateScriptGroup {
                         name: group.clone(),
                     },
@@ -162,24 +162,26 @@ pub(super) fn wire_scripts(
             }
             let added = batch_items.len();
             if added > 0 {
-                st.send_cmd_silent(
-                    "批量加入任务合集",
+                st.send_cmd_with_ok_toast(
+                    "批量加入自由清单",
                     CoreCommand::BatchAddScriptGroupProjects {
                         group: group.clone(),
                         items: batch_items,
                     },
+                    format_batch_add_js_toast(added, &group),
                 );
+            } else {
+                st.set_toast(format_batch_add_js_toast(0, &group), false);
             }
-            st.set_toast(format_batch_add_js_toast(added, &group), false);
         });
     }
 }
 
 fn format_batch_add_js_toast(added: usize, group: &str) -> String {
     if added > 0 {
-        format!("已将 {added} 个脚本批量加入合集「{group}」")
+        format!("已将 {added} 个脚本加入自由清单「{group}」")
     } else {
-        format!("当前筛选的脚本已全部在合集「{group}」中")
+        format!("当前筛选的脚本已全部在自由清单「{group}」中")
     }
 }
 
@@ -191,11 +193,11 @@ mod tests {
     fn format_batch_add_js_toast_distinguishes_added_and_empty() {
         assert_eq!(
             format_batch_add_js_toast(3, "日常"),
-            "已将 3 个脚本批量加入合集「日常」"
+            "已将 3 个脚本加入自由清单「日常」"
         );
         assert_eq!(
             format_batch_add_js_toast(0, "日常"),
-            "当前筛选的脚本已全部在合集「日常」中"
+            "当前筛选的脚本已全部在自由清单「日常」中"
         );
     }
 }

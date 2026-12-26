@@ -30,45 +30,110 @@ component AutoFightCard inherits BgiCard {
             color: Theme.text-primary;
             vertical-alignment: center;
             horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
         }
-        BgiButton { label: "启动自动战斗"; variant: ButtonVariant.soft-blue; has-icon: true; icon-name: IconName.play; compact: true; enabled: !root.task-busy; clicked => { root.start-auto-fight(); } }
+        BgiButton {
+            label: "启动自动战斗";
+            variant: ButtonVariant.soft-blue;
+            has-icon: true;
+            icon-name: IconName.play;
+            compact: true;
+            enabled: !root.task-busy;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.start-auto-fight(); }
+        }
     }
+
     HorizontalLayout {
         spacing: 8px;
-        Text { text: "战斗策略"; width: 68px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+        Text {
+            text: "战斗策略";
+            width: 68px;
+            font-size: Theme.font-ui;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+        }
         if root.fight-strategy-names.length > 0 : BgiComboBox {
             horizontal-stretch: 1;
-            min-width: 140px;
+            min-width: 120px;
             height: 30px;
+            y: (parent.height - self.height) / 2;
             model: root.fight-strategy-names;
             current-index <=> root.fight-strategy-idx;
             selected(_) => { root.save-auto-fight(); }
         }
         if root.fight-strategy-names.length == 0 : Text {
             text: "暂无策略数据，请先刷新或更新资源";
-            font-size: Theme.font-ui;
+            font-size: Theme.font-body;
             color: Theme.text-muted;
             vertical-alignment: center;
             horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
         }
-        BgiButton { label: "刷新"; variant: ButtonVariant.subtle; compact: true; y: (parent.height - self.height) / 2; clicked => { root.refresh-fight-strategies(); } }
+        BgiButton {
+            label: "刷新";
+            variant: ButtonVariant.subtle;
+            compact: true;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.refresh-fight-strategies(); }
+        }
     }
-    BgiInputRow { horizontal-stretch: 1; label: "强制队伍"; label-width: 68px; text <=> root.fight-team-names; placeholder: "留空自动识别，逗号分隔"; edited(_) => { root.save-auto-fight(); } }
+
+    BgiInputRow {
+        horizontal-stretch: 1;
+        label: "强制队伍";
+        label-width: 68px;
+        text <=> root.fight-team-names;
+        placeholder: "留空自动识别，多个用逗号分隔";
+        edited(_) => { root.save-auto-fight(); }
+    }
+
     if !root.narrow-fields : HorizontalLayout {
         spacing: 12px;
-        BgiInputRow { width: 148px; label: "超时 (秒)"; label-width: 68px; input-width: 72px; text <=> root.fight-timeout-secs; edited(_) => { root.save-auto-fight(); } }
-        BgiInputRow { width: 196px; label: "护盾/治疗位"; label-width: 82px; input-width: 106px; text <=> root.fight-guardian-slot; placeholder: "1-4，0关闭"; edited(_) => { root.save-auto-fight(); } }
+        BgiInputRow {
+            width: 162px;
+            label: "超时（秒）";
+            label-width: 78px;
+            input-width: 76px;
+            text <=> root.fight-timeout-secs;
+            edited(_) => { root.save-auto-fight(); }
+        }
+        BgiInputRow {
+            width: 210px;
+            label: "护盾/治疗位";
+            label-width: 86px;
+            input-width: 116px;
+            text <=> root.fight-guardian-slot;
+            placeholder: "1～4，0 关闭";
+            edited(_) => { root.save-auto-fight(); }
+        }
         Rectangle { horizontal-stretch: 1; }
     }
     if root.narrow-fields : VerticalLayout {
         spacing: 8px;
-        BgiInputRow { label: "超时 (秒)"; label-width: 68px; input-width: 0px; text <=> root.fight-timeout-secs; edited(_) => { root.save-auto-fight(); } }
-        BgiInputRow { label: "护盾/治疗位"; label-width: 82px; input-width: 0px; text <=> root.fight-guardian-slot; placeholder: "1-4，0关闭"; edited(_) => { root.save-auto-fight(); } }
+        BgiInputRow {
+            label: "超时（秒）";
+            label-width: 86px;
+            text <=> root.fight-timeout-secs;
+            edited(_) => { root.save-auto-fight(); }
+        }
+        BgiInputRow {
+            label: "护盾/治疗位";
+            label-width: 86px;
+            text <=> root.fight-guardian-slot;
+            placeholder: "1～4，0 关闭";
+            edited(_) => { root.save-auto-fight(); }
+        }
     }
-    BgiToggleRow { title: "启用战斗结束检测"; description: "自动判断怪物清空并提前结束战斗"; checked <=> root.fight-finish-detect; toggled(_) => { root.save-auto-fight(); } }
-    BgiToggleRow { title: "启用快速结束检测"; description: "更激进的结束判定，节奏更快但偶有提前收手风险"; checked <=> root.fight-fast-check; toggled(_) => { root.save-auto-fight(); } }
-    BgiToggleRow { title: "战后万叶/琴聚怪拾取"; description: "战斗结束后切风系聚怪角色聚拢掉落物并集中拾取"; checked <=> root.fight-kazuha-pickup; toggled(_) => { root.save-auto-fight(); } }
-    BgiToggleRow { title: "战后扫描光柱拾取掉落物"; description: "识别地面掉落物光柱并自动走近拾取"; checked <=> root.fight-pick-drops; toggled(_) => { root.save-auto-fight(); } }
+
+    Rectangle { height: 1px; background: Theme.border-divider; }
+
+    BgiToggleRow { max-width: 560px; title: "启用战斗结束检测"; description: "自动判断怪物清空并提前结束战斗"; checked <=> root.fight-finish-detect; toggled(_) => { root.save-auto-fight(); } }
+    BgiToggleRow { max-width: 560px; title: "启用快速结束检测"; description: "判定更积极、节奏更快，但偶有提前收手风险"; checked <=> root.fight-fast-check; toggled(_) => { root.save-auto-fight(); } }
+    BgiToggleRow { max-width: 560px; title: "战后万叶/琴聚怪拾取"; description: "战斗结束后切风系角色聚拢掉落物并集中拾取"; checked <=> root.fight-kazuha-pickup; toggled(_) => { root.save-auto-fight(); } }
+    BgiToggleRow { max-width: 560px; title: "战后扫描光柱拾取掉落物"; description: "识别地面掉落物光柱并自动走近拾取"; checked <=> root.fight-pick-drops; toggled(_) => { root.save-auto-fight(); } }
 }
 
 component AutoDomainCard inherits BgiCard {
@@ -97,36 +162,54 @@ component AutoDomainCard inherits BgiCard {
             color: Theme.text-primary;
             vertical-alignment: center;
             horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
         }
-        BgiButton { label: "启动自动秘境"; variant: ButtonVariant.soft-blue; has-icon: true; icon-name: IconName.play; compact: true; enabled: !root.task-busy; clicked => { root.start-auto-domain(); } }
+        BgiButton {
+            label: "启动自动秘境";
+            variant: ButtonVariant.soft-blue;
+            has-icon: true;
+            icon-name: IconName.play;
+            compact: true;
+            enabled: !root.task-busy;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.start-auto-domain(); }
+        }
     }
+
     HorizontalLayout {
         spacing: 8px;
-        Text { text: "目标秘境"; width: 68px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+        Text {
+            text: "目标秘境";
+            width: 68px;
+            font-size: Theme.font-ui;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+        }
         if root.domain-names.length > 0 : BgiComboBox {
-            preferred-width: 340px;
-            min-width: 140px;
-            max-width: 340px;
+            horizontal-stretch: 1;
+            min-width: 120px;
             height: 30px;
+            y: (parent.height - self.height) / 2;
             model: root.domain-names;
             current-index <=> root.domain-idx;
             selected(_) => { root.save-auto-domain(); }
         }
-        if root.domain-names.length > 0 : Rectangle { horizontal-stretch: 1; }
         if root.domain-names.length == 0 : HorizontalLayout {
             horizontal-stretch: 1;
             min-height: 30px;
             spacing: 8px;
             Text {
                 horizontal-stretch: 1;
-                text: "暂无秘境数据，请先更新资源";
+                text: "暂无秘境数据，请先前往在线仓库更新";
                 font-size: Theme.font-body;
                 color: Theme.text-muted;
                 vertical-alignment: center;
+                min-width: 0px;
                 overflow: elide;
             }
             BgiButton {
-                label: "去资源仓库更新";
+                label: "前往在线仓库";
                 variant: ButtonVariant.subtle;
                 compact: true;
                 y: (parent.height - self.height) / 2;
@@ -134,11 +217,22 @@ component AutoDomainCard inherits BgiCard {
             }
         }
     }
+
     HorizontalLayout {
         spacing: 10px;
-        BgiInputRow { width: 138px; label: "刷取轮数"; label-width: 68px; input-width: 62px; enabled: root.domain-rounds != "0"; text <=> root.domain-rounds; placeholder: "0"; edited(_) => { root.save-auto-domain(); } }
+        BgiInputRow {
+            width: 146px;
+            label: "刷取轮数";
+            label-width: 68px;
+            input-width: 70px;
+            enabled: root.domain-rounds != "0";
+            text <=> root.domain-rounds;
+            placeholder: "0";
+            edited(_) => { root.save-auto-domain(); }
+        }
         BgiButton {
             label: root.domain-rounds == "0" ? "刷完体力" : "设为刷完体力";
+            tooltip: root.domain-rounds == "0" ? "当前不限轮数，点击改回 3 轮" : "点击设为 0，自动刷完当前体力";
             variant: root.domain-rounds == "0" ? ButtonVariant.soft-blue : ButtonVariant.subtle;
             has-icon: root.domain-rounds == "0";
             icon-name: IconName.check;
@@ -151,54 +245,267 @@ component AutoDomainCard inherits BgiCard {
         }
         Rectangle { horizontal-stretch: 1; }
     }
-    BgiInputRow { horizontal-stretch: 1; label: "切队名称"; label-width: 68px; text <=> root.domain-party-name; placeholder: "留空不切队（需与游戏内队伍名完全一致）"; edited(_) => { root.save-auto-domain(); } }
-    BgiToggleRow { title: "优先使用浓缩树脂"; description: "领取秘境奖励时优先消耗浓缩树脂，不足时再用原粹树脂"; checked <=> root.domain-prefer-condensed; toggled(_) => { root.save-auto-domain(); } }
-    BgiToggleRow { title: "允许使用须臾树脂"; description: "注意：开启后会优先消耗背包中限时的须臾树脂"; checked <=> root.domain-use-transient; toggled(_) => { root.save-auto-domain(); } }
-    BgiToggleRow { title: "允许使用脆弱树脂"; description: "注意：开启后会消耗背包中的脆弱树脂"; checked <=> root.domain-use-fragile; toggled(_) => { root.save-auto-domain(); } }
-    BgiToggleRow { title: "结束后自动分解圣遗物"; description: "按「生活与宏」中的星级上限自动分解"; checked <=> root.domain-auto-salvage; toggled(_) => { root.save-auto-domain(); } }
+
+    BgiInputRow {
+        horizontal-stretch: 1;
+        label: "切队名称";
+        label-width: 68px;
+        text <=> root.domain-party-name;
+        placeholder: "留空不切队（需与游戏内队伍名完全一致）";
+        edited(_) => { root.save-auto-domain(); }
+    }
+
+    Rectangle { height: 1px; background: Theme.border-divider; }
+
+    BgiToggleRow { max-width: 560px; title: "优先使用浓缩树脂"; description: "领取奖励时优先消耗浓缩树脂，不足时改用原粹树脂"; checked <=> root.domain-prefer-condensed; toggled(_) => { root.save-auto-domain(); } }
+    BgiToggleRow { max-width: 560px; title: "允许使用须臾树脂"; description: "注意：开启后会优先消耗背包中限时的须臾树脂"; checked <=> root.domain-use-transient; toggled(_) => { root.save-auto-domain(); } }
+    BgiToggleRow { max-width: 560px; title: "允许使用脆弱树脂"; description: "注意：开启后会消耗背包中的脆弱树脂"; checked <=> root.domain-use-fragile; toggled(_) => { root.save-auto-domain(); } }
+    BgiToggleRow { max-width: 560px; title: "结束后自动分解圣遗物"; description: "按「生活与宏」中设置的最高星级自动分解"; checked <=> root.domain-auto-salvage; toggled(_) => { root.save-auto-domain(); } }
+}
+
+component AutoBossCard inherits BgiCard {
+    in property <bool> task-busy: false;
+    in property <bool> narrow-fields: false;
+
+    accessible-role: groupbox;
+    accessible-label: "自动首领讨伐";
+
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: "自动首领讨伐";
+            font-size: Theme.font-title;
+            font-weight: 600;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+        BgiButton {
+            label: "启动首领讨伐";
+            variant: ButtonVariant.soft-blue;
+            has-icon: true;
+            icon-name: IconName.play;
+            compact: true;
+            enabled: !root.task-busy;
+            y: (parent.height - self.height) / 2;
+            clicked => { TasksStore.start-auto-boss(); }
+        }
+    }
+
+    if !root.narrow-fields : VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 10px;
+            Text { text: "地区"; width: 38px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+            BgiComboBox {
+                width: 104px;
+                height: 30px;
+                y: (parent.height - self.height) / 2;
+                model: ["蒙德", "璃月", "稻妻", "须弥", "枫丹", "纳塔"];
+                current-value <=> TasksStore.boss-country;
+                selected(c) => {
+                    TasksStore.boss-name = c == "蒙德" ? "急冻树" :
+                        c == "璃月" ? "爆炎树" :
+                        c == "稻妻" ? "恒常机关阵列" :
+                        c == "须弥" ? "掣电树" :
+                        c == "枫丹" ? "冰风组曲" : "秘源机兵·构型械";
+                    TasksStore.save-auto-boss();
+                }
+            }
+            Text { text: "首领"; width: 38px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+            BgiComboBox {
+                horizontal-stretch: 1;
+                min-width: 120px;
+                height: 30px;
+                y: (parent.height - self.height) / 2;
+                model: TasksStore.boss-country == "蒙德" ? ["急冻树", "无相之雷", "无相之风"] :
+                       TasksStore.boss-country == "璃月" ? ["爆炎树", "纯水精灵", "无相之岩", "古岩龙蜥"] :
+                       TasksStore.boss-country == "稻妻" ? ["恒常机关阵列"] :
+                       TasksStore.boss-country == "须弥" ? ["掣电树", "翠翎恐蕈"] :
+                       TasksStore.boss-country == "枫丹" ? ["冰风组曲", "魔像督军"] :
+                       ["秘源机兵·构型械", "贪食匿叶龙山王"];
+                current-value <=> TasksStore.boss-name;
+                selected(_) => { TasksStore.save-auto-boss(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            BgiInputRow { width: 126px; label: "轮数"; label-width: 38px; input-width: 80px; text <=> TasksStore.boss-rounds; placeholder: "2"; edited(_) => { TasksStore.save-auto-boss(); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+
+    if root.narrow-fields : VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: "地区"; width: 38px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+            BgiComboBox {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                height: 30px;
+                y: (parent.height - self.height) / 2;
+                model: ["蒙德", "璃月", "稻妻", "须弥", "枫丹", "纳塔"];
+                current-value <=> TasksStore.boss-country;
+                selected(c) => {
+                    TasksStore.boss-name = c == "蒙德" ? "急冻树" :
+                        c == "璃月" ? "爆炎树" :
+                        c == "稻妻" ? "恒常机关阵列" :
+                        c == "须弥" ? "掣电树" :
+                        c == "枫丹" ? "冰风组曲" : "秘源机兵·构型械";
+                    TasksStore.save-auto-boss();
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: "首领"; width: 38px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+            BgiComboBox {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                height: 30px;
+                y: (parent.height - self.height) / 2;
+                model: TasksStore.boss-country == "蒙德" ? ["急冻树", "无相之雷", "无相之风"] :
+                       TasksStore.boss-country == "璃月" ? ["爆炎树", "纯水精灵", "无相之岩", "古岩龙蜥"] :
+                       TasksStore.boss-country == "稻妻" ? ["恒常机关阵列"] :
+                       TasksStore.boss-country == "须弥" ? ["掣电树", "翠翎恐蕈"] :
+                       TasksStore.boss-country == "枫丹" ? ["冰风组曲", "魔像督军"] :
+                       ["秘源机兵·构型械", "贪食匿叶龙山王"];
+                current-value <=> TasksStore.boss-name;
+                selected(_) => { TasksStore.save-auto-boss(); }
+            }
+        }
+        BgiInputRow { label: "轮数"; label-width: 38px; input-width: 80px; text <=> TasksStore.boss-rounds; placeholder: "2"; edited(_) => { TasksStore.save-auto-boss(); } }
+    }
+
+    Rectangle { height: 1px; background: Theme.border-divider; }
+
+    BgiToggleRow {
+        max-width: 560px;
+        title: "每轮后回七天神像回复";
+        description: "每打完一轮自动传送回神像回满生命值并等待首领刷新";
+        checked <=> TasksStore.boss-return-statue;
+        toggled(_) => { TasksStore.save-auto-boss(); }
+    }
+}
+
+component AutoStygianCard inherits BgiCard {
+    in property <bool> task-busy: false;
+
+    accessible-role: groupbox;
+    accessible-label: "幽境危战";
+
+    VerticalLayout {
+        spacing: 2px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "幽境危战";
+                font-size: Theme.font-title;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                overflow: elide;
+            }
+            BgiButton {
+                label: "启动幽境危战";
+                variant: ButtonVariant.soft-blue;
+                has-icon: true;
+                icon-name: IconName.play;
+                compact: true;
+                enabled: !root.task-busy;
+                y: (parent.height - self.height) / 2;
+                clicked => { TasksStore.start-auto-stygian(); }
+            }
+        }
+        Text {
+            text: "请在当前挑战入口附近启动，按指定轮数自动挑战。";
+            font-size: Theme.font-caption;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+        BgiInputRow { width: 152px; label: "挑战轮数"; label-width: 68px; input-width: 76px; text <=> TasksStore.stygian-rounds; placeholder: "3"; edited(_) => { TasksStore.save-auto-stygian(); } }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    Rectangle { height: 1px; background: Theme.border-divider; }
+
+    BgiToggleRow {
+        max-width: 560px;
+        title: "优先使用浓缩树脂";
+        description: "领取挑战奖励时优先消耗浓缩树脂";
+        checked <=> TasksStore.stygian-prefer-condensed;
+        toggled(_) => { TasksStore.save-auto-stygian(); }
+    }
 }
 
 component OneDragonCard inherits BgiCard {
     in property <bool> task-busy: false;
     in-out property <string> one-dragon-profile;
+    in property <[string]> one-dragon-profile-names: [];
+    in-out property <int> one-dragon-profile-idx: 0;
     in-out property <bool> one-dragon-notify;
     in property <[OneDragonStepRow]> one-dragon-steps;
     private property <int> drag-from-idx: -1;
     private property <int> drag-target-idx: -1;
     private property <bool> show-add-step: false;
     private property <int> add-step-idx: 0;
+    private property <int> profile-edit-mode: 0; // 0=收起, 1=新建, 2=复制, 3=重命名
+    private property <string> profile-draft: "";
     callback toggle-one-dragon-step(string, bool);
     callback move-one-dragon-step(int, int);
     callback add-one-dragon-step(string);
     callback remove-one-dragon-step(string);
     callback save-one-dragon();
     callback start-one-dragon();
-    callback open-groups-tab();
+    callback select-one-dragon-profile(int);
+    callback create-one-dragon-profile(string);
+    callback duplicate-one-dragon-profile(string);
+    callback rename-one-dragon-profile(string);
+    callback delete-one-dragon-profile();
+
+    function submit-profile-draft() {
+        if root.profile-draft == "" {
+            return;
+        }
+        if root.profile-edit-mode == 1 {
+            root.create-one-dragon-profile(root.profile-draft);
+        } else if root.profile-edit-mode == 2 {
+            root.duplicate-one-dragon-profile(root.profile-draft);
+        } else if root.profile-edit-mode == 3 {
+            root.rename-one-dragon-profile(root.profile-draft);
+        }
+        root.profile-edit-mode = 0;
+        root.profile-draft = "";
+    }
 
     accessible-role: groupbox;
-    accessible-label: "一条龙调度";
+    accessible-label: @tr("每日一条龙");
 
     VerticalLayout {
         spacing: 4px;
         HorizontalLayout {
             spacing: 8px;
             Text {
-                text: "一条龙调度";
+                text: @tr("每日一条龙");
                 font-size: Theme.font-title;
                 font-weight: 600;
                 color: Theme.text-primary;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
+                min-width: 0px;
+                overflow: elide;
             }
             BgiButton {
-                label: "前往任务合集";
-                variant: ButtonVariant.ghost;
-                compact: true;
-                y: (parent.height - self.height) / 2;
-                clicked => { root.open-groups-tab(); }
-            }
-            BgiButton {
-                label: "启动一条龙";
+                label: @tr("开始每日一条龙");
                 variant: ButtonVariant.primary;
                 has-icon: true;
                 icon-name: IconName.play;
@@ -209,16 +516,149 @@ component OneDragonCard inherits BgiCard {
             }
         }
         Text {
-            text: "一条龙 = 内置日常固定流程；自由编排路线与脚本请使用「任务合集」。";
+            text: @tr("按步骤顺序自动完成日常流程；勾选启用，拖动或点击 ↑↓ 调整顺序。");
             font-size: Theme.font-caption;
             color: Theme.text-muted;
             wrap: word-wrap;
         }
     }
-    HorizontalLayout {
-        BgiInputRow { horizontal-stretch: 1; label: "方案名称"; label-width: 72px; text <=> root.one-dragon-profile; placeholder: "默认日常"; edited(_) => { root.save-one-dragon(); } }
+
+    // Profile switcher & management bar
+    VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: @tr("当前方案");
+                width: 64px;
+                font-size: Theme.font-ui;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            BgiComboBox {
+                horizontal-stretch: 1;
+                min-width: 120px;
+                height: 30px;
+                y: (parent.height - self.height) / 2;
+                model: root.one-dragon-profile-names;
+                current-index: root.one-dragon-profile-idx;
+                enabled: !root.task-busy && root.one-dragon-profile-names.length > 0;
+                selected(_) => { root.select-one-dragon-profile(self.current-index); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            BgiButton {
+                label: @tr("新建");
+                variant: root.profile-edit-mode == 1 ? ButtonVariant.soft-blue : ButtonVariant.subtle;
+                compact: true;
+                enabled: !root.task-busy;
+                clicked => {
+                    root.profile-edit-mode = 1;
+                    root.profile-draft = "";
+                }
+            }
+            BgiButton {
+                label: @tr("复制");
+                variant: root.profile-edit-mode == 2 ? ButtonVariant.soft-blue : ButtonVariant.subtle;
+                compact: true;
+                enabled: !root.task-busy;
+                clicked => {
+                    root.profile-edit-mode = 2;
+                    root.profile-draft = root.one-dragon-profile + @tr(" 副本");
+                }
+            }
+            BgiButton {
+                label: @tr("重命名");
+                variant: root.profile-edit-mode == 3 ? ButtonVariant.soft-blue : ButtonVariant.subtle;
+                compact: true;
+                enabled: !root.task-busy;
+                clicked => {
+                    root.profile-edit-mode = 3;
+                    root.profile-draft = root.one-dragon-profile;
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            BgiButton {
+                label: @tr("删除");
+                variant: ButtonVariant.ghost-danger;
+                compact: true;
+                enabled: root.one-dragon-profile-names.length > 1 && !root.task-busy;
+                clicked => {
+                    root.profile-edit-mode = 0;
+                    root.profile-draft = "";
+                    root.delete-one-dragon-profile();
+                }
+            }
+        }
+
+        if root.profile-edit-mode > 0 : Rectangle {
+            height: Math.max(46px, profile-edit-row.preferred-height);
+            border-radius: Theme.radius-block;
+            background: Theme.bg-card-alt;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+
+            FocusScope {
+                width: 100%;
+                height: 100%;
+                capture-key-pressed(ev) => {
+                    if ev.text == Key.Escape {
+                        root.profile-edit-mode = 0;
+                        root.profile-draft = "";
+                        return accept;
+                    }
+                    return reject;
+                }
+
+                profile-edit-row := HorizontalLayout {
+                    width: 100%;
+                    padding: 8px;
+                    spacing: 8px;
+                    BgiInputRow {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        label: root.profile-edit-mode == 1 ? @tr("新建方案") :
+                               (root.profile-edit-mode == 2 ? @tr("复制为") : @tr("新名称"));
+                        label-width: 60px;
+                        text <=> root.profile-draft;
+                        placeholder: @tr("输入方案名称…");
+                        accepted(_) => { root.submit-profile-draft(); }
+                    }
+                    BgiButton {
+                        label: @tr("确定");
+                        variant: ButtonVariant.primary;
+                        compact: true;
+                        enabled: root.profile-draft != "" && !root.task-busy;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.submit-profile-draft(); }
+                    }
+                    BgiButton {
+                        label: @tr("取消");
+                        variant: ButtonVariant.subtle;
+                        compact: true;
+                        y: (parent.height - self.height) / 2;
+                        clicked => {
+                            root.profile-edit-mode = 0;
+                            root.profile-draft = "";
+                        }
+                    }
+                }
+            }
+        }
     }
-    BgiToggleRow { title: "完成后发送外部通知"; description: "需在「设置 → 消息通知」中开启并配置至少一个推送通道"; checked <=> root.one-dragon-notify; toggled(_) => { root.save-one-dragon(); } }
+
+    Rectangle { height: 1px; background: Theme.border-divider; }
+
+    BgiToggleRow {
+        max-width: 560px;
+        title: @tr("完成后发送消息通知");
+        description: "需先在「常用设置 → 消息通知」中配置至少一个推送通道";
+        checked <=> root.one-dragon-notify;
+        toggled(_) => { root.save-one-dragon(); }
+    }
 
     // Header row for steps + "+ 添加步骤" toggle
     HorizontalLayout {
@@ -226,22 +666,25 @@ component OneDragonCard inherits BgiCard {
         padding-right: 2px;
         spacing: 8px;
         Text {
-            text: root.one-dragon-steps.length > 0 ? ("共 " + root.one-dragon-steps.length + " 步 · 可点 ↑↓ 或拖动左侧手柄调整顺序") : "暂无步骤";
+            text: root.one-dragon-steps.length > 0 ? ("共 " + root.one-dragon-steps.length + " 步 · 拖动左侧手柄或点击 ↑↓ 排序") : "暂无步骤";
             font-size: Theme.font-caption;
             color: Theme.text-muted;
             horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
             vertical-alignment: center;
         }
         BgiButton {
             label: root.show-add-step ? "收起" : "+ 添加步骤";
             variant: root.show-add-step ? ButtonVariant.ghost : ButtonVariant.soft-blue;
             compact: true;
+            enabled: !root.task-busy;
             y: (parent.height - self.height) / 2;
             clicked => { root.show-add-step = !root.show-add-step; }
         }
     }
 
-    if root.show-add-step : Rectangle {
+    if root.show-add-step && !root.task-busy : Rectangle {
         border-radius: Theme.radius-block;
         background: Theme.bg-card-alt;
         border-width: 1px;
@@ -251,8 +694,9 @@ component OneDragonCard inherits BgiCard {
             spacing: 8px;
             BgiComboBox {
                 horizontal-stretch: 1;
-                min-width: 140px;
+                min-width: 120px;
                 height: 30px;
+                y: (parent.height - self.height) / 2;
                 model: ["领取邮件", "合成浓缩树脂", "探索派遣", "自动秘境", "自动首领讨伐", "幽境危战", "自动地脉花", "领取每日奖励", "尘歌壶领宝钱"];
                 current-index <=> root.add-step-idx;
             }
@@ -279,11 +723,11 @@ component OneDragonCard inherits BgiCard {
     }
 
     if root.one-dragon-steps.length == 0 : BgiEmptyState {
-        title: "暂无一条龙步骤";
-        description: "点击右上角「+ 添加步骤」加入内置日常流程，也可前往「任务合集」自由编排。";
+        title: @tr("尚未配置一条龙步骤");
+        description: @tr("点击下方「添加步骤」加入常用日常项；自定义路线与脚本可切到顶部「自由清单」。");
         icon-name: IconName.play;
-        action-label: "前往任务合集";
-        action-clicked => { root.open-groups-tab(); }
+        action-label: root.task-busy ? "" : @tr("添加步骤");
+        action-clicked => { root.show-add-step = true; }
     }
 
     VerticalLayout {
@@ -307,23 +751,24 @@ component OneDragonCard inherits BgiCard {
                 padding-bottom: 6px;
                 spacing: 6px;
 
-                // Left 2x3 dot drag-to-reorder handle (supports mouse drag + keyboard Up/Down)
                 BgiDragHandle {
                     row-active: row-active;
+                    focusable: !root.task-busy;
                     y: (parent.height - self.height) / 2;
                     move-up => {
-                        if idx > 0 {
+                        if !root.task-busy && idx > 0 {
                             root.move-one-dragon-step(idx, idx - 1);
                         }
                     }
                     move-down => {
-                        if idx + 1 < root.one-dragon-steps.length {
+                        if !root.task-busy && idx + 1 < root.one-dragon-steps.length {
                             root.move-one-dragon-step(idx, idx + 1);
                         }
                     }
 
                     handle-touch := TouchArea {
-                        mouse-cursor: row-resize;
+                        enabled: !root.task-busy;
+                        mouse-cursor: root.task-busy ? default : row-resize;
                         pointer-event(ev) => {
                             if ev.kind == PointerEventKind.down {
                                 root.drag-from-idx = idx;
@@ -353,22 +798,36 @@ component OneDragonCard inherits BgiCard {
                 step-switch := BgiSwitch {
                     a11y-label: step.name;
                     checked: step.enabled;
+                    enabled: !root.task-busy;
                     y: (parent.height - self.height) / 2;
                     toggled(v) => { root.toggle-one-dragon-step(step.id, v); }
                 }
 
-                Text { text: (idx + 1) + ". " + step.name; font-size: Theme.font-ui; font-weight: 600; color: step.enabled ? Theme.text-primary : Theme.text-muted; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                if step.kind-label != "" && step.kind-label != step.name : BgiBadge { label: step.kind-label; y: (parent.height - self.height) / 2; }
+                Text {
+                    text: (idx + 1) + ". " + step.name;
+                    font-size: Theme.font-ui;
+                    font-weight: 600;
+                    color: step.enabled ? Theme.text-primary : Theme.text-muted;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+                if step.kind-label != "" && step.kind-label != step.name : BgiBadge {
+                    max-width: 112px;
+                    label: step.kind-label;
+                    y: (parent.height - self.height) / 2;
+                }
 
                 HorizontalLayout {
                     spacing: 2px;
                     alignment: center;
                     up-btn := BgiButton {
                         label: "↑";
-                        width: 26px;
+                        width: 32px;
                         variant: ButtonVariant.ghost;
                         compact: true;
-                        enabled: idx > 0;
+                        enabled: !root.task-busy && idx > 0;
                         tooltip: "上移";
                         muted: !row-active;
                         y: (parent.height - self.height) / 2;
@@ -380,10 +839,10 @@ component OneDragonCard inherits BgiCard {
                     }
                     down-btn := BgiButton {
                         label: "↓";
-                        width: 26px;
+                        width: 32px;
                         variant: ButtonVariant.ghost;
                         compact: true;
-                        enabled: idx + 1 < root.one-dragon-steps.length;
+                        enabled: !root.task-busy && idx + 1 < root.one-dragon-steps.length;
                         tooltip: "下移";
                         muted: !row-active;
                         y: (parent.height - self.height) / 2;
@@ -394,9 +853,10 @@ component OneDragonCard inherits BgiCard {
                         }
                     }
                     del-btn := BgiButton {
-                        width: 26px;
+                        width: 28px;
                         variant: ButtonVariant.ghost-danger;
                         compact: true;
+                        enabled: !root.task-busy;
                         has-icon: true;
                         icon-name: IconName.trash;
                         tooltip: "移除此步骤";
@@ -441,6 +901,8 @@ component LeylineDailyCard inherits VerticalLayout {
                 color: Theme.text-primary;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
+                min-width: 0px;
+                overflow: elide;
             }
             BgiButton {
                 label: "启动地脉花";
@@ -449,25 +911,27 @@ component LeylineDailyCard inherits VerticalLayout {
                 icon-name: IconName.play;
                 compact: true;
                 enabled: !root.task-busy;
+                y: (parent.height - self.height) / 2;
                 clicked => { root.start-leyline(); }
             }
         }
         HorizontalLayout {
             spacing: 10px;
-            Text { text: "地区"; width: 34px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+            Text { text: "地区"; width: 38px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
             BgiComboBox {
                 width: 112px;
                 height: 30px;
+                y: (parent.height - self.height) / 2;
                 model: ["蒙德", "璃月", "稻妻", "须弥", "枫丹", "纳塔"];
                 current-value <=> root.leyline-country;
                 selected(_) => { root.save-leyline(); }
             }
-            BgiInputRow { width: 108px; label: "次数"; label-width: 34px; input-width: 66px; text <=> root.leyline-count; placeholder: "4"; edited(_) => { root.save-leyline(); } }
+            BgiInputRow { width: 112px; label: "次数"; label-width: 38px; input-width: 66px; text <=> root.leyline-count; placeholder: "4"; edited(_) => { root.save-leyline(); } }
             Rectangle { horizontal-stretch: 1; }
         }
         HorizontalLayout {
             spacing: 10px;
-            Text { text: "类型"; width: 34px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+            Text { text: "类型"; width: 38px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
             BgiSubTabBar {
                 y: (parent.height - self.height) / 2;
                 for label[idx] in ["启示之花", "藏金之花"] : BgiSubTab {
@@ -478,14 +942,21 @@ component LeylineDailyCard inherits VerticalLayout {
             }
             Rectangle { horizontal-stretch: 1; }
         }
-        BgiToggleRow { title: "地脉花优先浓缩树脂"; description: "领取地脉花奖励时优先使用浓缩树脂，不足时再用原粹树脂"; checked <=> root.leyline-prefer-condensed; toggled(_) => { root.save-leyline(); } }
+        Rectangle { height: 1px; background: Theme.border-divider; }
+        BgiToggleRow {
+            max-width: 560px;
+            title: "优先使用浓缩树脂";
+            description: "领取地脉花奖励时优先消耗浓缩树脂，不足时改用原粹树脂";
+            checked <=> root.leyline-prefer-condensed;
+            toggled(_) => { root.save-leyline(); }
+        }
     }
 
     BgiCard {
         accessible-role: groupbox;
         accessible-label: "日常快捷入口";
         title: "日常快捷入口";
-        subtitle: "请先打开对应界面（探索派遣 / 奖励页 / 商店 / 铁匠铺或阿圆旁）。";
+        subtitle: "请先在游戏中打开对应界面或停在阿圆旁，再点击下方按钮。";
         HorizontalLayout {
             spacing: 8px;
             BgiButton { horizontal-stretch: 1; label: "一键探索派遣"; variant: ButtonVariant.subtle; compact: true; enabled: !root.task-busy; clicked => { root.start-one-key-expedition(); } }
@@ -507,8 +978,332 @@ component LeylineDailyCard inherits VerticalLayout {
         subtitle: "可在大世界直接执行，多个兑换码用逗号或空格分隔。";
         HorizontalLayout {
             spacing: 8px;
-            BgiInputRow { horizontal-stretch: 1; label: "兑换码"; label-width: 52px; text <=> root.redeem-codes-text; placeholder: "输入多个兑换码，逗号或空格分隔"; }
-            BgiButton { label: "执行兑换"; variant: ButtonVariant.subtle; compact: true; enabled: !root.task-busy; clicked => { root.start-redeem-codes(); } }
+            BgiInputRow {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                label: "兑换码";
+                label-width: 52px;
+                text <=> root.redeem-codes-text;
+                placeholder: "输入多个兑换码，用逗号或空格分隔";
+            }
+            BgiButton {
+                label: "执行兑换";
+                variant: ButtonVariant.subtle;
+                compact: true;
+                enabled: !root.task-busy && root.redeem-codes-text != "";
+                tooltip: root.redeem-codes-text == "" ? "请先输入至少一个兑换码" : "";
+                y: (parent.height - self.height) / 2;
+                clicked => { root.start-redeem-codes(); }
+            }
+        }
+    }
+}
+
+component AutoCookCard inherits BgiCard {
+    in property <bool> task-busy: false;
+    in property <bool> narrow-fields: false;
+
+    accessible-role: groupbox;
+    accessible-label: "自动烹饪";
+
+    VerticalLayout {
+        spacing: 2px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "自动烹饪";
+                font-size: Theme.font-title;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                overflow: elide;
+            }
+            BgiButton {
+                label: "启动自动烹饪";
+                variant: ButtonVariant.soft-blue;
+                has-icon: true;
+                icon-name: IconName.play;
+                compact: true;
+                enabled: !root.task-busy;
+                y: (parent.height - self.height) / 2;
+                clicked => { TasksStore.start-auto-cook(); }
+            }
+        }
+        Text {
+            text: "请先在游戏内打开烹饪锅界面。";
+            font-size: Theme.font-caption;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+    }
+
+    if !root.narrow-fields : HorizontalLayout {
+        spacing: 12px;
+        BgiInputRow { horizontal-stretch: 1; label: "烹饪间隔（毫秒）"; label-width: 118px; text <=> TasksStore.auto-cook-interval-ms; placeholder: "10"; edited(_) => { TasksStore.save-auto-cook(); } }
+        BgiInputRow { horizontal-stretch: 1; label: "烹饪超时（毫秒）"; label-width: 118px; text <=> TasksStore.auto-cook-timeout-ms; placeholder: "120000"; edited(_) => { TasksStore.save-auto-cook(); } }
+    }
+    if root.narrow-fields : VerticalLayout {
+        spacing: 8px;
+        BgiInputRow { label: "烹饪间隔（毫秒）"; label-width: 124px; text <=> TasksStore.auto-cook-interval-ms; placeholder: "10"; edited(_) => { TasksStore.save-auto-cook(); } }
+        BgiInputRow { label: "烹饪超时（毫秒）"; label-width: 124px; text <=> TasksStore.auto-cook-timeout-ms; placeholder: "120000"; edited(_) => { TasksStore.save-auto-cook(); } }
+    }
+
+    Rectangle { height: 1px; background: Theme.border-divider; }
+
+    BgiToggleRow {
+        max-width: 560px;
+        title: "恢复正常界面后自动停止";
+        description: "检测到已退出烹饪锅界面并回到大世界时自动结束任务";
+        checked <=> TasksStore.auto-cook-stop-on-recover;
+        toggled(_) => { TasksStore.save-auto-cook(); }
+    }
+}
+
+component AutoFishingCard inherits BgiCard {
+    in property <bool> task-busy: false;
+    in-out property <bool> fishing-dry-run;
+    callback start-fishing();
+    callback start-continuous-fishing();
+    callback toggle-fishing-dry-run(bool);
+
+    accessible-role: groupbox;
+    accessible-label: "自动钓鱼";
+
+    VerticalLayout {
+        spacing: 2px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "自动钓鱼";
+                font-size: Theme.font-title;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                overflow: elide;
+            }
+            BgiButton {
+                label: root.fishing-dry-run ? "演练单次" : "单次钓鱼";
+                variant: ButtonVariant.soft-blue;
+                has-icon: true;
+                icon-name: IconName.play;
+                compact: true;
+                enabled: !root.task-busy;
+                y: (parent.height - self.height) / 2;
+                clicked => { root.start-fishing(); }
+            }
+            BgiButton {
+                label: root.fishing-dry-run ? "演练连续" : "连续钓鱼";
+                variant: ButtonVariant.subtle;
+                compact: true;
+                enabled: !root.task-busy;
+                y: (parent.height - self.height) / 2;
+                clicked => { root.start-continuous-fishing(); }
+            }
+        }
+        Text {
+            text: "请先站在钓鱼点旁再启动自动钓鱼。";
+            font-size: Theme.font-caption;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+    }
+
+    Rectangle { height: 1px; background: Theme.border-divider; }
+
+    BgiToggleRow {
+        max-width: 560px;
+        title: "钓鱼演练模式";
+        description: "仅测试识别不实际按键；正常钓鱼请保持关闭";
+        checked <=> root.fishing-dry-run;
+        toggled(v) => { root.toggle-fishing-dry-run(v); }
+    }
+}
+
+component AutoMusicCard inherits BgiCard {
+    in property <bool> task-busy: false;
+
+    accessible-role: groupbox;
+    accessible-label: "自动音游";
+
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: "自动音游";
+            font-size: Theme.font-title;
+            font-weight: 600;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+        BgiButton {
+            label: "启动自动音游";
+            variant: ButtonVariant.soft-blue;
+            has-icon: true;
+            icon-name: IconName.play;
+            compact: true;
+            enabled: !root.task-busy;
+            y: (parent.height - self.height) / 2;
+            clicked => { TasksStore.start-auto-music(); }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        BgiInputRow {
+            label: "最短长按时长（毫秒）";
+            label-width: 148px;
+            input-width: 100px;
+            text <=> TasksStore.music-hold-min-ms;
+            placeholder: "80";
+            edited(_) => { TasksStore.save-auto-music(); }
+            accepted(_) => { TasksStore.save-auto-music(); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    Rectangle { height: 1px; background: Theme.border-divider; }
+
+    BgiToggleRow {
+        max-width: 560px;
+        title: "实时识别画面音符";
+        description: "启用后实时识别屏幕下落音符并自动按键";
+        checked <=> TasksStore.music-use-capture;
+        toggled(_) => { TasksStore.save-auto-music(); }
+    }
+}
+
+component QuickActionsCard inherits BgiCard {
+    in property <bool> task-busy: false;
+    in property <bool> narrow-fields: false;
+
+    accessible-role: groupbox;
+    accessible-label: "一键快捷";
+    title: "一键快捷";
+    subtitle: "伐木、开箱、采矿请停在目标附近；强化圣遗物请先打开背包中的圣遗物详情页。";
+
+    HorizontalLayout {
+        spacing: 8px;
+        BgiButton { horizontal-stretch: 1; label: "自动伐木"; variant: ButtonVariant.subtle; compact: true; enabled: !root.task-busy; clicked => { TasksStore.start-auto-wood(true); } }
+        BgiButton { horizontal-stretch: 1; label: "自动开箱"; variant: ButtonVariant.subtle; compact: true; enabled: !root.task-busy; clicked => { TasksStore.open-current-chest(); } }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        BgiButton { horizontal-stretch: 1; label: "自动采矿"; variant: ButtonVariant.subtle; compact: true; enabled: !root.task-busy; clicked => { TasksStore.start-mining(); } }
+        BgiButton { horizontal-stretch: 1; label: "强化圣遗物"; variant: ButtonVariant.subtle; compact: true; enabled: !root.task-busy; clicked => { TasksStore.run-enhance-artifact(); } }
+        BgiButton { horizontal-stretch: 1; label: "快速转身"; variant: ButtonVariant.subtle; compact: true; enabled: !root.task-busy; clicked => { TasksStore.run-turn-around(); } }
+    }
+
+    Rectangle { height: 1px; background: Theme.border-divider; }
+
+    if !root.narrow-fields : HorizontalLayout {
+        spacing: 12px;
+        BgiInputRow { horizontal-stretch: 1; label: "强化延迟（毫秒）"; label-width: 118px; text <=> TasksStore.macro-enhance-delay-ms; placeholder: "100"; edited(_) => { TasksStore.save-macro-config(); } }
+        BgiInputRow { horizontal-stretch: 1; label: "转身幅度（像素）"; label-width: 118px; text <=> TasksStore.macro-turn-dx; placeholder: "200"; edited(_) => { TasksStore.save-macro-config(); } }
+    }
+    if root.narrow-fields : VerticalLayout {
+        spacing: 8px;
+        BgiInputRow { label: "强化延迟（毫秒）"; label-width: 124px; text <=> TasksStore.macro-enhance-delay-ms; placeholder: "100"; edited(_) => { TasksStore.save-macro-config(); } }
+        BgiInputRow { label: "转身幅度（像素）"; label-width: 124px; text <=> TasksStore.macro-turn-dx; placeholder: "200"; edited(_) => { TasksStore.save-macro-config(); } }
+    }
+}
+
+component SalvageCard inherits BgiCard {
+    in property <bool> task-busy: false;
+    in-out property <string> macro-salvage-max-star;
+    in property <string> salvage-validation-error: "";
+    in property <bool> salvage-can-execute: false;
+    in property <string> last-salvage-summary;
+    callback start-salvage-preview();
+    callback start-salvage-execute();
+
+    accessible-role: groupbox;
+    accessible-label: "圣遗物分解";
+
+    VerticalLayout {
+        spacing: 2px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "圣遗物分解";
+                font-size: Theme.font-title;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                min-width: 0px;
+                overflow: elide;
+            }
+            if root.salvage-can-execute : BgiBadge {
+                label: "预览已就绪";
+                text-color: Theme.text-green;
+                bg-color: Theme.soft-green;
+                y: (parent.height - self.height) / 2;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            BgiButton {
+                label: "分解预览（安全）";
+                variant: ButtonVariant.primary;
+                compact: true;
+                enabled: !root.task-busy;
+                y: (parent.height - self.height) / 2;
+                clicked => { root.start-salvage-preview(); }
+            }
+            BgiButton {
+                label: "执行分解";
+                variant: ButtonVariant.danger;
+                compact: true;
+                enabled: !root.task-busy && root.salvage-can-execute;
+                tooltip: root.salvage-can-execute ? "" : "请先点击「分解预览（安全）」确认结果";
+                y: (parent.height - self.height) / 2;
+                clicked => { root.start-salvage-execute(); }
+            }
+        }
+        Text {
+            text: "请先停在背包圣遗物分解界面；必须先点击「分解预览（安全）」确认结果后再执行分解。";
+            font-size: Theme.font-caption;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 12px;
+        BgiInputRow { label: "分解最高星级"; label-width: 118px; input-width: 80px; text <=> root.macro-salvage-max-star; placeholder: "1～4"; edited(_) => { TasksStore.save-macro-config(); } }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    if root.salvage-validation-error != "" : Text {
+        text: root.salvage-validation-error;
+        font-size: Theme.font-caption;
+        color: Theme.text-red;
+        wrap: word-wrap;
+    }
+
+    if root.last-salvage-summary != "" : Rectangle {
+        border-radius: Theme.radius-block;
+        background: Theme.bg-card-alt;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        VerticalLayout {
+            padding: 10px;
+            spacing: 4px;
+            Text {
+                text: "最近预览结果";
+                font-size: Theme.font-caption;
+                font-weight: 600;
+                color: Theme.text-muted;
+            }
+            Text {
+                text: root.last-salvage-summary;
+                font-size: Theme.font-body;
+                color: Theme.text-primary;
+                wrap: word-wrap;
+            }
         }
     }
 }
@@ -517,7 +1312,7 @@ export component TasksPage inherits VerticalLayout {
     in-out property <int> sub-tab: 0; // 0=战斗与秘境, 1=日常与一条龙, 2=生活与宏
     in property <bool> task-busy: false;
 
-    // Combat: AutoDomain
+    // AutoDomain
     in-out property <bool> domain-auto-salvage;
 
     // Life & Macro
@@ -536,45 +1331,63 @@ export component TasksPage inherits VerticalLayout {
     callback open-repo-tab();
     callback open-groups-tab();
 
+    private property <length> content-max-width: min(root.width - 28px, 1180px);
+    private property <length> two-col-width: max(300px, (root.content-max-width - 10px) / 2);
+
     padding: 14px;
     spacing: 10px;
 
-    HorizontalLayout {
-        BgiSubTabBar {
-            for label[idx] in ["战斗与秘境", "日常与一条龙", "生活与宏"] : BgiSubTab {
-                label: label;
-                active: root.sub-tab == idx;
-                clicked => { root.sub-tab = idx; }
+    // When outer app.slint tab bar shows "每日一条龙" (sub-tab == 1), skip the redundant inner bar.
+    if root.sub-tab != 1 : HorizontalLayout {
+        alignment: center;
+        HorizontalLayout {
+            width: root.content-max-width;
+            BgiSubTabBar {
+                BgiSubTab {
+                    label: "战斗与秘境";
+                    active: root.sub-tab == 0;
+                    clicked => { root.sub-tab = 0; }
+                }
+                BgiSubTab {
+                    label: "生活与宏";
+                    active: root.sub-tab == 2;
+                    clicked => { root.sub-tab = 2; }
+                }
             }
+            Rectangle { horizontal-stretch: 1; }
         }
-        Rectangle { horizontal-stretch: 1; }
     }
 
-    if root.task-busy : Rectangle {
-        accessible-role: groupbox;
-        accessible-label: "任务运行中提示";
-        border-radius: Theme.radius-block;
-        background: Theme.soft-amber;
-        border-width: 1px;
-        border-color: Theme.accent-amber;
-        HorizontalLayout {
-            padding-left: 10px;
-            padding-right: 10px;
-            padding-top: 6px;
-            padding-bottom: 6px;
-            spacing: 8px;
-            BgiBadge {
-                label: "任务运行中";
-                text-color: Theme.text-amber;
-                bg-color: Theme.bg-card;
-            }
-            Text {
-                text: "当前已有活跃任务，为避免冲突已暂时禁用其它启动按钮。可先在顶部停止或急停。";
-                font-size: Theme.font-body;
-                color: Theme.text-primary;
-                vertical-alignment: center;
-                wrap: word-wrap;
-                horizontal-stretch: 1;
+    if root.task-busy : HorizontalLayout {
+        alignment: center;
+        Rectangle {
+            width: root.content-max-width;
+            accessible-role: groupbox;
+            accessible-label: @tr("任务运行中提示");
+            border-radius: Theme.radius-block;
+            background: Theme.soft-amber;
+            border-width: 1px;
+            border-color: Theme.accent-amber;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 8px;
+                BgiBadge {
+                    label: @tr("任务运行中");
+                    text-color: Theme.text-amber;
+                    bg-color: Theme.bg-card;
+                    y: (parent.height - self.height) / 2;
+                }
+                Text {
+                    text: "当前已有任务正在运行，为避免冲突已暂时禁用其他启动与修改操作。如需中止，请点击上方进度条的「急停」。";
+                    font-size: Theme.font-body;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                }
             }
         }
     }
@@ -582,203 +1395,173 @@ export component TasksPage inherits VerticalLayout {
     Flickable {
         vertical-stretch: 1;
         content-width: self.width;
-        content-height: tasks-col.preferred-height;
-        tasks-col := VerticalLayout {
+        content-height: tasks-wrap.preferred-height;
+
+        tasks-wrap := HorizontalLayout {
             width: parent.width;
-            spacing: 10px;
-            alignment: start;
+            alignment: center;
 
-            if root.sub-tab == 0 : VerticalLayout {
+            VerticalLayout {
+                width: root.content-max-width;
                 spacing: 10px;
+                alignment: start;
 
-                if root.width >= 960px : HorizontalLayout {
+                // Tab 0: 战斗与秘境 (2x2 strict equal-width grid >= 960px)
+                if root.sub-tab == 0 : VerticalLayout {
                     spacing: 10px;
-                    AutoFightCard {
-                        horizontal-stretch: 1;
-                        preferred-width: 0px;
-                        min-width: 0px;
-                        task-busy: root.task-busy;
-                        narrow-fields: (root.width - 44px) / 2 < 400px;
-                        fight-strategy-names: TasksStore.fight-strategy-names;
-                        fight-strategy-idx <=> TasksStore.fight-strategy-idx;
-                        fight-team-names <=> TasksStore.fight-team-names;
-                        fight-timeout-secs <=> TasksStore.fight-timeout-secs;
-                        fight-finish-detect <=> TasksStore.fight-finish-detect;
-                        fight-fast-check <=> TasksStore.fight-fast-check;
-                        fight-kazuha-pickup <=> TasksStore.fight-kazuha-pickup;
-                        fight-pick-drops <=> TasksStore.fight-pick-drops;
-                        fight-guardian-slot <=> TasksStore.fight-guardian-slot;
-                        refresh-fight-strategies => { TasksStore.refresh-fight-strategies(); }
-                        save-auto-fight => { TasksStore.save-auto-fight(); }
-                        start-auto-fight => { TasksStore.start-auto-fight(); }
-                    }
-                    AutoDomainCard {
-                        horizontal-stretch: 1;
-                        preferred-width: 0px;
-                        min-width: 0px;
-                        task-busy: root.task-busy;
-                        domain-names: TasksStore.domain-names;
-                        domain-idx <=> TasksStore.domain-idx;
-                        domain-rounds <=> TasksStore.domain-rounds;
-                        domain-party-name <=> TasksStore.domain-party-name;
-                        domain-prefer-condensed <=> TasksStore.domain-prefer-condensed;
-                        domain-use-transient <=> TasksStore.domain-use-transient;
-                        domain-use-fragile <=> TasksStore.domain-use-fragile;
-                        domain-auto-salvage <=> root.domain-auto-salvage;
-                        save-auto-domain => { TasksStore.save-auto-domain(); }
-                        start-auto-domain => { TasksStore.start-auto-domain(); }
-                        open-repo-tab => { root.open-repo-tab(); }
-                    }
-                }
 
-                if root.width < 960px : VerticalLayout {
-                    spacing: 10px;
-                    AutoFightCard {
-                        task-busy: root.task-busy;
-                        narrow-fields: root.width < 440px;
-                        fight-strategy-names: TasksStore.fight-strategy-names;
-                        fight-strategy-idx <=> TasksStore.fight-strategy-idx;
-                        fight-team-names <=> TasksStore.fight-team-names;
-                        fight-timeout-secs <=> TasksStore.fight-timeout-secs;
-                        fight-finish-detect <=> TasksStore.fight-finish-detect;
-                        fight-fast-check <=> TasksStore.fight-fast-check;
-                        fight-kazuha-pickup <=> TasksStore.fight-kazuha-pickup;
-                        fight-pick-drops <=> TasksStore.fight-pick-drops;
-                        fight-guardian-slot <=> TasksStore.fight-guardian-slot;
-                        refresh-fight-strategies => { TasksStore.refresh-fight-strategies(); }
-                        save-auto-fight => { TasksStore.save-auto-fight(); }
-                        start-auto-fight => { TasksStore.start-auto-fight(); }
-                    }
-                    AutoDomainCard {
-                        task-busy: root.task-busy;
-                        domain-names: TasksStore.domain-names;
-                        domain-idx <=> TasksStore.domain-idx;
-                        domain-rounds <=> TasksStore.domain-rounds;
-                        domain-party-name <=> TasksStore.domain-party-name;
-                        domain-prefer-condensed <=> TasksStore.domain-prefer-condensed;
-                        domain-use-transient <=> TasksStore.domain-use-transient;
-                        domain-use-fragile <=> TasksStore.domain-use-fragile;
-                        domain-auto-salvage <=> root.domain-auto-salvage;
-                        save-auto-domain => { TasksStore.save-auto-domain(); }
-                        start-auto-domain => { TasksStore.start-auto-domain(); }
-                        open-repo-tab => { root.open-repo-tab(); }
-                    }
-                }
-
-                BgiCard {
-                    accessible-role: groupbox;
-                    accessible-label: "自动首领讨伐";
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text {
-                            text: "自动首领讨伐";
-                            font-size: Theme.font-title;
-                            font-weight: 600;
-                            color: Theme.text-primary;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
-                        BgiButton {
-                            label: "启动首领讨伐";
-                            variant: ButtonVariant.soft-blue;
-                            has-icon: true;
-                            icon-name: IconName.play;
-                            compact: true;
-                            enabled: !root.task-busy;
-                            clicked => { TasksStore.start-auto-boss(); }
-                        }
-                    }
-                    HorizontalLayout {
+                    if root.width >= 960px : VerticalLayout {
                         spacing: 10px;
-                        Text { text: "地区"; width: 38px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
-                        BgiComboBox {
-                            width: 110px;
-                            height: 30px;
-                            model: ["蒙德", "璃月", "稻妻", "须弥", "枫丹", "纳塔"];
-                            current-value <=> TasksStore.boss-country;
-                            selected(c) => {
-                                TasksStore.boss-name = c == "蒙德" ? "急冻树" :
-                                    c == "璃月" ? "爆炎树" :
-                                    c == "稻妻" ? "恒常机关阵列" :
-                                    c == "须弥" ? "掣电树" :
-                                    c == "枫丹" ? "冰风组曲" : "秘源机兵·构型械";
-                                TasksStore.save-auto-boss();
-                            }
-                        }
-                        Text { text: "首领"; width: 38px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
-                        BgiComboBox {
-                            width: 170px;
-                            height: 30px;
-                            model: TasksStore.boss-country == "蒙德" ? ["急冻树", "无相之雷", "无相之风"] :
-                                   TasksStore.boss-country == "璃月" ? ["爆炎树", "纯水精灵", "无相之岩", "古岩龙蜥"] :
-                                   TasksStore.boss-country == "稻妻" ? ["恒常机关阵列"] :
-                                   TasksStore.boss-country == "须弥" ? ["掣电树", "翠翎恐蕈"] :
-                                   TasksStore.boss-country == "枫丹" ? ["冰风组曲", "魔像督军"] :
-                                   ["秘源机兵·构型械", "贪食匿叶龙山王"];
-                            current-value <=> TasksStore.boss-name;
-                            selected(_) => { TasksStore.save-auto-boss(); }
-                        }
-                        BgiInputRow { width: 118px; label: "轮数"; label-width: 40px; input-width: 70px; text <=> TasksStore.boss-rounds; placeholder: "2"; edited(_) => { TasksStore.save-auto-boss(); } }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                    BgiToggleRow { title: "每轮后回七天神像回复"; description: "每打完一轮自动传送回神像回满血量并等待首领刷新"; checked <=> TasksStore.boss-return-statue; toggled(_) => { TasksStore.save-auto-boss(); } }
-                }
-
-                BgiCard {
-                    accessible-role: groupbox;
-                    accessible-label: "幽境危战";
-                    VerticalLayout {
-                        spacing: 2px;
                         HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "幽境危战";
-                                font-size: Theme.font-title;
-                                font-weight: 600;
-                                color: Theme.text-primary;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
+                            spacing: 10px;
+                            AutoFightCard {
+                                width: root.two-col-width;
+                                task-busy: root.task-busy;
+                                narrow-fields: root.two-col-width < 420px;
+                                fight-strategy-names: TasksStore.fight-strategy-names;
+                                fight-strategy-idx <=> TasksStore.fight-strategy-idx;
+                                fight-team-names <=> TasksStore.fight-team-names;
+                                fight-timeout-secs <=> TasksStore.fight-timeout-secs;
+                                fight-finish-detect <=> TasksStore.fight-finish-detect;
+                                fight-fast-check <=> TasksStore.fight-fast-check;
+                                fight-kazuha-pickup <=> TasksStore.fight-kazuha-pickup;
+                                fight-pick-drops <=> TasksStore.fight-pick-drops;
+                                fight-guardian-slot <=> TasksStore.fight-guardian-slot;
+                                refresh-fight-strategies => { TasksStore.refresh-fight-strategies(); }
+                                save-auto-fight => { TasksStore.save-auto-fight(); }
+                                start-auto-fight => { TasksStore.start-auto-fight(); }
                             }
-                            BgiButton {
-                                label: "启动幽境危战";
-                                variant: ButtonVariant.soft-blue;
-                                has-icon: true;
-                                icon-name: IconName.play;
-                                compact: true;
-                                enabled: !root.task-busy;
-                                clicked => { TasksStore.start-auto-stygian(); }
+                            AutoDomainCard {
+                                width: root.two-col-width;
+                                task-busy: root.task-busy;
+                                domain-names: TasksStore.domain-names;
+                                domain-idx <=> TasksStore.domain-idx;
+                                domain-rounds <=> TasksStore.domain-rounds;
+                                domain-party-name <=> TasksStore.domain-party-name;
+                                domain-prefer-condensed <=> TasksStore.domain-prefer-condensed;
+                                domain-use-transient <=> TasksStore.domain-use-transient;
+                                domain-use-fragile <=> TasksStore.domain-use-fragile;
+                                domain-auto-salvage <=> root.domain-auto-salvage;
+                                save-auto-domain => { TasksStore.save-auto-domain(); }
+                                start-auto-domain => { TasksStore.start-auto-domain(); }
+                                open-repo-tab => { root.open-repo-tab(); }
                             }
                         }
-                        Text {
-                            text: "在当前挑战入口附近执行指定轮数，可按需优先消耗浓缩树脂。";
-                            font-size: Theme.font-caption;
-                            color: Theme.text-muted;
-                            wrap: word-wrap;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            AutoBossCard {
+                                width: root.two-col-width;
+                                task-busy: root.task-busy;
+                                narrow-fields: root.two-col-width < 390px;
+                            }
+                            AutoStygianCard {
+                                width: root.two-col-width;
+                                task-busy: root.task-busy;
+                            }
                         }
                     }
-                    HorizontalLayout {
+
+                    if root.width < 960px : VerticalLayout {
                         spacing: 10px;
-                        BgiInputRow { width: 148px; label: "挑战轮数"; label-width: 68px; input-width: 72px; text <=> TasksStore.stygian-rounds; placeholder: "3"; edited(_) => { TasksStore.save-auto-stygian(); } }
-                        Rectangle { horizontal-stretch: 1; }
+                        AutoFightCard {
+                            task-busy: root.task-busy;
+                            narrow-fields: root.width < 460px;
+                            fight-strategy-names: TasksStore.fight-strategy-names;
+                            fight-strategy-idx <=> TasksStore.fight-strategy-idx;
+                            fight-team-names <=> TasksStore.fight-team-names;
+                            fight-timeout-secs <=> TasksStore.fight-timeout-secs;
+                            fight-finish-detect <=> TasksStore.fight-finish-detect;
+                            fight-fast-check <=> TasksStore.fight-fast-check;
+                            fight-kazuha-pickup <=> TasksStore.fight-kazuha-pickup;
+                            fight-pick-drops <=> TasksStore.fight-pick-drops;
+                            fight-guardian-slot <=> TasksStore.fight-guardian-slot;
+                            refresh-fight-strategies => { TasksStore.refresh-fight-strategies(); }
+                            save-auto-fight => { TasksStore.save-auto-fight(); }
+                            start-auto-fight => { TasksStore.start-auto-fight(); }
+                        }
+                        AutoDomainCard {
+                            task-busy: root.task-busy;
+                            domain-names: TasksStore.domain-names;
+                            domain-idx <=> TasksStore.domain-idx;
+                            domain-rounds <=> TasksStore.domain-rounds;
+                            domain-party-name <=> TasksStore.domain-party-name;
+                            domain-prefer-condensed <=> TasksStore.domain-prefer-condensed;
+                            domain-use-transient <=> TasksStore.domain-use-transient;
+                            domain-use-fragile <=> TasksStore.domain-use-fragile;
+                            domain-auto-salvage <=> root.domain-auto-salvage;
+                            save-auto-domain => { TasksStore.save-auto-domain(); }
+                            start-auto-domain => { TasksStore.start-auto-domain(); }
+                            open-repo-tab => { root.open-repo-tab(); }
+                        }
+                        AutoBossCard {
+                            task-busy: root.task-busy;
+                            narrow-fields: root.width < 580px;
+                        }
+                        AutoStygianCard {
+                            task-busy: root.task-busy;
+                        }
                     }
-                    BgiToggleRow { title: "优先浓缩树脂"; description: "领奖时优先消耗浓缩树脂"; checked <=> TasksStore.stygian-prefer-condensed; toggled(_) => { TasksStore.save-auto-stygian(); } }
                 }
-            }
 
-            if root.sub-tab == 1 : VerticalLayout {
-                spacing: 10px;
-
-                if root.width >= 960px : HorizontalLayout {
+                // Tab 1: 每日一条龙 (strict equal-width two columns >= 960px)
+                if root.sub-tab == 1 : VerticalLayout {
                     spacing: 10px;
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        preferred-width: 0px;
-                        min-width: 0px;
-                        alignment: start;
+
+                    if root.width >= 960px : HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            width: root.two-col-width;
+                            alignment: start;
+                            OneDragonCard {
+                                task-busy: root.task-busy;
+                                one-dragon-profile <=> TasksStore.one-dragon-profile;
+                                one-dragon-profile-names: TasksStore.one-dragon-profile-names;
+                                one-dragon-profile-idx <=> TasksStore.one-dragon-profile-idx;
+                                one-dragon-notify <=> TasksStore.one-dragon-notify;
+                                one-dragon-steps: TasksStore.one-dragon-steps;
+                                toggle-one-dragon-step(id, en) => { TasksStore.toggle-one-dragon-step(id, en); }
+                                move-one-dragon-step(a, b) => { TasksStore.move-one-dragon-step(a, b); }
+                                add-one-dragon-step(k) => { TasksStore.add-one-dragon-step(k); }
+                                remove-one-dragon-step(id) => { TasksStore.remove-one-dragon-step(id); }
+                                save-one-dragon => { TasksStore.save-one-dragon(); }
+                                start-one-dragon => { TasksStore.start-one-dragon(); }
+                                select-one-dragon-profile(idx) => { TasksStore.select-one-dragon-profile(idx); }
+                                create-one-dragon-profile(name) => { TasksStore.create-one-dragon-profile(name); }
+                                duplicate-one-dragon-profile(name) => { TasksStore.duplicate-one-dragon-profile(name); }
+                                rename-one-dragon-profile(name) => { TasksStore.rename-one-dragon-profile(name); }
+                                delete-one-dragon-profile => { TasksStore.delete-one-dragon-profile(); }
+                            }
+                        }
+                        VerticalLayout {
+                            width: root.two-col-width;
+                            alignment: start;
+                            LeylineDailyCard {
+                                task-busy: root.task-busy;
+                                leyline-country <=> TasksStore.leyline-country;
+                                leyline-type <=> TasksStore.leyline-type;
+                                leyline-count <=> TasksStore.leyline-count;
+                                leyline-prefer-condensed <=> TasksStore.leyline-prefer-condensed;
+                                redeem-codes-text <=> TasksStore.redeem-codes-text;
+                                save-leyline => { TasksStore.save-leyline(); }
+                                start-leyline => { TasksStore.start-leyline(); }
+                                start-one-key-expedition => { TasksStore.start-one-key-expedition(); }
+                                claim-current-rewards => { TasksStore.claim-current-rewards(); }
+                                claim-visible-rewards => { TasksStore.claim-visible-rewards(); }
+                                start-serenitea-pot => { TasksStore.start-serenitea-pot(); }
+                                start-quick-buy => { TasksStore.start-quick-buy(); }
+                                start-quick-forge => { TasksStore.start-quick-forge(); }
+                                start-redeem-codes => { TasksStore.start-redeem-codes(); }
+                            }
+                        }
+                    }
+
+                    if root.width < 960px : VerticalLayout {
+                        spacing: 10px;
                         OneDragonCard {
-                            min-width: 0px;
                             task-busy: root.task-busy;
                             one-dragon-profile <=> TasksStore.one-dragon-profile;
+                            one-dragon-profile-names: TasksStore.one-dragon-profile-names;
+                            one-dragon-profile-idx <=> TasksStore.one-dragon-profile-idx;
                             one-dragon-notify <=> TasksStore.one-dragon-notify;
                             one-dragon-steps: TasksStore.one-dragon-steps;
                             toggle-one-dragon-step(id, en) => { TasksStore.toggle-one-dragon-step(id, en); }
@@ -787,16 +1570,13 @@ export component TasksPage inherits VerticalLayout {
                             remove-one-dragon-step(id) => { TasksStore.remove-one-dragon-step(id); }
                             save-one-dragon => { TasksStore.save-one-dragon(); }
                             start-one-dragon => { TasksStore.start-one-dragon(); }
-                            open-groups-tab => { root.open-groups-tab(); }
+                            select-one-dragon-profile(idx) => { TasksStore.select-one-dragon-profile(idx); }
+                            create-one-dragon-profile(name) => { TasksStore.create-one-dragon-profile(name); }
+                            duplicate-one-dragon-profile(name) => { TasksStore.duplicate-one-dragon-profile(name); }
+                            rename-one-dragon-profile(name) => { TasksStore.rename-one-dragon-profile(name); }
+                            delete-one-dragon-profile => { TasksStore.delete-one-dragon-profile(); }
                         }
-                    }
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        preferred-width: 0px;
-                        min-width: 0px;
-                        alignment: start;
                         LeylineDailyCard {
-                            min-width: 0px;
                             task-busy: root.task-busy;
                             leyline-country <=> TasksStore.leyline-country;
                             leyline-type <=> TasksStore.leyline-type;
@@ -816,278 +1596,72 @@ export component TasksPage inherits VerticalLayout {
                     }
                 }
 
-                if root.width < 960px : VerticalLayout {
+                // Tab 2: 生活与宏 (balanced 2-column grid + full-width safety card >= 960px)
+                if root.sub-tab == 2 : VerticalLayout {
                     spacing: 10px;
-                    OneDragonCard {
+
+                    if root.width >= 960px : VerticalLayout {
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            AutoCookCard {
+                                width: root.two-col-width;
+                                task-busy: root.task-busy;
+                                narrow-fields: root.two-col-width < 460px;
+                            }
+                            AutoFishingCard {
+                                width: root.two-col-width;
+                                task-busy: root.task-busy;
+                                fishing-dry-run <=> root.fishing-dry-run;
+                                start-fishing => { root.start-fishing(); }
+                                start-continuous-fishing => { root.start-continuous-fishing(); }
+                                toggle-fishing-dry-run(v) => { root.toggle-fishing-dry-run(v); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            AutoMusicCard {
+                                width: root.two-col-width;
+                                task-busy: root.task-busy;
+                            }
+                            QuickActionsCard {
+                                width: root.two-col-width;
+                                task-busy: root.task-busy;
+                                narrow-fields: root.two-col-width < 460px;
+                            }
+                        }
+                    }
+
+                    if root.width < 960px : VerticalLayout {
+                        spacing: 10px;
+                        AutoCookCard {
+                            task-busy: root.task-busy;
+                            narrow-fields: root.width < 580px;
+                        }
+                        AutoFishingCard {
+                            task-busy: root.task-busy;
+                            fishing-dry-run <=> root.fishing-dry-run;
+                            start-fishing => { root.start-fishing(); }
+                            start-continuous-fishing => { root.start-continuous-fishing(); }
+                            toggle-fishing-dry-run(v) => { root.toggle-fishing-dry-run(v); }
+                        }
+                        AutoMusicCard {
+                            task-busy: root.task-busy;
+                        }
+                        QuickActionsCard {
+                            task-busy: root.task-busy;
+                            narrow-fields: root.width < 580px;
+                        }
+                    }
+
+                    SalvageCard {
                         task-busy: root.task-busy;
-                        one-dragon-profile <=> TasksStore.one-dragon-profile;
-                        one-dragon-notify <=> TasksStore.one-dragon-notify;
-                        one-dragon-steps: TasksStore.one-dragon-steps;
-                        toggle-one-dragon-step(id, en) => { TasksStore.toggle-one-dragon-step(id, en); }
-                        move-one-dragon-step(a, b) => { TasksStore.move-one-dragon-step(a, b); }
-                        add-one-dragon-step(k) => { TasksStore.add-one-dragon-step(k); }
-                        remove-one-dragon-step(id) => { TasksStore.remove-one-dragon-step(id); }
-                        save-one-dragon => { TasksStore.save-one-dragon(); }
-                        start-one-dragon => { TasksStore.start-one-dragon(); }
-                        open-groups-tab => { root.open-groups-tab(); }
-                    }
-                    LeylineDailyCard {
-                        task-busy: root.task-busy;
-                        leyline-country <=> TasksStore.leyline-country;
-                        leyline-type <=> TasksStore.leyline-type;
-                        leyline-count <=> TasksStore.leyline-count;
-                        leyline-prefer-condensed <=> TasksStore.leyline-prefer-condensed;
-                        redeem-codes-text <=> TasksStore.redeem-codes-text;
-                        save-leyline => { TasksStore.save-leyline(); }
-                        start-leyline => { TasksStore.start-leyline(); }
-                        start-one-key-expedition => { TasksStore.start-one-key-expedition(); }
-                        claim-current-rewards => { TasksStore.claim-current-rewards(); }
-                        claim-visible-rewards => { TasksStore.claim-visible-rewards(); }
-                        start-serenitea-pot => { TasksStore.start-serenitea-pot(); }
-                        start-quick-buy => { TasksStore.start-quick-buy(); }
-                        start-quick-forge => { TasksStore.start-quick-forge(); }
-                        start-redeem-codes => { TasksStore.start-redeem-codes(); }
-                    }
-                }
-            }
-
-            if root.sub-tab == 2 : VerticalLayout {
-                spacing: 10px;
-
-                // Card 1: 自动烹饪
-                BgiCard {
-                    accessible-role: groupbox;
-                    accessible-label: "自动烹饪";
-                    VerticalLayout {
-                        spacing: 2px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "自动烹饪";
-                                font-size: Theme.font-title;
-                                font-weight: 600;
-                                color: Theme.text-primary;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-                            BgiButton {
-                                label: "启动自动烹饪";
-                                variant: ButtonVariant.soft-blue;
-                                has-icon: true;
-                                icon-name: IconName.play;
-                                compact: true;
-                                enabled: !root.task-busy;
-                                clicked => { TasksStore.start-auto-cook(); }
-                            }
-                        }
-                        Text {
-                            text: "请先在游戏内打开烹饪锅界面。";
-                            font-size: Theme.font-caption;
-                            color: Theme.text-muted;
-                            wrap: word-wrap;
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 16px;
-                        BgiInputRow { label: "烹饪间隔 (毫秒)"; label-width: 118px; input-width: 110px; text <=> TasksStore.auto-cook-interval-ms; placeholder: "10"; edited(_) => { TasksStore.save-auto-cook(); } }
-                        BgiInputRow { label: "烹饪超时 (毫秒)"; label-width: 118px; input-width: 120px; text <=> TasksStore.auto-cook-timeout-ms; placeholder: "120000"; edited(_) => { TasksStore.save-auto-cook(); } }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                    BgiToggleRow { title: "恢复正常界面后自动停止烹饪"; description: "检测到已退出烹饪锅界面并回到大世界时自动结束任务"; checked <=> TasksStore.auto-cook-stop-on-recover; toggled(_) => { TasksStore.save-auto-cook(); } }
-                }
-
-                // Card 2: 自动钓鱼
-                BgiCard {
-                    accessible-role: groupbox;
-                    accessible-label: "自动钓鱼";
-                    VerticalLayout {
-                        spacing: 2px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "自动钓鱼";
-                                font-size: Theme.font-title;
-                                font-weight: 600;
-                                color: Theme.text-primary;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-                            BgiButton {
-                                label: root.fishing-dry-run ? "演练单次钓鱼" : "单次自动钓鱼";
-                                variant: ButtonVariant.soft-blue;
-                                has-icon: true;
-                                icon-name: IconName.play;
-                                compact: true;
-                                enabled: !root.task-busy;
-                                clicked => { root.start-fishing(); }
-                            }
-                            BgiButton {
-                                label: root.fishing-dry-run ? "演练连续钓鱼" : "连续自动钓鱼";
-                                variant: ButtonVariant.subtle;
-                                compact: true;
-                                enabled: !root.task-busy;
-                                clicked => { root.start-continuous-fishing(); }
-                            }
-                        }
-                        Text {
-                            text: "请先站在钓鱼点旁开始钓鱼。";
-                            font-size: Theme.font-caption;
-                            color: Theme.text-muted;
-                            wrap: word-wrap;
-                        }
-                    }
-                    BgiToggleRow {
-                        title: "钓鱼演练模式（仅测试识别，不实际按键）";
-                        description: "正常钓鱼请保持关闭；仅排查识别问题时再打开";
-                        checked <=> root.fishing-dry-run;
-                        toggled(v) => { root.toggle-fishing-dry-run(v); }
-                    }
-                }
-
-                // Card 3: 自动音游
-                BgiCard {
-                    accessible-role: groupbox;
-                    accessible-label: "自动音游";
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text {
-                            text: "自动音游";
-                            font-size: Theme.font-title;
-                            font-weight: 600;
-                            color: Theme.text-primary;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
-                        BgiButton {
-                            label: "启动自动音游";
-                            variant: ButtonVariant.soft-blue;
-                            has-icon: true;
-                            icon-name: IconName.play;
-                            compact: true;
-                            enabled: !root.task-busy;
-                            clicked => { TasksStore.start-auto-music(); }
-                        }
-                    }
-                    BgiToggleRow {
-                        title: "音游实时识别画面";
-                        description: "启用后实时识别屏幕音符并自动按键";
-                        checked <=> TasksStore.music-use-capture;
-                        toggled(_) => { TasksStore.save-auto-music(); }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        BgiInputRow {
-                            label: "音游长按最小 (毫秒)";
-                            label-width: 140px;
-                            input-width: 110px;
-                            text <=> TasksStore.music-hold-min-ms;
-                            placeholder: "80";
-                            edited(_) => { TasksStore.save-auto-music(); }
-                            accepted(_) => { TasksStore.save-auto-music(); }
-                        }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                }
-
-                // Card 4: 一键快捷
-                BgiCard {
-                    accessible-role: groupbox;
-                    accessible-label: "一键快捷";
-                    title: "一键快捷";
-                    subtitle: "伐木/开箱/采矿请停在目标附近，强化请停在背包圣遗物详情界面。";
-                    HorizontalLayout {
-                        spacing: 8px;
-                        BgiButton { horizontal-stretch: 1; label: "自动伐木"; variant: ButtonVariant.subtle; compact: true; enabled: !root.task-busy; clicked => { TasksStore.start-auto-wood(true); } }
-                        BgiButton { horizontal-stretch: 1; label: "自动开箱"; variant: ButtonVariant.subtle; compact: true; enabled: !root.task-busy; clicked => { TasksStore.open-current-chest(); } }
-                        BgiButton { horizontal-stretch: 1; label: "自动采矿"; variant: ButtonVariant.subtle; compact: true; enabled: !root.task-busy; clicked => { TasksStore.start-mining(); } }
-                        BgiButton { horizontal-stretch: 1; label: "强化圣遗物"; variant: ButtonVariant.subtle; compact: true; enabled: !root.task-busy; clicked => { TasksStore.run-enhance-artifact(); } }
-                        BgiButton { horizontal-stretch: 1; label: "快速转身宏"; variant: ButtonVariant.subtle; compact: true; enabled: !root.task-busy; clicked => { TasksStore.run-turn-around(); } }
-                    }
-                    HorizontalLayout {
-                        spacing: 16px;
-                        BgiInputRow { label: "强化延迟 (毫秒)"; label-width: 112px; input-width: 100px; text <=> TasksStore.macro-enhance-delay-ms; placeholder: "100"; edited(_) => { TasksStore.save-macro-config(); } }
-                        BgiInputRow { label: "转身幅度 (像素)"; label-width: 108px; input-width: 100px; text <=> TasksStore.macro-turn-dx; placeholder: "200"; edited(_) => { TasksStore.save-macro-config(); } }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                }
-
-                // Card 5: 圣遗物分解 (preview summary shown inline)
-                BgiCard {
-                    accessible-role: groupbox;
-                    accessible-label: "圣遗物分解";
-                    VerticalLayout {
-                        spacing: 2px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "圣遗物分解";
-                                font-size: Theme.font-title;
-                                font-weight: 600;
-                                color: Theme.text-primary;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-                            BgiButton {
-                                label: "分解预览（安全）";
-                                variant: ButtonVariant.primary;
-                                compact: true;
-                                enabled: !root.task-busy;
-                                clicked => { root.start-salvage-preview(); }
-                            }
-                            BgiButton {
-                                label: "执行分解";
-                                variant: ButtonVariant.danger;
-                                compact: true;
-                                enabled: !root.task-busy && root.salvage-can-execute;
-                                tooltip: root.salvage-can-execute ? "" : "请先点击「分解预览（安全）」确认结果";
-                                clicked => { root.start-salvage-execute(); }
-                            }
-                        }
-                        Text {
-                            text: "请先停在背包圣遗物分解界面；建议先点「分解预览（安全）」确认后再执行。";
-                            font-size: Theme.font-caption;
-                            color: Theme.text-muted;
-                            wrap: word-wrap;
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 12px;
-                        BgiInputRow { label: "分解最高星级"; label-width: 96px; input-width: 80px; text <=> root.macro-salvage-max-star; placeholder: "1-4"; edited(_) => { TasksStore.save-macro-config(); } }
-                        if !root.salvage-can-execute : Text {
-                            text: "（需先点预览确认）";
-                            font-size: Theme.font-caption;
-                            color: Theme.text-muted;
-                            vertical-alignment: center;
-                        }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                    if root.salvage-validation-error != "" : Text {
-                        text: root.salvage-validation-error;
-                        font-size: Theme.font-caption;
-                        color: Theme.text-red;
-                        wrap: word-wrap;
-                    }
-                    if root.last-salvage-summary != "" : Rectangle {
-                        border-radius: Theme.radius-block;
-                        background: Theme.bg-card-alt;
-                        border-width: 1px;
-                        border-color: Theme.border-subtle;
-                        VerticalLayout {
-                            padding: 10px;
-                            spacing: 4px;
-                            Text {
-                                text: "最近预览结果";
-                                font-size: Theme.font-caption;
-                                font-weight: 600;
-                                color: Theme.text-muted;
-                            }
-                            Text {
-                                text: root.last-salvage-summary;
-                                font-size: Theme.font-body;
-                                color: Theme.text-primary;
-                                wrap: word-wrap;
-                            }
-                        }
+                        macro-salvage-max-star <=> root.macro-salvage-max-star;
+                        salvage-validation-error: root.salvage-validation-error;
+                        salvage-can-execute: root.salvage-can-execute;
+                        last-salvage-summary: root.last-salvage-summary;
+                        start-salvage-preview => { root.start-salvage-preview(); }
+                        start-salvage-execute => { root.start-salvage-execute(); }
                     }
                 }
             }

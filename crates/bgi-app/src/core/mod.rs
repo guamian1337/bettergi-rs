@@ -161,10 +161,28 @@ impl CoreHandle {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupAction {
+    /// 自动绑定窗口（必要时按配置联动启动原神）并开启抓帧。
+    StartCapture,
+    /// 执行一条龙配置（当前仅单份配置，`config_name` 不匹配时记 Warn 并回退）。
+    StartOneDragon { config_name: Option<String> },
+    /// 顺序执行一个或多个配置组。
+    StartGroups(Vec<String>),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartupRequest {
+    pub action: Option<StartupAction>,
+    pub exit_after: bool,
+}
+
 pub fn spawn_core_actor(
     core: CoreEndpoint,
     initial_snapshot: UiSnapshot,
     persisted_config_path: PathBuf,
+    startup: StartupRequest,
+    quit_fn: Box<dyn FnOnce() + Send>,
 ) -> CoreHandle {
     let join = std::thread::Builder::new()
         .name("bgi-core-rt".to_string())
@@ -174,7 +192,13 @@ pub fn spawn_core_actor(
                 .enable_all()
                 .build()
                 .expect("build tokio runtime");
-            rt.block_on(run_core_loop(core, initial_snapshot, persisted_config_path));
+            rt.block_on(run_core_loop(
+                core,
+                initial_snapshot,
+                persisted_config_path,
+                startup,
+                quit_fn,
+            ));
         })
         .expect("spawn core thread");
 

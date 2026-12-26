@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use bgi_control::{
     AutoBossConfig, AutoDomainConfig, AutoFightConfig, AutoLeyLineConfig, AutoMusicGameConfig,
-    AutoStygianConfig, CoreCommand, MacroConfig, OneDragonConfig, UseRedeemCodeConfig,
+    AutoStygianConfig, CoreCommand, CoreConfig, MacroConfig, OneDragonConfig, UseRedeemCodeConfig,
 };
 use slint::{ComponentHandle, SharedString};
 
@@ -32,7 +32,7 @@ pub(super) fn wire_tasks(
             if let Some(w) = w_weak.upgrade() {
                 let mut st = super::try_borrow_state!(st, "tasks.save_auto_fight");
                 let cfg = build_auto_fight_config(&w, &st);
-                st.send_cmd_silent("保存自动战斗配置", CoreCommand::SetAutoFightConfig(cfg));
+                st.send_cmd_silent("保存自动战斗设置", CoreCommand::SetAutoFightConfig(cfg));
             }
         });
     }
@@ -64,7 +64,7 @@ pub(super) fn wire_tasks(
             if let Some(w) = w_weak.upgrade() {
                 let mut st = super::try_borrow_state!(st, "tasks.save_auto_domain");
                 let cfg = build_auto_domain_config(&w, &st);
-                st.send_cmd_silent("保存秘境配置", CoreCommand::SetAutoDomainConfig(cfg));
+                st.send_cmd_silent("保存自动秘境设置", CoreCommand::SetAutoDomainConfig(cfg));
             }
         });
     }
@@ -78,7 +78,7 @@ pub(super) fn wire_tasks(
                 if !can_start_auto_domain(&cfg.domain_name) {
                     w.set_active_tab(NavTab::Tasks.index());
                     w.set_tasks_sub_tab(0);
-                    st.set_toast("请先在「任务中心 → 战斗与秘境」选择目标秘境", true);
+                    st.set_toast("请先在「任务清单 → 单项任务 → 战斗与秘境」选择目标秘境", true);
                     return;
                 }
                 st.send_cmd("启动自动秘境", CoreCommand::StartAutoDomain(cfg));
@@ -94,7 +94,7 @@ pub(super) fn wire_tasks(
             if let Some(w) = w_weak.upgrade() {
                 let mut st = super::try_borrow_state!(st, "tasks.save_auto_boss");
                 let cfg = build_auto_boss_config(&w, &st);
-                st.send_cmd_silent("保存首领讨伐配置", CoreCommand::SetAutoBossConfig(cfg));
+                st.send_cmd_silent("保存首领讨伐设置", CoreCommand::SetAutoBossConfig(cfg));
             }
         });
     }
@@ -116,7 +116,7 @@ pub(super) fn wire_tasks(
             if let Some(w) = w_weak.upgrade() {
                 let mut st = super::try_borrow_state!(st, "tasks.save_auto_stygian");
                 let cfg = build_auto_stygian_config(&w, &st);
-                st.send_cmd_silent("保存幽境危战配置", CoreCommand::SetAutoStygianConfig(cfg));
+                st.send_cmd_silent("保存幽境危战设置", CoreCommand::SetAutoStygianConfig(cfg));
             }
         });
     }
@@ -133,6 +133,106 @@ pub(super) fn wire_tasks(
     }
 
     // OneDragon
+    {
+        let st = state.clone();
+        window.global::<TasksStore>().on_select_one_dragon_profile(move |idx| {
+            let mut st = super::try_borrow_state!(st, "tasks.select_one_dragon_profile");
+            let Some((profiles, active_name)) =
+                select_one_dragon_profile_plan(&st.last_snapshot.config, idx)
+            else {
+                return;
+            };
+            if active_name == st.last_snapshot.config.one_dragon.profile_name {
+                return;
+            }
+            st.send_cmd(
+                format!("切换一条龙方案「{active_name}」"),
+                CoreCommand::SetOneDragonProfiles {
+                    profiles,
+                    active_name,
+                },
+            );
+        });
+    }
+    {
+        let st = state.clone();
+        window.global::<TasksStore>().on_create_one_dragon_profile(move |name| {
+            let mut st = super::try_borrow_state!(st, "tasks.create_one_dragon_profile");
+            match create_one_dragon_profile_plan(&st.last_snapshot.config, name.as_str()) {
+                Ok((profiles, active_name)) => {
+                    st.send_cmd(
+                        format!("新建一条龙方案「{active_name}」"),
+                        CoreCommand::SetOneDragonProfiles {
+                            profiles,
+                            active_name,
+                        },
+                    );
+                }
+                Err(msg) => st.set_toast(msg, true),
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        window.global::<TasksStore>().on_duplicate_one_dragon_profile(move |name| {
+            let mut st = super::try_borrow_state!(st, "tasks.duplicate_one_dragon_profile");
+            match duplicate_one_dragon_profile_plan(&st.last_snapshot.config, name.as_str()) {
+                Ok((profiles, active_name)) => {
+                    st.send_cmd(
+                        format!("复制一条龙方案「{active_name}」"),
+                        CoreCommand::SetOneDragonProfiles {
+                            profiles,
+                            active_name,
+                        },
+                    );
+                }
+                Err(msg) => st.set_toast(msg, true),
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        window.global::<TasksStore>().on_rename_one_dragon_profile(move |name| {
+            let mut st = super::try_borrow_state!(st, "tasks.rename_one_dragon_profile");
+            if name.trim() == st.last_snapshot.config.one_dragon.profile_name.trim() {
+                return;
+            }
+            match rename_one_dragon_profile_plan(&st.last_snapshot.config, name.as_str()) {
+                Ok((profiles, active_name)) => {
+                    st.send_cmd(
+                        format!("重命名一条龙方案「{active_name}」"),
+                        CoreCommand::SetOneDragonProfiles {
+                            profiles,
+                            active_name,
+                        },
+                    );
+                }
+                Err(msg) => st.set_toast(msg, true),
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window.global::<TasksStore>().on_delete_one_dragon_profile(move || {
+            let Some(w) = w_weak.upgrade() else { return };
+            let mut st = super::try_borrow_state!(st, "tasks.delete_one_dragon_profile");
+            if effective_one_dragon_profiles(&st.last_snapshot.config).len() <= 1 {
+                st.set_toast("至少需要保留一个一条龙方案", true);
+                return;
+            }
+            let name = st.last_snapshot.config.one_dragon.profile_name.clone();
+            open_confirm_dialog(
+                &w,
+                &mut st,
+                PendingConfirmAction::DeleteOneDragonProfile { name: name.clone() },
+                "确认删除一条龙方案",
+                &format!("确定要删除一条龙方案「{name}」吗？删除后将自动切换到其他方案，且无法恢复。"),
+                "确认删除",
+                true,
+            );
+        });
+    }
     {
         let st = state.clone();
         let w_weak = window.as_weak();
@@ -213,7 +313,7 @@ pub(super) fn wire_tasks(
             if let Some(w) = w_weak.upgrade() {
                 let mut st = super::try_borrow_state!(st, "tasks.save_one_dragon");
                 let cfg = build_one_dragon_config(&w, &st);
-                st.send_cmd_silent("保存一条龙配置", CoreCommand::SetOneDragonConfig(cfg));
+                st.send_cmd_silent("保存一条龙设置", CoreCommand::SetOneDragonConfig(cfg));
             }
         });
     }
@@ -224,7 +324,7 @@ pub(super) fn wire_tasks(
             if let Some(w) = w_weak.upgrade() {
                 let mut st = super::try_borrow_state!(st, "tasks.start_one_dragon");
                 let cfg = build_one_dragon_config(&w, &st);
-                st.send_cmd("启动一条龙", CoreCommand::StartOneDragon(cfg));
+                st.send_cmd("启动每日一条龙", CoreCommand::StartOneDragon(cfg));
             }
         });
     }
@@ -237,7 +337,7 @@ pub(super) fn wire_tasks(
             if let Some(w) = w_weak.upgrade() {
                 let mut st = super::try_borrow_state!(st, "tasks.save_leyline");
                 let cfg = build_leyline_config(&w, &st);
-                st.send_cmd_silent("保存地脉花配置", CoreCommand::SetAutoLeyLineConfig(cfg));
+                st.send_cmd_silent("保存自动地脉花设置", CoreCommand::SetAutoLeyLineConfig(cfg));
             }
         });
     }
@@ -305,10 +405,13 @@ pub(super) fn wire_tasks(
         let w_weak = window.as_weak();
         window.global::<TasksStore>().on_start_redeem_codes(move || {
             if let Some(w) = w_weak.upgrade() {
-                let cfg = UseRedeemCodeConfig {
-                    codes_text: w.global::<TasksStore>().get_redeem_codes_text().to_string(),
-                };
+                let codes_text = w.global::<TasksStore>().get_redeem_codes_text().trim().to_string();
                 let mut st = super::try_borrow_state!(st, "tasks.start_redeem_codes");
+                if codes_text.is_empty() {
+                    st.set_toast("请先输入至少一个兑换码", true);
+                    return;
+                }
+                let cfg = UseRedeemCodeConfig { codes_text };
                 st
                     .send_cmd("批量使用兑换码", CoreCommand::StartUseRedeemCode(cfg));
             }
@@ -383,7 +486,7 @@ pub(super) fn wire_tasks(
         window.on_toggle_fishing_dry_run(move |v| {
             let mut st = super::try_borrow_state!(st, "tasks.toggle_fishing_dry_run");
             st
-                .send_cmd_silent("钓鱼演练模式", CoreCommand::SetFishingDryRun(v));
+                .send_cmd_silent("切换钓鱼演练模式", CoreCommand::SetFishingDryRun(v));
         });
     }
     {
@@ -415,7 +518,7 @@ pub(super) fn wire_tasks(
                 };
                 let mut st = super::try_borrow_state!(st, "tasks.save_auto_music");
                 st.send_cmd_silent(
-                    "保存自动音游配置",
+                    "保存自动音游设置",
                     CoreCommand::SetAutoMusicGameConfig(cfg),
                 );
             }
@@ -473,7 +576,7 @@ pub(super) fn wire_tasks(
                 };
                 let mut st = super::try_borrow_state!(st, "tasks.save_macro_config");
                 st
-                    .send_cmd_silent("保存宏配置", CoreCommand::SetMacroConfig(cfg));
+                    .send_cmd_silent("保存常用宏设置", CoreCommand::SetMacroConfig(cfg));
             }
         });
     }
@@ -482,7 +585,7 @@ pub(super) fn wire_tasks(
         window.global::<TasksStore>().on_run_enhance_artifact(move || {
             let mut st = super::try_borrow_state!(st, "tasks.run_enhance_artifact");
             st
-                .send_cmd("一键强化圣遗物", CoreCommand::RunQuickEnhanceArtifact);
+                .send_cmd("快捷强化圣遗物", CoreCommand::RunQuickEnhanceArtifact);
         });
     }
     {
@@ -490,7 +593,7 @@ pub(super) fn wire_tasks(
         window.global::<TasksStore>().on_run_turn_around(move || {
             let mut st = super::try_borrow_state!(st, "tasks.run_turn_around");
             st
-                .send_cmd("快速转身宏", CoreCommand::RunTurnAroundMacro);
+                .send_cmd("快速转身", CoreCommand::RunTurnAroundMacro);
         });
     }
 
@@ -511,26 +614,33 @@ pub(super) fn wire_tasks(
                 return;
             };
             let raw_star = w.get_macro_salvage_max_star().to_string();
+            let mut st = super::try_borrow_state!(st, "tasks.start_salvage_execute");
             let max_star = match parse_salvage_max_star(&raw_star) {
-                Ok(v) => {
-                    w.set_salvage_validation_error(SharedString::new());
-                    w.set_salvage_can_execute(true);
-                    v
-                }
+                Ok(v) => v,
                 Err(msg) => {
                     w.set_salvage_validation_error(SharedString::from(msg));
                     w.set_salvage_can_execute(false);
-                    match st.try_borrow_mut() { Ok(mut _st) => { _st.set_toast(msg, true); }, Err(_) => super::warn_reentrant_borrow("tasks.start_salvage_execute") }
+                    st.set_toast(msg, true);
                     return;
                 }
             };
-            let mut st = super::try_borrow_state!(st, "tasks.start_salvage_execute");
+            let prev_star = st.last_snapshot.config.macro_cfg.salvage_max_star;
+            let has_preview = st.last_snapshot.last_salvage_preview_report.is_some();
+            if !has_preview || max_star != prev_star {
+                let msg = "星级已变更或尚未预览，请先执行「分解预览」确认候选列表";
+                w.set_salvage_validation_error(SharedString::from(msg));
+                w.set_salvage_can_execute(false);
+                st.set_toast(msg, true);
+                return;
+            }
+            w.set_salvage_validation_error(SharedString::new());
+            w.set_salvage_can_execute(true);
             open_confirm_dialog(
                 &w,
                 &mut st,
                 PendingConfirmAction::ArtifactSalvageExecute { max_star },
                 "确认执行圣遗物分解",
-                &format!("即将执行圣遗物自动分解，最大星级为 {max_star}★（不可撤销）。确定继续吗？"),
+                &format!("即将执行圣遗物自动分解，最高分解星级为 {max_star} 星（不包含 5 星），分解后无法撤销。确定继续吗？"),
                 "确认分解",
                 true,
             );
@@ -549,7 +659,7 @@ pub(super) fn build_auto_fight_config(w: &AppWindow, st: &UiState) -> AutoFightC
     let mut cfg = st.last_snapshot.config.auto_fight.clone();
     let idx = w.global::<TasksStore>().get_fight_strategy_idx();
     cfg.strategy_name = resolve_fight_strategy_name(idx, &st.last_snapshot.fight_strategies);
-    cfg.team_names = w.global::<TasksStore>().get_fight_team_names().to_string();
+    cfg.team_names = w.global::<TasksStore>().get_fight_team_names().trim().to_string();
     cfg.timeout_secs = parse_u64(&w.global::<TasksStore>().get_fight_timeout_secs(), 120);
     cfg.finish_detect_enabled = w.global::<TasksStore>().get_fight_finish_detect();
     cfg.fast_check_enabled = w.global::<TasksStore>().get_fight_fast_check();
@@ -567,7 +677,7 @@ pub(super) fn build_auto_domain_config(w: &AppWindow, st: &UiState) -> AutoDomai
         cfg.domain_name = name.clone();
     }
     cfg.rounds = parse_u32(&w.global::<TasksStore>().get_domain_rounds(), 0);
-    cfg.party_name = w.global::<TasksStore>().get_domain_party_name().to_string();
+    cfg.party_name = w.global::<TasksStore>().get_domain_party_name().trim().to_string();
     cfg.prefer_condensed = w.global::<TasksStore>().get_domain_prefer_condensed();
     cfg.use_transient_resin = w.global::<TasksStore>().get_domain_use_transient();
     cfg.use_fragile_resin = w.global::<TasksStore>().get_domain_use_fragile();
@@ -577,8 +687,8 @@ pub(super) fn build_auto_domain_config(w: &AppWindow, st: &UiState) -> AutoDomai
 
 pub(super) fn build_auto_boss_config(w: &AppWindow, st: &UiState) -> AutoBossConfig {
     let mut cfg = st.last_snapshot.config.auto_boss.clone();
-    cfg.country = w.global::<TasksStore>().get_boss_country().to_string();
-    cfg.boss_name = w.global::<TasksStore>().get_boss_name().to_string();
+    cfg.country = w.global::<TasksStore>().get_boss_country().trim().to_string();
+    cfg.boss_name = w.global::<TasksStore>().get_boss_name().trim().to_string();
     cfg.rounds = parse_u32(&w.global::<TasksStore>().get_boss_rounds(), 2);
     cfg.return_to_statue_after_each = w.global::<TasksStore>().get_boss_return_statue();
     cfg
@@ -593,15 +703,107 @@ pub(super) fn build_auto_stygian_config(w: &AppWindow, st: &UiState) -> AutoStyg
 
 pub(super) fn build_one_dragon_config(w: &AppWindow, st: &UiState) -> OneDragonConfig {
     let mut cfg = st.last_snapshot.config.one_dragon.clone();
-    cfg.profile_name = w.global::<TasksStore>().get_one_dragon_profile().to_string();
     cfg.notify_on_complete = w.global::<TasksStore>().get_one_dragon_notify();
     cfg
 }
 
+fn effective_one_dragon_profiles(cfg: &CoreConfig) -> Vec<OneDragonConfig> {
+    if cfg.one_dragon_profiles.is_empty() {
+        vec![cfg.one_dragon.clone()]
+    } else {
+        cfg.one_dragon_profiles.clone()
+    }
+}
+
+fn validate_one_dragon_profile_name(
+    profiles: &[OneDragonConfig],
+    raw_name: &str,
+    allow_same_as: Option<&str>,
+) -> Result<String, String> {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Err("方案名称不能为空".to_string());
+    }
+    if profiles
+        .iter()
+        .any(|p| p.profile_name.trim() == name && allow_same_as != Some(p.profile_name.trim()))
+    {
+        return Err(format!("已存在名为「{name}」的方案"));
+    }
+    Ok(name.to_string())
+}
+
+pub(super) fn select_one_dragon_profile_plan(
+    cfg: &CoreConfig,
+    idx: i32,
+) -> Option<(Vec<OneDragonConfig>, String)> {
+    let profiles = effective_one_dragon_profiles(cfg);
+    let i = usize::try_from(idx).ok()?;
+    let active_name = profiles.get(i)?.profile_name.clone();
+    Some((profiles, active_name))
+}
+
+pub(super) fn create_one_dragon_profile_plan(
+    cfg: &CoreConfig,
+    raw_name: &str,
+) -> Result<(Vec<OneDragonConfig>, String), String> {
+    let mut profiles = effective_one_dragon_profiles(cfg);
+    let name = validate_one_dragon_profile_name(&profiles, raw_name, None)?;
+    let mut created = OneDragonConfig::default();
+    created.profile_name = name.clone();
+    profiles.push(created);
+    Ok((profiles, name))
+}
+
+pub(super) fn duplicate_one_dragon_profile_plan(
+    cfg: &CoreConfig,
+    raw_name: &str,
+) -> Result<(Vec<OneDragonConfig>, String), String> {
+    let mut profiles = effective_one_dragon_profiles(cfg);
+    let name = validate_one_dragon_profile_name(&profiles, raw_name, None)?;
+    let mut cloned = cfg.one_dragon.clone();
+    cloned.profile_name = name.clone();
+    cloned.resume_from_id.clear();
+    profiles.push(cloned);
+    Ok((profiles, name))
+}
+
+pub(super) fn rename_one_dragon_profile_plan(
+    cfg: &CoreConfig,
+    raw_name: &str,
+) -> Result<(Vec<OneDragonConfig>, String), String> {
+    let mut profiles = effective_one_dragon_profiles(cfg);
+    let current = cfg.one_dragon.profile_name.trim();
+    let name = validate_one_dragon_profile_name(&profiles, raw_name, Some(current))?;
+    let Some(entry) = profiles.iter_mut().find(|p| p.profile_name.trim() == current) else {
+        return Err(format!("未找到当前方案「{current}」"));
+    };
+    entry.profile_name = name.clone();
+    Ok((profiles, name))
+}
+
+pub(super) fn delete_one_dragon_profile_plan(
+    cfg: &CoreConfig,
+    target_name: &str,
+) -> Result<(Vec<OneDragonConfig>, String), String> {
+    let mut profiles = effective_one_dragon_profiles(cfg);
+    if profiles.len() <= 1 {
+        return Err("至少需要保留一个一条龙方案".to_string());
+    }
+    let before = profiles.len();
+    let target = target_name.trim();
+    profiles.retain(|p| p.profile_name.trim() != target);
+    if profiles.len() == before {
+        return Err(format!("未找到方案「{target}」"));
+    }
+    let active_name = profiles[0].profile_name.clone();
+    Ok((profiles, active_name))
+}
+
 pub(super) fn build_leyline_config(w: &AppWindow, st: &UiState) -> AutoLeyLineConfig {
     let mut cfg = st.last_snapshot.config.auto_ley_line.clone();
-    cfg.country = w.global::<TasksStore>().get_leyline_country().to_string();
-    cfg.ley_line_type = w.global::<TasksStore>().get_leyline_type().to_string();
+    cfg.country = w.global::<TasksStore>().get_leyline_country().trim().to_string();
+    cfg.ley_line_type = w.global::<TasksStore>().get_leyline_type().trim().to_string();
     cfg.count = parse_u32(&w.global::<TasksStore>().get_leyline_count(), 4);
     cfg.prefer_condensed = w.global::<TasksStore>().get_leyline_prefer_condensed();
     cfg
@@ -641,8 +843,24 @@ fn reorder_steps<T>(steps: &mut Vec<T>, from: i32, to: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        can_start_auto_domain, parse_guardian_slot, reorder_steps, resolve_fight_strategy_name,
+        can_start_auto_domain, create_one_dragon_profile_plan, delete_one_dragon_profile_plan,
+        duplicate_one_dragon_profile_plan, parse_guardian_slot, rename_one_dragon_profile_plan,
+        reorder_steps, resolve_fight_strategy_name, select_one_dragon_profile_plan,
     };
+    use bgi_control::{CoreConfig, OneDragonConfig};
+
+    fn sample_cfg_with_two_profiles() -> CoreConfig {
+        let mut cfg = CoreConfig::default();
+        let mut p1 = OneDragonConfig::default();
+        p1.profile_name = "默认日常".to_string();
+        p1.notify_on_complete = false;
+        let mut p2 = OneDragonConfig::default();
+        p2.profile_name = "周本清体力".to_string();
+        p2.steps.truncate(2);
+        cfg.one_dragon = p1.clone();
+        cfg.one_dragon_profiles = vec![p1, p2];
+        cfg
+    }
 
     #[test]
     fn resolve_fight_strategy_name_handles_zero_valid_and_out_of_bounds() {
@@ -675,6 +893,63 @@ mod tests {
         assert!(!can_start_auto_domain(""));
         assert!(!can_start_auto_domain("   "));
         assert!(can_start_auto_domain("华池岩岫"));
+    }
+
+    #[test]
+    fn one_dragon_profile_select_create_and_duplicate() {
+        let cfg = sample_cfg_with_two_profiles();
+
+        let (sel_profiles, active) = select_one_dragon_profile_plan(&cfg, 1).expect("valid index");
+        assert_eq!(sel_profiles.len(), 2);
+        assert_eq!(active, "周本清体力");
+        assert!(select_one_dragon_profile_plan(&cfg, -1).is_none());
+        assert!(select_one_dragon_profile_plan(&cfg, 5).is_none());
+
+        let (created, new_name) =
+            create_one_dragon_profile_plan(&cfg, "  周末方案  ").expect("create succeeds");
+        assert_eq!(new_name, "周末方案");
+        assert_eq!(created.len(), 3);
+        assert!(created[2].notify_on_complete); // default OneDragonConfig
+        assert!(create_one_dragon_profile_plan(&cfg, "   ").is_err());
+        assert!(create_one_dragon_profile_plan(&cfg, "默认日常").is_err());
+
+        let mut dup_src = cfg.clone();
+        dup_src.one_dragon.resume_from_id = "mail".to_string();
+        let (duped, dup_name) =
+            duplicate_one_dragon_profile_plan(&dup_src, "默认日常 副本").expect("duplicate succeeds");
+        assert_eq!(dup_name, "默认日常 副本");
+        assert_eq!(duped.len(), 3);
+        assert!(!duped[2].notify_on_complete); // cloned from active profile
+        assert!(duped[2].resume_from_id.is_empty());
+        assert!(duplicate_one_dragon_profile_plan(&cfg, "周本清体力").is_err());
+    }
+
+    #[test]
+    fn one_dragon_profile_rename_and_delete_validations() {
+        let cfg = sample_cfg_with_two_profiles();
+
+        let (renamed, active) =
+            rename_one_dragon_profile_plan(&cfg, "  工作日日常  ").expect("rename succeeds");
+        assert_eq!(active, "工作日日常");
+        assert_eq!(renamed[0].profile_name, "工作日日常");
+        assert_eq!(renamed[1].profile_name, "周本清体力");
+        // Renaming to its own current name is allowed
+        assert!(rename_one_dragon_profile_plan(&cfg, "默认日常").is_ok());
+        // Blank or colliding name rejected
+        assert!(rename_one_dragon_profile_plan(&cfg, "").is_err());
+        assert!(rename_one_dragon_profile_plan(&cfg, "周本清体力").is_err());
+
+        let (after_del, next_active) =
+            delete_one_dragon_profile_plan(&cfg, "默认日常").expect("delete succeeds");
+        assert_eq!(after_del.len(), 1);
+        assert_eq!(next_active, "周本清体力");
+        assert!(delete_one_dragon_profile_plan(&cfg, "不存在").is_err());
+
+        // Cannot delete last remaining profile
+        let mut single = CoreConfig::default();
+        single.one_dragon_profiles = vec![after_del[0].clone()];
+        single.one_dragon = after_del[0].clone();
+        assert!(delete_one_dragon_profile_plan(&single, "周本清体力").is_err());
     }
 }
 

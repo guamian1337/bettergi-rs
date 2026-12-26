@@ -26,8 +26,8 @@ impl CoreHostKernel {
             "click" => {
                 if args.len() >= 2 && !args[0].is_null() && !args[1].is_null() {
                     self.click_client(
-                        Self::arg_i64(args, 0)? as i32,
-                        Self::arg_i64(args, 1)? as i32,
+                        Self::arg_f64(args, 0)?.round() as i32,
+                        Self::arg_f64(args, 1)?.round() as i32,
                     )?;
                 } else {
                     bgi_input::mouse_left_click();
@@ -74,8 +74,8 @@ impl CoreHostKernel {
             "getVersion" => Ok(json!(env!("CARGO_PKG_VERSION"))),
             "moveMouseBy" => {
                 bgi_input::mouse_move_rel(
-                    Self::arg_i64(args, 0)? as i32,
-                    Self::arg_i64(args, 1)? as i32,
+                    Self::arg_f64(args, 0)?.round() as i32,
+                    Self::arg_f64(args, 1)?.round() as i32,
                 );
                 Ok(Value::Null)
             }
@@ -83,13 +83,13 @@ impl CoreHostKernel {
                 let runtime = self.runtime()?;
                 bgi_input::mouse_move_to_client(
                     runtime.hwnd,
-                    Self::arg_i64(args, 0)? as i32,
-                    Self::arg_i64(args, 1)? as i32,
+                    Self::arg_f64(args, 0)?.round() as i32,
+                    Self::arg_f64(args, 1)?.round() as i32,
                 );
                 Ok(Value::Null)
             }
             "verticalScroll" => {
-                bgi_input::mouse_wheel(Self::arg_i64(args, 0)? as i32);
+                bgi_input::mouse_wheel(Self::arg_f64(args, 0)?.round() as i32);
                 Ok(Value::Null)
             }
             "inputText" => {

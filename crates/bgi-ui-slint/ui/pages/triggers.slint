@@ -1,8 +1,135 @@
-import { Theme, LeaseItem } from "../theme.slint";
+import { Theme, IconName, LeaseItem } from "../theme.slint";
 import { TriggersStore } from "../stores.slint";
-import { BgiButton, ButtonVariant, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiTextAreaRow, BgiSubTab, BgiSubTabBar, BgiBadge, BgiEmptyState } from "../components.slint";
+import {
+    BgiButton, ButtonVariant, BgiCard, BgiCollapsibleCard,
+    BgiToggleRow, BgiInputRow, BgiTextAreaRow,
+    BgiSubTab, BgiSubTabBar, BgiBadge, BgiEmptyState,
+} from "../components.slint";
+
+component TriggerStatusBadge inherits BgiBadge {
+    in property <bool> feature-enabled: false;
+    in property <bool> capturer-active: false;
+
+    label: !root.feature-enabled ? @tr("已关闭") : (root.capturer-active ? @tr("已生效") : @tr("待开启辅助"));
+    text-color: !root.feature-enabled ? Theme.text-muted : (root.capturer-active ? Theme.text-green : Theme.text-amber);
+    bg-color: !root.feature-enabled ? Theme.bg-card-alt : (root.capturer-active ? Theme.soft-green : Theme.soft-amber);
+    bordered: !root.feature-enabled;
+}
+
+component TriggerCardHeader inherits VerticalLayout {
+    in property <string> title;
+    in property <string> subtitle: "";
+    in property <bool> feature-enabled: false;
+    in property <bool> capturer-active: false;
+
+    spacing: 2px;
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        Text {
+            text: root.title;
+            font-size: Theme.font-title;
+            font-weight: 600;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        TriggerStatusBadge {
+            feature-enabled: root.feature-enabled;
+            capturer-active: root.capturer-active;
+            y: (parent.height - self.height) / 2;
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    if root.subtitle != "" : Text {
+        text: root.subtitle;
+        font-size: Theme.font-body;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+}
+
+component UnitInputRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> unit: "";
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <length> label-width: 72px;
+    in property <length> input-width: 0px;
+    in property <bool> enabled: true;
+    callback edited(string);
+    callback accepted(string);
+
+    spacing: 6px;
+    BgiInputRow {
+        horizontal-stretch: root.input-width > 0px ? 0 : 1;
+        preferred-width: root.input-width > 0px ? (root.label-width + root.input-width + 8px) : 0px;
+        min-width: 0px;
+        label: root.label;
+        label-width: root.label-width;
+        input-width: root.input-width;
+        enabled: root.enabled;
+        text <=> root.text;
+        placeholder: root.placeholder;
+        edited(v) => { root.edited(v); }
+        accepted(v) => { root.accepted(v); }
+    }
+    if root.unit != "" : Text {
+        text: root.unit;
+        font-size: Theme.font-body;
+        color: root.enabled ? Theme.text-muted : Theme.text-disabled;
+        vertical-alignment: center;
+    }
+}
+
+component CapturerInactiveBanner inherits Rectangle {
+    in property <bool> starting: false;
+    callback start-clicked();
+
+    accessible-role: groupbox;
+    accessible-label: @tr("辅助尚未开启");
+    border-radius: Theme.radius-block;
+    background: Theme.soft-amber;
+    border-width: 1px;
+    border-color: Theme.accent-amber;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 8px;
+        BgiBadge {
+            label: root.starting ? @tr("正在开启") : @tr("辅助尚未开启");
+            text-color: Theme.text-amber;
+            bg-color: Theme.bg-card;
+            y: (parent.height - self.height) / 2;
+        }
+        Text {
+            text: root.starting
+                ? @tr("正在连接游戏窗口并启动辅助，请稍候…")
+                : @tr("以下设置会实时保存；开启辅助并检测到原神窗口后才会在游戏内生效。");
+            font-size: Theme.font-body;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+            min-width: 0px;
+        }
+        BgiButton {
+            label: root.starting ? @tr("正在开启") : @tr("开启辅助");
+            variant: ButtonVariant.success;
+            loading: root.starting;
+            enabled: !root.starting;
+            compact: true;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.start-clicked(); }
+        }
+    }
+}
 
 component AutoPickCard inherits BgiCard {
+    in property <bool> capturer-active: false;
     in-out property <bool> auto-pick-enabled;
     in-out property <int> auto-pick-mode-idx;
     in-out property <bool> auto-pick-fuzzy;
@@ -13,65 +140,97 @@ component AutoPickCard inherits BgiCard {
     callback save-auto-pick-options();
 
     accessible-role: groupbox;
-    accessible-label: "自动拾取";
-    title: "自动拾取";
+    accessible-label: @tr("自动拾取");
+
+    TriggerCardHeader {
+        title: @tr("自动拾取");
+        subtitle: @tr("识别屏幕右侧交互提示并自动按下拾取键。");
+        feature-enabled: root.auto-pick-enabled;
+        capturer-active: root.capturer-active;
+    }
+
     BgiToggleRow {
-        title: "启用自动拾取";
-        description: "识别屏幕右侧交互提示并自动按键拾取";
+        max-width: 560px;
+        title: @tr("启用自动拾取");
+        description: @tr("采集物、宝箱提示和可交互物品出现时自动拾取");
         checked <=> root.auto-pick-enabled;
         toggled(v) => { root.toggle-auto-pick(v); }
     }
+
+    Rectangle { height: 1px; background: Theme.border-divider; }
+
     HorizontalLayout {
-        spacing: 8px;
-        Text { text: "过滤模式"; width: 64px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+        spacing: 12px;
+        Text {
+            text: @tr("过滤模式");
+            width: 58px;
+            font-size: Theme.font-ui;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+        }
         BgiSubTabBar {
             y: (parent.height - self.height) / 2;
-            for label[idx] in ["白名单", "黑名单"] : BgiSubTab {
+            for label[idx] in [@tr("白名单"), @tr("黑名单")] : BgiSubTab {
                 label: label;
                 active: root.auto-pick-mode-idx == idx;
                 clicked => { root.auto-pick-mode-idx = idx; root.save-auto-pick-options(); }
             }
         }
         BgiInputRow {
-            width: 136px;
-            label: "拾取按键";
-            label-width: 64px;
-            input-width: 64px;
+            width: 112px;
+            label: @tr("拾取键");
+            label-width: 48px;
+            input-width: 56px;
+            enabled: root.auto-pick-enabled;
             text <=> root.auto-pick-key;
             placeholder: "F";
+            y: (parent.height - self.height) / 2;
             edited(_) => { root.save-auto-pick-options(); }
             accepted(_) => { root.save-auto-pick-options(); }
         }
         Rectangle { horizontal-stretch: 1; }
     }
+
     Text {
-        text: root.auto-pick-mode-idx == 0 ? "提示：白名单自定义词条留空时，默认拾取全部常见物品。" : "提示：黑名单中的词条会被跳过不拾取。";
+        max-width: 560px;
+        text: root.auto-pick-mode-idx == 0
+            ? @tr("白名单留空时，默认拾取全部常见物品；填写后仅拾取匹配的词条。")
+            : @tr("黑名单中的词条会被跳过，不执行自动拾取。");
         font-size: Theme.font-caption;
         color: Theme.text-muted;
         wrap: word-wrap;
     }
+
     BgiToggleRow {
-        title: "仅识别带文字的拾取项";
-        description: "仅拾取带物品名称的交互项，跳过无文字图标";
+        max-width: 560px;
+        title: @tr("仅拾取带文字的交互项");
+        description: @tr("只拾取显示名称的物品，跳过无文字图标提示");
+        enabled: root.auto-pick-enabled;
         checked <=> root.auto-pick-rec-only;
         toggled(_) => { root.save-auto-pick-options(); }
     }
+
     BgiToggleRow {
-        title: "启用模糊匹配";
-        description: "允许名称近似匹配，降低识别漏检率";
+        max-width: 560px;
+        title: @tr("启用模糊匹配");
+        description: @tr("允许名称近似命中，减少因识别误差导致的漏拾取");
+        enabled: root.auto-pick-enabled;
         checked <=> root.auto-pick-fuzzy;
         toggled(_) => { root.save-auto-pick-options(); }
     }
+
     BgiTextAreaRow {
-        label: "自定义词条";
+        max-width: 560px;
+        label: @tr("自定义词条");
         text <=> root.auto-pick-custom-words;
-        placeholder: "英文逗号或换行分隔";
-        area-height: 60px;
+        placeholder: @tr("多个词条请用英文逗号或换行分隔");
+        area-height: 64px;
         edited(_) => { root.save-auto-pick-options(); }
     }
 }
 
 component AutoSkipCard inherits BgiCard {
+    in property <bool> capturer-active: false;
     in-out property <bool> auto-skip-enabled;
     in-out property <bool> auto-skip-quick-advance;
     in-out property <string> auto-skip-interval-ms;
@@ -83,32 +242,55 @@ component AutoSkipCard inherits BgiCard {
     callback save-auto-skip-options();
 
     accessible-role: groupbox;
-    accessible-label: "自动剧情";
-    title: "自动剧情";
+    accessible-label: @tr("自动剧情");
+
+    TriggerCardHeader {
+        title: @tr("自动剧情");
+        subtitle: @tr("检测到对话界面时自动推进台词并按策略点击选项。");
+        feature-enabled: root.auto-skip-enabled;
+        capturer-active: root.capturer-active;
+    }
+
     BgiToggleRow {
-        title: "启用自动剧情跳过";
-        description: "检测到剧情对话界面时自动推进并按下方策略选择选项";
+        max-width: 560px;
+        title: @tr("启用自动跳过对话");
+        description: @tr("自动点击推进剧情，无需反复按空格或鼠标左键");
         checked <=> root.auto-skip-enabled;
         toggled(v) => { root.toggle-auto-skip(v); }
     }
+
+    Rectangle { height: 1px; background: Theme.border-divider; }
+
     BgiToggleRow {
-        title: "快速推进对话";
-        description: "以更高频率点击跳过当前台词（适合纯速过日常委托）";
+        max-width: 560px;
+        title: @tr("快速推进对话");
+        description: @tr("以更高频率点击推进台词，适合快速完成日常委托");
+        enabled: root.auto-skip-enabled;
         checked <=> root.auto-skip-quick-advance;
         toggled(_) => { root.save-auto-skip-options(); }
     }
+
     BgiToggleRow {
-        title: "自动提交物品";
-        description: "对话弹出提交任务物品界面时自动确认提交（担心误交可关闭）";
+        max-width: 560px;
+        title: @tr("自动提交任务物品");
+        description: @tr("出现提交物品弹窗时自动确认（担心误交可关闭）");
+        enabled: root.auto-skip-enabled;
         checked <=> root.auto-skip-submit-goods;
         toggled(_) => { root.save-auto-skip-options(); }
     }
+
     HorizontalLayout {
         spacing: 8px;
-        Text { text: "选项策略"; width: 64px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+        Text {
+            text: @tr("选项策略");
+            width: 58px;
+            font-size: Theme.font-ui;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+        }
         BgiSubTabBar {
             y: (parent.height - self.height) / 2;
-            for label[idx] in ["不自动选择", "优先首项", "优先末项"] : BgiSubTab {
+            for label[idx] in [@tr("不自动选择"), @tr("优先首项"), @tr("优先末项")] : BgiSubTab {
                 label: label;
                 active: root.auto-skip-option-mode-idx == idx;
                 clicked => { root.auto-skip-option-mode-idx = idx; root.save-auto-skip-options(); }
@@ -116,73 +298,195 @@ component AutoSkipCard inherits BgiCard {
         }
         Rectangle { horizontal-stretch: 1; }
     }
+
     HorizontalLayout {
-        spacing: 10px;
-        BgiInputRow {
+        max-width: 560px;
+        spacing: 16px;
+        UnitInputRow {
             horizontal-stretch: 1;
-            label: "点击间隔 (毫秒)";
-            label-width: 108px;
+            preferred-width: 0px;
+            min-width: 0px;
+            label: @tr("点击间隔");
+            label-width: 58px;
+            unit: @tr("毫秒");
+            enabled: root.auto-skip-enabled;
             text <=> root.auto-skip-interval-ms;
             placeholder: "200";
             edited(_) => { root.save-auto-skip-options(); }
             accepted(_) => { root.save-auto-skip-options(); }
         }
-        BgiInputRow {
+        UnitInputRow {
             horizontal-stretch: 1;
-            label: "选项延迟 (毫秒)";
-            label-width: 108px;
+            preferred-width: 0px;
+            min-width: 0px;
+            label: @tr("选项延迟");
+            label-width: 58px;
+            unit: @tr("毫秒");
+            enabled: root.auto-skip-enabled;
             text <=> root.auto-skip-option-delay-ms;
             placeholder: "300";
             edited(_) => { root.save-auto-skip-options(); }
             accepted(_) => { root.save-auto-skip-options(); }
         }
     }
+
     BgiTextAreaRow {
-        label: "自定义优先选项";
+        max-width: 560px;
+        label: @tr("自定义优先选项");
         text <=> root.auto-skip-custom-options;
-        placeholder: "逗号或换行分隔的关键字";
-        area-height: 60px;
+        placeholder: @tr("命中关键字的对话选项将被优先点击，多个词条用英文逗号或换行分隔");
+        area-height: 64px;
         edited(_) => { root.save-auto-skip-options(); }
     }
 }
 
+component AutoEatCard inherits BgiCard {
+    in property <bool> capturer-active: false;
+    in-out property <bool> auto-eat-enabled;
+    in-out property <string> auto-eat-recover-ms;
+    in-out property <string> auto-eat-revive-ms;
+    callback toggle-auto-eat(bool);
+    callback save-auto-eat-options();
+
+    accessible-role: groupbox;
+    accessible-label: @tr("自动吃药");
+
+    TriggerCardHeader {
+        title: @tr("自动吃药");
+        subtitle: @tr("需要预先装备便携营养袋并放入回血与复活食物。");
+        feature-enabled: root.auto-eat-enabled;
+        capturer-active: root.capturer-active;
+    }
+
+    BgiToggleRow {
+        max-width: 560px;
+        title: @tr("启用自动吃药");
+        description: @tr("检测到营养袋图标变红或角色倒下时自动按 Z 键使用食物");
+        checked <=> root.auto-eat-enabled;
+        toggled(v) => { root.toggle-auto-eat(v); }
+    }
+
+    HorizontalLayout {
+        max-width: 560px;
+        spacing: 16px;
+        UnitInputRow {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            label: @tr("回血冷却");
+            label-width: 58px;
+            unit: @tr("毫秒");
+            enabled: root.auto-eat-enabled;
+            text <=> root.auto-eat-recover-ms;
+            placeholder: "1000";
+            edited(_) => { root.save-auto-eat-options(); }
+        }
+        UnitInputRow {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            label: @tr("复活冷却");
+            label-width: 58px;
+            unit: @tr("毫秒");
+            enabled: root.auto-eat-enabled;
+            text <=> root.auto-eat-revive-ms;
+            placeholder: "2000";
+            edited(_) => { root.save-auto-eat-options(); }
+        }
+    }
+}
+
+component QuickTpCard inherits BgiCard {
+    in property <bool> capturer-active: false;
+    in-out property <bool> quick-tp-enabled;
+    in-out property <bool> quick-tp-require-alt;
+    in-out property <string> quick-tp-list-delay-ms;
+    in-out property <string> quick-tp-panel-delay-ms;
+    callback toggle-quick-tp(bool);
+    callback save-quick-tp-options();
+
+    accessible-role: groupbox;
+    accessible-label: @tr("快速传送");
+
+    TriggerCardHeader {
+        title: @tr("快速传送");
+        subtitle: @tr("在大地图点击锚点后自动点击右侧「传送」按钮，省去二次点击。");
+        feature-enabled: root.quick-tp-enabled;
+        capturer-active: root.capturer-active;
+    }
+
+    BgiToggleRow {
+        max-width: 560px;
+        title: @tr("启用快速传送");
+        description: @tr("打开大地图选择传送锚点或秘境后自动确认传送");
+        checked <=> root.quick-tp-enabled;
+        toggled(v) => { root.toggle-quick-tp(v); }
+    }
+
+    BgiToggleRow {
+        max-width: 560px;
+        title: @tr("仅按住 Alt 键时生效");
+        description: @tr("建议开启：避免浏览大地图查看标记时误触传送");
+        enabled: root.quick-tp-enabled;
+        checked <=> root.quick-tp-require-alt;
+        toggled(_) => { root.save-quick-tp-options(); }
+    }
+
+    HorizontalLayout {
+        max-width: 560px;
+        spacing: 16px;
+        UnitInputRow {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            label: @tr("列表延迟");
+            label-width: 58px;
+            unit: @tr("毫秒");
+            enabled: root.quick-tp-enabled;
+            text <=> root.quick-tp-list-delay-ms;
+            placeholder: "150";
+            edited(_) => { root.save-quick-tp-options(); }
+        }
+        UnitInputRow {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            label: @tr("面板等待");
+            label-width: 58px;
+            unit: @tr("毫秒");
+            enabled: root.quick-tp-enabled;
+            text <=> root.quick-tp-panel-delay-ms;
+            placeholder: "120";
+            edited(_) => { root.save-quick-tp-options(); }
+        }
+    }
+}
+
 export component TriggersPage inherits VerticalLayout {
-    in-out property <int> sub-tab: 0; // 0=基础触发, 1=遮罩与悬浮, 2=触发器租约
+    in-out property <int> sub-tab: 0; // 0=常用辅助, 1=屏幕悬浮提示, 2=临时接管
     in property <bool> capturer-active: false;
     in property <bool> capturer-starting: false;
     callback start-capturer();
 
-    // AutoPick
-
-    // AutoSkip
-
-    // AutoEat
-
-    // QuickTeleport
-
     // AutoFishing Trigger
     in-out property <bool> auto-fishing-trigger-enabled;
-
-    // Overlay status
-
-    // Overlay: SkillCD
-
-    // Overlay: MapMask
-
-    // Overlay: HtmlMask
-
-    // Leases
-
     callback toggle-auto-fishing-trigger(bool);
+
+    private property <bool> any-mask-enabled:
+        TriggersStore.skill-cd-enabled || TriggersStore.map-mask-enabled || TriggersStore.html-mask-enabled;
 
     padding: 14px;
     spacing: 10px;
 
     HorizontalLayout {
         BgiSubTabBar {
-            BgiSubTab { label: "拾取与剧情"; active: root.sub-tab == 0; clicked => { root.sub-tab = 0; } }
-            BgiSubTab { label: "游戏内悬浮提示"; active: root.sub-tab == 1; clicked => { root.sub-tab = 1; } }
-            BgiSubTab { label: "临时接管 (" + TriggersStore.trigger-leases.length + ")"; active: root.sub-tab == 2; clicked => { root.sub-tab = 2; } }
+            BgiSubTab { label: @tr("常用辅助"); active: root.sub-tab == 0; clicked => { root.sub-tab = 0; } }
+            BgiSubTab { label: @tr("屏幕悬浮提示"); active: root.sub-tab == 1; clicked => { root.sub-tab = 1; } }
+            BgiSubTab {
+                label: "临时接管（" + TriggersStore.trigger-leases.length + "）";
+                active: root.sub-tab == 2;
+                clicked => { root.sub-tab = 2; }
+            }
         }
         Rectangle { horizontal-stretch: 1; }
     }
@@ -191,6 +495,7 @@ export component TriggersPage inherits VerticalLayout {
         vertical-stretch: 1;
         content-width: self.width;
         content-height: triggers-col.preferred-height;
+
         triggers-col := VerticalLayout {
             width: parent.width;
             spacing: 10px;
@@ -198,49 +503,20 @@ export component TriggersPage inherits VerticalLayout {
 
             if root.sub-tab == 0 : VerticalLayout {
                 spacing: 10px;
+                alignment: start;
 
-                if !root.capturer-active : Rectangle {
-                    accessible-role: groupbox;
-                    accessible-label: "未启动监听提示";
-                    border-radius: Theme.radius-block;
-                    background: Theme.soft-amber;
-                    border-width: 1px;
-                    border-color: Theme.accent-amber;
-                    HorizontalLayout {
-                        padding-left: 12px;
-                        padding-right: 10px;
-                        padding-top: 7px;
-                        padding-bottom: 7px;
-                        spacing: 10px;
-                        BgiBadge {
-                            label: "未启动监听";
-                            text-color: Theme.text-amber;
-                            bg-color: Theme.bg-card;
-                            y: (parent.height - self.height) / 2;
-                        }
-                        Text {
-                            text: "请先开启监听，下方自动拾取、自动剧情等开关才会生效（若原神未启动且开启了联动启动，会自动拉起游戏）。";
-                            font-size: Theme.font-body;
-                            color: Theme.text-primary;
-                            vertical-alignment: center;
-                            wrap: word-wrap;
-                            horizontal-stretch: 1;
-                        }
-                        BgiButton {
-                            label: root.capturer-starting ? "正在启动" : "立即开始监听";
-                            variant: ButtonVariant.success;
-                            loading: root.capturer-starting;
-                            compact: true;
-                            y: (parent.height - self.height) / 2;
-                            clicked => { root.start-capturer(); }
-                        }
-                    }
+                if !root.capturer-active : CapturerInactiveBanner {
+                    starting: root.capturer-starting;
+                    start-clicked => { root.start-capturer(); }
                 }
 
                 if root.width >= 960px : HorizontalLayout {
                     spacing: 10px;
                     AutoPickCard {
-                        width: max(300px, (root.width - 44px) / 2);
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        min-width: 0px;
+                        capturer-active: root.capturer-active;
                         auto-pick-enabled <=> TriggersStore.auto-pick-enabled;
                         auto-pick-mode-idx <=> TriggersStore.auto-pick-mode-idx;
                         auto-pick-fuzzy <=> TriggersStore.auto-pick-fuzzy;
@@ -251,7 +527,10 @@ export component TriggersPage inherits VerticalLayout {
                         save-auto-pick-options => { TriggersStore.save-auto-pick-options(); }
                     }
                     AutoSkipCard {
-                        width: max(300px, (root.width - 44px) / 2);
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        min-width: 0px;
+                        capturer-active: root.capturer-active;
                         auto-skip-enabled <=> TriggersStore.auto-skip-enabled;
                         auto-skip-quick-advance <=> TriggersStore.auto-skip-quick-advance;
                         auto-skip-interval-ms <=> TriggersStore.auto-skip-interval-ms;
@@ -267,6 +546,7 @@ export component TriggersPage inherits VerticalLayout {
                 if root.width < 960px : VerticalLayout {
                     spacing: 10px;
                     AutoPickCard {
+                        capturer-active: root.capturer-active;
                         auto-pick-enabled <=> TriggersStore.auto-pick-enabled;
                         auto-pick-mode-idx <=> TriggersStore.auto-pick-mode-idx;
                         auto-pick-fuzzy <=> TriggersStore.auto-pick-fuzzy;
@@ -277,6 +557,7 @@ export component TriggersPage inherits VerticalLayout {
                         save-auto-pick-options => { TriggersStore.save-auto-pick-options(); }
                     }
                     AutoSkipCard {
+                        capturer-active: root.capturer-active;
                         auto-skip-enabled <=> TriggersStore.auto-skip-enabled;
                         auto-skip-quick-advance <=> TriggersStore.auto-skip-quick-advance;
                         auto-skip-interval-ms <=> TriggersStore.auto-skip-interval-ms;
@@ -289,50 +570,67 @@ export component TriggersPage inherits VerticalLayout {
                     }
                 }
 
+                if root.width >= 960px : HorizontalLayout {
+                    spacing: 10px;
+                    AutoEatCard {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        min-width: 0px;
+                        capturer-active: root.capturer-active;
+                        auto-eat-enabled <=> TriggersStore.auto-eat-enabled;
+                        auto-eat-recover-ms <=> TriggersStore.auto-eat-recover-ms;
+                        auto-eat-revive-ms <=> TriggersStore.auto-eat-revive-ms;
+                        toggle-auto-eat(v) => { TriggersStore.toggle-auto-eat(v); }
+                        save-auto-eat-options => { TriggersStore.save-auto-eat-options(); }
+                    }
+                    QuickTpCard {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        min-width: 0px;
+                        capturer-active: root.capturer-active;
+                        quick-tp-enabled <=> TriggersStore.quick-tp-enabled;
+                        quick-tp-require-alt <=> TriggersStore.quick-tp-require-alt;
+                        quick-tp-list-delay-ms <=> TriggersStore.quick-tp-list-delay-ms;
+                        quick-tp-panel-delay-ms <=> TriggersStore.quick-tp-panel-delay-ms;
+                        toggle-quick-tp(v) => { TriggersStore.toggle-quick-tp(v); }
+                        save-quick-tp-options => { TriggersStore.save-quick-tp-options(); }
+                    }
+                }
+
+                if root.width < 960px : VerticalLayout {
+                    spacing: 10px;
+                    AutoEatCard {
+                        capturer-active: root.capturer-active;
+                        auto-eat-enabled <=> TriggersStore.auto-eat-enabled;
+                        auto-eat-recover-ms <=> TriggersStore.auto-eat-recover-ms;
+                        auto-eat-revive-ms <=> TriggersStore.auto-eat-revive-ms;
+                        toggle-auto-eat(v) => { TriggersStore.toggle-auto-eat(v); }
+                        save-auto-eat-options => { TriggersStore.save-auto-eat-options(); }
+                    }
+                    QuickTpCard {
+                        capturer-active: root.capturer-active;
+                        quick-tp-enabled <=> TriggersStore.quick-tp-enabled;
+                        quick-tp-require-alt <=> TriggersStore.quick-tp-require-alt;
+                        quick-tp-list-delay-ms <=> TriggersStore.quick-tp-list-delay-ms;
+                        quick-tp-panel-delay-ms <=> TriggersStore.quick-tp-panel-delay-ms;
+                        toggle-quick-tp(v) => { TriggersStore.toggle-quick-tp(v); }
+                        save-quick-tp-options => { TriggersStore.save-quick-tp-options(); }
+                    }
+                }
+
                 BgiCard {
-                    title: "自动吃药 / 快速传送 / 自动钓鱼触发";
-                    BgiToggleRow {
-                        max-width: 560px;
-                        title: "启用自动吃药";
-                        description: "检测到便携营养袋图标变红或角色倒下时自动按 Z 键使用食物";
-                        checked <=> TriggersStore.auto-eat-enabled;
-                        toggled(v) => { TriggersStore.toggle-auto-eat(v); }
-                    }
-                    HorizontalLayout {
-                        spacing: 20px;
-                        BgiInputRow { width: 236px; label: "回血冷却 (毫秒)"; label-width: 132px; input-width: 96px; text <=> TriggersStore.auto-eat-recover-ms; edited(_) => { TriggersStore.save-auto-eat-options(); } }
-                        BgiInputRow { width: 236px; label: "复活冷却 (毫秒)"; label-width: 132px; input-width: 96px; text <=> TriggersStore.auto-eat-revive-ms; edited(_) => { TriggersStore.save-auto-eat-options(); } }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-
-                    Rectangle { height: 1px; background: Theme.border-divider; }
-
-                    BgiToggleRow {
-                        max-width: 560px;
-                        title: "启用快速传送";
-                        description: "大地图点击锚点后自动点击右侧「传送」按钮，省去二次点击";
-                        checked <=> TriggersStore.quick-tp-enabled;
-                        toggled(v) => { TriggersStore.toggle-quick-tp(v); }
+                    accessible-role: groupbox;
+                    accessible-label: @tr("后台自动钓鱼");
+                    TriggerCardHeader {
+                        title: @tr("后台自动钓鱼");
+                        subtitle: @tr("手动进入钓鱼界面后自动完成提竿与控条操作，抛竿仍由玩家自行完成。");
+                        feature-enabled: root.auto-fishing-trigger-enabled;
+                        capturer-active: root.capturer-active;
                     }
                     BgiToggleRow {
                         max-width: 560px;
-                        title: "仅按住 Alt 时生效";
-                        description: "建议开启：仅按住 Alt 点击锚点才自动传送，避免看地图时误触";
-                        checked <=> TriggersStore.quick-tp-require-alt;
-                        toggled(_) => { TriggersStore.save-quick-tp-options(); }
-                    }
-                    HorizontalLayout {
-                        spacing: 20px;
-                        BgiInputRow { width: 236px; label: "列表点击延迟 (毫秒)"; label-width: 132px; input-width: 96px; text <=> TriggersStore.quick-tp-list-delay-ms; edited(_) => { TriggersStore.save-quick-tp-options(); } }
-                        BgiInputRow { width: 236px; label: "面板等待延迟 (毫秒)"; label-width: 132px; input-width: 96px; text <=> TriggersStore.quick-tp-panel-delay-ms; edited(_) => { TriggersStore.save-quick-tp-options(); } }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-
-                    Rectangle { height: 1px; background: Theme.border-divider; }
-
-                    BgiToggleRow {
-                        title: "启用后台自动钓鱼触发器";
-                        description: "进入钓鱼状态时自动接管提竿与拉条";
+                        title: @tr("启用后台自动钓鱼辅助");
+                        description: @tr("仅在检测到游戏进入钓鱼状态时介入；如需全自动抛竿请前往「单项任务」");
                         checked <=> root.auto-fishing-trigger-enabled;
                         toggled(v) => { root.toggle-auto-fishing-trigger(v); }
                     }
@@ -340,24 +638,30 @@ export component TriggersPage inherits VerticalLayout {
             }
 
             if root.sub-tab == 1 : VerticalLayout {
-                max-width: 780px;
                 spacing: 10px;
+                alignment: start;
 
                 if TriggersStore.mask-overlay-status != "" : Rectangle {
+                    accessible-role: groupbox;
+                    accessible-label: @tr("屏幕提示状态");
                     border-radius: Theme.radius-block;
-                    background: Theme.soft-sky;
+                    background: (!root.any-mask-enabled) ? Theme.bg-card-alt :
+                                (root.capturer-active ? Theme.soft-sky : Theme.soft-amber);
                     border-width: 1px;
-                    border-color: Theme.accent-sky;
+                    border-color: (!root.any-mask-enabled) ? Theme.border-subtle :
+                                  (root.capturer-active ? Theme.accent-sky : Theme.accent-amber);
                     HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
+                        padding-left: 12px;
+                        padding-right: 12px;
                         padding-top: 8px;
                         padding-bottom: 8px;
                         spacing: 8px;
                         BgiBadge {
-                            label: "遮罩状态";
-                            text-color: Theme.text-sky;
+                            label: @tr("提示状态");
+                            text-color: (!root.any-mask-enabled) ? Theme.text-secondary :
+                                        (root.capturer-active ? Theme.text-sky : Theme.text-amber);
                             bg-color: Theme.bg-card;
+                            bordered: !root.any-mask-enabled;
                             y: (parent.height - self.height) / 2;
                         }
                         Text {
@@ -367,56 +671,125 @@ export component TriggersPage inherits VerticalLayout {
                             vertical-alignment: center;
                             wrap: word-wrap;
                             horizontal-stretch: 1;
+                            min-width: 0px;
                         }
                     }
                 }
 
                 BgiCard {
-                    title: "后台角色技能 CD 悬浮提示";
-                    subtitle: "坐标基于 1920×1080 基准分辨率；自定义规则单位为秒（英文逗号与冒号分隔）。";
+                    accessible-role: groupbox;
+                    accessible-label: @tr("后台角色技能冷却提示");
+                    TriggerCardHeader {
+                        title: @tr("后台角色技能冷却提示");
+                        subtitle: @tr("在画面右侧悬浮显示后台角色元素战技冷却倒计时（坐标基于 1920×1080 基准分辨率）。");
+                        feature-enabled: TriggersStore.skill-cd-enabled;
+                        capturer-active: root.capturer-active;
+                    }
                     BgiToggleRow {
-                        title: "启用技能 CD 悬浮提示";
-                        description: "在游戏画面上悬浮显示后台角色元素战技冷却倒计时";
+                        max-width: 560px;
+                        title: @tr("启用技能冷却悬浮提示");
+                        description: @tr("切人后持续显示上一名角色的元素战技剩余冷却时间");
                         checked <=> TriggersStore.skill-cd-enabled;
                         toggled(_) => { TriggersStore.save-skill-cd-config(); }
                     }
                     BgiToggleRow {
-                        title: "释放技能时触发计时";
-                        description: "按下元素战技键后自动开始对应角色的冷却计时";
+                        max-width: 560px;
+                        title: @tr("释放技能时开始计时");
+                        description: @tr("按下元素战技键后自动启动对应角色的冷却倒计时");
+                        enabled: TriggersStore.skill-cd-enabled;
                         checked <=> TriggersStore.skill-cd-trigger-on-use;
                         toggled(_) => { TriggersStore.save-skill-cd-config(); }
                     }
                     BgiToggleRow {
-                        title: "CD 归零时隐藏";
-                        description: "技能冷却结束后自动隐藏提示，减少屏幕遮挡";
+                        max-width: 560px;
+                        title: @tr("冷却结束时隐藏");
+                        description: @tr("倒计时归零后自动隐藏图标提示，减少画面遮挡");
+                        enabled: TriggersStore.skill-cd-enabled;
                         checked <=> TriggersStore.skill-cd-hide-zero;
                         toggled(_) => { TriggersStore.save-skill-cd-config(); }
                     }
-                    HorizontalLayout {
-                        spacing: 16px;
-                        BgiInputRow { width: 190px; label: "X 坐标"; label-width: 72px; input-width: 110px; text <=> TriggersStore.skill-cd-px; edited(_) => { TriggersStore.save-skill-cd-config(); } }
-                        BgiInputRow { width: 190px; label: "Y 坐标"; label-width: 72px; input-width: 110px; text <=> TriggersStore.skill-cd-py; edited(_) => { TriggersStore.save-skill-cd-config(); } }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                    HorizontalLayout {
-                        spacing: 16px;
-                        BgiInputRow { width: 190px; label: "间距"; label-width: 72px; input-width: 110px; text <=> TriggersStore.skill-cd-gap; edited(_) => { TriggersStore.save-skill-cd-config(); } }
-                        BgiInputRow { width: 190px; label: "缩放"; label-width: 72px; input-width: 110px; text <=> TriggersStore.skill-cd-scale; edited(_) => { TriggersStore.save-skill-cd-config(); } }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                    HorizontalLayout {
+
+                    Rectangle { height: 1px; background: Theme.border-divider; }
+
+                    VerticalLayout {
+                        max-width: 560px;
                         spacing: 8px;
-                        BgiInputRow {
+                        HorizontalLayout {
+                            spacing: 16px;
+                            UnitInputRow {
+                                horizontal-stretch: 1;
+                                preferred-width: 0px;
+                                min-width: 0px;
+                                label: @tr("X 坐标");
+                                label-width: 58px;
+                                unit: @tr("像素");
+                                enabled: TriggersStore.skill-cd-enabled;
+                                text <=> TriggersStore.skill-cd-px;
+                                placeholder: "1520";
+                                edited(_) => { TriggersStore.save-skill-cd-config(); }
+                            }
+                            UnitInputRow {
+                                horizontal-stretch: 1;
+                                preferred-width: 0px;
+                                min-width: 0px;
+                                label: @tr("Y 坐标");
+                                label-width: 58px;
+                                unit: @tr("像素");
+                                enabled: TriggersStore.skill-cd-enabled;
+                                text <=> TriggersStore.skill-cd-py;
+                                placeholder: "245";
+                                edited(_) => { TriggersStore.save-skill-cd-config(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 16px;
+                            UnitInputRow {
+                                horizontal-stretch: 1;
+                                preferred-width: 0px;
+                                min-width: 0px;
+                                label: @tr("纵向间距");
+                                label-width: 58px;
+                                unit: @tr("像素");
+                                enabled: TriggersStore.skill-cd-enabled;
+                                text <=> TriggersStore.skill-cd-gap;
+                                placeholder: "91.2";
+                                edited(_) => { TriggersStore.save-skill-cd-config(); }
+                            }
+                            UnitInputRow {
+                                horizontal-stretch: 1;
+                                preferred-width: 0px;
+                                min-width: 0px;
+                                label: @tr("缩放倍率");
+                                label-width: 58px;
+                                unit: "×";
+                                enabled: TriggersStore.skill-cd-enabled;
+                                text <=> TriggersStore.skill-cd-scale;
+                                placeholder: "1.0";
+                                edited(_) => { TriggersStore.save-skill-cd-config(); }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        max-width: 560px;
+                        spacing: 8px;
+                        UnitInputRow {
                             horizontal-stretch: 1;
-                            label: "自定义冷却规则 (秒)";
+                            preferred-width: 0px;
+                            min-width: 0px;
+                            label: @tr("自定义规则");
+                            label-width: 72px;
+                            unit: @tr("秒");
+                            enabled: TriggersStore.skill-cd-enabled;
                             text <=> TriggersStore.skill-cd-rules;
-                            placeholder: "如 钟离:12,纳西妲:5";
+                            placeholder: @tr("如：钟离:12,纳西妲:5");
                             edited(_) => { TriggersStore.save-skill-cd-config(); }
                         }
                         BgiButton {
-                            label: "恢复默认位置";
+                            label: @tr("恢复默认位置");
                             variant: ButtonVariant.subtle;
                             compact: true;
+                            enabled: TriggersStore.skill-cd-enabled;
                             y: (parent.height - self.height) / 2;
                             clicked => {
                                 TriggersStore.skill-cd-px = "1520";
@@ -427,26 +800,43 @@ export component TriggersPage inherits VerticalLayout {
                             }
                         }
                     }
+                    Text {
+                        max-width: 560px;
+                        text: @tr("格式说明：多个角色使用英文逗号分隔，角色名与冷却秒数之间使用英文冒号分隔。");
+                        font-size: Theme.font-caption;
+                        color: Theme.text-muted;
+                        wrap: word-wrap;
+                    }
                 }
 
                 BgiCard {
-                    title: "地图点位遮罩";
+                    accessible-role: groupbox;
+                    accessible-label: @tr("大地图点位提示");
+                    TriggerCardHeader {
+                        title: @tr("大地图点位提示");
+                        subtitle: @tr("打开游戏大地图时，在画面上叠加显示传送锚点、秘境或自定义标记。");
+                        feature-enabled: TriggersStore.map-mask-enabled;
+                        capturer-active: root.capturer-active;
+                    }
                     BgiToggleRow {
-                        title: "启用地图点位遮罩";
-                        description: "打开游戏大地图时叠加显示锚点、秘境或自定义标记";
+                        max-width: 560px;
+                        title: @tr("启用大地图点位提示");
+                        description: @tr("仅在打开游戏大地图界面时自动显示");
                         checked <=> TriggersStore.map-mask-enabled;
                         toggled(_) => { TriggersStore.save-map-mask-config(); }
                     }
                     BgiToggleRow {
-                        title: "显示传送锚点";
-                        description: "在地图遮罩中标出各区域传送锚点位置";
+                        max-width: 560px;
+                        title: @tr("显示传送锚点");
+                        description: @tr("在大地图上标出各区域传送锚点位置");
                         enabled: TriggersStore.map-mask-enabled;
                         checked <=> TriggersStore.map-mask-waypoints;
                         toggled(_) => { TriggersStore.save-map-mask-config(); }
                     }
                     BgiToggleRow {
-                        title: "显示秘境点位";
-                        description: "在地图遮罩中标出秘境入口位置";
+                        max-width: 560px;
+                        title: @tr("显示秘境入口");
+                        description: @tr("在大地图上标出各类秘境入口位置");
                         enabled: TriggersStore.map-mask-enabled;
                         checked <=> TriggersStore.map-mask-domains;
                         toggled(_) => { TriggersStore.save-map-mask-config(); }
@@ -454,42 +844,48 @@ export component TriggersPage inherits VerticalLayout {
                 }
 
                 BgiCollapsibleCard {
-                    title: "高级：自定义点位 JSON（开发者）";
-                    subtitle: "普通玩家无需填写，仅用于自定义额外大地图标记点。";
+                    title: @tr("高级：自定义大地图标记点（JSON）");
+                    subtitle: @tr("用于手动添加额外的大地图标记数据，普通玩家保持留空即可。");
                     expanded: false;
                     BgiTextAreaRow {
-                        label: "自定义点位 JSON";
+                        max-width: 560px;
+                        label: @tr("标记点数据（JSON 数组）");
+                        enabled: TriggersStore.map-mask-enabled;
                         text <=> TriggersStore.map-mask-custom-json;
-                        placeholder: "可选 JSON 数组，如 [{\"name\":\"点位\",\"x\":0,\"y\":0}]";
+                        placeholder: "示例：[{\"name\":\"点位\",\"x\":0,\"y\":0}]";
                         area-height: 96px;
+                        error-text: TriggersStore.map-markers-json-error != ""
+                            ? ("格式有误，请检查括号与引号：" + TriggersStore.map-markers-json-error)
+                            : "";
                         edited(_) => { TriggersStore.save-map-mask-config(); }
-                    }
-                    if TriggersStore.map-markers-json-error != "" : Text {
-                        text: "JSON 格式尚未完整：" + TriggersStore.map-markers-json-error;
-                        font-size: Theme.font-caption;
-                        color: Theme.text-red;
-                        wrap: word-wrap;
                     }
                 }
 
                 BgiCollapsibleCard {
-                    title: "高级：自定义 HTML / 文本 HUD 遮罩（开发者）";
-                    subtitle: "用于自定义悬浮文字模板，普通玩家保持关闭即可。";
+                    title: @tr("高级：自定义悬浮提示模板（HTML）");
+                    subtitle: @tr("用于自定义屏幕上的悬浮文字或网页模板，普通玩家保持关闭即可。");
                     expanded: false;
                     BgiToggleRow {
-                        title: "启用自定义 HTML 遮罩";
+                        max-width: 560px;
+                        title: @tr("启用自定义悬浮提示模板");
+                        description: @tr("在游戏画面上层渲染下方配置的文本或网页内容");
                         checked <=> TriggersStore.html-mask-enabled;
                         toggled(_) => { TriggersStore.save-html-mask-config(); }
                     }
                     BgiToggleRow {
-                        title: "鼠标点击穿透";
+                        max-width: 560px;
+                        title: @tr("允许鼠标穿透点击");
+                        description: @tr("建议开启，避免悬浮文字挡住游戏内操作");
+                        enabled: TriggersStore.html-mask-enabled;
                         checked <=> TriggersStore.html-mask-click-through;
                         toggled(_) => { TriggersStore.save-html-mask-config(); }
                     }
                     BgiTextAreaRow {
-                        label: "HTML 模板内容";
+                        max-width: 560px;
+                        label: @tr("模板内容（HTML / 文本）");
+                        enabled: TriggersStore.html-mask-enabled;
                         text <=> TriggersStore.html-mask-template;
-                        placeholder: "输入自定义 HTML / 文本 HUD 模板";
+                        placeholder: @tr("输入要显示的悬浮文字或 HTML 模板内容");
                         area-height: 110px;
                         edited(_) => { TriggersStore.save-html-mask-config(); }
                     }
@@ -497,9 +893,10 @@ export component TriggersPage inherits VerticalLayout {
             }
 
             if root.sub-tab == 2 : BgiCard {
-                max-width: 780px;
-                title: "当前活跃的临时接管状态";
-                subtitle: "由寻路、自动化脚本或战斗任务运行期间临时接管的辅助项。";
+                accessible-role: groupbox;
+                accessible-label: @tr("当前活跃的临时接管状态");
+                title: @tr("当前活跃的临时接管状态");
+                subtitle: @tr("地图追踪、自动化脚本或战斗任务运行期间，临时占用的辅助项会在此列出并在任务结束后自动恢复。");
 
                 for lease in TriggersStore.trigger-leases : Rectangle {
                     accessible-role: groupbox;
@@ -511,15 +908,38 @@ export component TriggersPage inherits VerticalLayout {
                     HorizontalLayout {
                         padding: 10px;
                         spacing: 10px;
-                        BgiBadge { label: "#" + lease.id; }
-                        Text { text: lease.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; }
-                        Text { text: lease.options-text; font-size: Theme.font-body; color: Theme.text-secondary; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                        BgiBadge {
+                            label: "接管 #" + lease.id;
+                            text-color: Theme.text-sky;
+                            bg-color: Theme.soft-sky;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Text {
+                            text: lease.name;
+                            font-size: Theme.font-ui;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                            max-width: 240px;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: lease.options-text != "" ? lease.options-text : @tr("默认参数");
+                            font-size: Theme.font-body;
+                            color: Theme.text-secondary;
+                            min-width: 0px;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
                     }
                 }
 
                 if TriggersStore.trigger-leases.length == 0 : BgiEmptyState {
-                    title: "当前没有正在临时接管的辅助项";
-                    description: "运行寻路、自动化脚本或战斗任务时会自动显示临时接管状态。";
+                    icon-name: IconName.zap;
+                    title: @tr("暂无临时接管项");
+                    description: @tr("运行地图追踪、自动化脚本或战斗任务时，会自动显示当前被临时接管的辅助项。");
                 }
             }
         }

@@ -50,7 +50,12 @@ pub(crate) const BUILTIN_DAILY_ITEMS: &[(&str, &str)] = &[
     ("ClaimDailyRewards", "领取每日奖励"),
     ("SereniteaPot", "尘歌壶领宝钱"),
 ];
-pub(crate) use snapshot::{apply_snapshot, WindowTitleKey};
+#[cfg(test)]
+pub(crate) use snapshot::build_add_project_candidate_items;
+pub(crate) use snapshot::{
+    apply_snapshot, select_all_visible_add_projects_in_selection, sync_add_project_modal_items,
+    toggle_add_project_dir_selection, TargetGroupIndex, WindowTitleKey,
+};
 pub(self) use config_drafts::hydrate_config_drafts;
 
 /// 强类型脚本项目分类，收口散落的字符串匹配。
@@ -148,7 +153,7 @@ impl PathingSkipKind {
 
 
 
-pub(super) fn path_parent_dir(file_path: &str) -> &str {
+pub(crate) fn path_parent_dir(file_path: &str) -> &str {
     file_path
         .rsplit_once('/')
         .or_else(|| file_path.rsplit_once('\\'))
@@ -162,7 +167,7 @@ pub(super) fn repo_category_label(raw: &str) -> &str {
         .unwrap_or(raw)
 }
 
-pub(super) fn format_repo_display_name(raw: &str) -> &str {
+pub(crate) fn format_repo_display_name(raw: &str) -> &str {
     let bytes = raw.as_bytes();
     if bytes.len() > 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".json") {
         &raw[..raw.len() - 5]
@@ -288,7 +293,7 @@ pub(super) fn format_compact_timestamp(raw: &str) -> String {
     }
 }
 
-pub(super) fn format_repo_version(raw: &str) -> String {
+pub(crate) fn format_repo_version(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         String::new()
@@ -345,7 +350,7 @@ pub(super) fn compute_task_progress(snap: &UiSnapshot) -> (f32, String) {
         return (
             ratio,
             format!(
-                "任务合集「{}」 {}/{} · {} (第 {} 次)",
+                "自由清单「{}」 {}/{} · {}（第 {} 次）",
                 prog.group_name,
                 prog.project_index,
                 prog.project_total,
@@ -372,7 +377,7 @@ pub(super) fn compute_task_progress(snap: &UiSnapshot) -> (f32, String) {
             } else {
                 0.0
             };
-            (ratio, format!("{task_name} ({current_index}/{total_points})"))
+            (ratio, format!("{task_name}（{current_index}/{total_points}）"))
         }
         TaskState::Idle | TaskState::Previewing | TaskState::Error(_) => (0.0, String::new()),
         other => (0.0, format_task_label_inner(other)),
@@ -383,24 +388,24 @@ pub(super) fn format_mask_overlay_status(snap: &UiSnapshot) -> String {
     let cfg = &snap.config;
     let mut parts = Vec::new();
     if cfg.skill_cd.enabled {
-        parts.push("技能CD悬浮");
+        parts.push("技能冷却提示");
     }
     if cfg.map_mask.enabled {
-        parts.push("地图点位遮罩");
+        parts.push("地图点位提示");
     }
     if cfg.html_mask.enabled {
-        parts.push("HTML HUD遮罩");
+        parts.push("自定义悬浮提示");
     }
     if parts.is_empty() {
         if snap.capturer_active {
-            "截图已激活 · 当前无启用的遮罩图层".to_string()
+            "辅助运行中 · 未开启任何悬浮提示".to_string()
         } else {
-            "未启用任何遮罩图层".to_string()
+            "未开启任何悬浮提示".to_string()
         }
     } else if snap.capturer_active {
-        format!("已激活（截图运行中）：{}", parts.join(" / "))
+        format!("生效中（辅助运行中）：{}", parts.join("、"))
     } else {
-        format!("已勾选（待启动截图后生效）：{}", parts.join(" / "))
+        format!("已开启（开启辅助后生效）：{}", parts.join("、"))
     }
 }
 
@@ -408,7 +413,7 @@ pub(super) fn format_status_summary(snap: &UiSnapshot) -> (String, Color) {
     if let Some(prog) = &snap.script_group_progress {
         return (
             format!(
-                "任务合集 · {} [{}/{}]",
+                "自由清单 · {} [{}/{}]",
                 prog.group_name,
                 prog.project_index,
                 prog.project_total
@@ -425,13 +430,13 @@ pub(super) fn format_status_summary(snap: &UiSnapshot) -> (String, Color) {
     match &snap.task_state {
         TaskState::Idle => {
             if snap.capturer_active {
-                ("截图与触发活跃".to_string(), Color::from_rgb_u8(34, 197, 94))
+                ("辅助运行中".to_string(), Color::from_rgb_u8(34, 197, 94))
             } else {
                 ("空闲".to_string(), Color::from_rgb_u8(100, 116, 139))
             }
         }
         TaskState::Previewing => ("实时预览中".to_string(), Color::from_rgb_u8(56, 189, 248)),
-        TaskState::Error(e) => (format!("错误: {e}"), Color::from_rgb_u8(220, 56, 56)),
+        TaskState::Error(e) => (format!("异常：{e}"), Color::from_rgb_u8(220, 56, 56)),
         other => (format_task_label_inner(other), Color::from_rgb_u8(245, 158, 11)),
     }
 }
@@ -439,14 +444,14 @@ pub(super) fn format_status_summary(snap: &UiSnapshot) -> (String, Color) {
 pub(super) fn format_task_label(snap: &UiSnapshot) -> String {
     if let Some(prog) = &snap.script_group_progress {
         return format!(
-            "{} ({}/{})",
+            "{}（{}/{}）",
             prog.project_name,
             prog.project_index,
             prog.project_total
         );
     }
     if let Some(script) = &snap.active_script_name {
-        return format!("JS: {script}");
+        return format!("脚本：{script}");
     }
     format_task_label_inner(&snap.task_state)
 }
@@ -460,7 +465,7 @@ pub(super) fn format_task_label_inner(ts: &TaskState) -> String {
             current_index,
             total_points,
             ..
-        } => format!("寻路「{task_name}」[{current_index}/{total_points}]"),
+        } => format!("采集路线「{task_name}」[{current_index}/{total_points}]"),
         TaskState::Stopping {
             task_name,
             current_index,
@@ -477,7 +482,7 @@ pub(super) fn format_task_label_inner(ts: &TaskState) -> String {
         | TaskState::Mining { task_name, .. }
         | TaskState::Fighting { task_name, .. }
         | TaskState::Script { task_name, .. } => task_name.clone(),
-        TaskState::Error(e) => format!("错误: {e}"),
+        TaskState::Error(e) => format!("异常：{e}"),
     }
 }
 

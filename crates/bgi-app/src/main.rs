@@ -55,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::core::spawn_core_actor;
+use crate::core::{StartupAction, StartupRequest, spawn_core_actor};
 use crate::tray::{TrayHost, WM_APP_CAPTURE_ONCE, WM_APP_EMERGENCY_STOP, WM_APP_OPEN_UI};
 use crate::ui_host::{UiHost, show_main_window_from_any_thread};
 
@@ -122,37 +122,187 @@ fn acquire_single_instance_mutex(name: &str) -> SingleInstanceResult {
     SingleInstanceResult::Acquired(SingleInstanceGuard(handle))
 }
 
+const CLI_HELP_TEXT: &str = "\
+BetterGI-RS 命令行用法:
+  bettergi.exe [选项] [动作]
+
+实例与界面选项:
+  --profile <名称>               指定独立配置档案目录
+  --data-dir <路径>              指定独立数据目录
+  --minimized                    启动后最小化到系统托盘
+  --software-ui                  强制使用 CPU 软件渲染 UI
+
+自动化动作（互斥，大小写不敏感）:
+  --start | start | bettergi://start
+                                 绑定游戏窗口并开启抓帧（支持联动启动）
+  --start-one-dragon [配置名] | startOneDragon [配置名]
+                                 执行一条龙任务（配置名不匹配时回退当前配置）
+  --start-groups <组1> [组2...] | --startGroups <组1> [组2...]
+                                 顺序执行一个或多个配置组（也支持逗号分隔）
+
+结束与帮助:
+  --exit-after                   配合 --start-one-dragon / --start-groups，完成后自动退出
+  -h, --help                     显示本帮助信息并退出
+
+说明:
+  - 多开请为各实例传入不同的 --profile 或 --data-dir。
+  - 若同数据目录实例已在运行，自动化参数不会弹窗阻塞，将输出错误并以退出码 1 退出。
+";
+
+#[cfg(windows)]
+fn attach_parent_console() -> bool {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() -> bool {
+    false
+}
+
+fn show_cli_help() {
+    if cfg!(debug_assertions) || attach_parent_console() {
+        println!("{CLI_HELP_TEXT}");
+    } else {
+        let text: Vec<u16> = CLI_HELP_TEXT
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                PCWSTR(text.as_ptr()),
+                w!("BetterGI-RS 命令行帮助"),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct CliArgs {
+    show_help: bool,
     start_minimized: bool,
     software_ui: bool,
     profile: Option<String>,
     data_dir: Option<String>,
+    startup_action: Option<StartupAction>,
+    exit_after: bool,
 }
 
-fn parse_cli_args() -> CliArgs {
-    let mut out = CliArgs {
-        start_minimized: false,
-        software_ui: false,
-        profile: None,
-        data_dir: None,
-    };
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--minimized" {
-            out.start_minimized = true;
-        } else if arg == "--software-ui" {
-            out.software_ui = true;
-        } else if arg == "--profile" {
-            out.profile = args.next();
-        } else if let Some(val) = arg.strip_prefix("--profile=") {
-            out.profile = Some(val.to_string());
-        } else if arg == "--data-dir" {
-            out.data_dir = args.next();
-        } else if let Some(val) = arg.strip_prefix("--data-dir=") {
-            out.data_dir = Some(val.to_string());
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliError(String);
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn set_startup_action(out: &mut CliArgs, action: StartupAction) -> Result<(), CliError> {
+    if out.startup_action.is_some() {
+        return Err(CliError(
+            "不能同时指定多个启动动作（--start / --start-one-dragon / --start-groups）".into(),
+        ));
+    }
+    out.startup_action = Some(action);
+    Ok(())
+}
+
+fn push_group_tokens(out: &mut Vec<String>, raw: &str) {
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
         }
     }
-    out
+}
+
+fn parse_cli_args_from(args: impl IntoIterator<Item = String>) -> Result<CliArgs, CliError> {
+    let mut out = CliArgs::default();
+    let mut iter = args.into_iter().peekable();
+    let mut has_positional = false;
+
+    while let Some(arg) = iter.next() {
+        let lower = arg.to_ascii_lowercase();
+        if lower == "-h" || lower == "--help" {
+            out.show_help = true;
+            return Ok(out);
+        } else if lower == "--minimized" {
+            out.start_minimized = true;
+        } else if lower == "--software-ui" {
+            out.software_ui = true;
+        } else if lower == "--exit-after" {
+            out.exit_after = true;
+        } else if lower == "--profile" {
+            out.profile = iter.next();
+        } else if let Some((_, val)) = arg.split_once('=')
+            && lower.starts_with("--profile=")
+        {
+            out.profile = Some(val.to_string());
+        } else if lower == "--data-dir" {
+            out.data_dir = iter.next();
+        } else if let Some((_, val)) = arg.split_once('=')
+            && lower.starts_with("--data-dir=")
+        {
+            out.data_dir = Some(val.to_string());
+        } else if lower == "--start"
+            || (!has_positional && (lower == "start" || lower == "bettergi://start"))
+        {
+            has_positional = true;
+            set_startup_action(&mut out, StartupAction::StartCapture)?;
+        } else if lower == "--start-one-dragon"
+            || lower == "--startonedragon"
+            || (!has_positional && lower == "startonedragon")
+        {
+            has_positional = true;
+            let config_name = match iter.peek() {
+                Some(next) if !next.starts_with('-') && !next.trim().is_empty() => {
+                    iter.next().map(|s| s.trim().to_string())
+                }
+                _ => None,
+            };
+            set_startup_action(&mut out, StartupAction::StartOneDragon { config_name })?;
+        } else if let Some((_, val)) = arg.split_once('=')
+            && (lower.starts_with("--start-one-dragon=") || lower.starts_with("--startonedragon="))
+        {
+            let trimmed = val.trim();
+            let config_name = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            set_startup_action(&mut out, StartupAction::StartOneDragon { config_name })?;
+        } else if lower == "--start-groups" || lower == "--startgroups" {
+            let mut groups = Vec::new();
+            while let Some(next) = iter.peek() {
+                if next.starts_with("--") || next.eq_ignore_ascii_case("-h") {
+                    break;
+                }
+                let raw = iter.next().unwrap_or_default();
+                push_group_tokens(&mut groups, &raw);
+            }
+            if groups.is_empty() {
+                return Err(CliError("--start-groups 需要至少一个非空配置组名".into()));
+            }
+            set_startup_action(&mut out, StartupAction::StartGroups(groups))?;
+        } else if let Some((_, val)) = arg.split_once('=')
+            && (lower.starts_with("--start-groups=") || lower.starts_with("--startgroups="))
+        {
+            let mut groups = Vec::new();
+            push_group_tokens(&mut groups, val);
+            if groups.is_empty() {
+                return Err(CliError("--start-groups 需要至少一个非空配置组名".into()));
+            }
+            set_startup_action(&mut out, StartupAction::StartGroups(groups))?;
+        } else if !arg.starts_with('-') {
+            has_positional = true;
+        }
+    }
+    Ok(out)
+}
+
+fn parse_cli_args() -> Result<CliArgs, CliError> {
+    parse_cli_args_from(std::env::args().skip(1))
 }
 
 enum SlintBackendDecision {
@@ -173,19 +323,14 @@ fn configure_slint_backend(force_software: bool, configured_mode: &str) -> Slint
     } else {
         match configured_mode.trim().to_ascii_lowercase().as_str() {
             "cpu" => ("winit-skia-software", "配置 ui_render_mode=cpu"),
-            "gpu" => ("winit-skia", "配置 ui_render_mode=gpu"),
             "auto" if is_remote => (
                 "winit-skia-software",
                 "配置 ui_render_mode=auto 且检测到 RDP 远程会话",
             ),
             "auto" => ("winit-skia", "配置 ui_render_mode=auto 且为本地会话"),
-            _ if is_remote => (
-                "winit-skia-software",
-                "ui_render_mode 值无效，回退自动策略（RDP 远程会话 -> CPU）",
-            ),
             _ => (
-                "winit-skia",
-                "ui_render_mode 值无效，回退自动策略（本地会话 -> GPU）",
+                "winit-skia-software",
+                "ui_render_mode 值无效或已移除，回退默认 CPU 软件渲染",
             ),
         }
     };
@@ -221,13 +366,32 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    let cli = parse_cli_args();
+    let cli = match parse_cli_args() {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let _ = attach_parent_console();
+            eprintln!("参数错误: {err}\n使用 --help 查看用法。");
+            std::process::exit(2);
+        }
+    };
+    if cli.show_help {
+        show_cli_help();
+        return;
+    }
+    let is_automation_cli = cli.startup_action.is_some() || cli.exit_after;
     config_store::init_data_dir(cli.profile.as_deref(), cli.data_dir.as_deref());
     let mutex_name = single_instance_mutex_name(&config_store::data_root());
     let (_single_instance, single_instance_err) =
         match acquire_single_instance_mutex(&mutex_name) {
             SingleInstanceResult::Acquired(guard) => (Some(guard), None),
             SingleInstanceResult::AlreadyExists => {
+                if is_automation_cli {
+                    let _ = attach_parent_console();
+                    eprintln!(
+                        "当前数据目录已有 BetterGI-RS 实例在运行中，自动化启动已退出。如需多开，请传入不同的 --profile 或 --data-dir 参数。"
+                    );
+                    std::process::exit(1);
+                }
                 unsafe {
                     let _ = MessageBoxW(
                         None,
@@ -301,7 +465,25 @@ fn main() {
         logging::log_dir_path().display()
     );
 
-    let core_handle = spawn_core_actor(core_endpoint, initial_snapshot, persisted_config_path);
+    let startup_request = StartupRequest {
+        action: cli.startup_action,
+        exit_after: cli.exit_after,
+    };
+    let quit_flag = Arc::new(AtomicBool::new(false));
+    let quit_flag_core = quit_flag.clone();
+    let quit_fn: Box<dyn FnOnce() + Send> = Box::new(move || {
+        quit_flag_core.store(true, Ordering::Release);
+        let _ = slint::invoke_from_event_loop(|| {
+            let _ = slint::quit_event_loop();
+        });
+    });
+    let core_handle = spawn_core_actor(
+        core_endpoint,
+        initial_snapshot,
+        persisted_config_path,
+        startup_request,
+        quit_fn,
+    );
 
     let start_minimized = cli.start_minimized;
     let hicon_raw = Arc::new(AtomicIsize::new(0));
@@ -432,7 +614,9 @@ fn main() {
         host.show();
     }
 
-    if let Err(err) = slint::run_event_loop_until_quit() {
+    if !quit_flag.load(Ordering::Acquire)
+        && let Err(err) = slint::run_event_loop_until_quit()
+    {
         tracing::error!("Slint 事件循环异常退出: {err}");
     }
 
@@ -946,6 +1130,105 @@ mod mask_hud_tests {
         let b = single_instance_mutex_name(std::path::Path::new(r"D:\bgi\profiles\acc2"));
         assert_eq!(a1, a2);
         assert_ne!(a1, b);
+    }
+
+    fn parse(args: &[&str]) -> Result<CliArgs, CliError> {
+        parse_cli_args_from(args.iter().map(|s| (*s).to_string()))
+    }
+
+    #[test]
+    fn parse_cli_args_supports_help_and_existing_flags() {
+        let h = parse(&["--help"]).unwrap();
+        assert!(h.show_help);
+        let hs = parse(&["-h", "--unknown"]).unwrap();
+        assert!(hs.show_help);
+
+        let full = parse(&[
+            "--minimized",
+            "--software-ui",
+            "--profile=acc1",
+            "--data-dir",
+            r"D:\data",
+            "--exit-after",
+        ])
+        .unwrap();
+        assert!(full.start_minimized);
+        assert!(full.software_ui);
+        assert_eq!(full.profile.as_deref(), Some("acc1"));
+        assert_eq!(full.data_dir.as_deref(), Some(r"D:\data"));
+        assert!(full.exit_after);
+        assert!(full.startup_action.is_none());
+    }
+
+    #[test]
+    fn parse_cli_args_supports_start_and_one_dragon_aliases() {
+        for raw in ["--start", "start", "START", "bettergi://start"] {
+            let parsed = parse(&[raw, "--minimized"]).unwrap();
+            assert_eq!(parsed.startup_action, Some(StartupAction::StartCapture), "{raw}");
+            assert!(parsed.start_minimized);
+        }
+
+        // 不吞掉后续 --flag
+        let od_no_cfg = parse(&["--start-one-dragon", "--minimized"]).unwrap();
+        assert_eq!(
+            od_no_cfg.startup_action,
+            Some(StartupAction::StartOneDragon { config_name: None })
+        );
+        assert!(od_no_cfg.start_minimized);
+
+        let od_alias = parse(&["startOneDragon", "每日配置", "--profile", "p1"]).unwrap();
+        assert_eq!(
+            od_alias.startup_action,
+            Some(StartupAction::StartOneDragon {
+                config_name: Some("每日配置".into()),
+            })
+        );
+        assert_eq!(od_alias.profile.as_deref(), Some("p1"));
+
+        let od_eq = parse(&["--startOneDragon=周常"]).unwrap();
+        assert_eq!(
+            od_eq.startup_action,
+            Some(StartupAction::StartOneDragon {
+                config_name: Some("周常".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_cli_args_supports_start_groups_space_comma_and_dedup() {
+        let space = parse(&["--startGroups", "日常", "挖矿", "日常", "--exit-after"]).unwrap();
+        assert_eq!(
+            space.startup_action,
+            Some(StartupAction::StartGroups(vec!["日常".into(), "挖矿".into()]))
+        );
+        assert!(space.exit_after);
+
+        let comma = parse(&["--start-groups=日常, 挖矿,采集,日常", "--minimized"]).unwrap();
+        assert_eq!(
+            comma.startup_action,
+            Some(StartupAction::StartGroups(vec![
+                "日常".into(),
+                "挖矿".into(),
+                "采集".into(),
+            ]))
+        );
+        assert!(comma.start_minimized);
+
+        let mixed = parse(&["--start-groups", "a,b", "c", "--profile", "alt"]).unwrap();
+        assert_eq!(
+            mixed.startup_action,
+            Some(StartupAction::StartGroups(vec!["a".into(), "b".into(), "c".into()]))
+        );
+        assert_eq!(mixed.profile.as_deref(), Some("alt"));
+    }
+
+    #[test]
+    fn parse_cli_args_rejects_empty_groups_and_conflicting_actions() {
+        assert!(parse(&["--start-groups"]).is_err());
+        assert!(parse(&["--start-groups", "--minimized"]).is_err());
+        assert!(parse(&["--start-groups=,,  "]).is_err());
+        assert!(parse(&["--start", "--start-one-dragon"]).is_err());
+        assert!(parse(&["startOneDragon", "--start-groups", "日常"]).is_err());
     }
 }
 mod script_host;

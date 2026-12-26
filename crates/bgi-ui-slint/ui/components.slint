@@ -69,8 +69,7 @@ export component BgiButton inherits Rectangle {
                                             root.variant == ButtonVariant.ghost-danger ? Theme.text-red :
                                             (root.is-neutral ? Theme.text-primary : Theme.text-on-accent);
     private property <color> fg-color: (!root.enabled) ? Theme.text-disabled :
-                                       root.loading ? root.base-fg-color.with-alpha(0.72) :
-                                       root.muted ? root.base-fg-color.with-alpha(0.70) :
+                                       root.muted ? root.base-fg-color.with-alpha(0.72) :
                                        root.base-fg-color;
     private property <color> base-bg-color: !root.enabled ? (root.is-ghost-like ? transparent : Theme.bg-input-disabled) :
                                             root.variant == ButtonVariant.primary      ? (touch.has-hover ? Theme.accent-blue-hover : Theme.accent-blue) :
@@ -80,6 +79,15 @@ export component BgiButton inherits Rectangle {
                                             root.variant == ButtonVariant.ghost-danger ? (touch.has-hover ? Theme.soft-red : transparent) :
                                             root.variant == ButtonVariant.ghost        ? (touch.has-hover ? Theme.bg-hover : transparent) :
                                             (touch.has-hover ? Theme.bg-subtle-btn-hover : Theme.bg-subtle-btn);
+    private property <color> loading-bg-color: root.variant == ButtonVariant.primary   ? Theme.accent-blue-hover :
+                                               root.variant == ButtonVariant.success   ? Theme.accent-green-hover :
+                                               root.variant == ButtonVariant.danger    ? Theme.accent-red-hover :
+                                               root.variant == ButtonVariant.soft-blue ? Theme.soft-blue :
+                                               root.base-bg-color;
+    private property <color> pressed-bg-color: root.variant == ButtonVariant.ghost        ? Theme.bg-hover.darker(Theme.dark ? 0.14 : 0.06) :
+                                               root.variant == ButtonVariant.ghost-danger ? Theme.soft-red.darker(Theme.dark ? 0.16 : 0.08) :
+                                               root.variant == ButtonVariant.soft-blue    ? Theme.soft-blue-hover.darker(Theme.dark ? 0.12 : 0.06) :
+                                               root.base-bg-color.darker(Theme.dark ? 0.14 : 0.08);
 
     height: root.compact ? 28px : 32px;
     min-width: root.label == "" ? (root.compact ? 28px : 32px) : (root.compact ? 50px : 68px);
@@ -95,10 +103,9 @@ export component BgiButton inherits Rectangle {
                       root.variant == ButtonVariant.soft-blue ? (touch.has-hover && root.interactive ? Theme.accent-sky : Theme.border-soft-blue) :
                       root.variant == ButtonVariant.ghost-danger ? Theme.toast-border-error :
                       (touch.has-hover && root.interactive ? Theme.accent-sky : Theme.border-strong);
-        background: root.loading ? root.base-bg-color.with-alpha(0.72) :
-                    (touch.pressed && root.interactive) ? root.base-bg-color.with-alpha(0.82) :
+        background: root.loading ? root.loading-bg-color :
+                    (touch.pressed && root.interactive) ? root.pressed-bg-color :
                     root.base-bg-color;
-
         animate background { duration: Theme.anim-fast; }
         animate border-color { duration: Theme.anim-fast; }
     }
@@ -117,12 +124,14 @@ export component BgiButton inherits Rectangle {
         }
 
         if root.label != "" : Text {
-            text: root.loading ? (root.label + "...") : root.label;
+            min-width: 0px;
+            text: root.loading ? (root.label + "…") : root.label;
             font-size: root.compact ? Theme.font-body : Theme.font-ui;
             font-weight: root.is-neutral ? 500 : 600;
             color: root.fg-color;
             vertical-alignment: center;
             horizontal-alignment: center;
+            overflow: elide;
         }
     }
 
@@ -179,6 +188,7 @@ export component BgiCard inherits Rectangle {
     in property <string> subtitle: "";
     in property <bool> alt: false;
     in property <bool> flat: false;
+    in property <length> card-padding: 12px;
 
     background: transparent;
 
@@ -189,13 +199,13 @@ export component BgiCard inherits Rectangle {
         border-width: 1px;
         border-color: Theme.border-subtle;
         background: root.alt ? Theme.bg-card-alt : Theme.bg-card;
-        drop-shadow-blur: (Theme.dark || root.flat) ? 0px : 8px;
-        drop-shadow-offset-y: (Theme.dark || root.flat) ? 0px : 2px;
+        drop-shadow-blur: (Theme.dark || root.flat || root.alt) ? 0px : 8px;
+        drop-shadow-offset-y: (Theme.dark || root.flat || root.alt) ? 0px : 2px;
         drop-shadow-color: Theme.card-shadow;
     }
 
     VerticalLayout {
-        padding: 12px;
+        padding: root.card-padding;
         spacing: 8px;
 
         if root.title != "" : VerticalLayout {
@@ -205,6 +215,7 @@ export component BgiCard inherits Rectangle {
                 font-size: Theme.font-title;
                 font-weight: 600;
                 color: Theme.text-primary;
+                wrap: word-wrap;
             }
             if root.subtitle != "" : Text {
                 text: root.subtitle;
@@ -223,13 +234,14 @@ export component BgiCollapsibleCard inherits Rectangle {
     in property <string> subtitle: "";
     in-out property <bool> expanded: false;
     in property <bool> alt: false;
+    in property <bool> flat: false;
 
     border-radius: Theme.radius-card;
     border-width: 1px;
     border-color: Theme.border-subtle;
     background: root.alt ? Theme.bg-card-alt : Theme.bg-card;
-    drop-shadow-blur: Theme.dark ? 0px : 8px;
-    drop-shadow-offset-y: Theme.dark ? 0px : 2px;
+    drop-shadow-blur: (Theme.dark || root.flat || root.alt) ? 0px : 8px;
+    drop-shadow-offset-y: (Theme.dark || root.flat || root.alt) ? 0px : 2px;
     drop-shadow-color: Theme.card-shadow;
 
     VerticalLayout {
@@ -239,10 +251,11 @@ export component BgiCollapsibleCard inherits Rectangle {
 
         Rectangle {
             border-radius: Theme.radius-block;
-            background: header-touch.has-hover ? Theme.bg-hover : transparent;
+            background: header-touch.has-hover ? Theme.bg-row-hover : transparent;
             border-width: header-focus.has-focus ? 1.5px : 0px;
             border-color: Theme.accent-sky;
             height: Math.max(28px, header-layout.preferred-height);
+            animate background { duration: Theme.anim-fast; }
             accessible-role: button;
             accessible-label: root.title;
             accessible-expandable: true;
@@ -250,7 +263,7 @@ export component BgiCollapsibleCard inherits Rectangle {
 
             header-focus := FocusScope {
                 key-pressed(ev) => {
-                    if ev.text == Key.Return || ev.text == Key.Space {
+                    if ev.text == Key.Return || ev.text == Key.Space || ev.text == " " {
                         root.expanded = !root.expanded;
                         return accept;
                     }
@@ -266,8 +279,8 @@ export component BgiCollapsibleCard inherits Rectangle {
             header-layout := HorizontalLayout {
                 padding-left: 2px;
                 padding-right: 4px;
-                padding-top: 4px;
-                padding-bottom: 6px;
+                padding-top: 5px;
+                padding-bottom: 5px;
                 spacing: 8px;
 
                 BgiIcon {
@@ -279,6 +292,7 @@ export component BgiCollapsibleCard inherits Rectangle {
 
                 VerticalLayout {
                     horizontal-stretch: 1;
+                    min-width: 0px;
                     spacing: 2px;
                     alignment: center;
                     Text {
@@ -286,6 +300,7 @@ export component BgiCollapsibleCard inherits Rectangle {
                         font-size: Theme.font-title;
                         font-weight: 600;
                         color: Theme.text-primary;
+                        wrap: word-wrap;
                     }
                     if root.subtitle != "" : Text {
                         text: root.subtitle;
@@ -313,13 +328,16 @@ export component BgiCollapsibleCard inherits Rectangle {
 component BgiSwitchTrack inherits Rectangle {
     in property <bool> checked: false;
     in property <bool> enabled: true;
+    in property <bool> hovered: false;
 
     width: 34px;
     height: 18px;
     border-radius: 9px;
     border-width: root.enabled ? 0px : 1px;
     border-color: Theme.border-disabled;
-    background: !root.enabled ? Theme.bg-input-disabled : (root.checked ? Theme.accent-blue : Theme.border-strong);
+    background: !root.enabled ? Theme.bg-input-disabled :
+                root.checked ? (root.hovered ? Theme.accent-blue-hover : Theme.accent-blue) :
+                (root.hovered ? (Theme.dark ? Theme.border-strong.brighter(0.14) : Theme.border-strong.darker(0.10)) : Theme.border-strong);
     animate background { duration: Theme.anim-fast; }
 
     Rectangle {
@@ -358,6 +376,7 @@ export component BgiSwitch inherits Rectangle {
     BgiSwitchTrack {
         checked: root.checked;
         enabled: root.enabled;
+        hovered: sw-touch.has-hover && root.interactive;
     }
 
     sw-focus := FocusScope {
@@ -398,13 +417,14 @@ export component BgiToggleRow inherits Rectangle {
     background: transparent;
 
     Rectangle {
-        width: 100%;
+        x: -6px;
+        width: parent.width + 12px;
         height: 100%;
         border-radius: Theme.radius-block;
         background: !root.enabled ? Theme.bg-input-disabled : (touch.has-hover ? Theme.bg-row-hover : transparent);
-        animate background { duration: Theme.anim-fast; }
         border-width: row-focus.has-focus ? 1.5px : (!root.enabled ? 1px : 0px);
         border-color: row-focus.has-focus ? Theme.accent-sky : Theme.border-disabled;
+        animate background { duration: Theme.anim-fast; }
     }
 
     row-focus := FocusScope {
@@ -438,6 +458,7 @@ export component BgiToggleRow inherits Rectangle {
 
         VerticalLayout {
             horizontal-stretch: 1;
+            min-width: 0px;
             alignment: center;
             spacing: 2px;
             Text {
@@ -445,6 +466,7 @@ export component BgiToggleRow inherits Rectangle {
                 font-size: Theme.font-ui;
                 font-weight: 500;
                 color: root.enabled ? Theme.text-primary : Theme.text-disabled;
+                wrap: word-wrap;
             }
             if root.description != "" : Text {
                 text: root.description;
@@ -457,6 +479,7 @@ export component BgiToggleRow inherits Rectangle {
         BgiSwitchTrack {
             checked: root.checked;
             enabled: root.enabled;
+            hovered: touch.has-hover;
             y: (parent.height - self.height) / 2;
         }
     }
@@ -488,7 +511,7 @@ export component BgiInputRow inherits Rectangle {
                 text: root.label;
                 width: root.label-width;
                 font-size: Theme.font-ui;
-                color: Theme.text-secondary;
+                color: root.enabled ? Theme.text-secondary : Theme.text-disabled;
                 vertical-alignment: center;
                 overflow: elide;
             }
@@ -499,12 +522,12 @@ export component BgiInputRow inherits Rectangle {
                 max-width: root.input-width > 0px ? root.input-width : 10000px;
                 height: 30px;
                 border-radius: Theme.radius-block;
-                border-width: 1px;
-                border-color: Theme.border-strong;
+                border-width: input-edit.has-focus ? 1.5px : 1px;
+                border-color: input-edit.has-focus ? Theme.accent-sky : Theme.border-strong;
                 background: Theme.bg-input;
                 clip: true;
 
-                LineEdit {
+                input-edit := LineEdit {
                     x: -1px;
                     y: -1px;
                     width: parent.width + 2px;
@@ -548,11 +571,14 @@ export component BgiComboBox inherits Rectangle {
     in-out property <int> current-index <=> cb.current-index;
     in-out property <string> current-value <=> cb.current-value;
     in property <bool> enabled: true;
+    in property <string> a11y-label: "";
     callback selected(string);
 
+    accessible-role: groupbox;
+    accessible-label: root.a11y-label;
     border-radius: Theme.radius-block;
-    border-width: 1px;
-    border-color: root.enabled ? Theme.border-strong : Theme.border-disabled;
+    border-width: cb.has-focus ? 1.5px : 1px;
+    border-color: !root.enabled ? Theme.border-disabled : (cb.has-focus ? Theme.accent-sky : Theme.border-strong);
     background: root.enabled ? Theme.bg-input : Theme.bg-input-disabled;
     min-height: 30px;
     preferred-height: 30px;
@@ -575,6 +601,7 @@ export component BgiTextAreaRow inherits VerticalLayout {
     in property <string> placeholder: "";
     in property <length> area-height: 88px;
     in property <string> error-text: "";
+    in property <bool> enabled: true;
     callback edited(string);
 
     spacing: 4px;
@@ -583,21 +610,24 @@ export component BgiTextAreaRow inherits VerticalLayout {
         text: root.label;
         font-size: Theme.font-ui;
         font-weight: 500;
-        color: Theme.text-secondary;
+        color: root.enabled ? Theme.text-secondary : Theme.text-disabled;
     }
 
     Rectangle {
         height: root.area-height;
         border-radius: Theme.radius-block;
-        border-width: 1px;
-        border-color: root.error-text != "" ? Theme.accent-red : Theme.border-strong;
-        background: Theme.bg-input;
+        border-width: area-edit.has-focus ? 1.5px : 1px;
+        border-color: !root.enabled ? Theme.border-disabled :
+                      root.error-text != "" ? Theme.accent-red :
+                      area-edit.has-focus ? Theme.accent-sky : Theme.border-strong;
+        background: root.enabled ? Theme.bg-input : Theme.bg-input-disabled;
         clip: true;
 
-        TextEdit {
+        area-edit := TextEdit {
             width: 100%;
             height: 100%;
             text <=> root.text;
+            enabled: root.enabled;
             font-size: Theme.font-body;
             edited(val) => { root.edited(val); }
         }
@@ -608,7 +638,7 @@ export component BgiTextAreaRow inherits VerticalLayout {
             width: parent.width - 20px;
             text: root.placeholder;
             font-size: Theme.font-body;
-            color: Theme.text-muted;
+            color: root.enabled ? Theme.text-muted : Theme.text-disabled;
             wrap: word-wrap;
         }
     }
@@ -639,6 +669,7 @@ export component BgiProgressBar inherits Rectangle {
         height: 100%;
         border-radius: root.bar-height / 2;
         background: root.bar-color;
+        // Keep root.visible guard: avoid continuous CPU redraws when hidden with ratio < 0.
         x: (root.visible && root.ratio < 0.0) ? (parent.width * 1.35 * Math.mod(animation-tick() / 1600ms, 1.0) - parent.width * 0.35) : 0px;
         width: root.ratio < 0.0 ? parent.width * 0.35 : parent.width * root.clamp01(root.ratio);
         animate width { duration: Theme.anim-base; }
@@ -650,6 +681,7 @@ export component BgiEmptyState inherits Rectangle {
     in property <string> description: "";
     in property <IconName> icon-name: IconName.folder;
     in property <string> action-label: "";
+    in property <ButtonVariant> action-variant: ButtonVariant.primary;
     callback action-clicked();
 
     min-height: 120px;
@@ -668,7 +700,7 @@ export component BgiEmptyState inherits Rectangle {
                 width: 40px;
                 height: 40px;
                 border-radius: 20px;
-                background: Theme.bg-card;
+                background: Theme.bg-card-alt;
                 border-width: 1px;
                 border-color: Theme.border-subtle;
                 BgiIcon {
@@ -687,6 +719,7 @@ export component BgiEmptyState inherits Rectangle {
             font-weight: 600;
             color: Theme.text-primary;
             horizontal-alignment: center;
+            wrap: word-wrap;
         }
 
         if root.description != "" : Text {
@@ -698,10 +731,11 @@ export component BgiEmptyState inherits Rectangle {
         }
 
         if root.action-label != "" : HorizontalLayout {
+            padding-top: 4px;
             alignment: center;
             BgiButton {
                 label: root.action-label;
-                variant: ButtonVariant.primary;
+                variant: root.action-variant;
                 compact: true;
                 clicked => { root.action-clicked(); }
             }
@@ -715,6 +749,7 @@ export component BgiModal inherits Rectangle {
     in property <string> title: "";
     in property <string> a11y-label: "";
     in property <float> vertical-align-factor: 0.5;
+    in property <bool> show-close-button: false;
     callback dismissed();
 
     width: 100%;
@@ -729,11 +764,14 @@ export component BgiModal inherits Rectangle {
         accessible-role: groupbox;
         accessible-label: root.a11y-label != "" ? root.a11y-label : root.title;
         width: Math.min(parent.width - 48px, root.dialog-max-width);
-        height: root.card-height > 0px ? root.card-height : modal-card.preferred-height;
+        height: Math.min(parent.height - 32px, root.card-height > 0px ? root.card-height : modal-card.preferred-height);
         x: (parent.width - self.width) / 2;
-        y: Math.max(40px, (parent.height - self.height) * root.vertical-align-factor);
+        y: Math.max(16px, (parent.height - self.height) * root.vertical-align-factor);
         border-radius: Theme.radius-card;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
         background: Theme.bg-card;
+        clip: true;
         drop-shadow-blur: 24px;
         drop-shadow-offset-y: 8px;
         drop-shadow-color: Theme.modal-shadow;
@@ -745,7 +783,37 @@ export component BgiModal inherits Rectangle {
             width: 100%;
             height: root.card-height > 0px ? parent.height : self.preferred-height;
             flat: true;
-            title: root.title;
+            card-padding: 16px;
+            title: root.show-close-button ? "" : root.title;
+
+            if root.show-close-button && root.title != "" : VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: root.title;
+                        font-size: Theme.font-title;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    BgiButton {
+                        variant: ButtonVariant.ghost;
+                        compact: true;
+                        has-icon: true;
+                        icon-name: IconName.close;
+                        icon-size: 14px;
+                        tooltip: "关闭";
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.dismissed(); }
+                    }
+                }
+                Rectangle { height: 1px; background: Theme.border-divider; }
+            }
+
             @children
         }
     }
@@ -808,6 +876,8 @@ export component ConfirmDialog inherits Rectangle {
         }
     }
 
+    Rectangle { height: 1px; background: Theme.border-divider; }
+
     HorizontalLayout {
         spacing: 8px;
         alignment: end;
@@ -866,9 +936,7 @@ export component BgiSubTab inherits Rectangle {
         drop-shadow-blur: root.active ? 4px : 0px;
         drop-shadow-offset-y: root.active ? 1px : 0px;
         drop-shadow-color: Theme.shadow-seg-thumb;
-
         animate background { duration: Theme.anim-fast; }
-        animate border-color { duration: Theme.anim-fast; }
     }
 
     tab-focus := FocusScope {
@@ -957,8 +1025,7 @@ export component BgiDragHandle inherits Rectangle {
     border-radius: Theme.radius-sm;
     border-width: drag-focus.has-focus ? 1.5px : 0px;
     border-color: Theme.accent-sky;
-    private property <color> dot-color: (root.row-active || drag-focus.has-focus) ? Theme.text-secondary : Theme.text-muted.with-alpha(0.65);
-    animate dot-color { duration: Theme.anim-fast; }
+    private property <color> dot-color: (root.row-active || drag-focus.has-focus) ? Theme.text-secondary : Theme.text-muted.with-alpha(0.70);
 
     drag-focus := FocusScope {
         enabled: root.focusable;
@@ -987,9 +1054,16 @@ export component BgiDragHandle inherits Rectangle {
 
 export component BgiSearchInput inherits Rectangle {
     in-out property <string> text: "";
-    in property <string> placeholder: "搜索...";
+    in property <string> placeholder: "搜索…";
+    in property <bool> enabled: true;
+    out property <bool> input-focused: search-input.has-focus;
     callback edited(string);
     callback cleared();
+    callback accepted(string);
+
+    public function focus-input() {
+        search-input.focus();
+    }
 
     height: 30px;
     border-radius: Theme.radius-block;
@@ -997,26 +1071,40 @@ export component BgiSearchInput inherits Rectangle {
 
     HorizontalLayout {
         spacing: 4px;
-        LineEdit {
+        Rectangle {
             horizontal-stretch: 1;
             min-width: 0px;
             height: 30px;
-            text <=> root.text;
-            placeholder-text: root.placeholder;
-            edited(v) => { root.edited(v); }
+            border-radius: Theme.radius-block;
+            border-width: search-input.has-focus ? 1.5px : 1px;
+            border-color: !root.enabled ? Theme.border-disabled : (search-input.has-focus ? Theme.accent-sky : Theme.border-strong);
+            background: root.enabled ? Theme.bg-input : Theme.bg-input-disabled;
+            clip: true;
+
+            search-input := LineEdit {
+                x: -1px;
+                y: -1px;
+                width: parent.width + 2px;
+                height: parent.height + 2px;
+                text <=> root.text;
+                enabled: root.enabled;
+                placeholder-text: root.placeholder;
+                edited(v) => { root.edited(v); }
+                accepted(v) => { root.accepted(v); }
+            }
         }
         Rectangle {
             width: 26px;
             height: 30px;
             background: transparent;
-            if root.text != "" : BgiButton {
+            if root.text != "" && root.enabled : BgiButton {
                 width: 26px;
                 variant: ButtonVariant.ghost;
                 compact: true;
                 has-icon: true;
                 icon-name: IconName.close;
                 icon-size: 12px;
-                tooltip: "清空搜索词";
+                tooltip: "清空搜索";
                 y: (parent.height - self.height) / 2;
                 clicked => {
                     root.text = "";
@@ -1045,7 +1133,9 @@ export component BgiDropIndicator inherits Rectangle {
 export component BgiCheckbox inherits Rectangle {
     in-out property <bool> checked: false;
     in property <bool> enabled: true;
+    in property <bool> focusable: true;
     in property <string> a11y-label: "";
+    out property <bool> hovered: touch.has-hover;
     callback toggled(bool);
 
     width: 18px;
@@ -1054,16 +1144,29 @@ export component BgiCheckbox inherits Rectangle {
     background: !root.enabled ? Theme.bg-input-disabled :
                 root.checked ? Theme.accent-blue :
                 (touch.has-hover ? Theme.bg-hover : Theme.bg-input);
-    border-width: 1px;
-    border-color: !root.enabled ? Theme.border-disabled :
+    border-width: cb-focus.has-focus ? 1.5px : 1px;
+    border-color: cb-focus.has-focus ? Theme.accent-sky :
+                  !root.enabled ? Theme.border-disabled :
                   root.checked ? Theme.accent-blue :
                   (touch.has-hover ? Theme.border-strong : Theme.border-subtle);
     animate background { duration: Theme.anim-fast; }
+    animate border-color { duration: Theme.anim-fast; }
 
     accessible-role: checkbox;
     accessible-label: root.a11y-label;
     accessible-checked: root.checked;
     accessible-enabled: root.enabled;
+
+    cb-focus := FocusScope {
+        enabled: root.enabled && root.focusable;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space || event.text == " " {
+                root.toggled(!root.checked);
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     if root.checked : BgiIcon {
         name: IconName.check;

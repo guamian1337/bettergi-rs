@@ -262,4 +262,62 @@ mod tests {
         let parsed: CoreConfig = serde_json::from_value(value).unwrap();
         assert!(parsed.auto_pick_rec_only);
     }
+
+    #[test]
+    fn legacy_config_migrates_one_dragon_profiles_and_normalize_is_idempotent() {
+        let mut value = serde_json::to_value(CoreConfig::default()).unwrap();
+        value.as_object_mut().unwrap().remove("one_dragon_profiles");
+        value["one_dragon"]["profile_name"] = serde_json::json!("  日常A  ");
+        let mut cfg: CoreConfig = serde_json::from_value(value).unwrap();
+        assert!(cfg.one_dragon_profiles.is_empty());
+
+        cfg.normalize_one_dragon_profiles();
+        assert_eq!(cfg.one_dragon.profile_name, "日常A");
+        assert_eq!(cfg.one_dragon_profiles.len(), 1);
+        assert_eq!(cfg.one_dragon_profiles[0].profile_name, "日常A");
+
+        // 注入重复项与空白项，验证去重与同步幂等
+        let mut dup = cfg.one_dragon.clone();
+        dup.notify_on_complete = !dup.notify_on_complete;
+        let mut other = OneDragonConfig::default();
+        other.profile_name = "  周常B ".into();
+        let mut blank = OneDragonConfig::default();
+        blank.profile_name = "   ".into();
+        cfg.one_dragon_profiles = vec![dup, other, blank];
+        cfg.normalize_one_dragon_profiles();
+        let names: Vec<_> = cfg
+            .one_dragon_profiles
+            .iter()
+            .map(|p| p.profile_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["日常A", "周常B", "默认日常"]);
+        assert_eq!(
+            cfg.one_dragon_profiles[0].notify_on_complete,
+            cfg.one_dragon.notify_on_complete
+        );
+
+        let snapshot = cfg.one_dragon_profiles.clone();
+        cfg.normalize_one_dragon_profiles();
+        assert_eq!(cfg.one_dragon_profiles, snapshot);
+    }
+
+    #[test]
+    fn find_one_dragon_profile_matches_trimmed_name_and_falls_back_to_active() {
+        let mut cfg = CoreConfig::default();
+        let mut second = OneDragonConfig::default();
+        second.profile_name = "小号一条龙".into();
+        second.notify_on_complete = false;
+        cfg.one_dragon_profiles.push(second);
+
+        let found = cfg.find_one_dragon_profile("  小号一条龙  ").unwrap();
+        assert_eq!(found.profile_name, "小号一条龙");
+        assert!(!found.notify_on_complete);
+        assert!(cfg.find_one_dragon_profile("   ").is_none());
+        assert!(cfg.find_one_dragon_profile("不存在").is_none());
+
+        // 列表清空时仍能回退匹配当前激活方案
+        cfg.one_dragon_profiles.clear();
+        let fallback = cfg.find_one_dragon_profile("默认日常").unwrap();
+        assert_eq!(fallback.profile_name, "默认日常");
+    }
 }

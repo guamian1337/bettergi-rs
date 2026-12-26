@@ -241,12 +241,13 @@ pub fn load_config(path: &Path) -> Result<CoreConfig, String> {
     }
     let bytes = fs::read(path)
         .map_err(|error| format!("读取配置文件失败 ({}): {error}", path.display()))?;
-    let config: CoreConfig = serde_json::from_slice(&bytes)
+    let mut config: CoreConfig = serde_json::from_slice(&bytes)
         .map_err(|error| format!("解析配置文件失败 ({}): {error}", path.display()))?;
     config
         .task_limits
         .validate()
         .map_err(|error| format!("配置文件任务限制无效: {error}"))?;
+    config.normalize_one_dragon_profiles();
     Ok(config)
 }
 

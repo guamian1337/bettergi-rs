@@ -117,12 +117,12 @@ pub struct CoreConfig {
     pub auto_cook_stop_on_recover: bool,
     #[serde(default = "default_auto_cook_timeout")]
     pub auto_cook_timeout_ms: u64,
-    /// 界面渲染模式："auto"=本地 GPU (`winit-skia`) / RDP 远程会话 CPU (`winit-skia-software`)（默认），
-    /// "gpu"=强制 GPU (`winit-skia`)，"cpu"=强制 CPU 软件渲染 (`winit-skia-software`)。
+    /// 界面渲染模式："cpu"=强制 CPU 软件渲染 (`winit-skia-software`，默认)，
+    /// "auto"=本地 GPU (`winit-skia`) / RDP 远程会话 CPU (`winit-skia-software`)。
     /// 环境变量 `SLINT_BACKEND` 优先级高于此配置，修改后需重启生效。
     #[serde(default = "default_ui_render_mode")]
     pub ui_render_mode: String,
-    /// WGC 回读策略："auto"（默认低延迟 Sync），"sync"（始终同步 Map），
+    /// WGC 回读策略："sync"（始终同步 Map，默认低延迟），"auto"（自动低延迟 Sync），
     /// "pingpong"（始终 2 槽位双缓冲 ping-pong）。即时生效。
     #[serde(default = "default_wgc_readback_mode")]
     pub wgc_readback_mode: String,
@@ -138,8 +138,8 @@ pub struct CoreConfig {
     #[serde(default = "default_map_zoom_wheel_interval_ms")]
     pub map_zoom_wheel_interval_ms: u64,
     /// OpenCV 并行线程数：0=系统默认（自动），1=禁用并行线程池（单线程顺序执行，降低 ConcRT 自旋开销），
-    /// 2/4 或其他正整数=指定线程数（上限 64）。`cv::setNumThreads` 非线程安全，修改后需重启生效。
-    #[serde(default)]
+    /// 2/4 或其他正整数=指定线程数（默认 2，上限 64）。`cv::setNumThreads` 非线程安全，修改后需重启生效。
+    #[serde(default = "default_opencv_threads")]
     pub opencv_threads: i32,
     #[serde(default)]
     pub enable_e_skill_classify: bool,
@@ -167,6 +167,8 @@ pub struct CoreConfig {
     pub redeem_codes: UseRedeemCodeConfig,
     #[serde(default)]
     pub one_dragon: OneDragonConfig,
+    #[serde(default)]
+    pub one_dragon_profiles: Vec<OneDragonConfig>,
     #[serde(default)]
     pub map_mask: MapMaskConfig,
     #[serde(default)]
@@ -261,11 +263,11 @@ fn default_auto_cook_timeout() -> u64 {
 }
 
 fn default_ui_render_mode() -> String {
-    "auto".to_string()
+    "cpu".to_string()
 }
 
 fn default_wgc_readback_mode() -> String {
-    "auto".to_string()
+    "sync".to_string()
 }
 
 fn default_capture_delivery_mode() -> String {
@@ -280,10 +282,14 @@ fn default_map_zoom_wheel_interval_ms() -> u64 {
     15
 }
 
+fn default_opencv_threads() -> i32 {
+    2
+}
+
 impl Default for CoreConfig {
     fn default() -> Self {
         Self {
-            capture_mode: CaptureMode::BitBlt,
+            capture_mode: CaptureMode::Wgc,
             preferred_process: "YuanShen.exe".to_string(),
             preview_fps: 10,
             capture_only_no_render: false,
@@ -321,12 +327,12 @@ impl Default for CoreConfig {
             auto_cook_interval_ms: default_auto_cook_interval(),
             auto_cook_stop_on_recover: true,
             auto_cook_timeout_ms: default_auto_cook_timeout(),
-            ui_render_mode: "auto".to_string(),
-            wgc_readback_mode: "auto".to_string(),
+            ui_render_mode: default_ui_render_mode(),
+            wgc_readback_mode: default_wgc_readback_mode(),
             capture_delivery_mode: default_capture_delivery_mode(),
             ocr_backend: default_ocr_backend(),
             map_zoom_wheel_interval_ms: default_map_zoom_wheel_interval_ms(),
-            opencv_threads: 0,
+            opencv_threads: default_opencv_threads(),
             enable_e_skill_classify: false,
             task_limits: TaskLimitsConfig::default(),
             fishing_dry_run: true,
@@ -340,6 +346,7 @@ impl Default for CoreConfig {
             auto_stygian: AutoStygianConfig::default(),
             redeem_codes: UseRedeemCodeConfig::default(),
             one_dragon: OneDragonConfig::default(),
+            one_dragon_profiles: vec![OneDragonConfig::default()],
             map_mask: MapMaskConfig::default(),
             html_mask: HtmlMaskConfig::default(),
             pip_enabled: false,
@@ -391,5 +398,59 @@ impl CoreConfig {
         Self::default_hotkeys()
             .into_iter()
             .find(|b| b.action == action)
+    }
+
+    /// 规范化一条龙多配置方案列表（幂等）：
+    /// - 清理空方案名（回退 `"默认日常"`）；
+    /// - 列表为空时自动以 `self.one_dragon` 填充；
+    /// - 按方案名去重（保留首次出现项）；
+    /// - 确保 `self.one_dragon` 与列表中同名项一致（不在列表中则追加）。
+    pub fn normalize_one_dragon_profiles(&mut self) {
+        let trimmed_active = self.one_dragon.profile_name.trim();
+        self.one_dragon.profile_name = if trimmed_active.is_empty() {
+            "默认日常".to_string()
+        } else {
+            trimmed_active.to_string()
+        };
+
+        let mut deduped: Vec<OneDragonConfig> = Vec::new();
+        for mut profile in std::mem::take(&mut self.one_dragon_profiles) {
+            let trimmed = profile.profile_name.trim();
+            profile.profile_name = if trimmed.is_empty() {
+                "默认日常".to_string()
+            } else {
+                trimmed.to_string()
+            };
+            if !deduped
+                .iter()
+                .any(|existing| existing.profile_name == profile.profile_name)
+            {
+                deduped.push(profile);
+            }
+        }
+
+        if let Some(slot) = deduped
+            .iter_mut()
+            .find(|p| p.profile_name == self.one_dragon.profile_name)
+        {
+            *slot = self.one_dragon.clone();
+        } else {
+            deduped.push(self.one_dragon.clone());
+        }
+        self.one_dragon_profiles = deduped;
+    }
+
+    /// 按名称（忽略首尾空白）精确查找一条龙配置方案；列表未命中时再匹配当前激活方案。
+    pub fn find_one_dragon_profile(&self, name: &str) -> Option<&OneDragonConfig> {
+        let target = name.trim();
+        if target.is_empty() {
+            return None;
+        }
+        self.one_dragon_profiles
+            .iter()
+            .find(|p| p.profile_name.trim() == target)
+            .or_else(|| {
+                (self.one_dragon.profile_name.trim() == target).then_some(&self.one_dragon)
+            })
     }
 }

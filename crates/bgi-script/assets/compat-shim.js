@@ -334,6 +334,16 @@
     if (base.cols === undefined && typeof base.width === "number") base.cols = base.width;
     if (base.rows === undefined && typeof base.height === "number") base.rows = base.height;
     base.dispose = () => release(value);
+    base.empty = () => {
+      const cols = Number(base.cols ?? base.width ?? 0);
+      const rows = Number(base.rows ?? base.height ?? 0);
+      return cols <= 0 || rows <= 0;
+    };
+    base.get = (...args) => {
+      const row = args.length >= 3 ? Math.trunc(Number(args[1])) : Math.trunc(Number(args[0]));
+      const col = args.length >= 3 ? Math.trunc(Number(args[2])) : Math.trunc(Number(args[1]));
+      return sync("mat.get", [{ $handle: value.$handle, $kind: value.$kind }, row, col]);
+    };
     base.setTo = (scalar) =>
       sync("mat.setTo", [{ $handle: value.$handle, $kind: value.$kind }, scalar]);
     // C# ImageRegion.SrcMat：返回同一底层 Mat 句柄的只读视图，不重复释放。
@@ -346,6 +356,8 @@
           height: base.height,
           cols: base.cols ?? base.width ?? 0,
           rows: base.rows ?? base.height ?? 0,
+          empty: base.empty,
+          get: base.get,
           setTo: base.setTo,
           dispose: () => undefined,
         }),
@@ -516,6 +528,14 @@
   CvScalarCtor.All = (v) => CvScalarCtor(v, v, v, v);
   const CvScalar = ci(CvScalarCtor);
 
+  function CvVec3b(item0, item1, item2) {
+    return ci({
+      item0: Number(item0 || 0),
+      item1: Number(item1 || 0),
+      item2: Number(item2 || 0),
+    });
+  }
+
   function CvHierarchyIndex() {
     return ci({ next: -1, previous: -1, child: -1, parent: -1 });
   }
@@ -628,6 +648,7 @@
     Point2f: CvPoint,
     Size: CvSize,
     Scalar: CvScalar,
+    Vec3b: CvVec3b,
     Mat,
     HierarchyIndex: CvHierarchyIndex,
     ColorConversionCodes,
@@ -644,6 +665,7 @@
     Point2f: CvPoint,
     Size: CvSize,
     Scalar: CvScalar,
+    Vec3b: CvVec3b,
     Mat,
     HierarchyIndex: CvHierarchyIndex,
     ColorConversionCodes,
@@ -1292,7 +1314,19 @@
     settings: parseSettings(),
   };
   for (const [name, value] of Object.entries(exported)) {
-    globalThis[name] = value;
+    if (name === "settings") {
+      // 对齐 C# ClearScript engine.AddHostObject("settings", ...)：全局 settings 只读，
+      // 防止非严格经典脚本顶层 `var settings = JSON.parse(readTextSync("settings.json"))`
+      // 把宿主注入的用户配置覆写成 UI 控件 schema 数组。
+      Object.defineProperty(globalThis, "settings", {
+        value,
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      });
+    } else {
+      globalThis[name] = value;
+    }
   }
 
   // ---- 从 Rust HostModule 元数据自动绑定（单一事实来源，零双端手写漂移） ----

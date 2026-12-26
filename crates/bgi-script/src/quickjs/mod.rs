@@ -20,7 +20,10 @@ use module_loader::{
 
 use std::sync::Arc;
 
-use rquickjs::{AsyncContext, AsyncRuntime, Ctx, Function, Module, Value, promise::Promise};
+use rquickjs::{
+    AsyncContext, AsyncRuntime, Ctx, Function, Module, Value, context::EvalOptions,
+    promise::Promise,
+};
 
 use crate::engine::{Engine, ScriptOutcome, ScriptRun};
 use crate::error::ScriptError;
@@ -161,7 +164,12 @@ async fn run_quickjs(
             let promise: Promise = if use_module {
                 Module::evaluate(ctx.clone(), main_rel_posix.as_str(), source)?
             } else {
-                ctx.eval(source)?
+                // rquickjs 默认 strict: true，会导致直接 eval() 里的 function/var 声明
+                // 被限制在独立词法作用域内，破坏 BetterGI 经典脚本用 eval 加载 lib/*.js 的约定。
+                // 对齐 C# ClearScript 经典脚本非严格默认；显式写了 "use strict" 的脚本仍会自行启用。
+                let mut options = EvalOptions::default();
+                options.strict = false;
+                ctx.eval_with_options(source, options)?
             };
             let tx_ok = result_tx.clone();
             let tx_err = result_tx.clone();
@@ -189,8 +197,8 @@ async fn run_quickjs(
         rt.idle().await;
         drop(rt);
         return Err(ScriptError::Compile(match detail {
-            Some(m) => format!("脚本编译失败: {error}: {m}"),
-            None => format!("脚本编译失败: {error}"),
+            Some(m) => format!("{error}: {m}"),
+            None => format!("{error}"),
         }));
     }
 

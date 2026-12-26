@@ -178,6 +178,60 @@ fn unified_execution_records_dir(user_dir: &Path) -> PathBuf {
     user_dir.join("log").join("execution_records")
 }
 
+/// 判断名称是否为 Windows 保留设备名（忽略扩展名与大小写）。
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// 校验配置组名称是否可安全用作 Windows 文件名。
+pub fn validate_group_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("配置组名不能为空".into());
+    }
+    if name == "." || name.contains("..") {
+        return Err(format!("配置组名不能包含「..」或为「.」: {name}"));
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err(format!("配置组名不能以「.」或空格结尾: {name}"));
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0') || c.is_control())
+    {
+        return Err(format!("配置组名包含非法文件名字符: {name}"));
+    }
+    if is_windows_reserved_name(name) {
+        return Err(format!("配置组名不能使用系统保留名称: {name}"));
+    }
+    Ok(())
+}
+
 /// 配置组存储：每组一个 JSON，位于 `User/ScriptGroup/`；执行记录统一落在 `<root>/log/execution_records/`。
 #[derive(Debug)]
 pub struct GroupStore {

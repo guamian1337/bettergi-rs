@@ -185,7 +185,9 @@ pub(super) async fn handle_execution(
         }
         CoreCommand::StartOneDragon(cfg) => {
             let cfg = cfg.clone();
-            snapshot.config.one_dragon = cfg.clone();
+            if cfg.profile_name.trim() == snapshot.config.one_dragon.profile_name.trim() {
+                snapshot.config.one_dragon = cfg.clone();
+            }
             let assets_dir = PathBuf::from(&snapshot.config.assets_dir);
             let user_dir_clone = user_dir.clone();
             let domain_cfg = snapshot.config.auto_domain.clone();

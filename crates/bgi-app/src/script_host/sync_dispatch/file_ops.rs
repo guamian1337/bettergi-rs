@@ -29,13 +29,16 @@ impl CoreHostKernel {
                 if !path.is_dir() {
                     return Ok(Value::Array(Vec::new()));
                 }
+                let canonical_root = std::fs::canonicalize(&self.project_dir)
+                    .unwrap_or_else(|_| self.project_dir.clone());
                 let mut files: Vec<String> = Vec::new();
                 let mut dirs: Vec<String> = Vec::new();
                 for entry in std::fs::read_dir(&path).map_err(|e| HostError::Io(e.to_string()))? {
                     let entry = entry.map_err(|e| HostError::Io(e.to_string()))?;
                     let full = entry.path();
                     let relative = full
-                        .strip_prefix(&self.project_dir)
+                        .strip_prefix(&canonical_root)
+                        .or_else(|_| full.strip_prefix(&self.project_dir))
                         .map_err(|_| HostError::Io(format!("目录项越界: {}", full.display())))?;
                     // C# LimitedFile.ReadPathSync 用 Path.GetRelativePath（Windows 下反斜杠分隔）
                     // 且先文件后目录；脚本按反斜杠比较路径、split('\\') 取文件名，保持一致。

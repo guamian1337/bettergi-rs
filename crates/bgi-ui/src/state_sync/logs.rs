@@ -168,6 +168,12 @@ pub(crate) fn sync_logs_to_window(w: &AppWindow, st: &mut UiState, force: bool) 
     let logs_store = w.global::<LogsStore>();
     set_if_changed!(
         logs_store,
+        get_log_total_count,
+        set_log_total_count,
+        i32::try_from(st.logs.len()).unwrap_or(i32::MAX)
+    );
+    set_if_changed!(
+        logs_store,
         get_log_dropped_count,
         set_log_dropped_count,
         i32::try_from(dropped).unwrap_or(i32::MAX)

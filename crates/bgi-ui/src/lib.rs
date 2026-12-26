@@ -22,6 +22,7 @@ const MAX_LOGS: usize = MAX_LOG_HISTORY;
 const MAX_EVENTS_PER_TICK: usize = 64;
 const MAX_RAW_KEY_HISTORY: usize = 32;
 const TOAST_TTL_NORMAL: Duration = Duration::from_secs(3);
+const TOAST_TTL_ACTION: Duration = Duration::from_secs(6);
 const TOAST_TTL_ERROR: Duration = Duration::from_secs(7);
 const TOAST_ERROR_PROTECT: Duration = Duration::from_secs(3);
 
@@ -68,6 +69,7 @@ impl NavTab {
 #[derive(Debug, Clone)]
 pub(crate) enum PendingConfirmAction {
     DeleteGroup { name: String },
+    DeleteOneDragonProfile { name: String },
     ResetRepo,
     ResetAllHotkeys,
     ArtifactSalvageExecute { max_star: u8 },
@@ -103,7 +105,13 @@ pub(crate) struct SettingsEditModal {
 pub(crate) enum PendingCommandMeta {
     None,
     CapturerToggle,
+    SelectGroupOnOk(String),
     RepoPaths(Vec<String>),
+    RepoSubscribeToGroup {
+        paths: Vec<String>,
+        group: String,
+        count: usize,
+    },
     RenameGroup { old_name: String, new_name: String },
 }
 
@@ -112,15 +120,131 @@ const PENDING_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) struct PendingReply {
     pub label: String,
     pub silent_on_ok: bool,
+    pub ok_toast: Option<String>,
     pub meta: PendingCommandMeta,
     pub sent_at: Instant,
     pub rx: oneshot::Receiver<Result<(), String>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ToastAction {
+    RepoAddedToGroup { group: String },
+}
+
+impl ToastAction {
+    pub(crate) fn primary_label(&self) -> &'static str {
+        match self {
+            Self::RepoAddedToGroup { .. } => "去查看",
+        }
+    }
+
+    pub(crate) fn secondary_label(&self) -> &'static str {
+        match self {
+            Self::RepoAddedToGroup { .. } => "立即运行",
+        }
+    }
+}
+
 pub(crate) struct StatusToast {
     pub(crate) text: String,
     pub(crate) is_error: bool,
+    pub(crate) action: Option<ToastAction>,
     pub(crate) created_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct AddProjectKey {
+    pub tab: i32,
+    pub id: String,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct AddProjectSelection {
+    order: Vec<AddProjectKey>,
+    by_tab: [HashSet<String>; 4],
+}
+
+impl AddProjectSelection {
+    pub(crate) fn contains(&self, tab: i32, id: &str) -> bool {
+        usize::try_from(tab)
+            .ok()
+            .and_then(|t| self.by_tab.get(t))
+            .is_some_and(|set| set.contains(id))
+    }
+
+    pub(crate) fn insert(&mut self, tab: i32, id: impl Into<String>) -> bool {
+        let Ok(t) = usize::try_from(tab) else {
+            return false;
+        };
+        let Some(set) = self.by_tab.get_mut(t) else {
+            return false;
+        };
+        let id = id.into();
+        if set.insert(id.clone()) {
+            self.order.push(AddProjectKey { tab, id });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn remove(&mut self, tab: i32, id: &str) -> bool {
+        let Ok(t) = usize::try_from(tab) else {
+            return false;
+        };
+        let Some(set) = self.by_tab.get_mut(t) else {
+            return false;
+        };
+        if set.remove(id) {
+            self.order.retain(|k| k.tab != tab || k.id != id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.order.clear();
+        for set in &mut self.by_tab {
+            set.clear();
+        }
+    }
+
+    pub(crate) fn drain_ordered(&mut self) -> Vec<AddProjectKey> {
+        for set in &mut self.by_tab {
+            set.clear();
+        }
+        std::mem::take(&mut self.order)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tab_count(&self, tab: i32) -> usize {
+        usize::try_from(tab)
+            .ok()
+            .and_then(|t| self.by_tab.get(t))
+            .map_or(0, HashSet::len)
+    }
+
+    pub(crate) fn tab_counts(&self) -> [i32; 4] {
+        [
+            self.by_tab[0].len() as i32,
+            self.by_tab[1].len() as i32,
+            self.by_tab[2].len() as i32,
+            self.by_tab[3].len() as i32,
+        ]
+    }
+
+    pub(crate) fn ordered(&self) -> &[AddProjectKey] {
+        &self.order
+    }
 }
 
 pub(crate) struct UiState {
@@ -163,8 +287,12 @@ pub(crate) struct UiState {
     pub repo_pending_version: u64,
     pub selected_repo_paths: HashSet<String>,
     pub repo_selection_version: u64,
-    pub add_project_selected: HashSet<String>,
+    pub add_project_selected: AddProjectSelection,
     pub add_project_modal_tab: i32,
+    pub add_project_target_group: String,
+    pub add_project_only_unadded: bool,
+    pub add_project_expanded_dirs: HashSet<String>,
+    pub add_project_filter_due_at: Option<Instant>,
     pub last_logs_key: Option<state_sync::LogsFilterKey>,
     pub log_filter_due_at: Option<Instant>,
     pub dropped_log_events: u64,
@@ -220,8 +348,12 @@ impl UiState {
             repo_pending_version: 0,
             selected_repo_paths: HashSet::new(),
             repo_selection_version: 0,
-            add_project_selected: HashSet::new(),
+            add_project_selected: AddProjectSelection::default(),
             add_project_modal_tab: 0,
+            add_project_target_group: String::new(),
+            add_project_only_unadded: false,
+            add_project_expanded_dirs: HashSet::new(),
+            add_project_filter_due_at: None,
             last_logs_key: None,
             log_filter_due_at: None,
             dropped_log_events: 0,
@@ -236,11 +368,29 @@ impl UiState {
     }
 
     pub(crate) fn send_cmd(&mut self, label: impl Into<String>, cmd: CoreCommand) {
-        self.send_cmd_inner(label, cmd, false);
+        self.send_cmd_inner(label, cmd, false, None, None);
     }
 
     pub(crate) fn send_cmd_silent(&mut self, label: impl Into<String>, cmd: CoreCommand) {
-        self.send_cmd_inner(label, cmd, true);
+        self.send_cmd_inner(label, cmd, true, None, None);
+    }
+
+    pub(crate) fn send_cmd_with_ok_toast(
+        &mut self,
+        label: impl Into<String>,
+        cmd: CoreCommand,
+        ok_toast: impl Into<String>,
+    ) {
+        self.send_cmd_inner(label, cmd, false, Some(ok_toast.into()), None);
+    }
+
+    pub(crate) fn send_cmd_select_group_on_ok(
+        &mut self,
+        label: impl Into<String>,
+        cmd: CoreCommand,
+        group: String,
+    ) {
+        self.send_cmd_inner(label, cmd, false, None, Some(PendingCommandMeta::SelectGroupOnOk(group)));
     }
 
     fn clear_pending_repo_paths(&mut self, paths: &[String]) {
@@ -258,7 +408,15 @@ impl UiState {
     fn finish_pending_meta(&mut self, meta: PendingCommandMeta, succeeded: bool) {
         match meta {
             PendingCommandMeta::CapturerToggle => self.capturer_starting = false,
-            PendingCommandMeta::RepoPaths(paths) => self.clear_pending_repo_paths(&paths),
+            PendingCommandMeta::SelectGroupOnOk(name) => {
+                if succeeded {
+                    self.selected_group_name = name;
+                }
+            }
+            PendingCommandMeta::RepoPaths(paths)
+            | PendingCommandMeta::RepoSubscribeToGroup { paths, .. } => {
+                self.clear_pending_repo_paths(&paths);
+            }
             PendingCommandMeta::RenameGroup { old_name, new_name } => {
                 if succeeded && self.selected_group_name == old_name {
                     self.selected_group_name = new_name;
@@ -268,35 +426,57 @@ impl UiState {
         }
     }
 
-    fn send_cmd_inner(&mut self, label: impl Into<String>, cmd: CoreCommand, silent_on_ok: bool) {
+    fn send_cmd_inner(
+        &mut self,
+        label: impl Into<String>,
+        cmd: CoreCommand,
+        silent_on_ok: bool,
+        ok_toast: Option<String>,
+        meta_override: Option<PendingCommandMeta>,
+    ) {
         let label = label.into();
-        let meta = match &cmd {
-            CoreCommand::SetCapturerActive(_) => {
-                PendingCommandMeta::CapturerToggle
-            }
-            CoreCommand::SubscribeRepoPaths { paths, .. }
-            | CoreCommand::UnsubscribeRepoPaths { paths, .. } => {
-                PendingCommandMeta::RepoPaths(paths.clone())
-            }
-            CoreCommand::RenameScriptGroup { old_name, new_name } => {
-                PendingCommandMeta::RenameGroup {
-                    old_name: old_name.clone(),
-                    new_name: new_name.clone(),
+        let meta = if let Some(m) = meta_override {
+            m
+        } else {
+            match &cmd {
+                CoreCommand::SetCapturerActive(_) => PendingCommandMeta::CapturerToggle,
+                CoreCommand::SubscribeRepoPaths {
+                    paths,
+                    add_to_group: Some(group),
+                } => PendingCommandMeta::RepoSubscribeToGroup {
+                    count: paths.len(),
+                    paths: paths.clone(),
+                    group: group.clone(),
+                },
+                CoreCommand::SubscribeRepoPaths {
+                    paths,
+                    add_to_group: None,
                 }
+                | CoreCommand::UnsubscribeRepoPaths { paths, .. } => {
+                    PendingCommandMeta::RepoPaths(paths.clone())
+                }
+                CoreCommand::RenameScriptGroup { old_name, new_name } => {
+                    PendingCommandMeta::RenameGroup {
+                        old_name: old_name.clone(),
+                        new_name: new_name.clone(),
+                    }
+                }
+                _ => PendingCommandMeta::None,
             }
-            _ => PendingCommandMeta::None,
         };
         match self.client.send_cmd(cmd) {
             Ok(rx) => self.pending_replies.push(PendingReply {
                 label,
                 silent_on_ok,
+                ok_toast,
                 meta,
                 sent_at: Instant::now(),
                 rx,
             }),
             Err(err) => {
                 self.finish_pending_meta(meta, false);
-                self.set_toast(format!("{label} 失败: {err}"), true);
+                tracing::error!(target: "bgi::ui", label = %label, error = %err, "command dispatch failed");
+                self.set_toast(format_command_error(&label, &err.to_string()), true);
             }
         }
     }
@@ -313,7 +493,28 @@ impl UiState {
         {
             return;
         }
-        self.status_toast = Some(StatusToast { text, is_error, created_at: Instant::now() });
+        self.status_toast = Some(StatusToast {
+            text,
+            is_error,
+            action: None,
+            created_at: Instant::now(),
+        });
+    }
+
+    pub(crate) fn set_toast_with_action(&mut self, msg: impl Into<String>, action: ToastAction) {
+        let text = msg.into();
+        if let Some(StatusToast { is_error: cur_is_err, created_at: ts, .. }) = &self.status_toast
+            && *cur_is_err
+            && ts.elapsed() < TOAST_ERROR_PROTECT
+        {
+            return;
+        }
+        self.status_toast = Some(StatusToast {
+            text,
+            is_error: false,
+            action: Some(action),
+            created_at: Instant::now(),
+        });
     }
 
     pub(crate) fn dismiss_toast(&mut self) {
@@ -325,36 +526,69 @@ impl UiState {
         let mut remaining = Vec::with_capacity(pending.len());
         for mut reply in pending {
             match reply.rx.try_recv() {
-                Ok(Ok(())) => {
-                    self.finish_pending_meta(reply.meta, true);
-                    if reply.silent_on_ok {
-                        self.auto_saved_until = Some(Instant::now() + Duration::from_secs(2));
-                    } else {
-                        self.set_toast(format!("{} 已完成", reply.label), false);
+                Ok(Ok(())) => match reply.meta {
+                    PendingCommandMeta::RepoSubscribeToGroup {
+                        paths,
+                        group,
+                        count,
+                    } => {
+                        self.clear_pending_repo_paths(&paths);
+                        if reply.silent_on_ok {
+                            self.auto_saved_until = Some(Instant::now() + Duration::from_secs(2));
+                        }
+                        self.set_toast_with_action(
+                            format!("已将 {count} 项加入自由清单「{group}」"),
+                            ToastAction::RepoAddedToGroup { group },
+                        );
                     }
-                }
+                    other => {
+                        self.finish_pending_meta(other, true);
+                        if let Some(msg) = reply.ok_toast {
+                            self.set_toast(msg, false);
+                        } else if reply.silent_on_ok {
+                            self.auto_saved_until = Some(Instant::now() + Duration::from_secs(2));
+                        } else {
+                            self.set_toast(format!("{}已完成", reply.label), false);
+                        }
+                    }
+                },
                 Ok(Err(err)) => {
                     self.finish_pending_meta(reply.meta, false);
-                    self.set_toast(format!("{} 失败: {err}", reply.label), true);
+                    tracing::error!(target: "bgi::ui", label = %reply.label, error = %err, "command execution failed");
+                    self.set_toast(format_command_error(&reply.label, &err), true);
                 }
                 Err(oneshot::error::TryRecvError::Empty) => {
                     if reply.sent_at.elapsed() >= PENDING_REPLY_TIMEOUT {
                         self.finish_pending_meta(reply.meta, false);
-                        self.set_toast(format!("{} 超时未响应", reply.label), true);
+                        self.set_toast(
+                            format!("{}超时未响应，请稍后重试或查看运行日志", reply.label),
+                            true,
+                        );
                     } else {
                         remaining.push(reply);
                     }
                 }
                 Err(oneshot::error::TryRecvError::Closed) => {
                     self.finish_pending_meta(reply.meta, false);
-                    self.set_toast(format!("{} 失败：后台通道已关闭", reply.label), true);
+                    self.set_toast(
+                        format!("{}失败：后台通道已关闭，请尝试重启应用", reply.label),
+                        true,
+                    );
                 }
             }
         }
         self.pending_replies = remaining;
-        if let Some(StatusToast { is_error: is_err, created_at: ts, .. }) = self.status_toast {
-            let ttl = if is_err {
+        if let Some(StatusToast {
+            is_error: is_err,
+            action,
+            created_at: ts,
+            ..
+        }) = &self.status_toast
+        {
+            let ttl = if *is_err {
                 TOAST_TTL_ERROR
+            } else if action.is_some() {
+                TOAST_TTL_ACTION
             } else {
                 TOAST_TTL_NORMAL
             };
@@ -382,7 +616,7 @@ impl UiState {
             match ev {
                 CoreEvent::Log(entry) => self.push_log(entry),
                 CoreEvent::HotkeyTriggered { action, combo } => {
-                    self.set_toast(format!("触发热键 [{}] -> {}", combo, action.label()), false);
+                    self.set_toast(format!("已触发快捷键「{combo}」：{}", action.label()), false);
                 }
                 CoreEvent::RawKeyObserved {
                     vk,
@@ -391,7 +625,7 @@ impl UiState {
                     ..
                 } => {
                     let state_str = if pressed { "按下" } else { "松开" };
-                    let line = format!("{combo} (VK 0x{vk:02X}) {state_str}");
+                    let line = format!("{combo}（VK 0x{vk:02X}）{state_str}");
                     if self.raw_keys.len() >= MAX_RAW_KEY_HISTORY {
                         self.raw_keys.pop_front();
                     }
@@ -555,6 +789,16 @@ impl BgiSlintController {
             let snap = st.last_snapshot.clone();
             state_sync::sync_js_scripts_to_window(window, &mut st, &snap, false);
         }
+        let add_project_debounce_due = st
+            .add_project_filter_due_at
+            .is_some_and(|due| Instant::now() >= due);
+        if add_project_debounce_due {
+            st.add_project_filter_due_at = None;
+            if window.global::<ModalStore>().get_add_project_modal_open() {
+                let snap = st.last_snapshot.clone();
+                state_sync::sync_add_project_modal_items(window, &st, &snap);
+            }
+        }
         let log_debounce_due = st
             .log_filter_due_at
             .is_some_and(|due| Instant::now() >= due);
@@ -602,11 +846,19 @@ impl BgiSlintController {
         set_if_changed!(shell, get_auto_saved_visible, set_auto_saved_visible, auto_saved_visible);
 
         if let Some(toast) = &st.status_toast {
+            let (action_label, secondary_label) = match &toast.action {
+                Some(action) => (action.primary_label(), action.secondary_label()),
+                None => ("", ""),
+            };
             set_str_if_changed!(shell, get_toast_text, set_toast_text, toast.text.as_str());
             set_if_changed!(shell, get_toast_is_error, set_toast_is_error, toast.is_error);
+            set_str_if_changed!(shell, get_toast_action_label, set_toast_action_label, action_label);
+            set_str_if_changed!(shell, get_toast_secondary_label, set_toast_secondary_label, secondary_label);
         } else if !shell.get_toast_text().is_empty() {
             shell.set_toast_text(SharedString::new());
             set_if_changed!(shell, get_toast_is_error, set_toast_is_error, false);
+            set_str_if_changed!(shell, get_toast_action_label, set_toast_action_label, "");
+            set_str_if_changed!(shell, get_toast_secondary_label, set_toast_secondary_label, "");
         }
 
         st.last_snapshot.pip_active
@@ -640,7 +892,26 @@ impl BgiSlintController {
             callbacks::warn_reentrant_borrow("controller.import_dropped_files");
             return;
         };
-        st.send_cmd("拖入路线文件", CoreCommand::ImportPathingFiles { paths });
+        st.send_cmd("导入拖入路线", CoreCommand::ImportPathingFiles { paths });
+    }
+}
+
+pub(crate) fn format_command_error(label: &str, raw_err: &str) -> String {
+    let trimmed = raw_err.trim();
+    if trimmed.is_empty() {
+        return format!("{label}失败，请查看运行日志");
+    }
+    let mut lines = trimmed.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first_line = lines.next().unwrap_or(trimmed);
+    let has_more_lines = lines.next().is_some();
+    let max_chars = 100;
+    let char_count = first_line.chars().count();
+    if has_more_lines || char_count > max_chars {
+        let shortened: String = first_line.chars().take(max_chars).collect();
+        let ellipsis = if char_count > max_chars { "…" } else { "" };
+        format!("{label}失败：{shortened}{ellipsis}（详情见运行日志）")
+    } else {
+        format!("{label}失败：{first_line}")
     }
 }
 
@@ -723,6 +994,7 @@ mod tests {
         st.pending_replies.push(PendingReply {
             label: "订阅资源".to_string(),
             silent_on_ok: false,
+            ok_toast: None,
             meta: PendingCommandMeta::RepoPaths(vec!["js/demo".to_string()]),
             sent_at: Instant::now(),
             rx,
@@ -751,6 +1023,7 @@ mod tests {
         st.pending_replies.push(PendingReply {
             label: "更新订阅".to_string(),
             silent_on_ok: false,
+            ok_toast: None,
             meta: PendingCommandMeta::RepoPaths(vec!["pathing/a.json".to_string()]),
             sent_at: Instant::now() - Duration::from_secs(35),
             rx,
@@ -774,6 +1047,7 @@ mod tests {
         st.pending_replies.push(PendingReply {
             label: "保存设置".to_string(),
             silent_on_ok: true,
+            ok_toast: None,
             meta: PendingCommandMeta::None,
             sent_at: Instant::now(),
             rx: rx_ok,
@@ -790,6 +1064,7 @@ mod tests {
         st.pending_replies.push(PendingReply {
             label: "启动抓屏".to_string(),
             silent_on_ok: false,
+            ok_toast: None,
             meta: PendingCommandMeta::CapturerToggle,
             sent_at: Instant::now(),
             rx: rx_closed,
@@ -903,5 +1178,143 @@ mod tests {
         hook(true);
         assert_eq!(*called_with.borrow(), Some(true));
         assert!(state.borrow().status_toast.is_some());
+    }
+
+    #[test]
+    fn poll_replies_repo_subscribe_to_group_sets_action_toast_and_clears_on_error() {
+        let (client, _disp, _core) = create_control_bus(UiSnapshot::default());
+        let mut st = UiState::new(client);
+
+        // Success with silent_on_ok still surfaces actionable toast ("去查看" / "立即运行")
+        let (tx_ok, rx_ok) = oneshot::channel();
+        st.pending_repo_paths.insert("pathing/a.json".to_string());
+        st.pending_repo_paths.insert("pathing/b.json".to_string());
+        st.pending_replies.push(PendingReply {
+            label: "批量订阅".to_string(),
+            silent_on_ok: true,
+            ok_toast: None,
+            meta: PendingCommandMeta::RepoSubscribeToGroup {
+                paths: vec!["pathing/a.json".to_string(), "pathing/b.json".to_string()],
+                group: "挖矿路线".to_string(),
+                count: 2,
+            },
+            sent_at: Instant::now(),
+            rx: rx_ok,
+        });
+        let _ = tx_ok.send(Ok(()));
+        st.poll_replies();
+
+        assert!(st.pending_repo_paths.is_empty());
+        assert!(st.auto_saved_until.is_some());
+        let toast = st.status_toast.as_ref().expect("action toast present");
+        assert!(!toast.is_error);
+        assert_eq!(toast.text, "已将 2 项加入自由清单「挖矿路线」");
+        assert_eq!(
+            toast.action,
+            Some(ToastAction::RepoAddedToGroup {
+                group: "挖矿路线".to_string(),
+            })
+        );
+        let action = toast.action.as_ref().unwrap();
+        assert_eq!(action.primary_label(), "去查看");
+        assert_eq!(action.secondary_label(), "立即运行");
+
+        // Error clears pending_repo_paths and sets error toast without action buttons
+        let (tx_err, rx_err) = oneshot::channel();
+        st.pending_repo_paths.insert("js/demo".to_string());
+        st.pending_replies.push(PendingReply {
+            label: "订阅并加入合集".to_string(),
+            silent_on_ok: true,
+            ok_toast: None,
+            meta: PendingCommandMeta::RepoSubscribeToGroup {
+                paths: vec!["js/demo".to_string()],
+                group: "日常清单".to_string(),
+                count: 1,
+            },
+            sent_at: Instant::now(),
+            rx: rx_err,
+        });
+        let _ = tx_err.send(Err("下载失败".to_string()));
+        st.poll_replies();
+
+        assert!(st.pending_repo_paths.is_empty());
+        let err_toast = st.status_toast.as_ref().expect("error toast present");
+        assert!(err_toast.is_error);
+        assert!(err_toast.action.is_none());
+        assert!(err_toast.text.contains("下载失败"));
+    }
+
+    #[test]
+    fn format_command_error_keeps_short_detail_and_compacts_multiline_errors() {
+        assert_eq!(
+            format_command_error("导出诊断包", "   "),
+            "导出诊断包失败，请查看运行日志"
+        );
+        assert_eq!(
+            format_command_error("保存配置", "磁盘空间不足"),
+            "保存配置失败：磁盘空间不足"
+        );
+        let multi = format_command_error("检查更新", "网络连接超时\nat src/net.rs:42\nbacktrace...");
+        assert_eq!(
+            multi,
+            "检查更新失败：网络连接超时（详情见运行日志）"
+        );
+        let long_err = "错误".repeat(80);
+        let compacted = format_command_error("运行脚本", &long_err);
+        assert!(compacted.starts_with("运行脚本失败："));
+        assert!(compacted.contains("…（详情见运行日志）"));
+    }
+
+    #[test]
+    fn poll_replies_success_toast_only_fires_on_ok_and_clears_pending_repo_paths() {
+        let (client, _disp, _core) = create_control_bus(UiSnapshot::default());
+        let mut st = UiState::new(client);
+
+        let (tx_ok, rx_ok) = oneshot::channel();
+        st.pending_repo_paths.insert("js/demo".to_string());
+        st.pending_replies.push(PendingReply {
+            label: "订阅资源".to_string(),
+            silent_on_ok: false,
+            ok_toast: Some("已订阅 1 项资源".to_string()),
+            meta: PendingCommandMeta::RepoPaths(vec!["js/demo".to_string()]),
+            sent_at: Instant::now(),
+            rx: rx_ok,
+        });
+        let _ = tx_ok.send(Ok(()));
+        st.poll_replies();
+        assert!(st.pending_repo_paths.is_empty());
+        let ok_toast = st.status_toast.as_ref().expect("ok toast present");
+        assert!(!ok_toast.is_error);
+        assert_eq!(ok_toast.text, "已订阅 1 项资源");
+
+        let (tx_err, rx_err) = oneshot::channel();
+        st.pending_repo_paths.insert("js/demo2".to_string());
+        st.pending_replies.push(PendingReply {
+            label: "订阅资源".to_string(),
+            silent_on_ok: false,
+            ok_toast: Some("已订阅 1 项资源".to_string()),
+            meta: PendingCommandMeta::RepoPaths(vec!["js/demo2".to_string()]),
+            sent_at: Instant::now(),
+            rx: rx_err,
+        });
+        let _ = tx_err.send(Err("权限不足".to_string()));
+        st.poll_replies();
+        assert!(st.pending_repo_paths.is_empty());
+        let err_toast = st.status_toast.as_ref().expect("err toast present");
+        assert!(err_toast.is_error);
+        assert_eq!(err_toast.text, "订阅资源失败：权限不足");
+    }
+
+    #[test]
+    fn finish_pending_meta_select_group_only_on_success() {
+        let (client, _disp, _core) = create_control_bus(UiSnapshot::default());
+        let mut st = UiState::new(client);
+        st.selected_group_name = "原清单".to_string();
+
+        st.finish_pending_meta(PendingCommandMeta::SelectGroupOnOk("新清单".to_string()), false);
+        assert_eq!(st.selected_group_name, "原清单");
+
+        st.finish_pending_meta(PendingCommandMeta::SelectGroupOnOk("新清单".to_string()), true);
+        assert_eq!(st.selected_group_name, "新清单");
     }
 }

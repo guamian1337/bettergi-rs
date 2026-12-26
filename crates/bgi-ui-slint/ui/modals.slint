@@ -1,6 +1,6 @@
 import { Theme, ButtonVariant, IconName, CommandPaletteItem, JsSettingField } from "theme.slint";
 import { ModalStore, RepoStore } from "stores.slint";
-import { BgiButton, BgiBadge, BgiInputRow, BgiIcon, BgiEmptyState, BgiModal, ConfirmDialog, BgiComboBox, BgiCheckbox, BgiSubTab, BgiSubTabBar, BgiSearchInput } from "components.slint";
+import { BgiButton, BgiBadge, BgiInputRow, BgiIcon, BgiEmptyState, BgiModal, ConfirmDialog, BgiComboBox, BgiCheckbox, BgiSubTab, BgiSubTabBar, BgiSearchInput, BgiTextAreaRow } from "components.slint";
 import { LineEdit, TextEdit, ListView } from "std-widgets.slint";
 
 export component AppModals inherits Rectangle {
@@ -9,29 +9,50 @@ export component AppModals inherits Rectangle {
     // Z-Order 3: Modal 1: Repo Subscription URI Import
     if ModalStore.repo-uri-modal-open : BgiModal {
         dialog-max-width: 480px;
-        a11y-label: "导入分享链接弹窗";
-        title: "导入分享链接 (bettergi://)";
+        a11y-label: @tr("导入分享链接");
+        title: @tr("导入分享链接");
+        show-close-button: true;
         dismissed => { ModalStore.repo-uri-draft = ""; ModalStore.repo-uri-modal-open = false; }
 
-        LineEdit {
+        Text {
+            text: @tr("粘贴 bettergi:// 分享链接，确认后将自动解析并加入在线仓库订阅。");
+            font-size: Theme.font-body;
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+        }
+
+        Rectangle {
             height: 30px;
-            text <=> ModalStore.repo-uri-draft;
-            placeholder-text: "粘贴 bettergi://script?import=... 链接";
-            init => { self.focus(); }
-            accepted(v) => {
-                if v != "" {
-                    RepoStore.import-repo-uri(v);
-                    ModalStore.repo-uri-draft = "";
-                    ModalStore.repo-uri-modal-open = false;
+            border-radius: Theme.radius-block;
+            border-width: repo-uri-edit.has-focus ? 1.5px : 1px;
+            border-color: repo-uri-edit.has-focus ? Theme.accent-sky : Theme.border-strong;
+            background: Theme.bg-input;
+            clip: true;
+
+            repo-uri-edit := LineEdit {
+                x: -1px;
+                y: -1px;
+                width: parent.width + 2px;
+                height: parent.height + 2px;
+                text <=> ModalStore.repo-uri-draft;
+                placeholder-text: @tr("粘贴 bettergi://script?import=… 链接");
+                init => { self.focus(); }
+                accepted(v) => {
+                    if v != "" {
+                        RepoStore.import-repo-uri(v);
+                        ModalStore.repo-uri-draft = "";
+                        ModalStore.repo-uri-modal-open = false;
+                    }
                 }
             }
         }
+        Rectangle { height: 1px; background: Theme.border-divider; }
         HorizontalLayout {
             spacing: 8px;
             alignment: end;
-            BgiButton { label: "取消"; variant: ButtonVariant.subtle; compact: true; clicked => { ModalStore.repo-uri-draft = ""; ModalStore.repo-uri-modal-open = false; } }
+            BgiButton { label: @tr("取消"); variant: ButtonVariant.subtle; compact: true; clicked => { ModalStore.repo-uri-draft = ""; ModalStore.repo-uri-modal-open = false; } }
             BgiButton {
-                label: "确认导入";
+                label: @tr("确认导入");
                 variant: ButtonVariant.primary;
                 compact: true;
                 enabled: ModalStore.repo-uri-draft != "";
@@ -48,16 +69,25 @@ export component AppModals inherits Rectangle {
 
     // Z-Order 4: Modal 2: JS Settings / Group Project Editor
     if ModalStore.settings-modal-open : BgiModal {
-        dialog-max-width: ModalStore.settings-modal-fields.length == 0 && !ModalStore.settings-modal-missing-script && ModalStore.settings-modal-search == "" ? 420px : 640px;
-        card-height: ModalStore.settings-modal-fields.length == 0 && ModalStore.settings-modal-search == "" ? (ModalStore.settings-modal-missing-script ? 236px : 172px) : Math.min(root.height - 72px, 600px);
+        dialog-max-width: ModalStore.settings-modal-fields.length == 0 && !ModalStore.settings-modal-missing-script && ModalStore.settings-modal-search == "" ? 440px : 640px;
+        card-height: ModalStore.settings-modal-fields.length == 0 && ModalStore.settings-modal-search == "" ? (ModalStore.settings-modal-missing-script ? 264px : (ModalStore.settings-modal-show-run-num ? 200px : 268px)) : Math.min(root.height - 72px, 600px);
         a11y-label: ModalStore.settings-modal-title;
         title: ModalStore.settings-modal-title;
+        show-close-button: true;
         dismissed => { ModalStore.settings-modal-open = false; ModalStore.cancel-settings-modal(); }
 
         settings-modal-focus := FocusScope {
             vertical-stretch: 1;
             min-height: 0px;
             init => { self.focus(); }
+            capture-key-pressed(ev) => {
+                if ev.modifiers.control && ev.text == Key.Return {
+                    ModalStore.save-settings-modal();
+                    ModalStore.settings-modal-open = false;
+                    return accept;
+                }
+                return reject;
+            }
             key-pressed(ev) => {
                 if ev.text == Key.Escape {
                     ModalStore.settings-modal-open = false;
@@ -88,14 +118,15 @@ export component AppModals inherits Rectangle {
                         }
                         Text {
                             horizontal-stretch: 1;
-                            text: ModalStore.settings-modal-missing-hint != "" ? ModalStore.settings-modal-missing-hint : "未在本地找到该脚本定义，可尝试从仓库重新下载修复。";
+                            min-width: 0px;
+                            text: ModalStore.settings-modal-missing-hint != "" ? ModalStore.settings-modal-missing-hint : @tr("未在本地找到该脚本定义，可尝试从在线仓库重新下载修复。");
                             font-size: Theme.font-body;
                             color: Theme.text-amber;
                             wrap: word-wrap;
                             vertical-alignment: center;
                         }
                         BgiButton {
-                            label: "从仓库修复";
+                            label: @tr("从仓库修复");
                             variant: ButtonVariant.primary;
                             compact: true;
                             y: (parent.height - self.height) / 2;
@@ -105,7 +136,7 @@ export component AppModals inherits Rectangle {
                 }
 
                 if ModalStore.settings-modal-show-run-num : BgiInputRow {
-                    label: "循环运行次数";
+                    label: @tr("循环运行次数");
                     text <=> ModalStore.settings-modal-run-num;
                     accepted(_) => {
                         ModalStore.save-settings-modal();
@@ -118,7 +149,7 @@ export component AppModals inherits Rectangle {
                     BgiSearchInput {
                         horizontal-stretch: 1;
                         text <=> ModalStore.settings-modal-search;
-                        placeholder: "搜索参数名称或说明...";
+                        placeholder: @tr("搜索参数名称或说明…");
                         edited(v) => { ModalStore.settings-modal-search-changed(v); }
                         cleared => { ModalStore.settings-modal-search-changed(""); }
                     }
@@ -166,24 +197,39 @@ export component AppModals inherits Rectangle {
                                     }
                                 }
 
-                                // Checkbox (inline checkbox + wrapped label)
+                                // Checkbox (inline checkbox + clickable wrapped label)
                                 if field.control-type == "checkbox" : VerticalLayout {
                                     spacing: 2px;
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        BgiCheckbox {
-                                            checked: field.bool-val;
-                                            a11y-label: field.label;
-                                            y: (parent.height - self.height) / 2;
-                                            toggled(v) => { ModalStore.update-modal-field-bool(idx, v); }
+                                    Rectangle {
+                                        height: Math.max(24px, cb-row-layout.preferred-height);
+                                        border-radius: Theme.radius-sm;
+                                        background: cb-row-touch.has-hover ? Theme.bg-row-hover : transparent;
+                                        animate background { duration: Theme.anim-fast; }
+                                        cb-row-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { ModalStore.update-modal-field-bool(idx, !field.bool-val); }
                                         }
-                                        Text {
-                                            horizontal-stretch: 1;
-                                            text: field.label;
-                                            font-size: Theme.font-ui;
-                                            color: Theme.text-primary;
-                                            wrap: word-wrap;
-                                            vertical-alignment: center;
+                                        cb-row-layout := HorizontalLayout {
+                                            padding-left: 4px;
+                                            padding-right: 4px;
+                                            padding-top: 2px;
+                                            padding-bottom: 2px;
+                                            spacing: 8px;
+                                            BgiCheckbox {
+                                                checked: field.bool-val;
+                                                a11y-label: field.label;
+                                                y: (parent.height - self.height) / 2;
+                                                toggled(v) => { ModalStore.update-modal-field-bool(idx, v); }
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                text: field.label;
+                                                font-size: Theme.font-ui;
+                                                color: Theme.text-primary;
+                                                wrap: word-wrap;
+                                                vertical-alignment: center;
+                                            }
                                         }
                                     }
                                     if field.description != "" : Text {
@@ -213,12 +259,13 @@ export component AppModals inherits Rectangle {
                                     if field.options.length > 0 : BgiComboBox {
                                         horizontal-stretch: 1;
                                         height: 30px;
+                                        a11y-label: field.label;
                                         model: field.options;
                                         current-index: field.selected-option;
                                         selected(_) => { ModalStore.update-modal-field-opt(idx, self.current-index); }
                                     }
                                     if field.options.length == 0 : Text {
-                                        text: "（无可选选项）";
+                                        text: @tr("暂无可选项");
                                         font-size: Theme.font-caption;
                                         color: Theme.text-muted;
                                     }
@@ -246,27 +293,48 @@ export component AppModals inherits Rectangle {
                                         border-width: 1px;
                                         border-color: Theme.border-subtle;
                                         VerticalLayout {
-                                            padding: 8px;
-                                            spacing: 5px;
-                                            for opt[opt-idx] in field.options : HorizontalLayout {
-                                                spacing: 8px;
-                                                BgiCheckbox {
-                                                    checked: opt-idx < field.multi-selected.length ? field.multi-selected[opt-idx] : false;
-                                                    a11y-label: opt;
-                                                    y: (parent.height - self.height) / 2;
-                                                    toggled(v) => { ModalStore.update-modal-field-multi(idx, opt-idx, v); }
+                                            padding: 6px;
+                                            spacing: 3px;
+                                            for opt[opt-idx] in field.options : Rectangle {
+                                                height: Math.max(24px, mcb-opt-layout.preferred-height);
+                                                border-radius: Theme.radius-sm;
+                                                background: mcb-opt-touch.has-hover ? Theme.bg-row-hover : transparent;
+                                                animate background { duration: Theme.anim-fast; }
+                                                mcb-opt-touch := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        ModalStore.update-modal-field-multi(
+                                                            idx,
+                                                            opt-idx,
+                                                            !(opt-idx < field.multi-selected.length ? field.multi-selected[opt-idx] : false)
+                                                        );
+                                                    }
                                                 }
-                                                Text {
-                                                    horizontal-stretch: 1;
-                                                    text: opt;
-                                                    font-size: Theme.font-body;
-                                                    color: Theme.text-primary;
-                                                    wrap: word-wrap;
-                                                    vertical-alignment: center;
+                                                mcb-opt-layout := HorizontalLayout {
+                                                    padding-left: 4px;
+                                                    padding-right: 4px;
+                                                    padding-top: 2px;
+                                                    padding-bottom: 2px;
+                                                    spacing: 8px;
+                                                    BgiCheckbox {
+                                                        checked: opt-idx < field.multi-selected.length ? field.multi-selected[opt-idx] : false;
+                                                        a11y-label: opt;
+                                                        y: (parent.height - self.height) / 2;
+                                                        toggled(v) => { ModalStore.update-modal-field-multi(idx, opt-idx, v); }
+                                                    }
+                                                    Text {
+                                                        horizontal-stretch: 1;
+                                                        min-width: 0px;
+                                                        text: opt;
+                                                        font-size: Theme.font-body;
+                                                        color: Theme.text-primary;
+                                                        wrap: word-wrap;
+                                                        vertical-alignment: center;
+                                                    }
                                                 }
                                             }
                                             if field.options.length == 0 : Text {
-                                                text: "（无可选选项）";
+                                                text: @tr("暂无可选项");
                                                 font-size: Theme.font-caption;
                                                 color: Theme.text-muted;
                                             }
@@ -290,16 +358,15 @@ export component AppModals inherits Rectangle {
                                         color: Theme.text-muted;
                                         wrap: word-wrap;
                                     }
-                                    TextEdit {
-                                        horizontal-stretch: 1;
-                                        height: 68px;
-                                        font-size: Theme.font-body;
+                                    BgiTextAreaRow {
+                                        label: "";
+                                        area-height: 68px;
                                         text: field.str-val;
                                         edited(v) => { ModalStore.update-modal-field-str(idx, v); }
                                     }
                                 }
 
-                                // input-text / fallback (compact 32px LineEdit avoids heavy TextEdit churn)
+                                // input-text / fallback (compact 30px LineEdit matches global input height)
                                 if field.control-type != "separator" && field.control-type != "checkbox" && field.control-type != "select" && field.control-type != "multi-checkbox" && field.control-type != "textarea" : VerticalLayout {
                                     spacing: 3px;
                                     Text {
@@ -315,20 +382,44 @@ export component AppModals inherits Rectangle {
                                         color: Theme.text-muted;
                                         wrap: word-wrap;
                                     }
-                                    LineEdit {
+                                    Rectangle {
                                         horizontal-stretch: 1;
-                                        height: 32px;
-                                        font-size: Theme.font-body;
-                                        text: field.str-val;
-                                        edited(v) => { ModalStore.update-modal-field-str(idx, v); }
+                                        height: 30px;
+                                        border-radius: Theme.radius-block;
+                                        border-width: field-edit.has-focus ? 1.5px : 1px;
+                                        border-color: field-edit.has-focus ? Theme.accent-sky : Theme.border-strong;
+                                        background: Theme.bg-input;
+                                        clip: true;
+
+                                        field-edit := LineEdit {
+                                            x: -1px;
+                                            y: -1px;
+                                            width: parent.width + 2px;
+                                            height: parent.height + 2px;
+                                            font-size: Theme.font-body;
+                                            text: field.str-val;
+                                            edited(v) => { ModalStore.update-modal-field-str(idx, v); }
+                                        }
                                     }
                                 }
                             }
 
                             if ModalStore.settings-modal-fields.length == 0 && ModalStore.settings-modal-search != "" : BgiEmptyState {
-                                title: "未找到匹配的参数";
-                                description: "尝试清空搜索词查看全部参数。";
+                                title: @tr("未找到匹配的参数");
+                                description: @tr("尝试调整或清空搜索词以查看全部参数。");
                                 icon-name: IconName.search;
+                                action-label: @tr("清空搜索");
+                                action-variant: ButtonVariant.subtle;
+                                action-clicked => {
+                                    ModalStore.settings-modal-search = "";
+                                    ModalStore.settings-modal-search-changed("");
+                                }
+                            }
+
+                            if ModalStore.settings-modal-fields.length == 0 && ModalStore.settings-modal-search == "" && !ModalStore.settings-modal-show-run-num && !ModalStore.settings-modal-missing-script : BgiEmptyState {
+                                title: @tr("暂无可配置参数");
+                                description: @tr("该项目无需额外参数，可直接关闭或保存。");
+                                icon-name: IconName.settings;
                             }
                         }
                     }
@@ -344,20 +435,22 @@ export component AppModals inherits Rectangle {
                             spacing: 8px;
                             BgiButton {
                                 visible: ModalStore.settings-modal-fields.length > 0 || ModalStore.settings-modal-search != "";
-                                label: "恢复默认";
-                                variant: ButtonVariant.ghost;
+                                label: @tr("恢复默认");
+                                tooltip: @tr("将当前参数重置为默认值");
+                                variant: ButtonVariant.ghost-danger;
                                 compact: true;
                                 clicked => { ModalStore.reset-settings-modal-defaults(); }
                             }
                             Rectangle { horizontal-stretch: 1; }
                             BgiButton {
-                                label: "取消";
+                                label: @tr("取消");
                                 variant: ButtonVariant.subtle;
                                 compact: true;
                                 clicked => { ModalStore.settings-modal-open = false; ModalStore.cancel-settings-modal(); }
                             }
                             BgiButton {
-                                label: "保存参数";
+                                label: @tr("保存参数");
+                                tooltip: @tr("保存修改（Ctrl+Enter）");
                                 variant: ButtonVariant.primary;
                                 compact: true;
                                 clicked => {
@@ -377,33 +470,58 @@ export component AppModals inherits Rectangle {
         dialog-max-width: 420px;
         a11y-label: ModalStore.group-name-modal-title;
         title: ModalStore.group-name-modal-title;
+        show-close-button: true;
         dismissed => { ModalStore.group-name-modal-open = false; ModalStore.group-name-modal-draft = ""; }
 
-        LineEdit {
+        Text {
+            text: ModalStore.group-name-modal-mode == "rename"
+                ? @tr("输入新的清单名称，清单内的项目与顺序将完整保留。")
+                : (ModalStore.group-name-modal-mode == "duplicate"
+                    ? @tr("将复制当前清单的全部项目与参数，请为新清单命名。")
+                    : @tr("为新的自由清单命名，创建后即可添加路线、脚本或内置日常。"));
+            font-size: Theme.font-body;
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+        }
+
+        Rectangle {
             height: 30px;
-            text <=> ModalStore.group-name-modal-draft;
-            placeholder-text: "输入任务合集名称...";
-            init => { self.focus(); }
-            accepted(v) => {
-                if v != "" {
-                    ModalStore.submit-group-name-modal(ModalStore.group-name-modal-mode, ModalStore.group-name-modal-target, v);
-                    ModalStore.group-name-modal-open = false;
-                    ModalStore.group-name-modal-draft = "";
+            border-radius: Theme.radius-block;
+            border-width: group-name-edit.has-focus ? 1.5px : 1px;
+            border-color: group-name-edit.has-focus ? Theme.accent-sky : Theme.border-strong;
+            background: Theme.bg-input;
+            clip: true;
+
+            group-name-edit := LineEdit {
+                x: -1px;
+                y: -1px;
+                width: parent.width + 2px;
+                height: parent.height + 2px;
+                text <=> ModalStore.group-name-modal-draft;
+                placeholder-text: @tr("输入自由清单名称…");
+                init => { self.focus(); }
+                accepted(v) => {
+                    if v != "" {
+                        ModalStore.submit-group-name-modal(ModalStore.group-name-modal-mode, ModalStore.group-name-modal-target, v);
+                        ModalStore.group-name-modal-open = false;
+                        ModalStore.group-name-modal-draft = "";
+                    }
                 }
             }
         }
+        Rectangle { height: 1px; background: Theme.border-divider; }
         HorizontalLayout {
             spacing: 8px;
             alignment: end;
             BgiButton {
-                label: "取消";
+                label: @tr("取消");
                 variant: ButtonVariant.subtle;
                 compact: true;
                 clicked => { ModalStore.group-name-modal-open = false; ModalStore.group-name-modal-draft = ""; }
             }
             BgiButton {
-                label: ModalStore.group-name-modal-mode == "rename" ? "重命名" :
-                       (ModalStore.group-name-modal-mode == "duplicate" ? "复制" : "创建");
+                label: ModalStore.group-name-modal-mode == "rename" ? @tr("重命名") :
+                       (ModalStore.group-name-modal-mode == "duplicate" ? @tr("复制") : @tr("创建"));
                 variant: ButtonVariant.primary;
                 compact: true;
                 enabled: ModalStore.group-name-modal-draft != "";
@@ -421,43 +539,97 @@ export component AppModals inherits Rectangle {
     // Z-Order 4c: Unsubscribe Confirm Modal (with persistent delete-local checkbox)
     if ModalStore.unsub-modal-open : BgiModal {
         dialog-max-width: 440px;
-        a11y-label: "取消订阅确认";
-        title: "取消订阅";
+        a11y-label: @tr("取消订阅确认");
+        title: @tr("取消订阅");
+        show-close-button: true;
         dismissed => { ModalStore.unsub-modal-open = false; }
 
-        Text {
-            text: "确认取消订阅「" + ModalStore.unsub-modal-name + "」吗？";
-            font-size: Theme.font-ui;
-            color: Theme.text-primary;
-            wrap: word-wrap;
-        }
         HorizontalLayout {
-            spacing: 8px;
-            BgiCheckbox {
-                checked: ModalStore.unsub-modal-delete-local;
-                a11y-label: "同时删除本地磁盘文件";
-                y: (parent.height - self.height) / 2;
-                toggled(v) => { ModalStore.unsub-modal-delete-local = v; }
+            spacing: 10px;
+            alignment: start;
+
+            Rectangle {
+                width: 32px;
+                height: 32px;
+                border-radius: 16px;
+                background: ModalStore.unsub-modal-delete-local ? Theme.soft-red : Theme.soft-amber;
+                y: 2px;
+                BgiIcon {
+                    name: IconName.alert;
+                    size: 16px;
+                    tint: ModalStore.unsub-modal-delete-local ? Theme.text-red : Theme.text-amber;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
             }
-            Text {
-                text: "同时删除本地磁盘文件（记住此偏好）";
-                font-size: Theme.font-body;
-                color: Theme.text-secondary;
-                vertical-alignment: center;
+
+            VerticalLayout {
                 horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 4px;
+                Text {
+                    text: @tr("确定要取消订阅「{}」吗？", ModalStore.unsub-modal-name);
+                    font-size: Theme.font-ui;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: ModalStore.unsub-modal-delete-local
+                        ? @tr("已勾选同时删除本地文件，此操作不可撤销；该偏好会被记住。")
+                        : @tr("取消后将不再接收更新，已下载的本地文件仍会保留，也可随时重新订阅。");
+                    font-size: Theme.font-body;
+                    color: ModalStore.unsub-modal-delete-local ? Theme.text-red : Theme.text-secondary;
+                    wrap: word-wrap;
+                }
             }
         }
+
+        Rectangle {
+            height: Math.max(28px, unsub-cb-layout.preferred-height);
+            border-radius: Theme.radius-sm;
+            background: unsub-cb-touch.has-hover ? Theme.bg-row-hover : transparent;
+            animate background { duration: Theme.anim-fast; }
+            unsub-cb-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { ModalStore.unsub-modal-delete-local = !ModalStore.unsub-modal-delete-local; }
+            }
+            unsub-cb-layout := HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                padding-top: 3px;
+                padding-bottom: 3px;
+                spacing: 8px;
+                BgiCheckbox {
+                    checked: ModalStore.unsub-modal-delete-local;
+                    a11y-label: @tr("同时删除本地文件");
+                    y: (parent.height - self.height) / 2;
+                    toggled(v) => { ModalStore.unsub-modal-delete-local = v; }
+                }
+                Text {
+                    text: @tr("同时删除本地文件（下次默认沿用）");
+                    font-size: Theme.font-body;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.border-divider; }
         HorizontalLayout {
             spacing: 8px;
             alignment: end;
             BgiButton {
-                label: "取消";
+                label: @tr("取消");
                 variant: ButtonVariant.subtle;
                 compact: true;
+                init => { self.focus-button(); }
                 clicked => { ModalStore.unsub-modal-open = false; }
             }
             BgiButton {
-                label: ModalStore.unsub-modal-delete-local ? "取消订阅并删除" : "仅取消订阅";
+                label: ModalStore.unsub-modal-delete-local ? @tr("取消订阅并删除") : @tr("仅取消订阅");
                 variant: ModalStore.unsub-modal-delete-local ? ButtonVariant.danger : ButtonVariant.primary;
                 compact: true;
                 clicked => {
@@ -470,124 +642,394 @@ export component AppModals inherits Rectangle {
 
     // Z-Order 4d: In-Group "+ 添加项目" Multi-Select Picker Modal
     if ModalStore.add-project-modal-open : BgiModal {
-        dialog-max-width: 600px;
-        card-height: Math.min(root.height - 84px, 520px);
-        a11y-label: "添加项目到任务合集";
-        title: "添加项目到当前合集";
-        dismissed => { ModalStore.add-project-modal-open = false; }
+        dialog-max-width: 720px;
+        card-height: Math.min(root.height - 64px, 580px);
+        a11y-label: ModalStore.add-project-target-group != "" ? @tr("添加项目到{}", ModalStore.add-project-target-group) : @tr("添加项目到自由清单");
+        title: ModalStore.add-project-target-group != "" ? ("添加项目到「" + ModalStore.add-project-target-group + "」") : @tr("添加项目到当前自由清单");
+        show-close-button: true;
+        dismissed => { ModalStore.close-add-project-modal(); }
 
-        VerticalLayout {
+        add-project-focus := FocusScope {
             vertical-stretch: 1;
-            spacing: 8px;
+            min-height: 0px;
+            capture-key-pressed(ev) => {
+                if ev.text == Key.Escape {
+                    ModalStore.close-add-project-modal();
+                    return accept;
+                }
+                if ev.modifiers.control && ev.text == Key.Return {
+                    if ModalStore.add-project-modal-selected-count > 0 {
+                        ModalStore.submit-add-project-modal();
+                    }
+                    return accept;
+                }
+                if ev.modifiers.control && (ev.text == "a" || ev.text == "A") && (!add-project-search.input-focused || ModalStore.add-project-modal-search == "") {
+                    ModalStore.select-all-visible-add-projects();
+                    return accept;
+                }
+                return reject;
+            }
+            key-pressed(ev) => {
+                if ev.text == Key.Return && !add-project-search.input-focused {
+                    if ModalStore.add-project-modal-selected-count > 0 {
+                        ModalStore.submit-add-project-modal();
+                    }
+                    return accept;
+                }
+                return reject;
+            }
 
-            HorizontalLayout {
+            VerticalLayout {
+                width: 100%;
+                height: 100%;
                 spacing: 8px;
-                BgiSubTabBar {
-                    y: (parent.height - self.height) / 2;
-                    for label[idx] in ["采集路线", "自动化脚本", "内置日常"] : BgiSubTab {
-                        label: label;
-                        active: ModalStore.add-project-modal-tab == idx;
-                        clicked => {
-                            ModalStore.add-project-modal-tab = idx;
-                            ModalStore.add-project-modal-filter-changed();
+
+                // 4-category tab bar with cross-tab selected badges
+                HorizontalLayout {
+                    spacing: 8px;
+                    BgiSubTabBar {
+                        y: (parent.height - self.height) / 2;
+                        BgiSubTab {
+                            label: ModalStore.add-project-tab0-selected-count > 0 ? ("采集路线（" + ModalStore.add-project-tab0-selected-count + "）") : @tr("采集路线");
+                            active: ModalStore.add-project-modal-tab == 0;
+                            clicked => {
+                                ModalStore.add-project-modal-tab = 0;
+                                ModalStore.add-project-modal-filter-changed();
+                            }
+                        }
+                        BgiSubTab {
+                            label: ModalStore.add-project-tab1-selected-count > 0 ? ("自动化脚本（" + ModalStore.add-project-tab1-selected-count + "）") : @tr("自动化脚本");
+                            active: ModalStore.add-project-modal-tab == 1;
+                            clicked => {
+                                ModalStore.add-project-modal-tab = 1;
+                                ModalStore.add-project-modal-filter-changed();
+                            }
+                        }
+                        BgiSubTab {
+                            label: ModalStore.add-project-tab2-selected-count > 0 ? ("内置日常（" + ModalStore.add-project-tab2-selected-count + "）") : @tr("内置日常");
+                            active: ModalStore.add-project-modal-tab == 2;
+                            clicked => {
+                                ModalStore.add-project-modal-tab = 2;
+                                ModalStore.add-project-modal-filter-changed();
+                            }
+                        }
+                        BgiSubTab {
+                            label: ModalStore.add-project-tab3-selected-count > 0 ? ("子清单（" + ModalStore.add-project-tab3-selected-count + "）") : @tr("子清单");
+                            active: ModalStore.add-project-modal-tab == 3;
+                            clicked => {
+                                ModalStore.add-project-modal-tab = 3;
+                                ModalStore.add-project-modal-filter-changed();
+                            }
                         }
                     }
+                    Rectangle { horizontal-stretch: 1; }
                 }
-                Rectangle { horizontal-stretch: 1; }
-            }
 
-            BgiSearchInput {
-                text <=> ModalStore.add-project-modal-search;
-                placeholder: "搜索名称或目录...";
-                edited(_) => { ModalStore.add-project-modal-filter-changed(); }
-                cleared => { ModalStore.add-project-modal-filter-changed(); }
-            }
+                // Search input (auto-focused when modal opens)
+                add-project-search := BgiSearchInput {
+                    text <=> ModalStore.add-project-modal-search;
+                    placeholder: ModalStore.add-project-modal-tab == 3 ? @tr("搜索清单名称…") :
+                                 (ModalStore.add-project-modal-tab == 2 ? @tr("搜索内置日常…") : @tr("搜索名称、目录或描述…"));
+                    init => { self.focus-input(); }
+                    edited(_) => { ModalStore.add-project-modal-filter-changed(); }
+                    cleared => { ModalStore.add-project-modal-filter-changed(); }
+                }
 
-            if ModalStore.add-project-modal-items.length > 0 : ListView {
-                vertical-stretch: 1;
-                for item in ModalStore.add-project-modal-items : Rectangle {
-                    height: 48px;
-                    background: transparent;
-
+                // Filter & bulk selection toolbar
+                HorizontalLayout {
+                    spacing: 8px;
                     Rectangle {
-                        width: parent.width - 4px;
-                        height: 42px;
+                        height: 28px;
                         border-radius: Theme.radius-block;
-                        background: item.selected ? Theme.soft-blue : (pick-touch.has-hover ? Theme.bg-hover : Theme.bg-card-alt);
+                        background: ModalStore.add-project-only-unadded ? Theme.soft-blue : (only-unadded-touch.has-hover || only-unadded-cb.hovered ? Theme.bg-hover : Theme.bg-subtle-btn);
                         border-width: 1px;
-                        border-color: item.selected ? Theme.accent-blue : Theme.border-subtle;
+                        border-color: ModalStore.add-project-only-unadded ? Theme.border-soft-blue : Theme.border-subtle;
+                        y: (parent.height - self.height) / 2;
 
-                        pick-touch := TouchArea {
+                        only-unadded-touch := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => {
-                                ModalStore.toggle-add-project-item(item.id, !item.selected);
-                            }
+                            clicked => { ModalStore.toggle-add-project-only-unadded(); }
                         }
 
                         HorizontalLayout {
-                            padding-left: 10px;
+                            padding-left: 8px;
                             padding-right: 10px;
-                            spacing: 8px;
-                            BgiCheckbox {
-                                checked: item.selected;
-                                a11y-label: item.name;
+                            spacing: 6px;
+                            only-unadded-cb := BgiCheckbox {
+                                checked: ModalStore.add-project-only-unadded;
+                                a11y-label: "仅未添加";
                                 y: (parent.height - self.height) / 2;
-                                toggled(v) => { ModalStore.toggle-add-project-item(item.id, v); }
+                                toggled(_) => { ModalStore.toggle-add-project-only-unadded(); }
                             }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-                                alignment: center;
-                                Text {
-                                    text: item.name;
-                                    font-size: Theme.font-ui;
-                                    font-weight: 500;
-                                    color: Theme.text-primary;
-                                    overflow: elide;
+                            Text {
+                                text: "仅未添加";
+                                font-size: Theme.font-body;
+                                font-weight: ModalStore.add-project-only-unadded ? 600 : 500;
+                                color: ModalStore.add-project-only-unadded ? Theme.text-sky : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    BgiButton {
+                        label: @tr("全选可见");
+                        variant: ButtonVariant.subtle;
+                        compact: true;
+                        enabled: ModalStore.add-project-modal-items.length > 0;
+                        tooltip: @tr("勾选当前列表中所有未添加的项目（Ctrl+A）");
+                        y: (parent.height - self.height) / 2;
+                        clicked => { ModalStore.select-all-visible-add-projects(); }
+                    }
+
+                    BgiButton {
+                        label: @tr("清空已选");
+                        variant: ModalStore.add-project-modal-selected-count > 0 ? ButtonVariant.ghost-danger : ButtonVariant.ghost;
+                        compact: true;
+                        enabled: ModalStore.add-project-modal-selected-count > 0;
+                        tooltip: @tr("清空所有分类下的已选项");
+                        y: (parent.height - self.height) / 2;
+                        clicked => { ModalStore.clear-add-project-selection(); }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    if ModalStore.add-project-result-text != "" : Text {
+                        min-width: 0px;
+                        max-width: 220px;
+                        text: ModalStore.add-project-result-text;
+                        font-size: Theme.font-caption;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                // Clipped scroll region protects footer on small windows
+                Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 0px;
+                    clip: true;
+                    background: transparent;
+
+                    ListView {
+                        visible: ModalStore.add-project-modal-items.length > 0;
+                        width: 100%;
+                        height: 100%;
+
+                        for item in ModalStore.add-project-modal-items : Rectangle {
+                            height: item.is-dir ? 40px : 48px;
+                            background: transparent;
+
+                            // Folder / directory row
+                            if item.is-dir : Rectangle {
+                                property <bool> dir-row-active: dir-touch.has-hover || dir-cb.hovered;
+                                property <length> indent: Math.min(item.depth, 6) * 16px;
+
+                                x: indent;
+                                y: 0px;
+                                width: Math.max(0px, parent.width - indent - 6px);
+                                height: 35px;
+                                border-radius: Theme.radius-block;
+                                background: item.selected-count > 0 ? Theme.soft-blue : (dir-row-active ? Theme.bg-hover : Theme.bg-card-alt);
+                                border-width: 1px;
+                                border-color: item.selected-count > 0 ? Theme.border-soft-blue : Theme.border-hairline;
+                                animate background { duration: Theme.anim-fast; }
+
+                                dir-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { ModalStore.toggle-add-project-dir(item.id); }
                                 }
-                                if item.subtitle != "" : Text {
-                                    text: item.subtitle;
-                                    font-size: Theme.font-caption;
-                                    color: Theme.text-muted;
-                                    overflow: elide;
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 10px;
+                                    spacing: 6px;
+
+                                    BgiIcon {
+                                        name: item.expanded ? IconName.chevron-down : IconName.chevron-right;
+                                        size: 13px;
+                                        tint: Theme.text-secondary;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                    BgiIcon {
+                                        name: IconName.folder;
+                                        size: 14px;
+                                        tint: Theme.text-sky;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        text: item.name;
+                                        font-size: Theme.font-ui;
+                                        font-weight: 600;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    BgiBadge {
+                                        label: item.selected-count > 0 ? (item.selected-count + " / " + item.child-count) : ("" + item.child-count);
+                                        text-color: item.selected-count > 0 ? Theme.text-sky : Theme.text-secondary;
+                                        bg-color: Theme.bg-card;
+                                        bordered: true;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                    if item.added-count > 0 : BgiBadge {
+                                        label: "已添加 " + item.added-count;
+                                        text-color: Theme.text-muted;
+                                        bg-color: Theme.bg-card;
+                                        bordered: true;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                    if dir-row-active || item.selected : Text {
+                                        text: item.selected ? @tr("取消整夹") : @tr("整夹");
+                                        font-size: Theme.font-micro;
+                                        color: Theme.text-muted;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    dir-cb := BgiCheckbox {
+                                        checked: item.selected;
+                                        enabled: item.selected || item.child-count > item.added-count;
+                                        a11y-label: "选择文件夹 " + item.name;
+                                        y: (parent.height - self.height) / 2;
+                                        toggled(_) => { ModalStore.toggle-add-project-dir-select(item.id); }
+                                    }
                                 }
                             }
-                            if item.already-added : BgiBadge {
-                                label: "已在合集";
-                                text-color: Theme.text-secondary;
-                                bg-color: Theme.bg-card;
-                                bordered: true;
-                                y: (parent.height - self.height) / 2;
+
+                            // Leaf candidate row
+                            if !item.is-dir : Rectangle {
+                                property <bool> leaf-row-active: pick-touch.has-hover || leaf-cb.hovered;
+                                property <length> indent: Math.min(item.depth, 6) * 16px;
+
+                                x: indent;
+                                y: 0px;
+                                width: Math.max(0px, parent.width - indent - 6px);
+                                height: 42px;
+                                border-radius: Theme.radius-block;
+                                background: item.selected ? Theme.soft-blue :
+                                            (leaf-row-active ? Theme.bg-hover :
+                                            (item.already-added ? Theme.bg-input-disabled : Theme.bg-card-alt));
+                                border-width: 1px;
+                                border-color: item.selected ? Theme.accent-blue :
+                                              (item.already-added ? Theme.border-disabled : Theme.border-subtle);
+                                animate background { duration: Theme.anim-fast; }
+
+                                pick-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        ModalStore.toggle-add-project-item(item.id, !item.selected);
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 8px;
+
+                                    leaf-cb := BgiCheckbox {
+                                        checked: item.selected;
+                                        a11y-label: item.name;
+                                        y: (parent.height - self.height) / 2;
+                                        toggled(v) => { ModalStore.toggle-add-project-item(item.id, v); }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        alignment: center;
+                                        spacing: 1px;
+                                        Text {
+                                            text: item.name;
+                                            font-size: Theme.font-ui;
+                                            font-weight: item.already-added && !item.selected ? 400 : 500;
+                                            color: item.already-added && !item.selected ? Theme.text-disabled : Theme.text-primary;
+                                            overflow: elide;
+                                        }
+                                        if item.subtitle != "" : Text {
+                                            text: item.subtitle;
+                                            font-size: Theme.font-caption;
+                                            color: item.already-added && !item.selected ? Theme.text-disabled : Theme.text-muted;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    if item.already-added : BgiBadge {
+                                        label: @tr("已在清单");
+                                        text-color: Theme.text-disabled;
+                                        bg-color: Theme.bg-card;
+                                        bordered: true;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if ModalStore.add-project-modal-items.length == 0 : BgiEmptyState {
+                        width: 100%;
+                        height: 100%;
+                        title: ModalStore.add-project-modal-search != "" ? "未找到匹配项" :
+                               (ModalStore.add-project-only-unadded ? "当前分类已全部添加" :
+                               (ModalStore.add-project-modal-tab == 2 ? "暂无可用内置日常" :
+                               (ModalStore.add-project-modal-tab == 3 ? @tr("暂无其他自由清单") : @tr("当前分类暂无本地资源"))));
+                        description: ModalStore.add-project-modal-search != "" ? @tr("尝试调整或清空搜索词。") :
+                                     (ModalStore.add-project-only-unadded ? @tr("取消勾选「仅未添加」可查看已在清单中的项目。") :
+                                     (ModalStore.add-project-modal-tab == 2 ? @tr("当前暂无可加入的内置日常动作。") :
+                                     (ModalStore.add-project-modal-tab == 3 ? @tr("新建更多自由清单后，可在此作为子清单引用。") : @tr("可先前往「下载资源 → 在线仓库」下载或导入本地文件。"))));
+                        icon-name: ModalStore.add-project-modal-search != "" ? IconName.search :
+                                   (ModalStore.add-project-only-unadded ? IconName.check : IconName.folder);
+                        action-label: ModalStore.add-project-modal-search != "" ? @tr("清空搜索") :
+                                      (ModalStore.add-project-only-unadded ? @tr("显示全部") :
+                                      ((ModalStore.add-project-modal-tab == 0 || ModalStore.add-project-modal-tab == 1) ? @tr("前往下载资源") : ""));
+                        action-variant: ButtonVariant.subtle;
+                        action-clicked => {
+                            if ModalStore.add-project-modal-search != "" {
+                                ModalStore.add-project-modal-search = "";
+                                ModalStore.add-project-modal-filter-changed();
+                            } else if ModalStore.add-project-only-unadded {
+                                ModalStore.toggle-add-project-only-unadded();
+                            } else {
+                                ModalStore.open-resources-from-add-project-modal();
                             }
                         }
                     }
                 }
-            }
 
-            if ModalStore.add-project-modal-items.length == 0 : BgiEmptyState {
-                vertical-stretch: 1;
-                title: ModalStore.add-project-modal-search != "" ? "未找到匹配项" : (ModalStore.add-project-modal-tab == 2 ? "暂无可用内置日常" : "当前分类暂无本地资源");
-                description: ModalStore.add-project-modal-search != "" ? "尝试清空搜索词。" : "可先前往「资源中心 → 在线仓库」下载或导入本地文件。";
-                icon-name: ModalStore.add-project-modal-search != "" ? IconName.search : IconName.folder;
-            }
-
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: end;
-                BgiButton {
-                    label: "取消";
-                    variant: ButtonVariant.subtle;
-                    compact: true;
-                    clicked => { ModalStore.add-project-modal-open = false; }
-                }
-                BgiButton {
-                    label: ModalStore.add-project-modal-selected-count > 0 ? ("批量加入 (" + ModalStore.add-project-modal-selected-count + ")") : "批量加入";
-                    variant: ButtonVariant.primary;
-                    compact: true;
-                    enabled: ModalStore.add-project-modal-selected-count > 0;
-                    clicked => {
-                        ModalStore.submit-add-project-modal();
-                        ModalStore.add-project-modal-open = false;
+                // Opaque footer bar with top divider
+                Rectangle {
+                    background: Theme.bg-card;
+                    VerticalLayout {
+                        spacing: 8px;
+                        Rectangle { height: 1px; background: Theme.border-divider; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: ModalStore.add-project-modal-selected-count > 0
+                                    ? ("已选 " + ModalStore.add-project-modal-selected-count + " 项 · 跨分类保留，重复项将自动跳过")
+                                    : "支持跨分类多选 · Ctrl+Enter 确认加入";
+                                font-size: Theme.font-caption;
+                                color: ModalStore.add-project-modal-selected-count > 0 ? Theme.text-secondary : Theme.text-muted;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            BgiButton {
+                                label: @tr("取消");
+                                variant: ButtonVariant.subtle;
+                                compact: true;
+                                clicked => { ModalStore.close-add-project-modal(); }
+                            }
+                            BgiButton {
+                                label: ModalStore.add-project-modal-selected-count > 0 ? ("批量加入（" + ModalStore.add-project-modal-selected-count + "）") : @tr("批量加入");
+                                variant: ButtonVariant.primary;
+                                compact: true;
+                                enabled: ModalStore.add-project-modal-selected-count > 0;
+                                clicked => {
+                                    ModalStore.submit-add-project-modal();
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -608,8 +1050,8 @@ export component AppModals inherits Rectangle {
     // Z-Order 6: Command Palette (Ctrl+K)
     if ModalStore.command-palette-open : BgiModal {
         dialog-max-width: 560px;
-        a11y-label: "命令面板";
-        card-height: Math.min(root.height - 96px, Math.max(196px, 124px + ModalStore.command-palette-items.length * 48px));
+        a11y-label: @tr("命令面板");
+        card-height: Math.min(root.height - 96px, Math.max(208px, 132px + ModalStore.command-palette-items.length * 48px));
         vertical-align-factor: 0.3333;
         dismissed => { ModalStore.command-palette-open = false; }
 
@@ -618,24 +1060,53 @@ export component AppModals inherits Rectangle {
             BgiIcon {
                 name: IconName.search;
                 size: 16px;
-                tint: Theme.text-muted;
+                tint: cmd-input.has-focus ? Theme.text-sky : Theme.text-muted;
                 y: (parent.height - self.height) / 2;
             }
-            LineEdit {
+            Rectangle {
                 horizontal-stretch: 1;
+                min-width: 0px;
                 height: 30px;
-                text <=> ModalStore.command-palette-query;
-                placeholder-text: "输入页面、任务或操作名称...";
-                font-size: Theme.font-ui;
-                init => { self.focus(); }
-                edited(t) => {
-                    ModalStore.command-palette-selected = 0;
-                    ModalStore.command-palette-filter-changed(t);
+                border-radius: Theme.radius-block;
+                border-width: cmd-input.has-focus ? 1.5px : 1px;
+                border-color: cmd-input.has-focus ? Theme.accent-sky : Theme.border-strong;
+                background: Theme.bg-input;
+                clip: true;
+
+                cmd-input := LineEdit {
+                    x: -1px;
+                    y: -1px;
+                    width: parent.width + 2px;
+                    height: parent.height + 2px;
+                    text <=> ModalStore.command-palette-query;
+                    placeholder-text: @tr("输入页面、任务或操作名称…");
+                    font-size: Theme.font-ui;
+                    init => { self.focus(); }
+                    edited(t) => {
+                        ModalStore.command-palette-selected = 0;
+                        ModalStore.command-palette-filter-changed(t);
+                    }
+                    // Enter execution handled solely by app.slint capture-key-pressed.
                 }
-                accepted(_) => {
-                    if ModalStore.command-palette-items.length > 0 {
-                        ModalStore.command-palette-execute(ModalStore.command-palette-items[Math.min(ModalStore.command-palette-selected, ModalStore.command-palette-items.length - 1)].id);
-                        ModalStore.command-palette-open = false;
+            }
+            Rectangle {
+                width: 26px;
+                height: 30px;
+                background: transparent;
+                if ModalStore.command-palette-query != "" : BgiButton {
+                    width: 26px;
+                    variant: ButtonVariant.ghost;
+                    compact: true;
+                    has-icon: true;
+                    icon-name: IconName.close;
+                    icon-size: 12px;
+                    tooltip: @tr("清空搜索");
+                    y: (parent.height - self.height) / 2;
+                    clicked => {
+                        ModalStore.command-palette-query = "";
+                        ModalStore.command-palette-selected = 0;
+                        ModalStore.command-palette-filter-changed("");
+                        cmd-input.focus();
                     }
                 }
             }
@@ -644,95 +1115,135 @@ export component AppModals inherits Rectangle {
                 compact: true;
                 has-icon: true;
                 icon-name: IconName.close;
-                tooltip: "关闭命令面板";
+                icon-size: 14px;
+                tooltip: @tr("关闭命令面板");
+                y: (parent.height - self.height) / 2;
                 clicked => { ModalStore.command-palette-open = false; }
             }
         }
 
-        Rectangle { height: 1px; background: Theme.border-subtle; }
+        Rectangle { height: 1px; background: Theme.border-divider; }
 
-        if ModalStore.command-palette-items.length > 0 : cmd-list := ListView {
+        Rectangle {
             vertical-stretch: 1;
-            property <int> tracked-selected: ModalStore.command-palette-selected;
-            changed tracked-selected => {
-                if self.tracked-selected * 48px < -self.content-y {
-                    self.content-y = -(self.tracked-selected * 48px);
-                } else if (self.tracked-selected + 1) * 48px > -self.content-y + self.visible-height {
-                    self.content-y = -((self.tracked-selected + 1) * 48px - self.visible-height);
+            min-height: 0px;
+            clip: true;
+            background: transparent;
+
+            cmd-list := ListView {
+                visible: ModalStore.command-palette-items.length > 0;
+                width: 100%;
+                height: 100%;
+                property <int> tracked-selected: ModalStore.command-palette-selected;
+                changed tracked-selected => {
+                    if self.tracked-selected * 48px < -self.content-y {
+                        self.content-y = -(self.tracked-selected * 48px);
+                    } else if (self.tracked-selected + 1) * 48px > -self.content-y + self.visible-height {
+                        self.content-y = -((self.tracked-selected + 1) * 48px - self.visible-height);
+                    }
+                }
+                for cmd[idx] in ModalStore.command-palette-items : Rectangle {
+                    height: 48px;
+                    background: transparent;
+
+                    Rectangle {
+                        property <bool> is-selected: idx == ModalStore.command-palette-selected;
+                        width: parent.width - 4px;
+                        height: 44px;
+                        border-radius: Theme.radius-block;
+                        background: is-selected ? Theme.soft-blue : (cmd-touch.has-hover ? Theme.bg-row-hover : transparent);
+                        border-width: is-selected ? 1px : 0px;
+                        border-color: Theme.border-soft-blue;
+                        animate background { duration: Theme.anim-fast; }
+                        accessible-role: button;
+                        accessible-label: cmd.subtitle != "" ? cmd.title + " · " + cmd.subtitle : cmd.title;
+
+                        if is-selected : Rectangle {
+                            x: 0px;
+                            y: 10px;
+                            width: 3px;
+                            height: 24px;
+                            border-radius: 1.5px;
+                            background: Theme.accent-blue;
+                        }
+
+                        cmd-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            moved => {
+                                if ModalStore.command-palette-selected != idx {
+                                    ModalStore.command-palette-selected = idx;
+                                }
+                            }
+                            clicked => {
+                                ModalStore.command-palette-execute(cmd.id);
+                                ModalStore.command-palette-open = false;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 10px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                alignment: center;
+                                spacing: 1px;
+                                Text {
+                                    text: cmd.title;
+                                    font-size: Theme.font-ui;
+                                    font-weight: 600;
+                                    color: Theme.text-primary;
+                                    overflow: elide;
+                                }
+                                if cmd.subtitle != "" : Text {
+                                    text: cmd.subtitle;
+                                    font-size: Theme.font-caption;
+                                    color: Theme.text-secondary;
+                                    overflow: elide;
+                                }
+                            }
+                            if cmd.category != "" : BgiBadge {
+                                label: cmd.category;
+                                text-color: is-selected ? Theme.text-sky : Theme.text-secondary;
+                                bg-color: is-selected ? Theme.bg-card : Theme.bg-card-alt;
+                                bordered: is-selected;
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+                    }
                 }
             }
-            for cmd[idx] in ModalStore.command-palette-items : Rectangle {
-                height: 48px;
-                background: transparent;
 
-                Rectangle {
-                    width: parent.width - 4px;
-                    height: 44px;
-                    border-radius: Theme.radius-block;
-                    background: cmd-touch.has-hover ? Theme.bg-hover : (idx == ModalStore.command-palette-selected ? Theme.soft-blue : transparent);
-                    accessible-role: button;
-                    accessible-label: cmd.subtitle != "" ? cmd.title + " · " + cmd.subtitle : cmd.title;
-
-                    cmd-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        moved => {
-                            if ModalStore.command-palette-selected != idx {
-                                ModalStore.command-palette-selected = idx;
-                            }
-                        }
-                        clicked => {
-                            ModalStore.command-palette-execute(cmd.id);
-                            ModalStore.command-palette-open = false;
-                        }
-                    }
-
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
-                        spacing: 8px;
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            alignment: center;
-                            spacing: 1px;
-                            Text {
-                                text: cmd.title;
-                                font-size: Theme.font-ui;
-                                font-weight: 600;
-                                color: Theme.text-primary;
-                                overflow: elide;
-                            }
-                            if cmd.subtitle != "" : Text {
-                                text: cmd.subtitle;
-                                font-size: Theme.font-caption;
-                                color: Theme.text-secondary;
-                                overflow: elide;
-                            }
-                        }
-                        if cmd.category != "" : BgiBadge {
-                            label: cmd.category;
-                            text-color: Theme.text-secondary;
-                            bg-color: Theme.bg-card-alt;
-                            y: (parent.height - self.height) / 2;
-                        }
-                    }
+            if ModalStore.command-palette-items.length == 0 : BgiEmptyState {
+                width: 100%;
+                height: 100%;
+                title: @tr("无匹配命令");
+                description: @tr("尝试输入页面名称、任务关键字或操作。");
+                icon-name: IconName.search;
+                action-label: ModalStore.command-palette-query != "" ? @tr("清空搜索") : "";
+                action-variant: ButtonVariant.subtle;
+                action-clicked => {
+                    ModalStore.command-palette-query = "";
+                    ModalStore.command-palette-selected = 0;
+                    ModalStore.command-palette-filter-changed("");
+                    cmd-input.focus();
                 }
             }
         }
 
-        if ModalStore.command-palette-items.length == 0 : BgiEmptyState {
-            vertical-stretch: 1;
-            title: "无匹配命令";
-            description: "尝试输入页面名称、任务关键字或操作。";
-            icon-name: IconName.search;
-        }
-
-        Rectangle { height: 1px; background: Theme.border-subtle; }
+        Rectangle { height: 1px; background: Theme.border-divider; }
 
         HorizontalLayout {
             spacing: 12px;
-            alignment: end;
+            alignment: space-between;
             Text {
-                text: "↑↓ 选择  ·  Enter 执行  ·  Esc 关闭";
+                text: ModalStore.command-palette-items.length > 0 ? (ModalStore.command-palette-items.length + " 条结果") : "";
+                font-size: Theme.font-caption;
+                color: Theme.text-muted;
+            }
+            Text {
+                text: @tr("↑↓ 选择  ·  Enter 执行  ·  Esc 关闭");
                 font-size: Theme.font-caption;
                 color: Theme.text-muted;
             }

@@ -539,3 +539,312 @@ fn set_all_projects_enabled_updates_atomically_and_returns_changed_count() {
     assert_eq!(summary.enabled_count, 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn batch_add_rejects_self_referencing_and_missing_script_group() {
+    let dir = temp_dir("batch-self-ref");
+    let mut runner = GroupRunner::new(&dir);
+    runner.create_group("主组").unwrap();
+    runner.create_group("合法子组").unwrap();
+
+    // 批内自引用应整批拒绝，不落盘
+    let err = runner
+        .batch_add_projects(
+            "主组",
+            &[
+                bgi_control::BatchScriptGroupProject {
+                    project_type: "ScriptGroup".into(),
+                    folder_name: String::new(),
+                    name: "合法子组".into(),
+                    js_script_settings: None,
+                },
+                bgi_control::BatchScriptGroupProject {
+                    project_type: "ScriptGroup".into(),
+                    folder_name: String::new(),
+                    name: "主组".into(),
+                    js_script_settings: None,
+                },
+            ],
+        )
+        .unwrap_err();
+    assert!(err.contains("自身"), "unexpected err: {err}");
+    assert_eq!(runner.summaries()[0].project_count, 0);
+
+    // 不存在的子配置组在 add_project 与 batch_add_projects 中均拒绝
+    assert!(
+        runner
+            .add_project("主组", "ScriptGroup", "", "不存在的子组")
+            .is_err()
+    );
+    assert!(
+        runner
+            .batch_add_projects(
+                "主组",
+                &[bgi_control::BatchScriptGroupProject {
+                    project_type: "ScriptGroup".into(),
+                    folder_name: String::new(),
+                    name: "不存在的子组".into(),
+                    js_script_settings: None,
+                }],
+            )
+            .is_err()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn add_and_batch_add_reject_invalid_js_keymouse_and_builtin() {
+    let dir = temp_dir("validate-types");
+    let mut runner = GroupRunner::new(&dir);
+    runner.create_group("校验组").unwrap();
+
+    // Javascript 非法 folder_name
+    for bad in ["", ".", "..", "../escape", "sub/dir", r"sub\dir", "C:dir"] {
+        assert!(
+            runner
+                .add_project("校验组", "Javascript", bad, "测试脚本")
+                .is_err(),
+            "JS folder should be rejected: {bad:?}"
+        );
+        assert!(
+            runner
+                .batch_add_projects(
+                    "校验组",
+                    &[bgi_control::BatchScriptGroupProject {
+                        project_type: "Javascript".into(),
+                        folder_name: bad.into(),
+                        name: "测试脚本".into(),
+                        js_script_settings: None,
+                    }],
+                )
+                .is_err(),
+            "batch JS folder should be rejected: {bad:?}"
+        );
+    }
+
+    // KeyMouse 非法 name
+    for bad in [".", "..", "../evil.json", "a/b.json", r"a\b.json", "C:evil.json"] {
+        assert!(
+            runner
+                .add_project("校验组", "KeyMouse", "", bad)
+                .is_err(),
+            "KeyMouse name should be rejected: {bad:?}"
+        );
+        assert!(
+            runner
+                .batch_add_projects(
+                    "校验组",
+                    &[bgi_control::BatchScriptGroupProject {
+                        project_type: "KeyMouse".into(),
+                        folder_name: String::new(),
+                        name: bad.into(),
+                        js_script_settings: None,
+                    }],
+                )
+                .is_err(),
+            "batch KeyMouse name should be rejected: {bad:?}"
+        );
+    }
+
+    // Builtin 非法 key
+    for bad in ["", "NoSuchBuiltin", "ClaimMail/../Hack"] {
+        assert!(
+            runner
+                .add_project("校验组", "Builtin", bad, "日常")
+                .is_err(),
+            "Builtin key should be rejected: {bad:?}"
+        );
+        assert!(
+            runner
+                .batch_add_projects(
+                    "校验组",
+                    &[bgi_control::BatchScriptGroupProject {
+                        project_type: "Builtin".into(),
+                        folder_name: bad.into(),
+                        name: "日常".into(),
+                        js_script_settings: None,
+                    }],
+                )
+                .is_err(),
+            "batch Builtin key should be rejected: {bad:?}"
+        );
+    }
+
+    // 合法项可通过
+    runner
+        .add_project("校验组", "Javascript", "valid_js", "有效脚本")
+        .unwrap();
+    runner
+        .add_project("校验组", "KeyMouse", "", "macro.json")
+        .unwrap();
+    runner
+        .add_project("校验组", "Builtin", "ClaimMail", "领取邮件")
+        .unwrap();
+    assert_eq!(runner.summaries()[0].project_count, 3);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn add_and_batch_add_reject_pathing_traversal_and_external_paths() {
+    let dir = temp_dir("pathing-reject");
+    let pathing_root = dir.join("AutoPathing");
+    fs::create_dir_all(&pathing_root).unwrap();
+    let mut runner = GroupRunner::new(&dir);
+    runner.set_pathing_root(pathing_root.to_string_lossy().into_owned());
+    runner.create_group("路径组").unwrap();
+
+    for (folder, name) in [
+        ("../outside", "a.json"),
+        ("a/../b", "a.json"),
+        (r"..\outside", "a.json"),
+        (r"C:\Windows\System32", "evil.json"),
+        (r"\\server\share\dir", "evil.json"),
+        ("/etc/passwd", "evil.json"),
+        ("ok", "../evil.json"),
+        ("ok", r"C:\evil.json"),
+    ] {
+        assert!(
+            runner.add_project("路径组", "Pathing", folder, name).is_err(),
+            "add_project should reject ({folder:?}, {name:?})"
+        );
+        assert!(
+            runner
+                .batch_add_projects(
+                    "路径组",
+                    &[bgi_control::BatchScriptGroupProject {
+                        project_type: "Pathing".into(),
+                        folder_name: folder.into(),
+                        name: name.into(),
+                        js_script_settings: None,
+                    }],
+                )
+                .is_err(),
+            "batch_add_projects should reject ({folder:?}, {name:?})"
+        );
+    }
+
+    // 兄弟目录前缀（AutoPathing2）也必须拒绝
+    let sibling = format!("{}2/evil", pathing_root.display());
+    assert!(
+        runner
+            .add_project("路径组", "Pathing", &sibling, "a.json")
+            .is_err()
+    );
+    assert_eq!(runner.summaries()[0].project_count, 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn batch_add_empty_checks_group_existence() {
+    let dir = temp_dir("batch-empty-missing");
+    let mut runner = GroupRunner::new(&dir);
+    assert!(runner.batch_add_projects("不存在的组", &[]).is_err());
+
+    runner.create_group("空组").unwrap();
+    assert_eq!(runner.batch_add_projects("空组", &[]).unwrap(), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validate_group_name_rejects_illegal_names_and_group_ops_enforce_it() {
+    let dir = temp_dir("validate-group-name");
+    let mut runner = GroupRunner::new(&dir);
+    runner.create_group("正常组").unwrap();
+
+    for bad in [
+        "",
+        "   ",
+        ".",
+        "..",
+        "a..b",
+        r"a\b",
+        "a/b",
+        "a:b",
+        "a*b",
+        "a?b",
+        "a\"b",
+        "a<b>b",
+        "a|b",
+        "a\0b",
+        "trail.",
+        "trail ",
+        "CON",
+        "prn",
+        "aux.txt",
+        "NUL.json",
+        "com1",
+        "LPT9.json",
+    ] {
+        assert!(
+            validate_group_name(bad).is_err(),
+            "validate_group_name should reject {bad:?}"
+        );
+        // create_group / rename_group / duplicate_group 会先 trim() 首尾空白，
+        // 故 `"trail "` 仅在 validate_group_name 上直接拒绝。
+        if bad == "trail " {
+            continue;
+        }
+        assert!(
+            runner.create_group(bad).is_err(),
+            "create_group should reject {bad:?}"
+        );
+        assert!(
+            runner.rename_group("正常组", bad).is_err(),
+            "rename_group should reject {bad:?}"
+        );
+        assert!(
+            runner.duplicate_group("正常组", bad).is_err(),
+            "duplicate_group should reject {bad:?}"
+        );
+    }
+
+    assert!(validate_group_name("日常一条龙 1.0").is_ok());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn running_group_rejects_add_and_batch_add_projects() {
+    let dir = temp_dir("running-group-add");
+    let js_dir = dir.join("JsScript/demo_js");
+    fs::create_dir_all(&js_dir).unwrap();
+    fs::write(
+        js_dir.join("manifest.json"),
+        r#"{"manifest_version":1,"name":"demo","main":"main.js"}"#,
+    )
+    .unwrap();
+    fs::write(js_dir.join("main.js"), "(async () => {})()").unwrap();
+
+    let mut runner = GroupRunner::new(&dir);
+    runner.create_group("运行组").unwrap();
+    runner.create_group("其他组").unwrap();
+    runner
+        .add_project("运行组", "Javascript", "demo_js", "main.js")
+        .unwrap();
+
+    let _step = runner.start("运行组", None).unwrap();
+    assert!(runner.is_running());
+    assert!(
+        runner
+            .add_project("运行组", "Javascript", "demo_js", "main.js")
+            .is_err()
+    );
+    assert!(
+        runner
+            .batch_add_projects(
+                "运行组",
+                &[bgi_control::BatchScriptGroupProject {
+                    project_type: "Javascript".into(),
+                    folder_name: "demo_js".into(),
+                    name: "main.js".into(),
+                    js_script_settings: None,
+                }],
+            )
+            .is_err()
+    );
+    // 非正在运行的组仍允许添加
+    runner
+        .add_project("其他组", "Javascript", "demo_js", "main.js")
+        .unwrap();
+    runner.stop();
+    let _ = fs::remove_dir_all(&dir);
+}

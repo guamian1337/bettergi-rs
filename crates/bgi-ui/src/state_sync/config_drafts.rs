@@ -1,5 +1,7 @@
+use std::rc::Rc;
+
 use bgi_control::{AutoPickListMode, AutoSkipOptionMode, CaptureMode, CoreConfig};
-use slint::{ComponentHandle, SharedString};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{AppWindow, HomeStore, PathingStore, RepoStore, CaptureStore, SettingsStore, TasksStore, TriggersStore};
 
@@ -14,9 +16,8 @@ pub(super) fn repo_channel_to_idx(channel: &str) -> i32 {
 
 pub(super) fn ui_render_mode_to_idx(mode: &str) -> i32 {
     match mode.trim().to_ascii_lowercase().as_str() {
-        "gpu" => 1,
-        "cpu" => 2,
-        _ => 0,
+        "auto" => 0,
+        _ => 1,
     }
 }
 
@@ -314,6 +315,17 @@ pub(super) fn hydrate_config_drafts(w: &AppWindow, cfg: &CoreConfig, prev: Optio
 
     sync_field!(
         prev,
+        |p: &CoreConfig| one_dragon_profile_names_changed(p, cfg),
+        {
+            let (names, idx) = build_one_dragon_profile_options(cfg);
+            let model: Vec<SharedString> = names.into_iter().map(SharedString::from).collect();
+            w.global::<TasksStore>()
+                .set_one_dragon_profile_names(ModelRc::from(Rc::new(VecModel::from(model))));
+            w.global::<TasksStore>().set_one_dragon_profile_idx(idx);
+        }
+    );
+    sync_field!(
+        prev,
         |p: &CoreConfig| p.one_dragon.profile_name != cfg.one_dragon.profile_name
             || p.one_dragon.notify_on_complete != cfg.one_dragon.notify_on_complete,
         {
@@ -542,6 +554,32 @@ pub(super) fn hydrate_config_drafts(w: &AppWindow, cfg: &CoreConfig, prev: Optio
     });
 }
 
+fn one_dragon_profile_names_changed(prev: &CoreConfig, cur: &CoreConfig) -> bool {
+    prev.one_dragon.profile_name != cur.one_dragon.profile_name
+        || prev.one_dragon_profiles.len() != cur.one_dragon_profiles.len()
+        || prev
+            .one_dragon_profiles
+            .iter()
+            .zip(cur.one_dragon_profiles.iter())
+            .any(|(a, b)| a.profile_name != b.profile_name)
+}
+
+fn build_one_dragon_profile_options(cfg: &CoreConfig) -> (Vec<String>, i32) {
+    if cfg.one_dragon_profiles.is_empty() {
+        return (vec![cfg.one_dragon.profile_name.clone()], 0);
+    }
+    let names: Vec<String> = cfg
+        .one_dragon_profiles
+        .iter()
+        .map(|p| p.profile_name.clone())
+        .collect();
+    let idx = names
+        .iter()
+        .position(|n| n == &cfg.one_dragon.profile_name)
+        .unwrap_or(0) as i32;
+    (names, idx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,7 +592,7 @@ mod tests {
         assert_eq!(repo_channel_to_idx("自定义"), 2);
 
         assert_eq!(ui_render_mode_to_idx(" GPU "), 1);
-        assert_eq!(ui_render_mode_to_idx("cpu"), 2);
+        assert_eq!(ui_render_mode_to_idx("cpu"), 1);
         assert_eq!(ui_render_mode_to_idx("auto"), 0);
 
         assert_eq!(wgc_readback_mode_to_idx("Sync"), 1);

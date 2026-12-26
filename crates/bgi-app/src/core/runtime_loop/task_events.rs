@@ -46,6 +46,7 @@ pub(super) async fn handle_script_finished(finished: ScriptFinished, ctx: &mut L
     let last_preview_sent: &mut tokio::time::Instant = ctx.last_preview_sent;
     let force_trigger_eval: &mut bool = ctx.force_trigger_eval;
     let auto_pick_matcher_cache: &Arc<Mutex<Option<bgi_cv::auto_pick_templates::AutoPickPromptMatcher>>> = ctx.auto_pick_matcher_cache;
+    let startup_cancelled: &mut bool = ctx.startup_cancelled;
     let core: &CoreEndpoint = ctx.core;
     if active_script.as_ref().map(|active| active.id) != Some(finished.id) {
         return;
@@ -70,6 +71,9 @@ pub(super) async fn handle_script_finished(finished: ScriptFinished, ctx: &mut L
         Err(error) => {
             if matches!(error, bgi_script::ScriptError::Cancelled) {
                 core.emit_log(LogLevel::Info, "ScriptGroup", "JS 脚本已取消");
+                if !group_runner.is_running() {
+                    *startup_cancelled = true;
+                }
             } else {
                 core.emit_log(LogLevel::Warn, "ScriptGroup", format!("JS 脚本失败: {error}（{}ms）", finished.elapsed_ms));
             }
@@ -137,6 +141,8 @@ pub(super) async fn handle_pathing_event(pev: PathingEvent, ctx: &mut LoopCtx<'_
     let last_preview_sent: &mut tokio::time::Instant = ctx.last_preview_sent;
     let force_trigger_eval: &mut bool = ctx.force_trigger_eval;
     let auto_pick_matcher_cache: &Arc<Mutex<Option<bgi_cv::auto_pick_templates::AutoPickPromptMatcher>>> = ctx.auto_pick_matcher_cache;
+    let startup_cancelled: &mut bool = ctx.startup_cancelled;
+    let finished_non_group_task_id: &mut Option<u64> = ctx.finished_non_group_task_id;
     let core: &CoreEndpoint = ctx.core;
     match pev {
         PathingEvent::Progress { task_id, current_index, total_points } => {
@@ -232,6 +238,7 @@ pub(super) async fn handle_pathing_event(pev: PathingEvent, ctx: &mut LoopCtx<'_
                         }
                         TaskOutcome::Cancelled => {
                             trigger_runtime.clear_pending_pathing();
+                            *startup_cancelled = true;
                             core.emit_log(LogLevel::Info, "Pathing", "寻路已取消");
                             snapshot.task_state = idle_or_previewing(snapshot.preview_enabled);
                         }
@@ -258,6 +265,9 @@ pub(super) async fn handle_pathing_event(pev: PathingEvent, ctx: &mut LoopCtx<'_
             crate::capture_host::sync_capturer_interval(&snapshot, capturer, &core);
             // 配置组：写执行记录并推进下一项。失败或非组任务则结束组。
             if is_group_task {
+                if stopping {
+                    *startup_cancelled = true;
+                }
                 if !group_success || stopping {
                     group_runner.stop();
                     *group_task_id = None;
@@ -276,6 +286,11 @@ pub(super) async fn handle_pathing_event(pev: PathingEvent, ctx: &mut LoopCtx<'_
                         *group_task_id = None;
                         snapshot.script_group_progress = None;
                     }
+                }
+            } else {
+                *finished_non_group_task_id = Some(task_id);
+                if stopping {
+                    *startup_cancelled = true;
                 }
             }
             core.publish_snapshot(Arc::new(snapshot.clone()));

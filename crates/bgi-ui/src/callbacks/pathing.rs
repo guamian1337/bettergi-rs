@@ -23,8 +23,8 @@ pub(super) fn wire_pathing(
         window.global::<PathingStore>().on_save_pathing_dir(move || {
             if let Some(w) = w_weak.upgrade() {
                 let mut st = super::try_borrow_state!(st, "pathing.save_pathing_dir");
-                st.send_cmd_silent("设置寻路目录",
-                    CoreCommand::SetPathingDir(w.global::<PathingStore>().get_pathing_dir().to_string()),
+                st.send_cmd_silent("保存路线目录",
+                    CoreCommand::SetPathingDir(w.global::<PathingStore>().get_pathing_dir().trim().to_string()),
                 );
             }
         });
@@ -34,7 +34,7 @@ pub(super) fn wire_pathing(
         window.global::<PathingStore>().on_browse_pathing_dir(move || {
             let mut st = super::try_borrow_state!(st, "pathing.browse_pathing_dir");
             st
-                .send_cmd("浏览寻路目录", CoreCommand::BrowsePathingDir);
+                .send_cmd("选择路线目录", CoreCommand::BrowsePathingDir);
         });
     }
     {
@@ -42,7 +42,7 @@ pub(super) fn wire_pathing(
         window.global::<PathingStore>().on_open_pathing_dir(move || {
             let mut st = super::try_borrow_state!(st, "pathing.open_pathing_dir");
             st
-                .send_cmd("打开寻路目录", CoreCommand::OpenPathingDir);
+                .send_cmd("打开路线目录", CoreCommand::OpenPathingDir);
         });
     }
     {
@@ -50,7 +50,7 @@ pub(super) fn wire_pathing(
         window.global::<PathingStore>().on_browse_import_paths(move || {
             let mut st = super::try_borrow_state!(st, "pathing.browse_import_paths");
             st
-                .send_cmd("导入追踪路线", CoreCommand::BrowseImportPathingFiles);
+                .send_cmd("导入采集路线", CoreCommand::BrowseImportPathingFiles);
         });
     }
     {
@@ -67,20 +67,20 @@ pub(super) fn wire_pathing(
         window.global::<PathingStore>().on_save_pathing_options(move || {
             if let Some(w) = w_weak.upgrade() {
                 let mut st = super::try_borrow_state!(st, "pathing.save_pathing_options");
-                st.send_cmd_silent("设置寻路次数",
+                st.send_cmd_silent("保存运行次数",
                     CoreCommand::SetPathingRuns(parse_u32(&w.global::<PathingStore>().get_pathing_runs(), 1)),
                 );
-                st.send_cmd_silent("设置寻路间隔",
+                st.send_cmd_silent("保存循环间隔",
                     CoreCommand::SetPathingLoopDelayMs(parse_u64(
                         &w.global::<PathingStore>().get_pathing_loop_delay_ms(),
                         1000,
                     )),
                 );
                 st.send_cmd_silent(
-                    "设置等待加载",
+                    "保存等待加载",
                     CoreCommand::SetPathingWaitForLoading(w.global::<PathingStore>().get_pathing_wait_loading()),
                 );
-                st.send_cmd_silent("设置自动拾取",
+                st.send_cmd_silent("保存自动拾取",
                     CoreCommand::SetPathingAutoPick(w.global::<PathingStore>().get_pathing_auto_pick()),
                 );
             }
@@ -179,7 +179,7 @@ pub(super) fn wire_pathing(
             let exists = st.last_snapshot.script_groups.iter().any(|g| g.name == group);
             if !exists {
                 st.send_cmd_silent(
-                    "新建任务合集",
+                    "新建自由清单",
                     CoreCommand::CreateScriptGroup {
                         name: group.clone(),
                     },
@@ -193,20 +193,20 @@ pub(super) fn wire_pathing(
                         group,
                         items: batch_items,
                     },
-                    "确认整夹加入路线",
+                    "确认添加整个文件夹",
                     &msg,
                     "确认加入",
                     false,
                 );
             } else {
-                st.send_cmd_silent(
+                st.send_cmd_with_ok_toast(
                     "整夹加入采集路线",
                     CoreCommand::BatchAddScriptGroupProjects {
                         group: group.clone(),
                         items: batch_items,
                     },
+                    format!("已将目录「{key}」的 {added} 条路线加入自由清单「{group}」"),
                 );
-                st.set_toast(format!("已将目录「{key}」的 {added} 条路线加入合集「{group}」"), false);
             }
         });
     }
@@ -231,7 +231,7 @@ pub(super) fn wire_pathing(
                 .any(|g| g.name == group);
             if !exists {
                 st.send_cmd_silent(
-                    "新建任务合集",
+                    "新建自由清单",
                     CoreCommand::CreateScriptGroup {
                         name: group.clone(),
                     },
@@ -242,7 +242,7 @@ pub(super) fn wire_pathing(
                 &st.last_snapshot.config.pathing_dir,
             );
             st.send_cmd(
-                "路线加入任务合集",
+                "路线加入自由清单",
                 CoreCommand::AddScriptGroupProject {
                     group,
                     project_type: ProjectKind::Pathing.as_str().to_string(),
@@ -271,7 +271,7 @@ pub(super) fn wire_pathing(
                 .any(|g| g.name == group);
             if !exists {
                 st.send_cmd_silent(
-                    "新建任务合集",
+                    "新建自由清单",
                     CoreCommand::CreateScriptGroup {
                         name: group.clone(),
                     },
@@ -299,7 +299,7 @@ pub(super) fn wire_pathing(
             }
             let added = batch_items.len();
             if added == 0 {
-                st.set_toast(format!("当前筛选的路线已全部在合集「{group}」中"), false);
+                st.set_toast(format!("当前筛选的路线已全部在自由清单「{group}」中"), false);
             } else if let Some(msg) = format_batch_add_confirm_msg(added, &group) {
                 open_confirm_dialog(
                     &w,
@@ -308,20 +308,20 @@ pub(super) fn wire_pathing(
                         group,
                         items: batch_items,
                     },
-                    "确认批量加入路线",
+                    "确认批量添加路线",
                     &msg,
                     "确认加入",
                     false,
                 );
             } else {
-                st.send_cmd_silent(
+                st.send_cmd_with_ok_toast(
                     "批量加入采集路线",
                     CoreCommand::BatchAddScriptGroupProjects {
                         group: group.clone(),
                         items: batch_items,
                     },
+                    format!("已将 {added} 条路线加入自由清单「{group}」"),
                 );
-                st.set_toast(format!("已将 {added} 条路线批量加入合集「{group}」"), false);
             }
         });
     }
@@ -341,10 +341,10 @@ pub(super) fn wire_pathing(
                 if let Some(w) = w_weak.upgrade() {
                     w.set_active_tab(NavTab::Pathing.index());
                 }
-                st.set_toast("请先在「采集路线」选择或下载一条路线", true);
+                st.set_toast("请先在「下载资源 → 采集路线」选择或下载一条路线", true);
                 return;
             }
-            st.send_cmd("启动基础寻路", CoreCommand::StartBasicPathing);
+            st.send_cmd("开始地图追踪", CoreCommand::StartBasicPathing);
         });
     }
     {
@@ -352,20 +352,20 @@ pub(super) fn wire_pathing(
         window.global::<PathingStore>().on_stop_pathing(move || {
             let mut st = super::try_borrow_state!(st, "pathing.stop_pathing");
             st
-                .send_cmd("停止寻路", CoreCommand::StopPathing);
+                .send_cmd("停止追踪", CoreCommand::StopPathing);
         });
     }
     {
         let st = state.clone();
         window.global::<PathingStore>().on_start_single_path(move |file_path| {
             let mut st = super::try_borrow_state!(st, "pathing.start_single_path");
-            st.send_cmd(
-                "选择追踪路线",
+            st.send_cmd_silent(
+                "选择采集路线",
                 CoreCommand::SelectPath {
                     file_path: file_path.to_string(),
                 },
             );
-            st.send_cmd("启动单条路线", CoreCommand::StartBasicPathing);
+            st.send_cmd("开始运行路线", CoreCommand::StartBasicPathing);
         });
     }
     {
@@ -394,7 +394,7 @@ const BATCH_ADD_CONFIRM_THRESHOLD: usize = 20;
 
 fn format_batch_add_confirm_msg(added: usize, group: &str) -> Option<String> {
     (added > BATCH_ADD_CONFIRM_THRESHOLD)
-        .then(|| format!("即将把当前筛选的 {added} 条路线批量加入合集「{group}」，确定继续吗？"))
+        .then(|| format!("即将把 {added} 条路线批量加入自由清单「{group}」，确定继续吗？"))
 }
 
 #[cfg(test)]

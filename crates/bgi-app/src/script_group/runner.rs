@@ -68,6 +68,7 @@ impl GroupRunner {
         if name.is_empty() {
             return Err("组名不能为空".into());
         }
+        validate_group_name(name)?;
         if self.groups.iter().any(|g| g.name == name) {
             return Err(format!("配置组「{name}」已存在"));
         }
@@ -98,7 +99,88 @@ impl GroupRunner {
         Ok(())
     }
 
-    /// 往组里新增项目。项目类型按 C# 四类型解析。
+    /// 统一校验并归一化项目字段（供 `add_project` 与 `batch_add_projects` 复用）。
+    fn validate_and_normalize_project(
+        &self,
+        group_name: &str,
+        project_type_raw: &str,
+        folder_name_raw: &str,
+        name_raw: &str,
+    ) -> Result<(ProjectType, String, String), String> {
+        let name = name_raw.trim();
+        if name.is_empty() {
+            return Err("项目名不能为空".into());
+        }
+        let project_type = parse_project_type(project_type_raw)?;
+        let folder_name = match &project_type {
+            ProjectType::ScriptGroup => {
+                if name == group_name {
+                    return Err("配置组不能将自身添加为子配置组".into());
+                }
+                if !self.groups.iter().any(|g| g.name == name) {
+                    return Err(format!("找不到要引用的子配置组「{name}」"));
+                }
+                folder_name_raw.trim().to_string()
+            }
+            ProjectType::Javascript => {
+                let folder = folder_name_raw.trim();
+                if folder.is_empty()
+                    || folder == "."
+                    || folder.contains(['/', '\\', ':', '\0'])
+                    || folder.contains("..")
+                {
+                    return Err(format!("非法 JS 脚本目录名: {folder_name_raw}"));
+                }
+                folder.to_string()
+            }
+            ProjectType::KeyMouse => {
+                // 与 js_catalog::safe_key_mouse_name 保持一致的安全性校验（后者为模块私有函数）。
+                if name.contains(['/', '\\', ':', '\0']) || name.contains("..") || name == "." {
+                    return Err(format!("非法键鼠脚本文件名: {name_raw}"));
+                }
+                folder_name_raw.trim().to_string()
+            }
+            ProjectType::Builtin => {
+                let folder = folder_name_raw.trim();
+                if bgi_control::OneDragonStepKind::from_builtin_key(folder).is_none() {
+                    return Err(format!("未知的内置日常任务: {folder}"));
+                }
+                folder.to_string()
+            }
+            ProjectType::Pathing => {
+                let normalized = normalize_pathing_folder_name(
+                    folder_name_raw,
+                    Path::new(self.pathing_root.as_deref().unwrap_or("")),
+                );
+                if !normalized.is_empty() {
+                    let (scheme, segs) = split_path_scheme_and_segments(&normalized);
+                    if scheme != PathScheme::Relative
+                        || segs.iter().any(|s| s == "..")
+                        || normalized.contains(':')
+                        || normalized.contains('\0')
+                    {
+                        return Err(format!("非法或越界的路径目录: {folder_name_raw}"));
+                    }
+                }
+                let (name_scheme, name_segs) = split_path_scheme_and_segments(name);
+                if name_scheme != PathScheme::Relative
+                    || name_segs.iter().any(|s| s == "..")
+                    || name.contains(':')
+                    || name.contains('\0')
+                {
+                    return Err(format!("非法或越界的路径文件名: {name_raw}"));
+                }
+                normalized
+            }
+            ProjectType::Shell => folder_name_raw.trim().to_string(),
+            ProjectType::Unknown(other) => {
+                return Err(format!("不支持的项目类型「{other}」"));
+            }
+        };
+        Ok((project_type, folder_name, name.to_string()))
+    }
+
+    /// 往组里新增项目。项目类型按 C# 类型解析并统一校验。
     pub fn add_project(
         &mut self,
         group_name: &str,
@@ -106,19 +188,16 @@ impl GroupRunner {
         folder_name: &str,
         name: &str,
     ) -> Result<(), String> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err("项目名不能为空".into());
+        if self.is_running() && self.group_name == group_name {
+            return Err("无法修改正在运行的配置组".into());
         }
         let pos = self
             .groups
             .iter()
             .position(|g| g.name == group_name)
             .ok_or_else(|| format!("找不到配置组「{group_name}」"))?;
-        let project_type = parse_project_type(project_type)?;
-        if project_type == ProjectType::ScriptGroup && name == group_name {
-            return Err("配置组不能将自身添加为子配置组".into());
-        }
+        let (project_type, folder_name, name) =
+            self.validate_and_normalize_project(group_name, project_type, folder_name, name)?;
         let next_index = self.groups[pos]
             .projects
             .iter()
@@ -126,17 +205,9 @@ impl GroupRunner {
             .max()
             .unwrap_or(0)
             + 1;
-        let folder_name = if project_type == ProjectType::Pathing {
-            normalize_pathing_folder_name(
-                folder_name,
-                Path::new(self.pathing_root.as_deref().unwrap_or("")),
-            )
-        } else {
-            folder_name.trim().to_string()
-        };
         self.groups[pos].projects.push(ScriptGroupProject {
             index: next_index,
-            name: name.to_string(),
+            name,
             folder_name,
             project_type,
             ..Default::default()
@@ -174,6 +245,7 @@ impl GroupRunner {
         if new_name.is_empty() {
             return Err("新配置组名不能为空".into());
         }
+        validate_group_name(new_name)?;
         if self.is_running() && self.group_name == old_name {
             return Err("无法重命名正在运行的配置组".into());
         }
@@ -202,6 +274,7 @@ impl GroupRunner {
         if new_name.is_empty() {
             return Err("新配置组名不能为空".into());
         }
+        validate_group_name(new_name)?;
         if self.groups.iter().any(|g| g.name == new_name) {
             return Err(format!("配置组「{new_name}」已存在"));
         }
@@ -231,33 +304,29 @@ impl GroupRunner {
         group_name: &str,
         items: &[bgi_control::BatchScriptGroupProject],
     ) -> Result<usize, String> {
-        if items.is_empty() {
-            return Ok(0);
+        if self.is_running() && self.group_name == group_name {
+            return Err("无法修改正在运行的配置组".into());
         }
         let pos = self
             .groups
             .iter()
             .position(|g| g.name == group_name)
             .ok_or_else(|| format!("找不到配置组「{group_name}」"))?;
+        if items.is_empty() {
+            return Ok(0);
+        }
         let mut parsed_items = Vec::with_capacity(items.len());
         for item in items {
-            let name = item.name.trim();
-            if name.is_empty() {
-                return Err("批量添加中存在空白项目名".into());
-            }
-            let project_type = parse_project_type(&item.project_type)?;
-            let folder_name = if project_type == ProjectType::Pathing {
-                normalize_pathing_folder_name(
-                    &item.folder_name,
-                    Path::new(self.pathing_root.as_deref().unwrap_or("")),
-                )
-            } else {
-                item.folder_name.trim().to_string()
-            };
+            let (project_type, folder_name, name) = self.validate_and_normalize_project(
+                group_name,
+                &item.project_type,
+                &item.folder_name,
+                &item.name,
+            )?;
             parsed_items.push((
                 project_type,
                 folder_name,
-                name.to_string(),
+                name,
                 item.js_script_settings.clone(),
             ));
         }
@@ -956,27 +1025,51 @@ mod pathing_resolve_tests {
         runner
             .batch_add_projects(
                 "测试组",
-                &[
-                    bgi_control::BatchScriptGroupProject {
-                        project_type: "Pathing".into(),
-                        folder_name: pathing.join("地方特产").join("枫丹").to_string_lossy().into_owned(),
-                        name: "02.json".into(),
-                        js_script_settings: None,
-                    },
-                    bgi_control::BatchScriptGroupProject {
-                        project_type: "Pathing".into(),
-                        folder_name: r"C:\Windows\System32".into(),
-                        name: "evil.json".into(),
-                        js_script_settings: None,
-                    },
-                ],
+                &[bgi_control::BatchScriptGroupProject {
+                    project_type: "Pathing".into(),
+                    folder_name: pathing
+                        .join("地方特产")
+                        .join("枫丹")
+                        .to_string_lossy()
+                        .into_owned(),
+                    name: "02.json".into(),
+                    js_script_settings: None,
+                }],
             )
             .unwrap();
 
         let projects = &runner.summaries()[0].projects;
         assert_eq!(projects[0].folder_name, "地方特产/至冬/妖精绿艾");
         assert_eq!(projects[1].folder_name, "地方特产/枫丹");
-        assert_eq!(projects[2].folder_name, r"C:\Windows\System32");
+
+        // 外部绝对路径在添加阶段直接拒绝，且不破坏既有列表
+        assert!(
+            runner
+                .add_project("测试组", "Pathing", r"C:\Windows\System32", "evil.json")
+                .is_err()
+        );
+        assert!(
+            runner
+                .batch_add_projects(
+                    "测试组",
+                    &[
+                        bgi_control::BatchScriptGroupProject {
+                            project_type: "Pathing".into(),
+                            folder_name: "地方特产/蒙德".into(),
+                            name: "03.json".into(),
+                            js_script_settings: None,
+                        },
+                        bgi_control::BatchScriptGroupProject {
+                            project_type: "Pathing".into(),
+                            folder_name: r"C:\Windows\System32".into(),
+                            name: "evil.json".into(),
+                            js_script_settings: None,
+                        },
+                    ],
+                )
+                .is_err()
+        );
+        assert_eq!(runner.summaries()[0].project_count, 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

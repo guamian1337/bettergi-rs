@@ -72,17 +72,21 @@ pub(super) fn parse_usize(s: &str, default: usize) -> usize {
     s.trim().parse().unwrap_or(default)
 }
 pub(super) fn parse_f32(s: &str, default: f32) -> f32 {
-    s.trim().parse().unwrap_or(default)
+    s.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
 }
 
 pub(super) fn parse_salvage_max_star(s: &str) -> Result<u8, &'static str> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
-        return Err("请输入 1 到 4 之间的整数星级");
+        return Err("请输入 1 到 4 的整数星级");
     }
     match trimmed.parse::<u8>() {
         Ok(v) if (1..=4).contains(&v) => Ok(v),
-        _ => Err("分解最大星级必须是 1 到 4 之间的整数（禁止 5 星）"),
+        _ => Err("分解最高星级必须是 1 到 4 的整数（不包含 5 星）"),
     }
 }
 
@@ -98,7 +102,7 @@ pub(super) fn resolve_target_group(
     } else if let Some(first) = first_existing_group {
         first.to_string()
     } else {
-        "默认合集".to_string()
+        "默认清单".to_string()
     }
 }
 
@@ -144,7 +148,7 @@ mod tests {
             resolve_target_group("", "", Some("首个合集")),
             "首个合集"
         );
-        assert_eq!(resolve_target_group("", "", None), "默认合集");
+        assert_eq!(resolve_target_group("", "", None), "默认清单");
     }
 
     #[test]
@@ -161,6 +165,8 @@ mod tests {
         assert_eq!(super::parse_usize("x", 9), 9);
         assert!((super::parse_f32(" 1.5 ", 0.0) - 1.5).abs() < f32::EPSILON);
         assert!((super::parse_f32("bad", 2.5) - 2.5).abs() < f32::EPSILON);
+        assert!((super::parse_f32("NaN", 2.5) - 2.5).abs() < f32::EPSILON);
+        assert!((super::parse_f32("inf", 2.5) - 2.5).abs() < f32::EPSILON);
     }
 
     #[test]

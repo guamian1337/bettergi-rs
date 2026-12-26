@@ -20,8 +20,8 @@ pub(super) fn wire_triggers(
         let st = state.clone();
         window.global::<TriggersStore>().on_toggle_auto_pick(move |v| {
             let mut st = super::try_borrow_state!(st, "triggers.toggle_auto_pick");
-            st
-                .send_cmd_silent("自动拾取开关", CoreCommand::SetPathingAutoPick(v));
+            st.send_cmd_silent("切换自动拾取", CoreCommand::SetPathingAutoPick(v));
+            notify_if_no_game_window(&mut st, v);
         });
     }
     {
@@ -30,12 +30,14 @@ pub(super) fn wire_triggers(
         window.global::<TriggersStore>().on_save_auto_pick_options(move || {
             if let Some(w) = w_weak.upgrade() {
                 let mode = auto_pick_mode_from_idx(w.global::<TriggersStore>().get_auto_pick_mode_idx());
+                let raw_key = w.global::<TriggersStore>().get_auto_pick_key().trim().to_string();
+                let key = if raw_key.is_empty() { "F".to_string() } else { raw_key };
                 let mut st = super::try_borrow_state!(st, "triggers.save_auto_pick_options");
-                st.send_cmd_silent("保存拾取选项",
+                st.send_cmd_silent("保存自动拾取设置",
                     CoreCommand::SetAutoPickOptions {
                         mode,
                         fuzzy: w.global::<TriggersStore>().get_auto_pick_fuzzy(),
-                        key: w.global::<TriggersStore>().get_auto_pick_key().to_string(),
+                        key,
                         custom_words: w.global::<TriggersStore>().get_auto_pick_custom_words().to_string(),
                         rec_only: w.global::<TriggersStore>().get_auto_pick_rec_only(),
                     },
@@ -47,8 +49,8 @@ pub(super) fn wire_triggers(
         let st = state.clone();
         window.global::<TriggersStore>().on_toggle_auto_skip(move |v| {
             let mut st = super::try_borrow_state!(st, "triggers.toggle_auto_skip");
-            st
-                .send_cmd_silent("自动剧情开关", CoreCommand::SetAutoSkipEnabled(v));
+            st.send_cmd_silent("切换自动剧情", CoreCommand::SetAutoSkipEnabled(v));
+            notify_if_no_game_window(&mut st, v);
         });
     }
     {
@@ -59,7 +61,7 @@ pub(super) fn wire_triggers(
                 let option_mode =
                     auto_skip_option_mode_from_idx(w.global::<TriggersStore>().get_auto_skip_option_mode_idx());
                 let mut st = super::try_borrow_state!(st, "triggers.save_auto_skip_options");
-                st.send_cmd_silent("保存剧情选项",
+                st.send_cmd_silent("保存自动剧情设置",
                     CoreCommand::SetAutoSkipOptions {
                         quick_advance: w.global::<TriggersStore>().get_auto_skip_quick_advance(),
                         interval_ms: parse_u64(&w.global::<TriggersStore>().get_auto_skip_interval_ms(), 200),
@@ -76,8 +78,8 @@ pub(super) fn wire_triggers(
         let st = state.clone();
         window.global::<TriggersStore>().on_toggle_auto_eat(move |v| {
             let mut st = super::try_borrow_state!(st, "triggers.toggle_auto_eat");
-            st
-                .send_cmd_silent("自动吃药开关", CoreCommand::SetAutoEatEnabled(v));
+            st.send_cmd_silent("切换自动吃药", CoreCommand::SetAutoEatEnabled(v));
+            notify_if_no_game_window(&mut st, v);
         });
     }
     {
@@ -86,7 +88,7 @@ pub(super) fn wire_triggers(
         window.global::<TriggersStore>().on_save_auto_eat_options(move || {
             if let Some(w) = w_weak.upgrade() {
                 let mut st = super::try_borrow_state!(st, "triggers.save_auto_eat_options");
-                st.send_cmd_silent("保存自动吃药选项",
+                st.send_cmd_silent("保存自动吃药设置",
                     CoreCommand::SetAutoEatOptions {
                         recover_cooldown_ms: parse_u64(&w.global::<TriggersStore>().get_auto_eat_recover_ms(), 1000),
                         revive_cooldown_ms: parse_u64(&w.global::<TriggersStore>().get_auto_eat_revive_ms(), 2000),
@@ -99,8 +101,8 @@ pub(super) fn wire_triggers(
         let st = state.clone();
         window.global::<TriggersStore>().on_toggle_quick_tp(move |v| {
             let mut st = super::try_borrow_state!(st, "triggers.toggle_quick_tp");
-            st
-                .send_cmd_silent("快速传送开关", CoreCommand::SetQuickTeleportEnabled(v));
+            st.send_cmd_silent("切换快速传送", CoreCommand::SetQuickTeleportEnabled(v));
+            notify_if_no_game_window(&mut st, v);
         });
     }
     {
@@ -109,7 +111,7 @@ pub(super) fn wire_triggers(
         window.global::<TriggersStore>().on_save_quick_tp_options(move || {
             if let Some(w) = w_weak.upgrade() {
                 let mut st = super::try_borrow_state!(st, "triggers.save_quick_tp_options");
-                st.send_cmd_silent("保存快速传送选项",
+                st.send_cmd_silent("保存快速传送设置",
                     CoreCommand::SetQuickTeleportOptions {
                         list_click_delay_ms: parse_u64(&w.global::<TriggersStore>().get_quick_tp_list_delay_ms(), 150),
                         wait_panel_delay_ms: parse_u64(&w.global::<TriggersStore>().get_quick_tp_panel_delay_ms(), 120),
@@ -123,9 +125,11 @@ pub(super) fn wire_triggers(
         let st = state.clone();
         window.on_toggle_auto_fishing_trigger(move |v| {
             let mut st = super::try_borrow_state!(st, "triggers.toggle_auto_fishing_trigger");
-            st.send_cmd_silent("自动钓鱼触发开关",
+            st.send_cmd_silent(
+                "切换自动钓鱼辅助",
                 CoreCommand::SetAutoFishingTriggerEnabled(v),
             );
+            notify_if_no_game_window(&mut st, v);
         });
     }
     {
@@ -144,8 +148,9 @@ pub(super) fn wire_triggers(
                     custom_cd_rules: w.global::<TriggersStore>().get_skill_cd_rules().to_string(),
                 };
                 let mut st = super::try_borrow_state!(st, "triggers.save_skill_cd_config");
-                st
-                    .send_cmd_silent("保存技能 CD 配置", CoreCommand::SetSkillCdConfig(cfg));
+                let enabled_now = cfg.enabled && !st.last_snapshot.config.skill_cd.enabled;
+                st.send_cmd_silent("保存技能冷却提示设置", CoreCommand::SetSkillCdConfig(cfg));
+                notify_if_no_game_window(&mut st, enabled_now);
             }
         });
     }
@@ -167,8 +172,9 @@ pub(super) fn wire_triggers(
                     custom_markers_json: raw_json,
                 };
                 let mut st = super::try_borrow_state!(st, "triggers.save_map_mask_config");
-                st
-                    .send_cmd_silent("保存地图遮罩配置", CoreCommand::SetMapMaskConfig(cfg));
+                let enabled_now = cfg.enabled && !st.last_snapshot.config.map_mask.enabled;
+                st.send_cmd_silent("保存地图点位提示设置", CoreCommand::SetMapMaskConfig(cfg));
+                notify_if_no_game_window(&mut st, enabled_now);
             }
         });
     }
@@ -183,13 +189,24 @@ pub(super) fn wire_triggers(
                     template_text: w.global::<TriggersStore>().get_html_mask_template().to_string(),
                 };
                 let mut st = super::try_borrow_state!(st, "triggers.save_html_mask_config");
-                st
-                    .send_cmd_silent("保存 HTML 遮罩配置", CoreCommand::SetHtmlMaskConfig(cfg));
+                let enabled_now = cfg.enabled && !st.last_snapshot.config.html_mask.enabled;
+                st.send_cmd_silent("保存自定义悬浮提示设置", CoreCommand::SetHtmlMaskConfig(cfg));
+                notify_if_no_game_window(&mut st, enabled_now);
             }
         });
     }
 
 
+}
+
+fn notify_if_no_game_window(st: &mut UiState, enabled: bool) {
+    if enabled
+        && !st.last_snapshot.capturer_active
+        && st.last_snapshot.selected_window.is_none()
+        && st.last_snapshot.available_windows.is_empty()
+    {
+        st.set_toast("已开启，检测到原神窗口并开启辅助后自动生效", false);
+    }
 }
 
 fn auto_pick_mode_from_idx(idx: i32) -> AutoPickListMode {
@@ -213,7 +230,7 @@ fn validate_map_markers_json(raw_json: &str) -> Result<(), String> {
     if !trimmed.is_empty()
         && let Err(err) = serde_json::from_str::<serde_json::Value>(trimmed)
     {
-        return Err(format!("自定义点位 JSON 格式无效: {err}"));
+        return Err(format!("自定义点位 JSON 格式无效：{err}（请检查引号、逗号和括号是否成对）"));
     }
     Ok(())
 }

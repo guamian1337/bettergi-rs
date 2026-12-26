@@ -135,7 +135,7 @@ pub(crate) fn sync_script_groups_to_window(w: &AppWindow, st: &mut UiState, snap
         set_if_changed!(&w.global::<ScriptGroupStore>(), get_script_group_running, set_script_group_running, true);
         set_str_if_changed!(&w.global::<ScriptGroupStore>(), get_script_group_progress_text, set_script_group_progress_text,
             format!(
-                "正在运行任务合集「{}」 [{}/{}] · {} (第 {} 次)",
+                "正在运行自由清单「{}」 [{}/{}] · {}（第 {} 次）",
                 prog.group_name,
                 prog.project_index,
                 prog.project_total,

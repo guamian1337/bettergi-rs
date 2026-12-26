@@ -77,6 +77,72 @@ impl CoreHostKernel {
                 }
                 Ok(Value::Null)
             }
+            "mat.get" => {
+                let target_id = Self::handle_id(Self::arg(args, 0)?)?;
+                let row = Self::arg_i64(args, 1)? as i32;
+                let col = Self::arg_i64(args, 2)? as i32;
+                let guard = self.handles.lock().unwrap();
+                let (mat, row, col) = match guard.get(&target_id).map(|e| &e.value) {
+                    Some(ResourceValue::MatRoi { parent_id, rect }) => {
+                        if row < 0 || col < 0 || row >= rect.height || col >= rect.width {
+                            return Err(HostError::InvalidArgs(
+                                "mat.get".into(),
+                                format!(
+                                    "像素坐标越界: row={row}, col={col}, size={}x{}",
+                                    rect.width, rect.height
+                                ),
+                            ));
+                        }
+                        let Some(ResourceEntry {
+                            value: ResourceValue::Mat(parent_mat),
+                            ..
+                        }) = guard.get(parent_id)
+                        else {
+                            return Err(HostError::Runtime(
+                                "mat.get".into(),
+                                "父 Mat 句柄已释放".into(),
+                            ));
+                        };
+                        (parent_mat, rect.y + row, rect.x + col)
+                    }
+                    Some(ResourceValue::Mat(mat)) => (mat, row, col),
+                    _ => {
+                        return Err(HostError::Runtime(
+                            "mat.get".into(),
+                            "目标句柄不是有效的 Mat".into(),
+                        ));
+                    }
+                };
+                if row < 0 || col < 0 || row >= mat.rows() || col >= mat.cols() {
+                    return Err(HostError::InvalidArgs(
+                        "mat.get".into(),
+                        format!(
+                            "像素坐标越界: row={row}, col={col}, size={}x{}",
+                            mat.cols(),
+                            mat.rows()
+                        ),
+                    ));
+                }
+                let pixel = match mat.channels() {
+                    1 => {
+                        let v = *mat.at_2d::<u8>(row, col).map_err(cv_runtime)?;
+                        json!({ "Item0": v, "Item1": v, "Item2": v })
+                    }
+                    4 => {
+                        let v = *mat
+                            .at_2d::<opencv::core::Vec4b>(row, col)
+                            .map_err(cv_runtime)?;
+                        json!({ "Item0": v[0], "Item1": v[1], "Item2": v[2], "Item3": v[3] })
+                    }
+                    _ => {
+                        let v = *mat
+                            .at_2d::<opencv::core::Vec3b>(row, col)
+                            .map_err(cv_runtime)?;
+                        json!({ "Item0": v[0], "Item1": v[1], "Item2": v[2] })
+                    }
+                };
+                Ok(pixel)
+            }
             "cv2.cvtColor" => {
                 let src = self.clone_mat(Self::arg(args, 0)?)?;
                 let dst_id = Self::handle_id(Self::arg(args, 1)?)?;

@@ -333,7 +333,7 @@ impl Model for RepoFilteredModel {
                     path_key: SharedString::from(e.rel_path.as_str()),
                     rel_path: SharedString::from(e.rel_path.as_str()),
                     category: SharedString::from(repo_category_label(e.category.as_str())),
-                    parent_folder: SharedString::from(meta_parts.join("  ·  ")),
+                    parent_folder: SharedString::from(meta_parts.join(" · ")),
                     name: SharedString::from(display_name),
                     version: SharedString::from(format_repo_version(e.version.as_str())),
                     author: SharedString::from(e.author.as_str()),

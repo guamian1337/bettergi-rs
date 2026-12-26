@@ -1,13 +1,16 @@
 import { Theme, ButtonVariant, IconName } from "../theme.slint";
 import { RepoStore } from "../stores.slint";
-import { BgiButton, BgiCard, BgiSubTab, BgiSubTabBar, BgiBadge, BgiToggleRow, BgiEmptyState, BgiSearchInput, BgiComboBox, BgiCheckbox, BgiIcon } from "../components.slint";
-import { LineEdit, ListView } from "std-widgets.slint";
+import { BgiButton, BgiCard, BgiInputRow, BgiSubTab, BgiSubTabBar, BgiBadge, BgiToggleRow, BgiEmptyState, BgiSearchInput, BgiComboBox, BgiCheckbox, BgiIcon, BgiProgressBar } from "../components.slint";
+import { ListView } from "std-widgets.slint";
 
 export component RepoPage inherits VerticalLayout {
     in property <bool> embedded: false;
     in property <string> target-group-name: "";
 
     private property <bool> show-settings: false;
+
+    private property <bool> has-active-filter: RepoStore.repo-search-text != "" || RepoStore.repo-category-filter != 0 || RepoStore.repo-status-filter != 0;
+    private property <bool> only-search-active: RepoStore.repo-search-text != "" && RepoStore.repo-category-filter == 0 && RepoStore.repo-status-filter == 0;
 
     callback open-uri-modal();
     callback open-category-tab(string);
@@ -16,40 +19,37 @@ export component RepoPage inherits VerticalLayout {
     padding: root.embedded ? 0px : 14px;
     spacing: 8px;
 
-    // Row 1: Compact status + live progress + Cancel / Single primary update action + Settings toggle
+    // Row 1: Compact status + Single primary update action + Settings toggle
     HorizontalLayout {
         spacing: 8px;
         BgiBadge {
-            label: RepoStore.repo-ready ? (RepoStore.repo-time != "" ? ("已就绪 · " + RepoStore.repo-time) : "已就绪") : "尚未下载";
+            label: root.width < Theme.bp-compact
+                ? (RepoStore.repo-ready ? "已就绪" : "尚未下载")
+                : (RepoStore.repo-ready ? (RepoStore.repo-time != "" ? ("已就绪 · " + RepoStore.repo-time) : "已就绪") : "尚未下载");
+            max-width: root.width < Theme.bp-compact ? 110px : 220px;
             text-color: RepoStore.repo-ready ? Theme.text-green : Theme.text-amber;
             bg-color: RepoStore.repo-ready ? Theme.soft-green : Theme.soft-amber;
             y: (parent.height - self.height) / 2;
         }
         BgiBadge {
             label: "已订阅 " + RepoStore.repo-subscribed-count;
+            max-width: 110px;
             text-color: Theme.text-secondary;
             bg-color: Theme.bg-card-alt;
             y: (parent.height - self.height) / 2;
         }
-        if RepoStore.repo-progress-text != "" : Text {
-            text: RepoStore.repo-progress-text;
-            font-size: Theme.font-body;
-            color: Theme.text-sky;
-            vertical-alignment: center;
-            overflow: elide;
-            horizontal-stretch: 1;
-        }
-        if RepoStore.repo-progress-text == "" : Rectangle { horizontal-stretch: 1; }
-        if RepoStore.repo-updating : BgiButton {
-            label: "取消";
-            variant: ButtonVariant.ghost-danger;
-            compact: true;
+        if !root.embedded && root.target-group-name != "" && root.width >= Theme.bp-medium : BgiBadge {
+            label: @tr("目标清单：「{}」", root.target-group-name);
+            max-width: 200px;
+            min-width: 0px;
+            text-color: Theme.text-sky;
+            bg-color: Theme.soft-sky;
             y: (parent.height - self.height) / 2;
-            clicked => { RepoStore.cancel-update-repo(); }
         }
+        Rectangle { horizontal-stretch: 1; }
         BgiButton {
-            label: RepoStore.repo-updating ? "更新中..." :
-                   (RepoStore.repo-updatable-count > 0 ? ("更新已订阅 (" + RepoStore.repo-updatable-count + ")") : "检查更新");
+            label: RepoStore.repo-updating ? "更新中" :
+                   (RepoStore.repo-updatable-count > 0 ? ("更新已订阅（" + RepoStore.repo-updatable-count + "）") : "检查更新");
             variant: RepoStore.repo-updatable-count > 0 ? ButtonVariant.success : ButtonVariant.primary;
             enabled: !RepoStore.repo-updating;
             loading: RepoStore.repo-updating;
@@ -66,7 +66,7 @@ export component RepoPage inherits VerticalLayout {
             }
         }
         BgiButton {
-            label: root.show-settings ? "收起设置" : "线路/导入";
+            label: root.show-settings ? "收起设置" : "下载与导入";
             variant: root.show-settings ? ButtonVariant.soft-blue : ButtonVariant.subtle;
             has-icon: true;
             icon-name: IconName.settings;
@@ -76,14 +76,46 @@ export component RepoPage inherits VerticalLayout {
         }
     }
 
+    // Dedicated full-width progress / status strip (avoids squeezing progress text in Row 1)
+    if RepoStore.repo-updating || RepoStore.repo-progress-text != "" : VerticalLayout {
+        spacing: 4px;
+        HorizontalLayout {
+            padding-left: 2px;
+            padding-right: 2px;
+            spacing: 8px;
+            Text {
+                text: RepoStore.repo-progress-text != "" ? RepoStore.repo-progress-text : "正在检查并同步在线仓库…";
+                font-size: Theme.font-body;
+                color: RepoStore.repo-updating ? Theme.text-sky : Theme.text-secondary;
+                vertical-alignment: center;
+                overflow: elide;
+                min-width: 0px;
+                horizontal-stretch: 1;
+            }
+            if RepoStore.repo-updating : BgiButton {
+                label: "取消";
+                variant: ButtonVariant.ghost-danger;
+                compact: true;
+                y: (parent.height - self.height) / 2;
+                clicked => { RepoStore.cancel-update-repo(); }
+            }
+        }
+        if RepoStore.repo-updating : BgiProgressBar {
+            ratio: -1.0;
+            bar-height: 4px;
+            bar-color: Theme.accent-sky;
+        }
+    }
+
     // Expandable settings / import drawer
     if root.show-settings : BgiCard {
         alt: true;
+        flat: true;
         accessible-role: groupbox;
         accessible-label: "下载线路、导入与缓存设置";
         HorizontalLayout {
             spacing: 10px;
-            Text { text: "下载线路"; width: 58px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+            Text { text: "下载线路"; width: 72px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
             BgiSubTabBar {
                 y: (parent.height - self.height) / 2;
                 for label[idx] in ["CNB", "GitHub", "自定义"] : BgiSubTab {
@@ -104,32 +136,36 @@ export component RepoPage inherits VerticalLayout {
         }
 
         if RepoStore.repo-channel-idx == 2 : HorizontalLayout {
-            spacing: 8px;
-            Text { text: "仓库地址"; width: 58px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
-            LineEdit {
-                horizontal-stretch: 1;
-                height: 30px;
+            BgiInputRow {
+                width: Math.min(560px, Math.max(220px, root.width - (root.embedded ? 32px : 60px)));
+                label: "仓库地址";
+                label-width: 72px;
                 text <=> RepoStore.repo-custom-url;
-                placeholder-text: "自定义仓库 Git/ZIP 地址";
+                placeholder: "输入自定义仓库的 Git 或 ZIP 下载地址";
                 edited(_) => { RepoStore.save-repo-config(); }
                 accepted(_) => { RepoStore.save-repo-config(); }
             }
+            Rectangle { horizontal-stretch: 1; }
         }
 
         HorizontalLayout {
             spacing: 8px;
             BgiButton { label: "导入分享链接"; compact: true; y: (parent.height - self.height) / 2; clicked => { root.open-uri-modal(); } }
-            BgiButton { label: "导入 ZIP"; compact: true; y: (parent.height - self.height) / 2; clicked => { RepoStore.browse-import-zip(); } }
-            BgiButton { label: "打开目录"; compact: true; has-icon: true; icon-name: IconName.folder; y: (parent.height - self.height) / 2; clicked => { RepoStore.open-repos-dir(); } }
+            BgiButton { label: "导入本地 ZIP"; compact: true; y: (parent.height - self.height) / 2; clicked => { RepoStore.browse-import-zip(); } }
+            BgiButton { label: "打开本地目录"; compact: true; has-icon: true; icon-name: IconName.folder; y: (parent.height - self.height) / 2; clicked => { RepoStore.open-repos-dir(); } }
             Rectangle { horizontal-stretch: 1; }
             BgiButton { label: "重置资源列表"; variant: ButtonVariant.ghost-danger; compact: true; has-icon: true; icon-name: IconName.trash; y: (parent.height - self.height) / 2; clicked => { RepoStore.reset-repo(); } }
         }
 
-        BgiToggleRow {
-            title: "取消订阅时同步删除本地文件";
-            description: "开启后取消订阅将删除磁盘文件（重置列表不影响已订阅文件）";
-            checked <=> RepoStore.repo-delete-local-on-unsub;
-            toggled(v) => { RepoStore.repo-delete-local-toggled(v); }
+        HorizontalLayout {
+            BgiToggleRow {
+                width: Math.min(560px, Math.max(220px, root.width - (root.embedded ? 32px : 60px)));
+                title: "取消订阅时同步删除本地文件";
+                description: "开启后，取消订阅将同步删除磁盘上的文件；重置资源列表不会影响已订阅文件。";
+                checked <=> RepoStore.repo-delete-local-on-unsub;
+                toggled(v) => { RepoStore.repo-delete-local-toggled(v); }
+            }
+            Rectangle { horizontal-stretch: 1; }
         }
     }
 
@@ -139,29 +175,32 @@ export component RepoPage inherits VerticalLayout {
         BgiSearchInput {
             horizontal-stretch: 1;
             min-width: 120px;
+            y: (parent.height - self.height) / 2;
             text <=> RepoStore.repo-search-text;
-            placeholder: "搜索名称、作者、目录或描述...";
+            placeholder: "搜索名称、作者、目录或简介…";
             edited(_) => { RepoStore.repo-filter-changed(); }
             cleared => { RepoStore.repo-filter-changed(); }
         }
         BgiComboBox {
-            width: 112px;
+            width: 120px;
             height: 30px;
+            a11y-label: "按资源分类筛选";
             y: (parent.height - self.height) / 2;
             model: ["全部分类", "地图追踪", "自动化脚本", "战斗策略", "七圣召唤"];
             current-index <=> RepoStore.repo-category-filter;
             selected(_) => { RepoStore.repo-filter-changed(); }
         }
         BgiComboBox {
-            width: 96px;
+            width: 104px;
             height: 30px;
+            a11y-label: "按订阅状态筛选";
             y: (parent.height - self.height) / 2;
             model: ["全部状态", "已订阅", "未订阅", "可更新"];
             current-index <=> RepoStore.repo-status-filter;
             selected(_) => { RepoStore.repo-filter-changed(); }
         }
-        if RepoStore.repo-search-text != "" || RepoStore.repo-category-filter != 0 || RepoStore.repo-status-filter != 0 : BgiButton {
-            label: "清空";
+        if root.has-active-filter : BgiButton {
+            label: root.only-search-active ? @tr("清空搜索") : @tr("清空筛选");
             variant: ButtonVariant.ghost;
             compact: true;
             y: (parent.height - self.height) / 2;
@@ -186,11 +225,15 @@ export component RepoPage inherits VerticalLayout {
             padding-right: 10px;
             spacing: 8px;
             Text {
-                text: "已选择 " + RepoStore.repo-selected-count + " 项";
+                text: root.target-group-name != ""
+                    ? @tr("已选择 {} 项 · 将加入自由清单「{}」", RepoStore.repo-selected-count, root.target-group-name)
+                    : @tr("已选择 {} 项", RepoStore.repo-selected-count);
                 font-size: Theme.font-body;
                 font-weight: 600;
                 color: Theme.text-sky;
                 vertical-alignment: center;
+                overflow: elide;
+                min-width: 0px;
                 horizontal-stretch: 1;
             }
             BgiButton {
@@ -202,7 +245,8 @@ export component RepoPage inherits VerticalLayout {
                 clicked => { RepoStore.batch-subscribe-selected(false); }
             }
             BgiButton {
-                label: root.target-group-name != "" ? ("订阅并加入「" + root.target-group-name + "」") : "订阅并加入合集";
+                label: @tr("订阅并加入自由清单");
+                tooltip: root.target-group-name != "" ? @tr("订阅并加入自由清单「{}」", root.target-group-name) : @tr("订阅并加入自由清单");
                 variant: ButtonVariant.primary;
                 compact: true;
                 enabled: !RepoStore.repo-updating;
@@ -222,13 +266,22 @@ export component RepoPage inherits VerticalLayout {
     if RepoStore.repo-count-text != "" && RepoStore.repo-entries.length > 0 : HorizontalLayout {
         padding-left: 4px;
         padding-right: 4px;
+        spacing: 8px;
         Text {
             text: RepoStore.repo-count-text;
             font-size: Theme.font-caption;
             color: Theme.text-muted;
             vertical-alignment: center;
+            overflow: elide;
+            min-width: 0px;
         }
         Rectangle { horizontal-stretch: 1; }
+        if RepoStore.repo-selected-count == 0 && root.width >= 600px : Text {
+            text: "勾选条目可批量订阅";
+            font-size: Theme.font-caption;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+        }
     }
 
     // Same-layer visible switching (never destroy/recreate ListView on empty filter!)
@@ -246,9 +299,10 @@ export component RepoPage inherits VerticalLayout {
 
                 // Folder row
                 if item.is-dir : Rectangle {
-                    x: item.depth * 16px;
+                    property <bool> all-subscribed: item.child-count > 0 && item.subscribed-count >= item.child-count;
+                    x: Math.min(item.depth, 6) * 16px;
                     y: 0px;
-                    width: parent.width - item.depth * 16px - 6px;
+                    width: Math.max(0px, parent.width - Math.min(item.depth, 6) * 16px - 6px);
                     height: 38px;
                     border-radius: Theme.radius-block;
                     background: dir-touch.has-hover ? Theme.bg-hover : Theme.bg-card-alt;
@@ -262,7 +316,7 @@ export component RepoPage inherits VerticalLayout {
 
                     HorizontalLayout {
                         padding-left: 8px;
-                        padding-right: 8px;
+                        padding-right: 10px;
                         spacing: 6px;
                         BgiIcon {
                             name: item.expanded ? IconName.chevron-down : IconName.chevron-right;
@@ -283,10 +337,13 @@ export component RepoPage inherits VerticalLayout {
                             color: Theme.text-primary;
                             vertical-alignment: center;
                             overflow: elide;
+                            min-width: 0px;
+                            horizontal-stretch: 0;
                         }
                         BgiBadge {
-                            label: "" + item.child-count;
-                            text-color: Theme.text-secondary;
+                            label: item.subscribed-count > 0 ? ("已订 " + item.subscribed-count + " / " + item.child-count) : ("" + item.child-count);
+                            max-width: 108px;
+                            text-color: item.subscribed-count > 0 ? Theme.text-green : Theme.text-secondary;
                             bg-color: Theme.bg-card;
                             bordered: true;
                             y: (parent.height - self.height) / 2;
@@ -294,7 +351,7 @@ export component RepoPage inherits VerticalLayout {
                         Rectangle { horizontal-stretch: 1; }
                         if item.subscribed-count > 0 : BgiButton {
                             label: "取消订阅";
-                            tooltip: "取消订阅此文件夹下的全部已订阅项";
+                            tooltip: "取消订阅此目录下的全部已订阅项";
                             variant: ButtonVariant.ghost-danger;
                             compact: true;
                             enabled: !RepoStore.repo-updating;
@@ -303,12 +360,14 @@ export component RepoPage inherits VerticalLayout {
                             clicked => { RepoStore.request-unsubscribe-dir(item.path-key, item.name); }
                         }
                         BgiButton {
-                            label: "订阅";
-                            tooltip: "订阅此文件夹下的全部内容";
-                            variant: dir-touch.has-hover || self.hovered ? ButtonVariant.soft-blue : ButtonVariant.ghost;
+                            label: all-subscribed ? "已全部订阅" : "订阅";
+                            tooltip: all-subscribed ? "该目录下条目已全部订阅，如需更新请点击顶部更新按钮" : "订阅此目录下的全部未订阅内容";
+                            variant: all-subscribed ? ButtonVariant.ghost : (dir-touch.has-hover || self.hovered ? ButtonVariant.soft-blue : ButtonVariant.ghost);
                             compact: true;
-                            enabled: !RepoStore.repo-updating;
-                            muted: !(dir-touch.has-hover || self.hovered);
+                            enabled: !RepoStore.repo-updating && !all-subscribed;
+                            has-icon: all-subscribed;
+                            icon-name: IconName.check;
+                            muted: !(dir-touch.has-hover || self.hovered || all-subscribed);
                             y: (parent.height - self.height) / 2;
                             clicked => { RepoStore.subscribe-repo-dir(item.path-key); }
                         }
@@ -316,14 +375,15 @@ export component RepoPage inherits VerticalLayout {
                 }
 
                 // Leaf entry row
-                if !item.is-dir : Rectangle {
-                    property <bool> row-active: repo-row-touch.has-hover || check-box.checked || primary-btn.hovered || unsub-btn.hovered;
+                if !item.is-dir : leaf-rect := Rectangle {
+                    property <bool> unsub-hovered: false;
+                    property <bool> row-active: repo-row-touch.has-hover || check-box.hovered || primary-btn.hovered || ((item.subscribed && !item.pending) && leaf-rect.unsub-hovered);
 
                     accessible-role: groupbox;
                     accessible-label: item.name + (item.category != "" ? ("，" + item.category) : "") + (item.subscribed ? "，已订阅" : "，未订阅") + (item.has-update ? "，有更新" : "");
-                    x: item.depth * 16px;
+                    x: Math.min(item.depth, 6) * 16px;
                     y: 0px;
-                    width: parent.width - item.depth * 16px - 6px;
+                    width: Math.max(0px, parent.width - Math.min(item.depth, 6) * 16px - 6px);
                     height: 52px;
                     border-radius: Theme.radius-block;
                     background: item.selected ? Theme.soft-blue : (row-active ? Theme.bg-hover : Theme.bg-card);
@@ -365,27 +425,41 @@ export component RepoPage inherits VerticalLayout {
                                 }
                                 if item.has-update : BgiBadge {
                                     label: "有更新";
+                                    max-width: 68px;
                                     text-color: Theme.text-amber;
-                                    bg-color: Theme.soft-amber;
+                                    bg-color: item.selected ? Theme.bg-card : Theme.soft-amber;
+                                    bordered: item.selected;
                                     y: (parent.height - self.height) / 2;
                                 }
                                 if !item.has-update && item.subscribed : BgiBadge {
                                     label: "已订阅";
+                                    max-width: 68px;
                                     text-color: Theme.text-green;
-                                    bg-color: Theme.soft-green;
+                                    bg-color: item.selected ? Theme.bg-card : Theme.soft-green;
+                                    bordered: item.selected;
                                     y: (parent.height - self.height) / 2;
                                 }
                                 if !item.has-update && !item.subscribed && RepoStore.repo-category-filter == 0 && item.category != "" : BgiBadge {
                                     label: item.category;
+                                    max-width: 86px;
                                     text-color: Theme.text-secondary;
-                                    bg-color: Theme.bg-card-alt;
+                                    bg-color: item.selected ? Theme.bg-card : Theme.bg-card-alt;
+                                    bordered: item.selected;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                if item.version != "" && root.width >= 600px : BgiBadge {
+                                    label: item.version;
+                                    max-width: 84px;
+                                    text-color: Theme.text-secondary;
+                                    bg-color: item.selected ? Theme.bg-card : Theme.bg-card-alt;
+                                    bordered: item.selected;
                                     y: (parent.height - self.height) / 2;
                                 }
                                 Rectangle { horizontal-stretch: 1; }
                             }
                             Text {
                                 text: (item.parent-folder != "" && item.author != "") ? (item.author + " · " + item.parent-folder) :
-                                      (item.author != "" ? ("作者: " + item.author) :
+                                      (item.author != "" ? ("作者：" + item.author) :
                                       (item.parent-folder != "" ? item.parent-folder : item.description));
                                 font-size: Theme.font-caption;
                                 color: Theme.text-muted;
@@ -395,18 +469,22 @@ export component RepoPage inherits VerticalLayout {
 
                         HorizontalLayout {
                             alignment: center;
-                            spacing: 4px;
-                            unsub-btn := BgiButton {
-                                visible: item.subscribed && !item.pending;
+                            spacing: 6px;
+                            if item.subscribed && !item.pending : BgiButton {
                                 label: "取消订阅";
                                 variant: ButtonVariant.ghost-danger;
                                 compact: true;
-                                muted: !row-active;
+                                muted: !(leaf-rect.row-active || self.hovered);
                                 y: (parent.height - self.height) / 2;
-                                clicked => { RepoStore.request-unsubscribe(item.rel-path, item.name); }
+                                changed hovered => { leaf-rect.unsub-hovered = self.hovered; }
+                                clicked => {
+                                    leaf-rect.unsub-hovered = false;
+                                    RepoStore.request-unsubscribe(item.rel-path, item.name);
+                                }
                             }
                             primary-btn := BgiButton {
-                                label: item.subscribed ? (item.category == "七圣召唤" ? "去合集" : "查看") : "订阅";
+                                label: item.subscribed ? (item.category == "七圣召唤" ? "去清单" : "查看") : "订阅";
+                                tooltip: item.subscribed ? (item.category == "七圣召唤" ? "前往自由清单编排" : "在对应分类中查看") : "订阅此资源";
                                 variant: item.subscribed ? (row-active ? ButtonVariant.soft-blue : ButtonVariant.subtle) :
                                          (row-active ? ButtonVariant.primary : ButtonVariant.soft-blue);
                                 enabled: !item.pending;
@@ -438,12 +516,18 @@ export component RepoPage inherits VerticalLayout {
             alignment: center;
             spacing: 8px;
             BgiEmptyState {
-                title: RepoStore.repo-ready ? (RepoStore.repo-alt-match-count > 0 ? ("当前分类无匹配，其他分类有 " + RepoStore.repo-alt-match-count + " 项") : "没有符合筛选条件的资源") : "尚未拉取资源列表";
-                description: RepoStore.repo-ready ? (RepoStore.repo-alt-match-count > 0 ? "点击下方按钮切换至全部分类。" : "尝试清空搜索关键字或切换分类与状态筛选。") : "点击下方按钮检查更新，或从本地导入仓库 ZIP 包。";
-                icon-name: RepoStore.repo-ready ? IconName.search : IconName.refresh;
-                action-label: RepoStore.repo-ready ? (RepoStore.repo-alt-match-count > 0 ? "切换至全部分类" : "清空筛选") : "检查更新";
+                title: !RepoStore.repo-ready ? "尚未获取在线资源列表" :
+                       (!root.has-active-filter ? "当前资源列表为空" :
+                       (RepoStore.repo-alt-match-count > 0 ? ("当前分类暂无匹配，其他分类有 " + RepoStore.repo-alt-match-count + " 项") : "未找到符合筛选条件的资源"));
+                description: !RepoStore.repo-ready ? "点击下方按钮拉取最新资源索引，也可从本地导入 ZIP 压缩包。" :
+                             (!root.has-active-filter ? "未读取到可用资源，请尝试重新检查更新或切换下载线路。" :
+                             (RepoStore.repo-alt-match-count > 0 ? "点击下方按钮切换至「全部分类」查看匹配结果。" : "请尝试更换关键词，或调整分类与状态筛选。"));
+                icon-name: (!RepoStore.repo-ready || !root.has-active-filter) ? IconName.refresh : IconName.search;
+                action-label: !RepoStore.repo-ready ? @tr("检查更新") :
+                              (!root.has-active-filter ? @tr("检查更新") :
+                              (RepoStore.repo-alt-match-count > 0 ? @tr("切换至全部分类") : (root.only-search-active ? @tr("清空搜索") : @tr("清空筛选"))));
                 action-clicked => {
-                    if RepoStore.repo-ready {
+                    if RepoStore.repo-ready && root.has-active-filter {
                         RepoStore.repo-category-filter = 0;
                         RepoStore.repo-status-filter = 0;
                         if RepoStore.repo-alt-match-count == 0 {
@@ -458,7 +542,7 @@ export component RepoPage inherits VerticalLayout {
             if !RepoStore.repo-ready : HorizontalLayout {
                 alignment: center;
                 BgiButton {
-                    label: "或导入本地 ZIP 包";
+                    label: "导入本地 ZIP 包";
                     variant: ButtonVariant.ghost;
                     compact: true;
                     clicked => { RepoStore.browse-import-zip(); }

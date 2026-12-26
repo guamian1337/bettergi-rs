@@ -20,7 +20,7 @@ pub(super) fn wire_capture_logs(
             let mode = capture_mode_from_idx(idx);
             let mut st = super::try_borrow_state!(st, "capture_logs.set_capture_mode");
             st
-                .send_cmd_silent("切换抓图模式", CoreCommand::SetCaptureMode(mode));
+                .send_cmd_silent("切换抓屏模式", CoreCommand::SetCaptureMode(mode));
         });
     }
     {
@@ -36,7 +36,7 @@ pub(super) fn wire_capture_logs(
         window.global::<CaptureStore>().on_set_capture_no_render(move |v| {
             let mut st = super::try_borrow_state!(st, "capture_logs.set_capture_no_render");
             st
-                .send_cmd_silent("无渲染抓帧开关", CoreCommand::SetCaptureNoRender(v));
+                .send_cmd_silent("切换后台抓屏模式", CoreCommand::SetCaptureNoRender(v));
         });
     }
     {
@@ -61,7 +61,9 @@ pub(super) fn wire_capture_logs(
             } else if let Some(w) = w_weak.upgrade() {
                 st.send_cmd(
                     "开始帧录制",
-                    CoreCommand::StartFrameRecording(w.global::<CaptureStore>().get_record_dir_draft().to_string()),
+                    CoreCommand::StartFrameRecording(
+                        w.global::<CaptureStore>().get_record_dir_draft().trim().to_string(),
+                    ),
                 );
             }
         });
@@ -76,7 +78,9 @@ pub(super) fn wire_capture_logs(
             } else if let Some(w) = w_weak.upgrade() {
                 st.send_cmd(
                     "开始帧回放",
-                    CoreCommand::StartFrameReplay(w.global::<CaptureStore>().get_record_dir_draft().to_string()),
+                    CoreCommand::StartFrameReplay(
+                        w.global::<CaptureStore>().get_record_dir_draft().trim().to_string(),
+                    ),
                 );
             }
         });
@@ -86,7 +90,7 @@ pub(super) fn wire_capture_logs(
         window.global::<CaptureStore>().on_probe_minimap(move || {
             let mut st = super::try_borrow_state!(st, "capture_logs.probe_minimap");
             st
-                .send_cmd("小地图 CV 探测", CoreCommand::ProbeMiniMapCv);
+                .send_cmd("小地图位置识别", CoreCommand::ProbeMiniMapCv);
         });
     }
     {
@@ -94,7 +98,7 @@ pub(super) fn wire_capture_logs(
         window.global::<CaptureStore>().on_probe_bigmap(move || {
             let mut st = super::try_borrow_state!(st, "capture_logs.probe_bigmap");
             st
-                .send_cmd("大地图 SIFT 探测", CoreCommand::ProbeBigMapSift);
+                .send_cmd("大地图定位识别", CoreCommand::ProbeBigMapSift);
         });
     }
     {
@@ -102,7 +106,7 @@ pub(super) fn wire_capture_logs(
         window.global::<CaptureStore>().on_probe_ocr(move || {
             let mut st = super::try_borrow_state!(st, "capture_logs.probe_ocr");
             st
-                .send_cmd("全屏 OCR 探测", CoreCommand::ProbeOcrScreen);
+                .send_cmd("全屏文字识别", CoreCommand::ProbeOcrScreen);
         });
     }
     {
@@ -110,7 +114,7 @@ pub(super) fn wire_capture_logs(
         window.global::<CaptureStore>().on_probe_reward_cards(move || {
             let mut st = super::try_borrow_state!(st, "capture_logs.probe_reward_cards");
             st
-                .send_cmd("奖励结算探测", CoreCommand::ProbeRewardResultCards);
+                .send_cmd("奖励结算卡片识别", CoreCommand::ProbeRewardResultCards);
         });
     }
     {
@@ -118,7 +122,7 @@ pub(super) fn wire_capture_logs(
         window.global::<CaptureStore>().on_probe_expedition(move || {
             let mut st = super::try_borrow_state!(st, "capture_logs.probe_expedition");
             st
-                .send_cmd("探索派遣探测", CoreCommand::ProbeExpeditionStatus);
+                .send_cmd("探索派遣状态识别", CoreCommand::ProbeExpeditionStatus);
         });
     }
     {
@@ -126,7 +130,7 @@ pub(super) fn wire_capture_logs(
         window.global::<CaptureStore>().on_probe_mining(move || {
             let mut st = super::try_borrow_state!(st, "capture_logs.probe_mining");
             st
-                .send_cmd("采矿探测", CoreCommand::ProbeMining);
+                .send_cmd("采矿目标检测", CoreCommand::ProbeMining);
         });
     }
     {
@@ -135,7 +139,9 @@ pub(super) fn wire_capture_logs(
             if let Some(action) = parse_hotkey_action(&action_id) {
                 let mut st = super::try_borrow_state!(st, "capture_logs.begin_hotkey_capture");
                 st
-                    .send_cmd("开始捕获热键", CoreCommand::BeginHotkeyCapture(Some(action)));
+                    .send_cmd("捕获快捷键", CoreCommand::BeginHotkeyCapture(Some(action)));
+            } else {
+                tracing::warn!(action_id = %action_id, "unknown hotkey action id");
             }
         });
     }
@@ -144,7 +150,7 @@ pub(super) fn wire_capture_logs(
         window.global::<CaptureStore>().on_cancel_hotkey_capture(move || {
             let mut st = super::try_borrow_state!(st, "capture_logs.cancel_hotkey_capture");
             st
-                .send_cmd("取消热键捕获", CoreCommand::BeginHotkeyCapture(None));
+                .send_cmd("取消快捷键捕获", CoreCommand::BeginHotkeyCapture(None));
         });
     }
     {
@@ -153,7 +159,9 @@ pub(super) fn wire_capture_logs(
             if let Some(action) = parse_hotkey_action(&action_id) {
                 let mut st = super::try_borrow_state!(st, "capture_logs.reset_hotkey");
                 st
-                    .send_cmd("重置热键", CoreCommand::ResetHotkey { action });
+                    .send_cmd("重置快捷键", CoreCommand::ResetHotkey { action });
+            } else {
+                tracing::warn!(action_id = %action_id, "unknown hotkey action id");
             }
         });
     }
@@ -162,8 +170,13 @@ pub(super) fn wire_capture_logs(
         window.global::<CaptureStore>().on_clear_hotkey(move |action_id| {
             if let Some(action) = parse_hotkey_action(&action_id) {
                 let mut st = super::try_borrow_state!(st, "capture_logs.clear_hotkey");
-                st.send_cmd("清空热键", CoreCommand::ClearHotkey { action });
-                st.set_toast("已清空该快捷键（可点右侧「重置」恢复默认）", false);
+                st.send_cmd_with_ok_toast(
+                    "清空快捷键",
+                    CoreCommand::ClearHotkey { action },
+                    "已清空该快捷键（可点右侧「重置」恢复默认）",
+                );
+            } else {
+                tracing::warn!(action_id = %action_id, "unknown hotkey action id");
             }
         });
     }
@@ -178,7 +191,7 @@ pub(super) fn wire_capture_logs(
                     &mut st,
                     PendingConfirmAction::ResetAllHotkeys,
                     "确认恢复默认快捷键",
-                    "将重置所有自定义快捷键为默认值，确定继续吗？",
+                    "确定将所有快捷键恢复为默认设置吗？自定义修改将被覆盖。",
                     "恢复默认",
                     true,
                 );
@@ -193,7 +206,7 @@ pub(super) fn wire_capture_logs(
             };
             let mut st = super::try_borrow_state!(st, "capture_logs.test_input_key");
             st
-                .send_cmd("测试按键输入", CoreCommand::TestInputKey { vk });
+                .send_cmd("模拟按键测试", CoreCommand::TestInputKey { vk });
         });
     }
     {
@@ -224,7 +237,7 @@ pub(super) fn wire_capture_logs(
         window.global::<LogsStore>().on_clear_logs(move || {
             let mut st = super::try_borrow_state!(st, "capture_logs.clear_logs");
             st.logs.clear();
-            st.set_toast("已清空当前显示（未删除磁盘日志文件）", false);
+            st.set_toast("已清空当前日志显示（不影响本地日志文件）", false);
             if let Some(w) = w_weak.upgrade() {
                 sync_logs_to_window(&w, &mut st, true);
             }
@@ -252,9 +265,9 @@ pub(super) fn wire_capture_logs(
 
 fn capture_mode_from_idx(idx: i32) -> CaptureMode {
     match idx {
-        1 => CaptureMode::Wgc,
+        0 => CaptureMode::BitBlt,
         2 => CaptureMode::DwmSharedSurface,
-        _ => CaptureMode::BitBlt,
+        _ => CaptureMode::Wgc,
     }
 }
 
@@ -296,7 +309,7 @@ mod tests {
             CaptureMode::DwmSharedSurface
         ));
         assert!(matches!(capture_mode_from_idx(0), CaptureMode::BitBlt));
-        assert!(matches!(capture_mode_from_idx(99), CaptureMode::BitBlt));
+        assert!(matches!(capture_mode_from_idx(99), CaptureMode::Wgc));
     }
 }
 
