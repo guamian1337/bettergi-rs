@@ -86,16 +86,16 @@ impl CoreHostKernel {
 
     pub(super) fn click_white_confirm(
         runtime: &Arc<ScriptHostRuntime>,
-        source: &Mat,
+        source: &CvImage,
         left: bool,
     ) -> Result<bool, HostError> {
-        let width = source.cols();
-        let height = source.rows();
-        let roi = Rect::new(
-            if left { 0 } else { width * 3 / 4 },
-            height / 4,
-            width / 4,
-            height - height / 4,
+        let width = source.cols().max(1);
+        let height = source.rows().max(1);
+        let roi = PixelRect::new(
+            (if left { 0 } else { width * 3 / 4 }) as u32,
+            (height / 4) as u32,
+            (width / 4).max(1) as u32,
+            (height - height / 4).max(1) as u32,
         );
         let button = runtime.find_template(
             source,
@@ -157,12 +157,12 @@ impl CoreHostKernel {
             )?;
         }
 
-        let current_roi = Rect::new(
+        let current_roi = rect_from_signed(
             (choose.x + choose.width) as i32,
             choose.y as i32,
-            (350.0 * scale) as i32,
+            (350.0 * scale).max(1.0) as i32,
             choose.height.max(1.0) as i32,
-        );
+        )?;
         let current = runtime
             .cv_ocr
             .ocr_script_mat(&source, Some(current_roi))
@@ -190,11 +190,13 @@ impl CoreHostKernel {
             job_sleep(&cancel, 500)?;
             source = runtime.capture_mat(&cancel)?;
             scale = asset_scale(&source);
-            let roi = Rect::new(
-                source.cols() / 4,
-                source.rows() - (120.0 * scale) as i32,
-                source.cols() / 2,
-                (120.0 * scale) as i32,
+            let h = (120.0 * scale).max(1.0) as i32;
+            let y = (source.rows() - h).max(0);
+            let roi = PixelRect::new(
+                (source.cols() / 4).max(0) as u32,
+                y as u32,
+                (source.cols() / 2).max(1) as u32,
+                h.min(source.rows() - y).max(1) as u32,
             );
             delete = runtime.find_template(&source, delete_path, Some(roi))?;
             if delete.exists {
@@ -217,11 +219,11 @@ impl CoreHostKernel {
 
         for page in 0..16 {
             source = runtime.capture_mat(&cancel)?;
-            let roi = Rect::new(
+            let roi = PixelRect::new(
                 0,
-                (80.0 * scale) as i32,
-                (delete.x + delete.width) as i32,
-                (delete.y - 80.0 * scale).max(1.0) as i32,
+                (80.0 * scale).max(0.0) as u32,
+                ((delete.x + delete.width) as i32).max(1) as u32,
+                (delete.y - 80.0 * scale).max(1.0) as u32,
             );
             let ocr = runtime
                 .cv_ocr
@@ -273,7 +275,7 @@ impl CoreHostKernel {
             }
             click_actual(
                 &runtime,
-                roi.x + roi.width / 2,
+                (roi.x + roi.width / 2) as i32,
                 (lowest.y + lowest.height) as i32,
             )?;
             job_sleep(&cancel, 400)?;
@@ -288,7 +290,12 @@ impl CoreHostKernel {
     ) -> Result<bool, HostError> {
         for _ in 0..120 {
             let source = runtime.capture_mat(cancel)?;
-            let roi = Rect::new(0, 0, source.cols() / 4, source.rows() / 4);
+            let roi = PixelRect::new(
+                0,
+                0,
+                (source.cols() / 4).max(1) as u32,
+                (source.rows() / 4).max(1) as u32,
+            );
             let paimon = runtime.find_template(
                 &source,
                 "Templates/paimon_menu.png",
@@ -314,7 +321,12 @@ impl CoreHostKernel {
             let menu = runtime.find_template(
                 &source,
                 MENU,
-                Some(Rect::new(0, 0, source.cols() / 2, source.rows())),
+                Some(PixelRect::new(
+                    0,
+                    0,
+                    (source.cols() / 2).max(1) as u32,
+                    source.rows().max(1) as u32,
+                )),
             )?;
             if menu.exists {
                 break;
@@ -345,11 +357,11 @@ impl CoreHostKernel {
             let enter = runtime.find_template(
                 &source,
                 ENTER,
-                Some(Rect::new(
+                Some(PixelRect::new(
                     0,
-                    source.rows() / 2,
-                    source.cols(),
-                    source.rows() / 2,
+                    (source.rows() / 2).max(0) as u32,
+                    source.cols().max(1) as u32,
+                    (source.rows() / 2).max(1) as u32,
                 )),
             )?;
             if enter.exists {
@@ -519,8 +531,13 @@ impl CoreHostKernel {
         let paimon_ready = runtime.template(PAIMON).is_ok();
         let door = runtime.template(EXIT_DOOR).ok();
         if paimon_ready {
-            let is_in_main_ui = |source: &Mat| -> Result<bool, HostError> {
-                let roi = Rect::new(0, 0, source.cols() / 4, source.rows() / 4);
+            let is_in_main_ui = |source: &CvImage| -> Result<bool, HostError> {
+                let roi = PixelRect::new(
+                    0,
+                    0,
+                    (source.cols() / 4).max(1) as u32,
+                    (source.rows() / 4).max(1) as u32,
+                );
                 let result = runtime.find_template(source, PAIMON, Some(roi))?;
                 Ok(result.exists)
             };
@@ -600,29 +617,43 @@ impl CoreHostKernel {
 
     pub(super) fn read_uid(runtime: Arc<ScriptHostRuntime>, cancel: Arc<AtomicBool>) -> Result<u64, HostError> {
         let frame = runtime.capture_frame(&cancel)?;
-        let ocr = bgi_cv::matchers::with_frame_bgr_view(
-            frame.data.as_slice(),
-            frame.width,
-            frame.height,
-            frame.format.is_bgr24(),
-            |mat| {
-                let w = mat.cols();
-                let h = mat.rows();
-                let roi_x = ((w as f64) * 0.84).round() as i32;
-                let roi_y = ((h as f64) * 0.94).round() as i32;
-                let roi = Rect::new(
-                    roi_x.clamp(0, w - 1),
-                    roi_y.clamp(0, h - 1),
-                    (w - roi_x).max(1),
-                    (h - roi_y).max(1),
-                );
-                Ok(runtime
-                    .cv_ocr
-                    .ocr_script_mat(mat, Some(roi)))
-            },
-        )
-        .map_err(|e| HostError::Runtime("genshin.uid".into(), e.to_string()))?
-        .map_err(|e| HostError::Runtime("genshin.uid".into(), e))?;
+        let format = if frame.format.is_bgr24() {
+            ImageFormat::Bgr24
+        } else {
+            ImageFormat::Bgra32
+        };
+        let view = ImageView::from_tight(frame.data.as_slice(), frame.width, frame.height, format)
+            .map_err(|e| HostError::Runtime("genshin.uid".into(), e.to_string()))?;
+        let w = frame.width as i32;
+        let h = frame.height as i32;
+        if w <= 0 || h <= 0 {
+            return Err(HostError::Runtime(
+                "genshin.uid".into(),
+                "捕获帧尺寸为空".into(),
+            ));
+        }
+        let roi_x = ((w as f64) * 0.84).round() as i32;
+        let roi_y = ((h as f64) * 0.94).round() as i32;
+        let x = roi_x.clamp(0, w - 1) as u32;
+        let y = roi_y.clamp(0, h - 1) as u32;
+        let roi = PixelRect::new(x, y, (w as u32 - x).max(1), (h as u32 - y).max(1));
+        // 先在字节视图上切出右下角 UID 区域，避免为单行 OCR 拷贝或转换整帧。
+        let roi_view = view
+            .subview(roi)
+            .map_err(|e| HostError::Runtime("genshin.uid".into(), e.to_string()))?;
+        let roi_raw = CvImage::from_view(roi_view)
+            .map_err(|e| HostError::Runtime("genshin.uid".into(), e.to_string()))?;
+        let roi_bgr = if frame.format.is_bgr24() {
+            roi_raw
+        } else {
+            roi_raw
+                .cvt_color(color_code::BGRA2BGR)
+                .map_err(|e| HostError::Runtime("genshin.uid".into(), e.to_string()))?
+        };
+        let ocr = runtime
+            .cv_ocr
+            .ocr_script_mat(&roi_bgr, None)
+            .map_err(|e| HostError::Runtime("genshin.uid".into(), e))?;
         let mut best_digits = String::new();
         let mut cur = String::new();
         for ch in ocr.text.chars() {

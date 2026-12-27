@@ -115,6 +115,94 @@ impl CorePathingHost {
         self.capturer.capture_full(target, &self.pool, true)
     }
 
+    fn capture_minimap_inner(
+        &mut self,
+        prev_pos: Option<(f32, f32)>,
+        allow_global_fallback: bool,
+    ) -> Result<Option<MinimapObservation>, String> {
+        if let Some(hub) = self.latest_frame_hub.as_ref() {
+            if let Some(view) = hub.load_passive(self.last_minimap_hub_seq) {
+                let paimon_rect =
+                    crate::cv_service::paimon_menu_roi_rect(view.full_width, view.full_height);
+                let minimap_rect =
+                    crate::cv_service::minimap_roi_rect(view.full_width, view.full_height);
+                let motion_rect =
+                    crate::cv_service::motion_status_roi_rect(view.full_width, view.full_height);
+                let covers_all = paimon_rect.is_none_or(|p| view.covers(p))
+                    && view.covers(minimap_rect)
+                    && motion_rect.is_none_or(|m| view.covers(m));
+                if covers_all {
+                    self.last_minimap_hub_seq = view.seq;
+                    let guard = &self.cv_ocr;
+                    // 先检查左上角派蒙菜单按钮，过滤白屏/黑屏/传送加载与非大世界界面
+                    if paimon_rect.is_some() && !guard.detect_paimon_menu_view(&view)? {
+                        return Ok(None);
+                    }
+                    return guard.locate_minimap_step_view_ex(
+                        &view,
+                        prev_pos,
+                        true,
+                        allow_global_fallback,
+                    );
+                }
+            }
+        }
+        if let Some((w, h)) = bgi_input::window_client_size(self.hwnd)
+            && w > 0
+            && h > 0
+        {
+            let paimon_rect = crate::cv_service::paimon_menu_roi_rect(w, h);
+            let minimap_rect = crate::cv_service::minimap_roi_rect(w, h);
+            let motion_rect = crate::cv_service::motion_status_roi_rect(w, h);
+            let mut rois = Vec::with_capacity(3);
+            if let Some(p) = paimon_rect {
+                rois.push(p);
+            }
+            rois.push(minimap_rect);
+            if let Some(m) = motion_rect {
+                rois.push(m);
+            }
+            let Some(view) = self.capture_raw_rois(&rois)? else {
+                return Ok(None);
+            };
+            let covers_all = paimon_rect.is_none_or(|p| view.covers(p))
+                && view.covers(minimap_rect)
+                && motion_rect.is_none_or(|m| view.covers(m));
+            if covers_all {
+                let guard = &self.cv_ocr;
+                if paimon_rect.is_some() && !guard.detect_paimon_menu_view(&view)? {
+                    return Ok(None);
+                }
+                return guard.locate_minimap_step_view_ex(
+                    &view,
+                    prev_pos,
+                    true,
+                    allow_global_fallback,
+                );
+            }
+        }
+        let Some(frame) = self.capture_raw_frame()? else {
+            return Ok(None);
+        };
+        let guard = &self.cv_ocr;
+        if !guard.detect_paimon_menu_step(
+            frame.data.as_slice(),
+            frame.width,
+            frame.height,
+            frame.format.is_bgr24(),
+        )? {
+            return Ok(None);
+        }
+        guard.locate_minimap_step_ex(
+            frame.data.as_slice(),
+            frame.width,
+            frame.height,
+            frame.format.is_bgr24(),
+            prev_pos,
+            allow_global_fallback,
+        )
+    }
+
     pub(crate) fn capture_raw_roi(
         &self,
         x: u32,
@@ -408,23 +496,24 @@ impl PathingHost for CorePathingHost {
     }
 
     fn detect_loading(&mut self) -> Result<bool, String> {
+        // 直接检测左上角派蒙菜单按钮是否可见：派蒙可见说明已回到大世界，
+        // 避免高亮雪地等地形被小地图亮度/SIFT 误判为加载中。
         if let Some(hub) = self.latest_frame_hub.as_ref() {
             if let Some(view) = hub.load_passive(self.last_loading_hub_seq) {
-                let rect = crate::cv_service::minimap_roi_rect(view.full_width, view.full_height);
-                if view.covers(rect) {
+                let rect = crate::cv_service::paimon_menu_roi_rect(view.full_width, view.full_height);
+                if let Some(rect) = rect
+                    && view.covers(rect)
+                {
                     self.last_loading_hub_seq = view.seq;
-                    let guard = &self.cv_ocr;
-                    return Ok(guard
-                        .locate_minimap_step_view(&view, None, false)?
-                        .is_none());
+                    return Ok(!self.cv_ocr.detect_paimon_menu_view(&view)?);
                 }
             }
         }
         if let Some((w, h)) = bgi_input::window_client_size(self.hwnd)
             && w > 0
             && h > 0
+            && let Some(rect) = crate::cv_service::paimon_menu_roi_rect(w, h)
         {
-            let rect = crate::cv_service::minimap_roi_rect(w, h);
             let target = CaptureTarget::task(self.hwnd, self.mode);
             if let Some(view) = self.capturer.wait_for_view_after_action(
                 target,
@@ -438,25 +527,18 @@ impl PathingHost for CorePathingHost {
                 if view.seq > self.last_loading_hub_seq {
                     self.last_loading_hub_seq = view.seq;
                 }
-                let guard = &self.cv_ocr;
-                return Ok(guard
-                    .locate_minimap_step_view(&view, None, false)?
-                    .is_none());
+                return Ok(!self.cv_ocr.detect_paimon_menu_view(&view)?);
             }
         }
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(true);
         };
-        let guard = &self.cv_ocr;
-        Ok(guard
-            .locate_minimap_step_no_motion(
-                frame.data.as_slice(),
-                frame.width,
-                frame.height,
-                frame.format.is_bgr24(),
-                None,
-            )?
-            .is_none())
+        Ok(!self.cv_ocr.detect_paimon_menu_step(
+            frame.data.as_slice(),
+            frame.width,
+            frame.height,
+            frame.format.is_bgr24(),
+        )?)
     }
 
     fn dpi_scale(&self) -> f32 {
@@ -472,50 +554,14 @@ impl PathingHost for CorePathingHost {
         &mut self,
         prev_pos: Option<(f32, f32)>,
     ) -> Result<Option<MinimapObservation>, String> {
-        if let Some(hub) = self.latest_frame_hub.as_ref() {
-            if let Some(view) = hub.load_passive(self.last_minimap_hub_seq) {
-                let minimap_rect =
-                    crate::cv_service::minimap_roi_rect(view.full_width, view.full_height);
-                let motion_rect =
-                    crate::cv_service::motion_status_roi_rect(view.full_width, view.full_height);
-                let covers_minimap = view.covers(minimap_rect)
-                    && motion_rect.is_none_or(|m| view.covers(m));
-                if covers_minimap {
-                    self.last_minimap_hub_seq = view.seq;
-                    let guard = &self.cv_ocr;
-                    return guard.locate_minimap_step_view(&view, prev_pos, true);
-                }
-            }
-        }
-        if let Some((w, h)) = bgi_input::window_client_size(self.hwnd)
-            && w > 0
-            && h > 0
-        {
-            let minimap_rect = crate::cv_service::minimap_roi_rect(w, h);
-            let motion_rect = crate::cv_service::motion_status_roi_rect(w, h);
-            let rois = match motion_rect {
-                Some(m) => vec![minimap_rect, m],
-                None => vec![minimap_rect],
-            };
-            let Some(view) = self.capture_raw_rois(&rois)? else {
-                return Ok(None);
-            };
-            if view.covers(minimap_rect) && motion_rect.is_none_or(|m| view.covers(m)) {
-                let guard = &self.cv_ocr;
-                return guard.locate_minimap_step_view(&view, prev_pos, true);
-            }
-        }
-        let Some(frame) = self.capture_raw_frame()? else {
-            return Ok(None);
-        };
-        let guard = &self.cv_ocr;
-        guard.locate_minimap_step(
-            frame.data.as_slice(),
-            frame.width,
-            frame.height,
-            frame.format.is_bgr24(),
-            prev_pos,
-        )
+        self.capture_minimap_inner(prev_pos, true)
+    }
+
+    fn capture_minimap_local_only(
+        &mut self,
+        hint: (f32, f32),
+    ) -> Result<Option<MinimapObservation>, String> {
+        self.capture_minimap_inner(Some(hint), false)
     }
 
     fn capture_minimap_for_turn(&mut self) -> Result<Option<MinimapObservation>, String> {
@@ -889,6 +935,18 @@ impl PathingHost for CorePathingHost {
         };
         let guard = &self.cv_ocr;
         guard.detect_bigmap_layer_buttons_step(
+            frame.data.as_slice(),
+            frame.width,
+            frame.height,
+            frame.format.is_bgr24(),
+        )
+    }
+
+    fn detect_teleport_confirm_button(&mut self) -> Result<Option<(i32, i32)>, String> {
+        let Some(frame) = self.capture_raw_frame()? else {
+            return Ok(None);
+        };
+        self.cv_ocr.detect_teleport_confirm_button_step(
             frame.data.as_slice(),
             frame.width,
             frame.height,

@@ -286,9 +286,6 @@ pub(super) async fn run_core_loop(
         PathBuf::from(&snapshot.config.assets_dir),
         core.log_publisher(),
     ));
-    cv_ocr.set_ocr_backend(
-        bgi_infer::paddle_ocr::OcrBackend::from_config_str(&snapshot.config.ocr_backend),
-    );
 
     let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<RawInputSignal>();
     let raw_hub = match RawInputHub::start(snapshot.config.hotkeys.clone(), move |sig| {
@@ -776,6 +773,7 @@ pub(super) async fn run_core_loop(
         let capture_needed = snapshot.preview_enabled
             || snapshot.capturer_active
             || (snapshot.triggers_active && snapshot.task_state.is_task_active())
+            || (trigger_runtime.is_recording() && snapshot.selected_window.is_some())
             || trigger_runtime.is_replaying();
         let preview_period = Duration::from_millis(
             (1000 / snapshot.config.preview_fps.clamp(1, 60)).max(16) as u64,
@@ -801,6 +799,11 @@ pub(super) async fn run_core_loop(
             Duration::from_millis(lease_ms.max(1) as u64).min(trigger_interval)
         } else {
             trigger_interval
+        };
+        let capture_interval = if trigger_runtime.is_recording() && !trigger_runtime.is_replaying() {
+            capture_interval.min(Duration::from_millis(33))
+        } else {
+            capture_interval
         };
 
         let event_mode_wanted =

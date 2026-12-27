@@ -20,7 +20,9 @@ pub use bitblt::BitBltCapturer;
 pub use dwm_shared::DwmSharedCapturer;
 pub use frame_view::{FrameView, RoiPatch, RoiRect};
 pub use pool::{FrameBufferPool, PooledBuffer};
-pub use replay::{FrameRecord, FrameRecorder, FrameReplay, ReplayError};
+pub use replay::{
+    FrameRecord, FrameRecorder, FrameReplay, RecordSummary, RecorderOptions, ReplayError,
+};
 pub use wgc::{WgcCapturer, WgcReadbackMode};
 pub use windows_enum::enumerate_candidate_windows;
 

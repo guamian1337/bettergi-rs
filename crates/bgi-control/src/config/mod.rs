@@ -131,7 +131,8 @@ pub struct CoreConfig {
     /// 非 WGC 或回放模式自动回退 `poll`）。即时生效。
     #[serde(default = "default_capture_delivery_mode")]
     pub capture_delivery_mode: String,
-    /// OCR 推理后端："ort"（ONNX Runtime，默认）或 "opencv_dnn"（OpenCV 5.1 DNN CPU 图引擎）。即时生效。
+    /// OCR 推理后端（仅保留 `"ort"`；为兼容旧版 `config.json` 反序列化而保留字段，
+    /// 历史 `"opencv"` / `"opencv_dnn"` / `"opencv-dnn"` / `"dnn"` 及未知值在加载时归一化为 `"ort"`）。
     #[serde(default = "default_ocr_backend")]
     pub ocr_backend: String,
     /// 大地图滚轮缩放每格间隔（毫秒，范围 [0, 50]，默认 15ms 对齐 C# 原版）。即时生效。
@@ -400,6 +401,22 @@ impl CoreConfig {
             .find(|b| b.action == action)
     }
 
+    /// 归一化遗留或无效的 `ocr_backend` 配置值（当前仅保留 `"ort"`）：
+    /// - 去掉首尾空白并忽略大小写后等于 `"ort"` 时规范为 `"ort"` 并返回 `None`；
+    /// - 命中已移除的 `"opencv"` / `"opencv_dnn"` / `"opencv-dnn"` / `"dnn"` 或其他未知值时，
+    ///   重置为 `"ort"` 并返回原始旧值，便于调用方打印警告日志。
+    pub fn normalize_ocr_backend(&mut self) -> Option<String> {
+        let trimmed = self.ocr_backend.trim();
+        if trimmed.eq_ignore_ascii_case("ort") {
+            if self.ocr_backend != "ort" {
+                self.ocr_backend = "ort".to_string();
+            }
+            return None;
+        }
+        let old = std::mem::replace(&mut self.ocr_backend, "ort".to_string());
+        Some(old)
+    }
+
     /// 规范化一条龙多配置方案列表（幂等）：
     /// - 清理空方案名（回退 `"默认日常"`）；
     /// - 列表为空时自动以 `self.one_dragon` 填充；
@@ -452,5 +469,38 @@ impl CoreConfig {
             .or_else(|| {
                 (self.one_dragon.profile_name.trim() == target).then_some(&self.one_dragon)
             })
+    }
+}
+
+#[cfg(test)]
+mod ocr_backend_tests {
+    use super::CoreConfig;
+
+    #[test]
+    fn normalize_ocr_backend_migrates_legacy_and_unknown_values_to_ort() {
+        for raw in [
+            "opencv",
+            "opencv_dnn",
+            "opencv-dnn",
+            "dnn",
+            "  OpenCV-DNN  ",
+            "DNN",
+            "unknown_engine",
+        ] {
+            let mut value = serde_json::to_value(CoreConfig::default()).unwrap();
+            value["ocr_backend"] = serde_json::json!(raw);
+            let mut cfg: CoreConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(cfg.normalize_ocr_backend().as_deref(), Some(raw));
+            assert_eq!(cfg.ocr_backend, "ort");
+            assert_eq!(cfg.normalize_ocr_backend(), None);
+        }
+
+        for raw in ["ort", "ORT", " ort "] {
+            let mut value = serde_json::to_value(CoreConfig::default()).unwrap();
+            value["ocr_backend"] = serde_json::json!(raw);
+            let mut cfg: CoreConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(cfg.normalize_ocr_backend(), None);
+            assert_eq!(cfg.ocr_backend, "ort");
+        }
     }
 }

@@ -243,7 +243,15 @@ impl SubMapSiftMatcher {
         Ok(())
     }
 
-    pub fn locate_big_map_rect(
+    /// 零拷贝视图入口：执行子地图大地图 SIFT 定位并返回视口范围。
+    pub fn locate_big_map_rect_view(
+        &mut self,
+        frame: crate::ImageView<'_>,
+    ) -> Result<BigMapRectMatch, CvError> {
+        crate::with_mat_view(frame, |m| self.locate_big_map_rect(m))
+    }
+
+    pub(crate) fn locate_big_map_rect(
         &mut self,
         frame_bgr_or_gray: &Mat,
     ) -> Result<BigMapRectMatch, CvError> {
@@ -397,7 +405,16 @@ impl SubMapSiftMatcher {
         })
     }
 
-    pub fn locate_minimap(
+    /// 零拷贝视图入口：执行子地图小地图 SIFT 定位。
+    pub fn locate_minimap_view(
+        &mut self,
+        minimap: crate::ImageView<'_>,
+        prev_world: Option<(f32, f32)>,
+    ) -> Result<Option<MiniMapMatchOutput>, CvError> {
+        crate::with_mat_view(minimap, |m| self.locate_minimap(m, prev_world))
+    }
+
+    pub(crate) fn locate_minimap(
         &mut self,
         minimap_bgr: &Mat,
         prev_world: Option<(f32, f32)>,

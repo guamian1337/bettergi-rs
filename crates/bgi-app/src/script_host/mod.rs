@@ -12,16 +12,11 @@ use std::time::{Duration, Instant};
 
 use bgi_capture::{CapturedFrame, FrameBufferPool};
 use bgi_control::{CaptureMode, LogLevel, LogPublisher, NotificationConfig};
-use bgi_cv::matchers::{frame_to_bgr_mat, match_template_subpix};
+use bgi_cv::{CvImage, ImageFormat, ImageView, PixelRect, color_code};
 use bgi_pathing::{PathExecutor, PathingTaskFile, TpTask};
 use bgi_script::error::HostError;
 use bgi_script::kernel::{HostFuture, HostHandle, HostKernel, HostValue, canonical_method};
 use bgi_task::{PauseController, TriggerLease, TriggerLeaseRegistry, UiCategory};
-use opencv::core::{
-    BORDER_CONSTANT, Mat, MatTrait, MatTraitConst, Point, Rect, Scalar, Size, Vec4i, Vector,
-    min_max_loc, no_array,
-};
-use opencv::{imgcodecs, imgproc};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -66,7 +61,7 @@ pub(crate) struct ScriptHostRuntime {
     pub mining_limits: MiningActionLimits,
     pub enable_e_skill_classify: bool,
     metrics: Mutex<GameMetrics>,
-    template_cache: Mutex<HashMap<PathBuf, Mat>>,
+    template_cache: Mutex<HashMap<PathBuf, Arc<CvImage>>>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -137,15 +132,14 @@ impl ScriptHostRuntime {
         ))
     }
 
-    fn capture_mat(&self, cancel: &AtomicBool) -> Result<Mat, HostError> {
+    fn capture_mat(&self, cancel: &AtomicBool) -> Result<CvImage, HostError> {
         let frame = self.capture_frame(cancel)?;
-        frame_to_bgr_mat(
+        frame_to_cv_image(
             frame.data.as_slice(),
             frame.width,
             frame.height,
             frame.format.is_bgr24(),
         )
-        .map_err(|e| HostError::Runtime("capture".into(), e.to_string()))
     }
 
     fn avatar_names(&self, cancel: Arc<AtomicBool>) -> Result<Vec<String>, HostError> {
@@ -191,48 +185,38 @@ impl ScriptHostRuntime {
         self.game_root().join(relative)
     }
 
-    fn template(&self, relative: &str) -> Result<Mat, HostError> {
+    fn template(&self, relative: &str) -> Result<Arc<CvImage>, HostError> {
         let safe_rel = bgi_script::safe_relative(relative)
             .ok_or_else(|| HostError::Io(format!("非法模板相对路径: {relative}")))?;
         let path = self.resolve_asset(&safe_rel.to_string_lossy());
         let mut cache = self.template_cache.lock().unwrap();
         if let Some(mat) = cache.get(&path) {
-            return mat
-                .try_clone()
-                .map_err(|e| HostError::Runtime("template".into(), e.to_string()));
+            return Ok(Arc::clone(mat));
         }
         let (loaded_path, mat) = load_template_mat_from_roots(&self.assets_dir, relative)?;
-        cache.insert(loaded_path, mat.try_clone().map_err(cv_runtime)?);
-        Ok(mat)
+        let shared = Arc::new(mat);
+        cache.insert(loaded_path, Arc::clone(&shared));
+        Ok(shared)
     }
 
     fn find_template(
         &self,
-        source: &Mat,
+        source: &CvImage,
         relative: &str,
-        roi: Option<Rect>,
+        roi: Option<PixelRect>,
     ) -> Result<RegionResult, HostError> {
-        let mut template = self.template(relative)?;
+        let template = self.template(relative)?;
         let scale = (source.cols() as f64 / 1920.0)
             .min(source.rows() as f64 / 1080.0)
             .max(0.01);
         if (scale - 1.0).abs() > 0.01 {
-            let mut resized = Mat::default();
-            imgproc::resize(
-                &template,
-                &mut resized,
-                Size::new(
-                    (template.cols() as f64 * scale).round().max(1.0) as i32,
-                    (template.rows() as f64 * scale).round().max(1.0) as i32,
-                ),
-                0.0,
-                0.0,
-                imgproc::INTER_AREA,
-            )
-            .map_err(cv_runtime)?;
-            template = resized;
+            let w = (template.cols() as f64 * scale).round().max(1.0) as u32;
+            let h = (template.rows() as f64 * scale).round().max(1.0) as u32;
+            let resized = template.resize_area(w, h).map_err(cv_runtime)?;
+            template_find_one(source, &resized, roi, &json!({"threshold": 0.8}))
+        } else {
+            template_find_one(source, &template, roi, &json!({"threshold": 0.8}))
         }
-        template_find_one(source, &template, roi, &json!({"threshold": 0.8}))
     }
 
     pub(crate) fn pathing_host(&self, task_id: u64, cancel: Arc<AtomicBool>) -> CorePathingHost {
@@ -571,10 +555,34 @@ impl HostKernel for CoreHostKernel {
     }
 }
 
+fn frame_to_cv_image(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    is_bgr24: bool,
+) -> Result<CvImage, HostError> {
+    let format = if is_bgr24 {
+        ImageFormat::Bgr24
+    } else {
+        ImageFormat::Bgra32
+    };
+    let view = ImageView::from_tight(bytes, width, height, format)
+        .map_err(|e| HostError::Runtime("capture".into(), e.to_string()))?;
+    let image = CvImage::from_view(view)
+        .map_err(|e| HostError::Runtime("capture".into(), e.to_string()))?;
+    if is_bgr24 {
+        Ok(image)
+    } else {
+        image
+            .cvt_color(color_code::BGRA2BGR)
+            .map_err(|e| HostError::Runtime("capture".into(), e.to_string()))
+    }
+}
+
 fn load_template_mat_from_roots(
     assets_dir: &Path,
     relative: &str,
-) -> Result<(PathBuf, Mat), HostError> {
+) -> Result<(PathBuf, CvImage), HostError> {
     let safe_rel = bgi_script::safe_relative(relative)
         .ok_or_else(|| HostError::Io(format!("非法模板相对路径: {relative}")))?;
     let in_assets = assets_dir.join(&safe_rel);
@@ -588,12 +596,9 @@ fn load_template_mat_from_roots(
     };
     let bytes = std::fs::read(&path)
         .map_err(|e| HostError::Io(format!("模板不存在或无法读取 ({}): {e}", path.display())))?;
-    let mat = imgcodecs::imdecode(
-        &opencv::core::Vector::<u8>::from_slice(&bytes),
-        imgcodecs::IMREAD_COLOR,
-    )
-    .map_err(|e| HostError::Runtime("template".into(), e.to_string()))?;
-    if mat.empty() {
+    let mat = CvImage::imdecode_color(&bytes)
+        .map_err(|e| HostError::Runtime("template".into(), e.to_string()))?;
+    if mat.is_empty() {
         return Err(HostError::Io(format!(
             "模板解码失败: {}",
             path.display()

@@ -16,19 +16,54 @@ pub const REWARD_CARD_WIDTH: i32 = 125;
 pub const REWARD_CARD_HEIGHT: i32 = 153;
 
 #[derive(Debug, Clone)]
-pub struct RewardCountPreparation {
-    pub normalized: Mat,
+pub(crate) struct RewardCountPreparation {
+    pub(crate) normalized: Mat,
+    pub(crate) component_count: usize,
+    pub(crate) foreground_bounds: Option<RewardCardRect>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RewardCardPreparation {
+    pub(crate) icon: Mat,
+    pub(crate) count: Option<RewardCountPreparation>,
+}
+
+/// [`RewardCountPreparation`] 的无 OpenCV 封装版本，供不依赖 `opencv` 的调用方使用。
+pub struct RewardCountPreparationView {
+    pub normalized: crate::CvImage,
     pub component_count: usize,
     pub foreground_bounds: Option<RewardCardRect>,
 }
 
-#[derive(Debug, Clone)]
-pub struct RewardCardPreparation {
-    pub icon: Mat,
-    pub count: Option<RewardCountPreparation>,
+/// [`RewardCardPreparation`] 的无 OpenCV 封装版本，供不依赖 `opencv` 的调用方使用。
+pub struct RewardCardPreparationView {
+    pub icon: crate::CvImage,
+    pub count: Option<RewardCountPreparationView>,
 }
 
-pub fn detect_reward_card_rects(
+/// 零拷贝视图入口：在奖励条带区域检测卡片矩形。
+pub fn detect_reward_card_rects_view(
+    band: crate::ImageView<'_>,
+) -> Result<Vec<RewardCardRect>, CvError> {
+    crate::with_mat_view(band, detect_reward_card_rects)
+}
+
+/// 零拷贝视图入口：预处理单张奖励卡片并返回 [`RewardCardPreparationView`]。
+pub fn prepare_reward_card_view(
+    card: crate::ImageView<'_>,
+) -> Result<RewardCardPreparationView, CvError> {
+    let prepared = crate::with_mat_view(card, prepare_reward_card)?;
+    Ok(RewardCardPreparationView {
+        icon: crate::CvImage::from_mat(prepared.icon),
+        count: prepared.count.map(|c| RewardCountPreparationView {
+            normalized: crate::CvImage::from_mat(c.normalized),
+            component_count: c.component_count,
+            foreground_bounds: c.foreground_bounds,
+        }),
+    })
+}
+
+pub(crate) fn detect_reward_card_rects(
     band: &(impl MatTraitConst + ToInputArray),
 ) -> Result<Vec<RewardCardRect>, CvError> {
     if band.empty() || band.channels() != 3 {
@@ -149,7 +184,7 @@ fn create_reward_band_mask(band: &(impl MatTraitConst + ToInputArray)) -> Result
     Ok(closed)
 }
 
-pub fn prepare_reward_card(
+pub(crate) fn prepare_reward_card(
     card: &(impl MatTraitConst + ToInputArray),
 ) -> Result<RewardCardPreparation, CvError> {
     if card.empty() || card.channels() != 3 {

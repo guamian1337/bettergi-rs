@@ -29,7 +29,6 @@ slint.workspace = true
 image.workspace = true
 json5.workspace = true
 mimalloc.workspace = true
-opencv.workspace = true
 raw-window-handle.workspace = true
 regex.workspace = true
 serde.workspace = true

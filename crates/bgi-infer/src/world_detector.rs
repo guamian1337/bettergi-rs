@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use bgi_image::{ImageFormat, ImageView};
 use opencv::core::{
     BORDER_CONSTANT, CV_8UC3, Mat, MatTraitConst, MatTraitConstManual, Scalar, Size,
 };
@@ -87,7 +88,7 @@ impl WorldDetector {
         })
     }
 
-    pub fn detect_bgr(&mut self, bgr: &Mat) -> Result<Vec<WorldDetection>, InferError> {
+    fn detect_bgr(&mut self, bgr: &Mat) -> Result<Vec<WorldDetection>, InferError> {
         let span = tracing::debug_span!(
             target: "bgi::vision",
             "infer.bgi_world",
@@ -147,6 +148,24 @@ impl WorldDetector {
             }
         }
         res
+    }
+
+    pub fn detect_bgr_view(
+        &mut self,
+        view: ImageView<'_>,
+    ) -> Result<Vec<WorldDetection>, InferError> {
+        if view.format != ImageFormat::Bgr24 {
+            return Err(InferError::Runtime(format!(
+                "BgiWorld 输入必须为 Bgr24 图像，实际为 {:?}",
+                view.format
+            )));
+        }
+        let mut res = None;
+        bgi_cv::with_mat_view(view, |mat| {
+            res = Some(self.detect_bgr(mat));
+            Ok(())
+        })?;
+        res.expect("with_mat_view must invoke closure on Ok")
     }
 }
 

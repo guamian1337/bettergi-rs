@@ -147,6 +147,69 @@ pub struct CombatRois {
     pub q_classify: Rect,
 }
 
+impl CombatLayout {
+    /// 返回与 `index_rects` 槽位下标一一对应的 `Option<PixelRect>`（越界/非正矩形保留为 `None`，避免错位）。
+    pub fn index_pixel_rects(&self) -> Vec<Option<crate::PixelRect>> {
+        self.index_rects
+            .iter()
+            .copied()
+            .map(crate::image::cv_rect_to_pixel_rect)
+            .collect()
+    }
+
+    /// 返回与 `avatar_rois` 槽位下标一一对应的 `Option<PixelRect>`（避免后续槽位错位）。
+    pub fn avatar_pixel_rois(&self) -> Vec<Option<crate::PixelRect>> {
+        self.avatar_rois
+            .iter()
+            .copied()
+            .map(crate::image::cv_rect_to_pixel_rect)
+            .collect()
+    }
+
+    /// 返回与 `ocr_rois` 槽位下标一一对应的 `Option<PixelRect>`（避免后续槽位错位）。
+    pub fn ocr_pixel_rois(&self) -> Vec<Option<crate::PixelRect>> {
+        self.ocr_rois
+            .iter()
+            .copied()
+            .map(crate::image::cv_rect_to_pixel_rect)
+            .collect()
+    }
+}
+
+/// [`CombatRois`] 的无 OpenCV [`crate::PixelRect`] 镜像，供不依赖 `opencv` 的调用方使用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CombatRoisPixel {
+    pub index_search: crate::PixelRect,
+    pub arrow_search: crate::PixelRect,
+    pub player_marker: crate::PixelRect,
+    pub host_marker: crate::PixelRect,
+    pub e_cooldown: crate::PixelRect,
+    pub e_classify: crate::PixelRect,
+    pub q_classify: crate::PixelRect,
+}
+
+/// [`combat_rois`] 的无 OpenCV [`CombatRoisPixel`] 变体。
+pub fn combat_rois_pixel(
+    width: i32,
+    height: i32,
+    scale: f64,
+) -> Result<CombatRoisPixel, CvError> {
+    let rois = combat_rois(width, height, scale)?;
+    let conv = |name: &str, r: Rect| {
+        crate::image::cv_rect_to_pixel_rect(r)
+            .ok_or_else(|| CvError::InvalidImage(format!("战斗 ROI {name} 无效: {r:?}")))
+    };
+    Ok(CombatRoisPixel {
+        index_search: conv("index_search", rois.index_search)?,
+        arrow_search: conv("arrow_search", rois.arrow_search)?,
+        player_marker: conv("player_marker", rois.player_marker)?,
+        host_marker: conv("host_marker", rois.host_marker)?,
+        e_cooldown: conv("e_cooldown", rois.e_cooldown)?,
+        e_classify: conv("e_classify", rois.e_classify)?,
+        q_classify: conv("q_classify", rois.q_classify)?,
+    })
+}
+
 pub fn combat_rois(width: i32, height: i32, scale: f64) -> Result<CombatRois, CvError> {
     valid_scale(scale)?;
     if width <= 0 || height <= 0 {
@@ -177,7 +240,7 @@ pub fn combat_rois(width: i32, height: i32, scale: f64) -> Result<CombatRois, Cv
     })
 }
 
-pub fn index_rect_from_known_index_rect(
+pub(crate) fn index_rect_from_known_index_rect(
     known_index: u8,
     known_rect: Rect,
     target_index: u8,
@@ -201,7 +264,7 @@ pub fn index_rect_from_known_index_rect(
     ))
 }
 
-pub fn index_rect_from_current_avatar_flag(arrow_rect: Rect, scale: f64) -> Result<Rect, CvError> {
+pub(crate) fn index_rect_from_current_avatar_flag(arrow_rect: Rect, scale: f64) -> Result<Rect, CvError> {
     valid_scale(scale)?;
     let rect = Rect::new(
         arrow_rect.x.saturating_add(csharp_scale(126.0, scale)),
@@ -248,7 +311,7 @@ pub fn is_intersecting_y(y1: i32, h1: i32, y2: i32, h2: i32) -> bool {
     f64::from(y1) < f64::from(y2) + f64::from(h2) && f64::from(y2) < f64::from(y1) + f64::from(h1)
 }
 
-pub fn has_continuous_tail(rects: &[Option<Rect>]) -> bool {
+pub(crate) fn has_continuous_tail(rects: &[Option<Rect>]) -> bool {
     match rects.iter().position(Option::is_none) {
         None => true,
         Some(first_null) => rects[first_null..].iter().all(Option::is_none),
@@ -257,7 +320,7 @@ pub fn has_continuous_tail(rects: &[Option<Rect>]) -> bool {
 
 /// Arrow-assisted reconstruction of Index1..4. Missing slots are filled only
 /// where the known vertical spacing intersects the active-avatar arrow.
-pub fn reconstruct_index_rects(
+pub(crate) fn reconstruct_index_rects(
     matches: &[Option<Rect>],
     arrow: Option<Rect>,
     scale: f64,
@@ -386,7 +449,7 @@ fn fixed_avatar_rects(
         .collect()
 }
 
-pub fn fixed_combat_layout(
+pub(crate) fn fixed_combat_layout(
     status: MultiGameStatus,
     capture_width: i32,
     scale: f64,

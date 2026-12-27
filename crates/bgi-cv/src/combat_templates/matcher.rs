@@ -30,7 +30,7 @@ pub(super) fn require_gray(image: &Mat, name: &str) -> Result<(), CvError> {
     Ok(())
 }
 
-pub fn to_gray(image: &Mat) -> Result<Mat, CvError> {
+pub(crate) fn to_gray(image: &Mat) -> Result<Mat, CvError> {
     if image.empty() {
         return Err(CvError::InvalidImage("战斗画面为空".into()));
     }
@@ -255,10 +255,67 @@ impl CombatTemplateMatcher {
         })
     }
 
+    /// 零拷贝视图入口：匹配复活确认按钮。
+    pub fn has_revive_confirm_view(&self, image: crate::ImageView<'_>) -> Result<bool, CvError> {
+        crate::with_mat_view(image, |m| self.has_revive_confirm(m))
+    }
+
+    /// 零拷贝视图入口：检测多人联机状态。
+    pub fn detect_multiplayer_view(
+        &self,
+        image: crate::ImageView<'_>,
+    ) -> Result<MultiplayerDetection, CvError> {
+        crate::with_mat_view(image, |m| self.detect_multiplayer(m))
+    }
+
+    /// 零拷贝视图入口：在单通道灰度视图上动态发现战斗队伍布局。
+    ///
+    /// 仅接受 `ImageFormat::Gray8`，避免调用方为避开固定布局回退而退回 `discover_layout_or_fixed_view`
+    /// 造成整帧 `to_gray` 克隆与无谓的草露偏移计算。
+    pub fn discover_dynamic_layout_view(
+        &self,
+        gray_view: crate::ImageView<'_>,
+        status: MultiGameStatus,
+        scale: f64,
+    ) -> Result<CombatLayout, CvError> {
+        if gray_view.format != crate::ImageFormat::Gray8 {
+            return Err(CvError::InvalidImage(format!(
+                "discover_dynamic_layout_view 需要 Gray8 图像，当前 {:?}",
+                gray_view.format
+            )));
+        }
+        crate::with_mat_view(gray_view, |m| {
+            self.discover_dynamic_layout(m, status, scale)
+        })
+    }
+
+    /// 零拷贝视图入口：动态发现或回退固定战斗队伍布局。
+    pub fn discover_layout_or_fixed_view(
+        &self,
+        image: crate::ImageView<'_>,
+        status: MultiGameStatus,
+        scale: f64,
+    ) -> Result<CombatLayout, CvError> {
+        crate::with_mat_view(image, |m| self.discover_layout_or_fixed(m, status, scale))
+    }
+
+    /// 零拷贝视图入口：在灰度视图上检测当前出战角色。
+    pub fn detect_active_avatar_view(
+        &self,
+        gray: crate::ImageView<'_>,
+        index_rects: &[Rect],
+        scale: f64,
+        context: &mut AvatarActiveCheckContext,
+    ) -> Result<ActiveCheckResult, CvError> {
+        crate::with_mat_view(gray, |m| {
+            self.detect_active_avatar(m, index_rects, scale, context)
+        })
+    }
+
     /// 匹配 `AutoFight/confirm.png`（`AutoFight/Assets/Recognition.json` `Confirm`，
     /// ROI 为右下四分之一 `rect(cw/2, ch/2, cw/2, ch/2)`，默认阈值 `0.8`）。
     /// 供 `Bv.IsInRevivePrompt` 前置模板判定使用，不复用 `AutoEat` 营养袋图标。
-    pub fn has_revive_confirm(&self, image: &Mat) -> Result<bool, CvError> {
+    pub(crate) fn has_revive_confirm(&self, image: &Mat) -> Result<bool, CvError> {
         let gray = to_gray(image)?;
         let scale = asset_scale(gray.cols(), gray.rows());
         valid_scale(scale)?;
@@ -314,7 +371,7 @@ impl CombatTemplateMatcher {
         })
     }
 
-    pub fn find_index_matches(
+    pub(crate) fn find_index_matches(
         &self,
         gray: &Mat,
         scale: f64,
@@ -338,7 +395,7 @@ impl CombatTemplateMatcher {
         Ok(matches)
     }
 
-    pub fn find_active_arrow(
+    pub(crate) fn find_active_arrow(
         &self,
         gray: &Mat,
         scale: f64,
@@ -358,7 +415,7 @@ impl CombatTemplateMatcher {
         .next())
     }
 
-    pub fn discover_dynamic_layout(
+    pub(crate) fn discover_dynamic_layout(
         &self,
         gray: &Mat,
         status: MultiGameStatus,
@@ -434,7 +491,7 @@ impl CombatTemplateMatcher {
         }
     }
 
-    pub fn detect_active_avatar(
+    pub(crate) fn detect_active_avatar(
         &self,
         gray: &Mat,
         index_rects: &[Rect],

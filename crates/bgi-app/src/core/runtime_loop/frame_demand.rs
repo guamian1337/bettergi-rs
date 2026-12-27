@@ -18,15 +18,15 @@ fn union_roi(a: RoiRect, b: RoiRect) -> RoiRect {
     }
 }
 
-fn cv_rect_to_roi_rect(r: opencv::core::Rect) -> Option<RoiRect> {
-    if r.x < 0 || r.y < 0 || r.width <= 0 || r.height <= 0 {
+fn pixel_rect_to_roi_rect(r: bgi_cv::PixelRect) -> Option<RoiRect> {
+    if r.is_empty() {
         return None;
     }
     Some(RoiRect {
-        x: r.x as u32,
-        y: r.y as u32,
-        width: r.width as u32,
-        height: r.height as u32,
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
     })
 }
 
@@ -154,16 +154,16 @@ impl FrameDemand {
         }
         // Slot 0: top-left UI region (covers minimap_roi_rect too) or minimap only.
         if self.want_ui_classify_soon {
-            if let Some(tl) =
-                bgi_cv::ui_templates::ui_classify_top_left_roi(w, h).and_then(cv_rect_to_roi_rect)
+            if let Some(tl) = bgi_cv::ui_templates::ui_classify_top_left_pixel_rect(w, h)
+                .and_then(pixel_rect_to_roi_rect)
             {
                 rois.push(tl);
             } else if self.need_minimap_and_motion {
                 rois.push(crate::cv_service::minimap_roi_rect(w, h));
             }
             // Slot 1: top-right inventory button region.
-            if let Some(inv) =
-                bgi_cv::ui_templates::ui_classify_inventory_roi(w, h).and_then(cv_rect_to_roi_rect)
+            if let Some(inv) = bgi_cv::ui_templates::ui_classify_inventory_pixel_rect(w, h)
+                .and_then(pixel_rect_to_roi_rect)
             {
                 rois.push(inv);
             }

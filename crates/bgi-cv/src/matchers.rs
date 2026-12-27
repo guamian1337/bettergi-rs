@@ -11,7 +11,8 @@ use opencv::prelude::MatExprTraitConst;
 use crate::CvError;
 
 /// Wraps tightly packed `BGR24` bytes directly into an OpenCV `CV_8UC3` `Mat` without color conversion.
-pub fn bgr_to_mat(bgr: &[u8], width: u32, height: u32) -> Result<Mat, CvError> {
+#[cfg(test)]
+pub(crate) fn bgr_to_mat(bgr: &[u8], width: u32, height: u32) -> Result<Mat, CvError> {
     let expected = (width as usize) * (height as usize) * 3;
     if width == 0 || height == 0 || bgr.len() < expected {
         return Err(CvError::InvalidImage(format!(
@@ -31,7 +32,8 @@ pub fn bgr_to_mat(bgr: &[u8], width: u32, height: u32) -> Result<Mat, CvError> {
     Ok(view.try_clone()?)
 }
 
-pub fn frame_to_bgr_mat(
+#[cfg(test)]
+pub(crate) fn frame_to_bgr_mat(
     bytes: &[u8],
     width: u32,
     height: u32,
@@ -44,39 +46,8 @@ pub fn frame_to_bgr_mat(
     }
 }
 
-/// Zero-copy read-only BGR24 view over `bytes` scoped to closure `f` (falls back to conversion for BGRA).
-pub fn with_frame_bgr_view<R>(
-    bytes: &[u8],
-    width: u32,
-    height: u32,
-    is_bgr24: bool,
-    f: impl FnOnce(&Mat) -> Result<R, CvError>,
-) -> Result<R, CvError> {
-    if is_bgr24 {
-        let expected = (width as usize) * (height as usize) * 3;
-        if width == 0 || height == 0 || bytes.len() < expected {
-            return Err(CvError::InvalidImage(format!(
-                "期望至少 {expected} 字节 BGR24 ({width}x{height})，实际 {}",
-                bytes.len()
-            )));
-        }
-        let view = unsafe {
-            Mat::new_rows_cols_with_data_unsafe(
-                height as i32,
-                width as i32,
-                core::CV_8UC3,
-                bytes.as_ptr() as *mut std::ffi::c_void,
-                (width as usize) * 3,
-            )
-        }?;
-        f(&view)
-    } else {
-        let bgr = bgra_to_bgr_mat(bytes, width, height)?;
-        f(&bgr)
-    }
-}
-
-pub fn bgra_to_bgr_mat(bgra: &[u8], width: u32, height: u32) -> Result<Mat, CvError> {
+#[cfg(test)]
+pub(crate) fn bgra_to_bgr_mat(bgra: &[u8], width: u32, height: u32) -> Result<Mat, CvError> {
     let expected = (width as usize) * (height as usize) * 4;
     if width == 0 || height == 0 || bgra.len() < expected {
         return Err(CvError::InvalidImage(format!(
@@ -104,7 +75,44 @@ pub fn bgra_to_bgr_mat(bgra: &[u8], width: u32, height: u32) -> Result<Mat, CvEr
     Ok(bgr)
 }
 
-pub fn crop_minimap_rect(width: i32, height: i32) -> Rect {
+/// [`crop_minimap_rect`] 的无 OpenCV [`crate::PixelRect`] 变体。
+pub fn crop_minimap_pixel_rect(width: i32, height: i32) -> crate::PixelRect {
+    let r = crop_minimap_rect(width, height);
+    crate::PixelRect::new(r.x as u32, r.y as u32, r.width as u32, r.height as u32)
+}
+
+/// 零拷贝视图入口：裁剪小地图区域并按需缩放到 `212x212`。
+pub fn extract_minimap_bgr_view(full: crate::ImageView<'_>) -> Result<crate::CvImage, CvError> {
+    crate::with_mat_view(full, |m| {
+        extract_minimap_bgr(m).map(crate::CvImage::from_mat)
+    })
+}
+
+/// 零拷贝视图入口：带亚像素抛物线拟合的模板匹配。
+pub fn match_template_subpix_view(
+    big: crate::ImageView<'_>,
+    small: crate::ImageView<'_>,
+    mode: i32,
+    mask: Option<crate::ImageView<'_>>,
+) -> Result<crate::MatchPoint, CvError> {
+    crate::with_mat_view(big, |big_mat| {
+        crate::with_mat_view(small, |small_mat| {
+            let (pt, score) = match mask {
+                Some(mask_view) => crate::with_mat_view(mask_view, |mask_mat| {
+                    match_template_subpix(big_mat, small_mat, mode, Some(mask_mat))
+                })?,
+                None => match_template_subpix(big_mat, small_mat, mode, None)?,
+            };
+            Ok(crate::MatchPoint {
+                x: f64::from(pt.x),
+                y: f64::from(pt.y),
+                score,
+            })
+        })
+    })
+}
+
+pub(crate) fn crop_minimap_rect(width: i32, height: i32) -> Rect {
     let scale = (width as f64 / 1920.0).min(height as f64 / 1080.0);
     let x = (62.0 * scale).round() as i32;
     let y = (19.0 * scale).round() as i32;
@@ -114,7 +122,7 @@ pub fn crop_minimap_rect(width: i32, height: i32) -> Rect {
 }
 
 /// Crops the minimap region and resizes it to the canonical 1080p minimap size (`212x212`) when needed.
-pub fn extract_minimap_bgr(full_bgr: &Mat) -> Result<Mat, CvError> {
+pub(crate) fn extract_minimap_bgr(full_bgr: &Mat) -> Result<Mat, CvError> {
     let rect = crop_minimap_rect(full_bgr.cols(), full_bgr.rows());
     let roi = Mat::roi(full_bgr, rect)?;
     if roi.cols() == 212 && roi.rows() == 212 {
@@ -200,7 +208,8 @@ pub fn extract_roi_bgr_from_bytes(
 
 /// Extracts the minimap region directly from raw `BGR24` or `BGRA32` frame bytes without
 /// cloning or converting the full frame, resizing to `212x212` when needed.
-pub fn extract_minimap_bgr_from_bytes(
+#[cfg(test)]
+pub(crate) fn extract_minimap_bgr_from_bytes(
     bytes: &[u8],
     width: u32,
     height: u32,
@@ -227,7 +236,8 @@ pub fn extract_minimap_bgr_from_bytes(
 ///
 /// For `is_bgr24 == true`, zero bytes are copied: `f` receives a direct strided view over `slice`.
 /// For `is_bgr24 == false` (`BGRA32`), only the viewed region is color-converted into a local `Mat`.
-pub fn with_strided_bgr_view<R, E, F>(
+#[cfg(test)]
+pub(crate) fn with_strided_bgr_view<R, E, F>(
     slice: &[u8],
     width: u32,
     height: u32,
@@ -300,7 +310,8 @@ where
 /// directly from raw tightly packed `BGR24` or `BGRA32` frame bytes.
 ///
 /// On `1920x1080` `BGR24` frames where the minimap crop is already `212x212`, zero bytes are copied.
-pub fn with_minimap_bgr_view<R, E, F>(
+#[cfg(test)]
+pub(crate) fn with_minimap_bgr_view<R, E, F>(
     bytes: &[u8],
     width: u32,
     height: u32,
@@ -376,7 +387,7 @@ pub struct TemplateMatchNormalizer {
 }
 
 impl TemplateMatchNormalizer {
-    pub fn from_template(template: &Mat, mask: Option<&Mat>, mode: i32) -> Result<Self, CvError> {
+    pub(crate) fn from_template(template: &Mat, mask: Option<&Mat>, mode: i32) -> Result<Self, CvError> {
         let (best, worst) = match mode {
             TM_SQDIFF => sq_diff_match_value(template, mask)?,
             TM_SQDIFF_NORMED => (0.0, 1.0),
@@ -389,7 +400,7 @@ impl TemplateMatchNormalizer {
         Ok(Self::new(best, worst, mode))
     }
 
-    pub fn from_templates(
+    pub(crate) fn from_templates(
         templates: &[Mat],
         mask: Option<&Mat>,
         mode: i32,
@@ -514,7 +525,7 @@ fn ccoeff_match_value(template: &Mat, mask: Option<&Mat>) -> Result<(f64, f64), 
 
 /// Fast weighted-mask SqDiff matcher mirroring `BetterGenshinImpact`'s `FastSqDiffMatcher.cs`.
 pub struct FastSqDiffMatcher {
-    pub source: Vec<Mat>,
+    pub(crate) source: Vec<Mat>,
     /// 通道平方和 `Σ_c I_c²`（单通道 CV_32F）。
     ///
     /// 原实现按通道各存一张 32F 平方图（C# 版 `_sourceSq` 同样如此），每层 12 字节/像素，
@@ -525,7 +536,7 @@ pub struct FastSqDiffMatcher {
 }
 
 impl FastSqDiffMatcher {
-    pub fn new(source: &Mat, template_size: Size) -> Result<Self, CvError> {
+    pub(crate) fn new(source: &Mat, template_size: Size) -> Result<Self, CvError> {
         if source.empty() {
             return Err(CvError::InvalidImage("源图像为空".into()));
         }
@@ -617,7 +628,7 @@ impl FastSqDiffMatcher {
         self.source.first().map_or(0, |m| m.rows())
     }
 
-    pub fn pre_process(template: &Mat, mask: &Mat) -> Result<(Vec<Mat>, Mat), CvError> {
+    pub(crate) fn pre_process(template: &Mat, mask: &Mat) -> Result<(Vec<Mat>, Mat), CvError> {
         if mask.typ() != CV_8UC1 {
             return Err(CvError::InvalidImage("遮罩必须为 CV_8UC1".into()));
         }
@@ -776,7 +787,7 @@ impl FastSqDiffMatcher {
 }
 
 /// 3x3 quadratic subpixel peak/valley fitting mirroring `SubPixMatch.cs`.
-pub fn subpix_fit(src: &Mat, loc: Point) -> Result<Point2f, CvError> {
+pub(crate) fn subpix_fit(src: &Mat, loc: Point) -> Result<Point2f, CvError> {
     if src.empty() || src.cols() < 3 || src.rows() < 3 {
         return Err(CvError::InvalidImage(
             "SubPixMatch 输入矩阵为空或过小".into(),
@@ -841,7 +852,7 @@ pub fn subpix_fit(src: &Mat, loc: Point) -> Result<Point2f, CvError> {
     Ok(Point2f::new(fitted_x as f32, fitted_y as f32))
 }
 
-pub fn match_template_subpix(
+pub(crate) fn match_template_subpix(
     big_mat: &(impl core::MatTraitConst + core::ToInputArray),
     small_mat: &(impl core::MatTraitConst + core::ToInputArray),
     mode: i32,

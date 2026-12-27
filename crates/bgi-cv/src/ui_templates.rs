@@ -78,7 +78,7 @@ impl UiTemplateMatcher {
         })
     }
 
-    pub fn detect_bigmap_layer_buttons(
+    pub(crate) fn detect_bigmap_layer_buttons(
         &self,
         full_bgr: &Mat,
     ) -> Result<BigMapLayerButtons, CvError> {
@@ -122,7 +122,7 @@ impl UiTemplateMatcher {
         })
     }
 
-    pub fn detect_motion_status(&self, full_bgr: &Mat) -> Result<MotionStatus, CvError> {
+    pub(crate) fn detect_motion_status(&self, full_bgr: &Mat) -> Result<MotionStatus, CvError> {
         let cw = full_bgr.cols();
         let ch = full_bgr.rows();
         let Some(roi) = motion_status_roi(cw, ch) else {
@@ -132,7 +132,33 @@ impl UiTemplateMatcher {
         self.detect_motion_status_roi(&roi_bgr, cw, ch)
     }
 
-    pub fn detect_motion_status_roi(
+    /// 零拷贝视图入口：检测大地图分层按钮。
+    pub fn detect_bigmap_layer_buttons_view(
+        &self,
+        full: crate::ImageView<'_>,
+    ) -> Result<BigMapLayerButtons, CvError> {
+        crate::with_mat_view(full, |m| self.detect_bigmap_layer_buttons(m))
+    }
+
+    /// 零拷贝视图入口：检测运动状态。
+    pub fn detect_motion_status_view(
+        &self,
+        full: crate::ImageView<'_>,
+    ) -> Result<MotionStatus, CvError> {
+        crate::with_mat_view(full, |m| self.detect_motion_status(m))
+    }
+
+    /// 零拷贝视图入口：在已裁剪 ROI 上检测运动状态。
+    pub fn detect_motion_status_roi_view(
+        &self,
+        roi: crate::ImageView<'_>,
+        full_w: i32,
+        full_h: i32,
+    ) -> Result<MotionStatus, CvError> {
+        crate::with_mat_view(roi, |m| self.detect_motion_status_roi(m, full_w, full_h))
+    }
+
+    pub(crate) fn detect_motion_status_roi(
         &self,
         roi_bgr: &Mat,
         full_w: i32,
@@ -174,7 +200,17 @@ impl UiTemplateMatcher {
     }
 }
 
-pub fn motion_status_roi(cw: i32, ch: i32) -> Option<Rect> {
+/// [`motion_status_roi`] 的无 OpenCV [`crate::PixelRect`] 变体。
+pub fn motion_status_pixel_rect(cw: i32, ch: i32) -> Option<crate::PixelRect> {
+    motion_status_roi(cw, ch).and_then(crate::image::cv_rect_to_pixel_rect)
+}
+
+/// [`paimon_menu_roi`] 的无 OpenCV [`crate::PixelRect`] 变体。
+pub fn paimon_menu_pixel_rect(cw: i32, ch: i32) -> Option<crate::PixelRect> {
+    paimon_menu_roi(cw, ch).and_then(crate::image::cv_rect_to_pixel_rect)
+}
+
+pub(crate) fn motion_status_roi(cw: i32, ch: i32) -> Option<Rect> {
     if cw < 320 || ch < 240 {
         return None;
     }
@@ -185,6 +221,22 @@ pub fn motion_status_roi(cw: i32, ch: i32) -> Option<Rect> {
         ((ch as f64) - 70.0 * scale).round() as i32,
         (200.0 * scale).round() as i32,
         (70.0 * scale).round() as i32,
+        cw,
+        ch,
+    )
+}
+
+/// Top-left HUD region containing the Paimon menu icon (`38x40` at `(39, 35)` on 1080p).
+pub fn paimon_menu_roi(cw: i32, ch: i32) -> Option<Rect> {
+    if cw < 320 || ch < 240 {
+        return None;
+    }
+    let scale = (cw as f64 / 1920.0).min(ch as f64 / 1080.0);
+    clamp_roi(
+        0,
+        0,
+        (120.0 * scale).round() as i32,
+        (110.0 * scale).round() as i32,
         cw,
         ch,
     )
@@ -313,13 +365,75 @@ impl UiScreenMatcher {
         })
     }
 
-    pub fn detect(&self, full_bgr: &Mat) -> Result<UiScreens, CvError> {
+    pub(crate) fn detect(&self, full_bgr: &Mat) -> Result<UiScreens, CvError> {
         Ok(self.probe(full_bgr)?.screens())
+    }
+
+    /// 零拷贝视图入口：检测 UI 界面类型。
+    pub fn detect_view(&self, full: crate::ImageView<'_>) -> Result<UiScreens, CvError> {
+        crate::with_mat_view(full, |m| self.detect(m))
+    }
+
+    /// 零拷贝视图入口：检测 UI 界面类型并保留各模板最高分。
+    pub fn probe_view(&self, full: crate::ImageView<'_>) -> Result<UiScreenProbes, CvError> {
+        crate::with_mat_view(full, |m| self.probe(m))
+    }
+
+    /// 零拷贝视图入口：在 [`paimon_menu_roi`] 裁剪区域内轻量检测派蒙菜单图标。
+    pub fn detect_paimon_menu_in_roi_view(
+        &self,
+        roi: crate::ImageView<'_>,
+        full_w: i32,
+        full_h: i32,
+    ) -> Result<bool, CvError> {
+        crate::with_mat_view(roi, |m| self.detect_paimon_menu_in_roi(m, full_w, full_h))
+    }
+
+    /// 零拷贝视图入口：从左上与背包 ROI 检测 UI 界面类型。
+    pub fn detect_from_rois_view(
+        &self,
+        top_left: crate::ImageView<'_>,
+        inventory: Option<crate::ImageView<'_>>,
+        full_w: i32,
+        full_h: i32,
+    ) -> Result<UiScreens, CvError> {
+        crate::with_mat_view(top_left, |tl| match inventory {
+            Some(inv_view) => {
+                crate::with_mat_view(inv_view, |inv| {
+                    self.detect_from_rois(tl, Some(inv), full_w, full_h)
+                })
+            }
+            None => self.detect_from_rois(tl, None, full_w, full_h),
+        })
+    }
+
+    /// 零拷贝视图入口：检测自动吃药低血量与图标状态。
+    pub fn detect_auto_eat_view(
+        &self,
+        full: crate::ImageView<'_>,
+    ) -> Result<(bool, bool, bool), CvError> {
+        crate::with_mat_view(full, |m| self.detect_auto_eat(m))
+    }
+
+    /// 零拷贝视图入口：查找白色复苏按钮。
+    pub fn find_white_recover_view(
+        &self,
+        full: crate::ImageView<'_>,
+    ) -> Result<Option<(i32, i32)>, CvError> {
+        crate::with_mat_view(full, |m| self.find_white_recover(m))
+    }
+
+    /// 零拷贝视图入口：查找白色确认按钮。
+    pub fn find_white_confirm_view(
+        &self,
+        full: crate::ImageView<'_>,
+    ) -> Result<Option<(i32, i32)>, CvError> {
+        crate::with_mat_view(full, |m| self.find_white_confirm(m))
     }
 
     /// Same ROIs as [`Self::detect`], but keeps the peak score of every template
     /// so callers can log why a frame was (not) classified as gameplay.
-    pub fn probe(&self, full_bgr: &Mat) -> Result<UiScreenProbes, CvError> {
+    pub(crate) fn probe(&self, full_bgr: &Mat) -> Result<UiScreenProbes, CvError> {
         let cw = full_bgr.cols();
         let ch = full_bgr.rows();
         if cw < 320 || ch < 240 {
@@ -368,7 +482,48 @@ impl UiScreenMatcher {
         Ok(probes)
     }
 
-    pub fn detect_from_rois(
+    /// Lightweight check for the top-left Paimon menu HUD button inside a cropped ROI
+    /// obtained from [`paimon_menu_roi`]. Reuses thread-local scratch buffers so callers
+    /// can gate loading/transition frames without running full UI probing or minimap SIFT.
+    pub fn detect_paimon_menu_in_roi(
+        &self,
+        roi_bgr: &Mat,
+        full_w: i32,
+        full_h: i32,
+    ) -> Result<bool, CvError> {
+        if full_w < 320 || full_h < 240 || roi_bgr.empty() {
+            return Ok(false);
+        }
+        let scale = (full_w as f64 / 1920.0).min(full_h as f64 / 1080.0);
+        let roi = Rect::new(0, 0, roi_bgr.cols(), roi_bgr.rows());
+        UI_MATCH_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let UiMatchScratch {
+                tl_gray,
+                inv_gray: _,
+                match_res,
+            } = &mut *scratch;
+            imgproc::cvt_color(
+                roi_bgr,
+                tl_gray,
+                COLOR_BGR2GRAY,
+                0,
+                core::AlgorithmHint::ALGO_HINT_DEFAULT,
+            )?;
+            probe_in_gray_tiled_with_buf(
+                tl_gray,
+                roi,
+                &self.paimon_menu,
+                scale,
+                SCREEN_THRESHOLD,
+                200,
+                135,
+                match_res,
+            )
+        })
+    }
+
+    pub(crate) fn detect_from_rois(
         &self,
         top_left_bgr: &Mat,
         inventory_bgr: Option<&Mat>,
@@ -496,7 +651,7 @@ impl UiScreenMatcher {
         Ok(screens)
     }
 
-    pub fn detect_auto_eat(&self, full_bgr: &Mat) -> Result<(bool, bool, bool), CvError> {
+    pub(crate) fn detect_auto_eat(&self, full_bgr: &Mat) -> Result<(bool, bool, bool), CvError> {
         let cw = full_bgr.cols();
         let ch = full_bgr.rows();
         if cw < 320 || ch < 240 {
@@ -532,7 +687,7 @@ impl UiScreenMatcher {
         Ok((low_hp, recovery, resurrection))
     }
 
-    pub fn find_white_recover(&self, full_bgr: &Mat) -> Result<Option<(i32, i32)>, CvError> {
+    pub(crate) fn find_white_recover(&self, full_bgr: &Mat) -> Result<Option<(i32, i32)>, CvError> {
         let cw = full_bgr.cols();
         let ch = full_bgr.rows();
         if cw < 320 || ch < 240 {
@@ -548,7 +703,7 @@ impl UiScreenMatcher {
         )
     }
 
-    pub fn find_white_confirm(&self, full_bgr: &Mat) -> Result<Option<(i32, i32)>, CvError> {
+    pub(crate) fn find_white_confirm(&self, full_bgr: &Mat) -> Result<Option<(i32, i32)>, CvError> {
         let cw = full_bgr.cols();
         let ch = full_bgr.rows();
         if cw < 320 || ch < 240 {
@@ -565,6 +720,16 @@ impl UiScreenMatcher {
     }
 }
 
+/// [`ui_classify_top_left_roi`] 的无 OpenCV [`crate::PixelRect`] 变体。
+pub fn ui_classify_top_left_pixel_rect(cw: u32, ch: u32) -> Option<crate::PixelRect> {
+    ui_classify_top_left_roi(cw, ch).and_then(crate::image::cv_rect_to_pixel_rect)
+}
+
+/// [`ui_classify_inventory_roi`] 的无 OpenCV [`crate::PixelRect`] 变体。
+pub fn ui_classify_inventory_pixel_rect(cw: u32, ch: u32) -> Option<crate::PixelRect> {
+    ui_classify_inventory_roi(cw, ch).and_then(crate::image::cv_rect_to_pixel_rect)
+}
+
 pub fn ui_classify_top_left_roi(cw: u32, ch: u32) -> Option<Rect> {
     if cw < 320 || ch < 240 {
         return None;
@@ -579,7 +744,7 @@ pub fn ui_classify_top_left_roi(cw: u32, ch: u32) -> Option<Rect> {
     )
 }
 
-pub fn ui_classify_inventory_roi(cw: u32, ch: u32) -> Option<Rect> {
+pub(crate) fn ui_classify_inventory_roi(cw: u32, ch: u32) -> Option<Rect> {
     if cw < 320 || ch < 240 {
         return None;
     }
@@ -988,6 +1153,33 @@ mod tests {
             let domain = matcher.detect(&screen_with(IN_DOMAIN_PNG, scale)).unwrap();
             assert!(domain.in_domain, "scale={scale}: {domain:?}");
             assert!(!domain.paimon_menu && !domain.inventory && !domain.cooking_page);
+        }
+    }
+
+    #[test]
+    fn paimon_menu_roi_detects_icon_without_full_probe() {
+        let matcher = UiScreenMatcher::new().unwrap();
+        for scale in [1.0_f64, 0.5] {
+            let full = screen_with(PAIMON_MENU_PNG, scale);
+            let roi = paimon_menu_roi(full.cols(), full.rows()).unwrap();
+            let crop = Mat::roi(&full, roi).unwrap().try_clone().unwrap();
+            assert!(
+                matcher
+                    .detect_paimon_menu_in_roi(&crop, full.cols(), full.rows())
+                    .unwrap(),
+                "scale={scale}"
+            );
+
+            let blank = Mat::zeros(roi.height, roi.width, opencv::core::CV_8UC3)
+                .unwrap()
+                .to_mat()
+                .unwrap();
+            assert!(
+                !matcher
+                    .detect_paimon_menu_in_roi(&blank, full.cols(), full.rows())
+                    .unwrap(),
+                "blank should not match Paimon at scale={scale}"
+            );
         }
     }
 

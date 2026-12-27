@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use bgi_cv::combat_templates::{
     AvatarActiveCheckContext, CombatLayout, CombatTemplateMatcher, LayoutSource, asset_scale,
-    avatar_ocr_rect, avatar_side_icon_rect, combat_rois, index_rect_refresh_eligible,
-    is_white_rect, refresh_index_rects, to_gray,
+    avatar_ocr_rect, avatar_side_icon_rect, combat_rois_pixel, index_rect_refresh_eligible,
+    is_white_rect_view, refresh_index_rects,
 };
+use bgi_cv::{ImageView, PixelRect, color_code, hsv_white_mask_view};
 use bgi_infer::combat_classifier::CombatClassification;
 use bgi_pathing::PathingHost;
 use bgi_task::fight::avatar::{Avatar, CombatAvatar, CombatAvatarTable};
@@ -19,10 +20,8 @@ use bgi_task::fight::io::{
     ESkillReadiness, FightIo, FightLogLevel, RecognitionMethod, SkillCdState, TeamRecognition,
     TeamSlot,
 };
-use opencv::core::{Mat, MatTraitConst, Rect};
-use opencv::imgproc;
 
-use crate::fight_host::{extract_chinese, hsv_white_mask, try_parse_double};
+use crate::fight_host::{extract_chinese, try_parse_double};
 use crate::pathing_host::CorePathingHost;
 
 const CLASSIFY_CONFIDENCE: f32 = 0.7;
@@ -117,8 +116,8 @@ impl CombatVisionState {
 
 use bgi_mask::MaskSink as _;
 
-/// `opencv::Rect` → `MaskShape::Rect`.
-fn mask_rect(r: Rect, stroke: Option<bgi_mask::Stroke>) -> bgi_mask::MaskShape {
+/// `PixelRect` → `MaskShape::Rect`.
+fn mask_rect(r: PixelRect, stroke: Option<bgi_mask::Stroke>) -> bgi_mask::MaskShape {
     bgi_mask::MaskShape::Rect {
         bounds: bgi_mask::RectPx::new(r.x as f32, r.y as f32, r.width as f32, r.height as f32),
         stroke,
@@ -214,8 +213,8 @@ fn save_combat_failure(
     category: &str,
     state: &str,
     tag: &str,
-    frame: &Mat,
-    crop: Option<&Mat>,
+    frame: ImageView<'_>,
+    crop: Option<ImageView<'_>>,
 ) {
     if !host
         .combat_vision
@@ -227,12 +226,12 @@ fn save_combat_failure(
     let mut saved = Vec::new();
     let mut errors = Vec::new();
     if let Some(crop) = crop {
-        match crate::logging::save_failed_mat(tag, crop) {
+        match crate::logging::save_failed_view(tag, crop) {
             Ok(path) => saved.push(path),
             Err(error) => errors.push(format!("crop: {error}")),
         }
     }
-    match crate::logging::save_failed_mat(&format!("{tag}_frame"), frame) {
+    match crate::logging::save_failed_view(&format!("{tag}_frame"), frame) {
         Ok(path) => saved.push(path),
         Err(error) => errors.push(format!("frame: {error}")),
     }
@@ -265,7 +264,10 @@ pub(crate) fn record_combat_failure(host: &mut CorePathingHost, tag: &str, state
             return;
         }
     };
-    save_combat_failure(host, tag, state, tag, &frame, None);
+    let Ok(frame_view) = frame.as_image_view() else {
+        return;
+    };
+    save_combat_failure(host, tag, state, tag, frame_view, None);
 }
 
 pub(crate) fn prepare_combat_vision(host: &mut CorePathingHost) -> Result<(), String> {
@@ -328,9 +330,8 @@ pub(crate) fn recognize_team_with_retry(
 }
 
 struct SlotObservation {
-    avatar_roi: Rect,
-    ocr_roi: Rect,
-    avatar_crop: Mat,
+    avatar_roi: PixelRect,
+    ocr_roi: Option<PixelRect>,
     classification: Option<CombatClassification>,
     classification_error: Option<String>,
     ocr_text: Option<String>,
@@ -343,6 +344,7 @@ fn recognize_team_once(
     attempt: usize,
 ) -> Result<TeamRecognition, String> {
     let frame = host.capture_bgr_frame()?;
+    let frame_view = frame.as_image_view().map_err(|e| e.to_string())?;
     let width = frame.cols();
     let height = frame.rows();
     let scale = asset_scale(width, height);
@@ -353,7 +355,7 @@ fn recognize_team_once(
         .expect("prepare_combat_vision loaded the matcher")
         .clone();
     let multiplayer = matcher
-        .detect_multiplayer(&frame)
+        .detect_multiplayer_view(frame_view)
         .map_err(|error| format!("联机检测失败: {error}"))?;
     let status = multiplayer.status;
     FightIo::log(
@@ -372,7 +374,7 @@ fn recognize_team_once(
         ),
     );
     let layout = matcher
-        .discover_layout_or_fixed(&frame, status, scale)
+        .discover_layout_or_fixed_view(frame_view, status, scale)
         .map_err(|error| format!("队伍布局识别失败: {error}"))?;
     if layout.source == LayoutSource::FixedFallback {
         FightIo::log(
@@ -398,21 +400,23 @@ fn recognize_team_once(
             layout.grass_dew_offset_applied
         ),
     );
-    if layout.avatar_rois.is_empty() {
+    let avatar_rois = layout.avatar_pixel_rois();
+    let ocr_rois = layout.ocr_pixel_rois();
+    if avatar_rois.is_empty() {
         return Err("队伍布局没有可控角色槽位".to_string());
     }
 
-    let mut observations = Vec::with_capacity(layout.avatar_rois.len());
-    for (index, (&avatar_roi, &ocr_roi)) in
-        layout.avatar_rois.iter().zip(&layout.ocr_rois).enumerate()
-    {
-        let avatar_crop = Mat::roi(&frame, avatar_roi)
-            .and_then(|view| view.try_clone())
+    let mut observations = Vec::with_capacity(avatar_rois.len());
+    for (index, (&avatar_roi, &ocr_roi)) in avatar_rois.iter().zip(&ocr_rois).enumerate() {
+        let Some(avatar_roi) = avatar_roi else {
+            return Err(format!("槽位 {} 头像 ROI 无效", index + 1));
+        };
+        frame_view
+            .subview(avatar_roi)
             .map_err(|error| format!("槽位 {} 头像 ROI 无效: {error}", index + 1))?;
         observations.push(SlotObservation {
             avatar_roi,
             ocr_roi,
-            avatar_crop,
             classification: None,
             classification_error: None,
             ocr_text: None,
@@ -425,9 +429,16 @@ fn recognize_team_once(
         let cv = &host.cv_ocr;
         cv.with_combat_classifier(host.combat_vision.enable_e_skill_classify, |_| Ok(()))?;
         for (index, observation) in observations.iter_mut().enumerate() {
+            let crop_view = frame_view
+                .subview(observation.avatar_roi)
+                .map_err(|error| format!("槽位 {} 头像 ROI 无效: {error}", index + 1))?;
             let accepted = match cv.with_combat_classifier(
                 host.combat_vision.enable_e_skill_classify,
-                |classifier| classifier.classify_avatar(&observation.avatar_crop).map_err(|e| e.to_string()),
+                |classifier| {
+                    classifier
+                        .classify_avatar_view(crop_view)
+                        .map_err(|e| e.to_string())
+                },
             ) {
                 Ok(classification) => {
                     let accepted = avatar_identity_from_label(&classification).is_ok();
@@ -443,7 +454,11 @@ fn recognize_team_once(
             if accepted {
                 continue;
             }
-            match cv.ocr_script_mat(&frame, Some(observation.ocr_roi)) {
+            let Some(ocr_roi) = observation.ocr_roi else {
+                observation.ocr_error = Some(format!("slot={} ocr_roi 无效", index + 1));
+                continue;
+            };
+            match cv.ocr_script_mat(&frame, Some(ocr_roi)) {
                 Ok(result) => {
                     observation.ocr_confidence = result
                         .regions
@@ -536,13 +551,14 @@ fn recognize_team_once(
                 && classification.confidence.is_finite()
                 && classification.confidence < CLASSIFY_CONFIDENCE
             {
+                let crop_view = frame_view.subview(observation.avatar_roi).ok();
                 save_combat_failure(
                     host,
                     &format!("team_slot_{position}_low_confidence"),
                     &classification.label,
                     &format!("team_slot_{position}_low_confidence"),
-                    &frame,
-                    Some(&observation.avatar_crop),
+                    frame_view,
+                    crop_view,
                 );
             }
         }
@@ -552,13 +568,14 @@ fn recognize_team_once(
                 FightLogLevel::Warn,
                 format!("[队伍槽位] position={position} 身份未知 final=Unknown"),
             );
+            let crop_view = frame_view.subview(observation.avatar_roi).ok();
             save_combat_failure(
                 host,
                 &format!("team_slot_{position}_unknown"),
                 "unknown",
                 &format!("team_slot_{position}"),
-                &frame,
-                Some(&observation.avatar_crop),
+                frame_view,
+                crop_view,
             );
         } else {
             FightIo::log(
@@ -598,17 +615,23 @@ fn recognize_team_once(
         if let Some(m) = mask {
             if let Some(layout) = host.combat_vision.layout.as_ref() {
                 let mut layout_shapes: Vec<bgi_mask::MaskShape> = Vec::new();
-                for r in &layout.index_rects {
-                    layout_shapes.push(mask_rect(*r, Some(MASK_RED)));
+                for r in layout.index_pixel_rects().into_iter().flatten() {
+                    layout_shapes.push(mask_rect(r, Some(MASK_RED)));
                 }
-                for r in &layout.avatar_rois {
-                    layout_shapes.push(mask_rect(*r, Some(MASK_GREEN)));
+                for r in layout.avatar_pixel_rois().into_iter().flatten() {
+                    layout_shapes.push(mask_rect(r, Some(MASK_GREEN)));
                 }
-                for r in &layout.ocr_rois {
-                    layout_shapes.push(mask_rect(*r, Some(MASK_GREEN)));
+                for r in layout.ocr_pixel_rois().into_iter().flatten() {
+                    layout_shapes.push(mask_rect(r, Some(MASK_GREEN)));
                 }
                 if let Some(arrow) = &layout.arrow {
-                    layout_shapes.push(mask_rect(arrow.rect, Some(MASK_GREEN)));
+                    let r = arrow.rect;
+                    if r.x >= 0 && r.y >= 0 && r.width > 0 && r.height > 0 {
+                        layout_shapes.push(mask_rect(
+                            PixelRect::new(r.x as u32, r.y as u32, r.width as u32, r.height as u32),
+                            Some(MASK_GREEN),
+                        ));
+                    }
                 }
                 m.set(
                     bgi_mask::MaskGroup::recognition("combat.layout")
@@ -672,7 +695,7 @@ pub(crate) fn active_avatar_index(host: &mut CorePathingHost) -> i32 {
             return -1;
         }
     };
-    let gray = match to_gray(&frame) {
+    let gray = match frame.to_gray() {
         Ok(gray) => gray,
         Err(error) => {
             FightIo::log(
@@ -682,6 +705,12 @@ pub(crate) fn active_avatar_index(host: &mut CorePathingHost) -> i32 {
             );
             return -1;
         }
+    };
+    let Ok(frame_view) = frame.as_image_view() else {
+        return -1;
+    };
+    let Ok(gray_view) = gray.as_image_view() else {
+        return -1;
     };
     let scale = asset_scale(frame.cols(), frame.rows());
     let matcher = match host.combat_vision.matcher.as_ref() {
@@ -696,7 +725,7 @@ pub(crate) fn active_avatar_index(host: &mut CorePathingHost) -> i32 {
         }
     };
     if host.combat_vision.layout.is_none() {
-        let status = match matcher.detect_multiplayer(&frame) {
+        let status = match matcher.detect_multiplayer_view(frame_view) {
             Ok(detection) => detection.status,
             Err(error) => {
                 FightIo::log(
@@ -707,7 +736,7 @@ pub(crate) fn active_avatar_index(host: &mut CorePathingHost) -> i32 {
                 return -1;
             }
         };
-        match matcher.discover_layout_or_fixed(&frame, status, scale) {
+        match matcher.discover_layout_or_fixed_view(frame_view, status, scale) {
             Ok(layout) => host.combat_vision.layout = Some(layout),
             Err(error) => {
                 FightIo::log(
@@ -724,8 +753,8 @@ pub(crate) fn active_avatar_index(host: &mut CorePathingHost) -> i32 {
         .layout
         .as_ref()
         .expect("layout discovered");
-    let result = match matcher.detect_active_avatar(
-        &gray,
+    let result = match matcher.detect_active_avatar_view(
+        gray_view,
         &layout.index_rects,
         scale,
         &mut host.combat_vision.active_context,
@@ -744,12 +773,18 @@ pub(crate) fn active_avatar_index(host: &mut CorePathingHost) -> i32 {
     if let Some(m) = host.combat_vision.mask.clone() {
         let mut shapes = Vec::new();
         if let Some(idx) = result.detection.index {
-            if let Some(r) = layout.index_rects.get(usize::from(idx) - 1) {
+            if let Some(Some(r)) = layout.index_pixel_rects().get(usize::from(idx) - 1) {
                 shapes.push(mask_rect(*r, Some(MASK_GREEN)));
             }
         }
         if let Some(arrow) = result.detection.arrow {
-            shapes.push(mask_rect(arrow.rect, Some(MASK_GREEN)));
+            let r = arrow.rect;
+            if r.x >= 0 && r.y >= 0 && r.width > 0 && r.height > 0 {
+                shapes.push(mask_rect(
+                    PixelRect::new(r.x as u32, r.y as u32, r.width as u32, r.height as u32),
+                    Some(MASK_GREEN),
+                ));
+            }
         }
         m.set(
             bgi_mask::MaskGroup::recognition("combat.active")
@@ -821,10 +856,10 @@ pub(crate) fn active_avatar_index(host: &mut CorePathingHost) -> i32 {
             "layout_refresh",
             &format!("failed_{}", result.context.total_check_failed_count),
             "layout_refresh",
-            &frame,
+            frame_view,
             None,
         );
-        let status = match matcher.detect_multiplayer(&frame) {
+        let status = match matcher.detect_multiplayer_view(frame_view) {
             Ok(detection) => detection.status,
             Err(error) => {
                 FightIo::log(
@@ -835,7 +870,7 @@ pub(crate) fn active_avatar_index(host: &mut CorePathingHost) -> i32 {
                 return -1;
             }
         };
-        match matcher.discover_dynamic_layout(&gray, status, scale) {
+        match matcher.discover_dynamic_layout_view(gray_view, status, scale) {
             Ok(dynamic) => {
                 let (level, message) = {
                     let layout = host.combat_vision.layout.as_mut().expect("layout exists");
@@ -897,7 +932,7 @@ pub(crate) fn active_avatar_index(host: &mut CorePathingHost) -> i32 {
             "active_unknown",
             &format!("{:?}", result.detection.method),
             "active_unknown",
-            &frame,
+            frame_view,
             None,
         );
     }
@@ -909,9 +944,15 @@ pub(crate) fn has_any_index_rect(host: &mut CorePathingHost) -> bool {
         Ok(frame) => frame,
         Err(_) => return false,
     };
-    let gray = match to_gray(&frame) {
+    let gray = match frame.to_gray() {
         Ok(gray) => gray,
         Err(_) => return false,
+    };
+    let Ok(frame_view) = frame.as_image_view() else {
+        return false;
+    };
+    let Ok(gray_view) = gray.as_image_view() else {
+        return false;
     };
     let scale = asset_scale(frame.cols(), frame.rows());
     let matcher = match host.combat_vision.matcher.as_ref() {
@@ -919,21 +960,21 @@ pub(crate) fn has_any_index_rect(host: &mut CorePathingHost) -> bool {
         None => return false,
     };
     if host.combat_vision.layout.is_none() {
-        let status = match matcher.detect_multiplayer(&frame) {
+        let status = match matcher.detect_multiplayer_view(frame_view) {
             Ok(detection) => detection.status,
             Err(_) => return false,
         };
-        match matcher.discover_layout_or_fixed(&frame, status, scale) {
+        match matcher.discover_layout_or_fixed_view(frame_view, status, scale) {
             Ok(layout) => host.combat_vision.layout = Some(layout),
             Err(_) => return false,
         }
     }
     let found = host.combat_vision.layout.as_ref().is_some_and(|layout| {
-        layout.index_rects.iter().any(|rect| {
-            Mat::roi(&gray, *rect)
-                .and_then(|view| view.try_clone())
+        layout.index_pixel_rects().into_iter().flatten().any(|rect| {
+            gray_view
+                .subview(rect)
                 .ok()
-                .and_then(|view| is_white_rect(&view).ok())
+                .and_then(|view| is_white_rect_view(view).ok())
                 .unwrap_or(false)
         })
     });
@@ -949,8 +990,8 @@ fn readiness_unknown(
     host: &mut CorePathingHost,
     skill: &str,
     reason: &str,
-    frame: &Mat,
-    crop: Option<&Mat>,
+    frame: ImageView<'_>,
+    crop: Option<ImageView<'_>>,
     classification: Option<&CombatClassification>,
 ) -> SkillCdState {
     let state = classification.map_or_else(
@@ -991,7 +1032,10 @@ pub(crate) fn read_e_skill_state(
             return Some(ESkillReadiness::unknown());
         }
     };
-    let rois = match combat_rois(
+    let Ok(frame_view) = frame.as_image_view() else {
+        return Some(ESkillReadiness::unknown());
+    };
+    let rois = match combat_rois_pixel(
         frame.cols(),
         frame.rows(),
         asset_scale(frame.cols(), frame.rows()),
@@ -1006,7 +1050,7 @@ pub(crate) fn read_e_skill_state(
             return Some(ESkillReadiness::unknown());
         }
     };
-    let crop = match Mat::roi(&frame, rois.e_classify).and_then(|view| view.try_clone()) {
+    let crop_view = match frame_view.subview(rois.e_classify) {
         Ok(crop) => crop,
         Err(error) => {
             FightIo::log(
@@ -1020,7 +1064,9 @@ pub(crate) fn read_e_skill_state(
     let (classification, cd_seconds) = {
         let cv = &host.cv_ocr;
         let classification = match cv.with_combat_classifier(true, |classifier| {
-            classifier.classify_e(&crop).map_err(|error| format!("[技能就绪] skill=E 推理失败: {error}"))
+            classifier
+                .classify_e_view(crop_view)
+                .map_err(|error| format!("[技能就绪] skill=E 推理失败: {error}"))
         }) {
             Ok(classification) => classification,
             Err(error) => {
@@ -1035,23 +1081,12 @@ pub(crate) fn read_e_skill_state(
                 == SkillCdState::Cooldown
         {
             // Prepare the OCR image lazily only when the classifier reports Cooldown.
-            let cd_image = hsv_white_mask(&frame, rois.e_cooldown)
+            let cd_image = hsv_white_mask_view(frame_view, rois.e_cooldown)
                 .ok()
-                .and_then(|mask| {
-                    let mut bgr = Mat::default();
-                    imgproc::cvt_color(
-                        &mask,
-                        &mut bgr,
-                        imgproc::COLOR_GRAY2BGR,
-                        0,
-                        opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
-                    )
-                    .ok()?;
-                    Some(bgr)
-                });
-            if let Some(cd_image) = cd_image.as_ref() {
+                .and_then(|mask| mask.cvt_color(color_code::GRAY2BGR).ok());
+            if let Some(cd_view) = cd_image.as_ref().and_then(|img| img.as_image_view().ok()) {
                 cd_seconds = cv
-                    .ocr_rec_only_mat(cd_image)
+                    .ocr_rec_only_view(cd_view)
                     .ok()
                     .and_then(|result| try_parse_double(&result.text))
                     .filter(|cd| *cd > 0.0 && *cd <= config.skill_cd);
@@ -1080,8 +1115,8 @@ pub(crate) fn read_e_skill_state(
                 host,
                 "E",
                 "low_confidence",
-                &frame,
-                Some(&crop),
+                frame_view,
+                Some(crop_view),
                 Some(&classification),
             ),
             cd_seconds: None,
@@ -1094,8 +1129,8 @@ pub(crate) fn read_e_skill_state(
                 host,
                 "E",
                 source,
-                &frame,
-                Some(&crop),
+                frame_view,
+                Some(crop_view),
                 Some(&classification),
             ),
             cd_seconds: None,
@@ -1129,7 +1164,10 @@ pub(crate) fn burst_state(host: &mut CorePathingHost) -> SkillCdState {
             return SkillCdState::Unknown;
         }
     };
-    let rois = match combat_rois(
+    let Ok(frame_view) = frame.as_image_view() else {
+        return SkillCdState::Unknown;
+    };
+    let rois = match combat_rois_pixel(
         frame.cols(),
         frame.rows(),
         asset_scale(frame.cols(), frame.rows()),
@@ -1144,7 +1182,7 @@ pub(crate) fn burst_state(host: &mut CorePathingHost) -> SkillCdState {
             return SkillCdState::Unknown;
         }
     };
-    let crop = match Mat::roi(&frame, rois.q_classify).and_then(|view| view.try_clone()) {
+    let crop_view = match frame_view.subview(rois.q_classify) {
         Ok(crop) => crop,
         Err(error) => {
             FightIo::log(
@@ -1161,7 +1199,7 @@ pub(crate) fn burst_state(host: &mut CorePathingHost) -> SkillCdState {
             host.combat_vision.enable_e_skill_classify,
             |classifier| {
                 classifier
-                    .classify_q(&crop)
+                    .classify_q_view(crop_view)
                     .map_err(|error| format!("[技能就绪] skill=Q 推理失败: {error}"))
             },
         ) {
@@ -1173,7 +1211,7 @@ pub(crate) fn burst_state(host: &mut CorePathingHost) -> SkillCdState {
         }
     };
     let Some(classification) = classification else {
-        return readiness_unknown(host, "Q", "inference", &frame, Some(&crop), None);
+        return readiness_unknown(host, "Q", "inference", frame_view, Some(crop_view), None);
     };
     FightIo::log(
         host,
@@ -1191,8 +1229,8 @@ pub(crate) fn burst_state(host: &mut CorePathingHost) -> SkillCdState {
             host,
             "Q",
             "low_confidence",
-            &frame,
-            Some(&crop),
+            frame_view,
+            Some(crop_view),
             Some(&classification),
         );
     }
@@ -1202,8 +1240,8 @@ pub(crate) fn burst_state(host: &mut CorePathingHost) -> SkillCdState {
             host,
             "Q",
             source,
-            &frame,
-            Some(&crop),
+            frame_view,
+            Some(crop_view),
             Some(&classification),
         );
     }

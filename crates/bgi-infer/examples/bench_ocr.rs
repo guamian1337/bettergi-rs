@@ -1,9 +1,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use bgi_cv::CvImage;
 use bgi_infer::paddle_ocr::{OcrBackend, PaddleOcrEngine, PaddleOcrPaths};
-use opencv::imgcodecs::{IMREAD_COLOR, imread};
-use opencv::prelude::MatTraitConst;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -18,9 +17,9 @@ fn main() {
         })
     };
 
-    let bgr = imread(img_path.to_str().expect("invalid UTF-8 path"), IMREAD_COLOR)
-        .expect("读取测试截图失败");
-    assert!(!bgr.empty(), "图片为空: {}", img_path.display());
+    let bgr = CvImage::imread_color(&img_path).expect("读取测试截图失败");
+    assert!(!bgr.is_empty(), "图片为空: {}", img_path.display());
+    let bgr_view = bgr.as_image_view().expect("构造 ImageView 失败");
     println!(
         "测试图片: {} ({}x{}), OpenCV: {}, 迭代次数: {iters}",
         img_path.display(),
@@ -68,60 +67,58 @@ fn main() {
             println!("\n[{name}] 跳过（模型文件缺失）");
             continue;
         }
-        for backend in [OcrBackend::Ort, OcrBackend::OpenCvDnn] {
-            let paths = PaddleOcrPaths {
-                ort_dll_path: ort_dll_opt.clone(),
-                det_model_path: det.clone(),
-                rec_model_path: rec.clone(),
-                rec_yml_path: yml.clone(),
-            };
-            let mut engine = PaddleOcrEngine::new(paths);
-            engine.set_backend(backend);
+        let backend = OcrBackend::Ort;
+        let paths = PaddleOcrPaths {
+            ort_dll_path: ort_dll_opt.clone(),
+            det_model_path: det.clone(),
+            rec_model_path: rec.clone(),
+            rec_yml_path: yml.clone(),
+        };
+        let mut engine = PaddleOcrEngine::new(paths);
 
-            let t_load = Instant::now();
-            if let Err(e) = engine.ensure_loaded() {
-                println!("\n[{name}] ({}) 加载失败: {e}", backend.as_config_str());
+        let t_load = Instant::now();
+        if let Err(e) = engine.ensure_loaded() {
+            println!("\n[{name}] ({}) 加载失败: {e}", backend.as_config_str());
+            continue;
+        }
+        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+        // Warmup
+        let warm = match engine.recognize_bgr_view(bgr_view) {
+            Ok(w) => w,
+            Err(e) => {
+                println!("\n[{name}] ({}) 推理失败: {e}", backend.as_config_str());
                 continue;
             }
-            let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+        };
 
-            // Warmup
-            let warm = match engine.recognize_bgr_mat(&bgr) {
-                Ok(w) => w,
-                Err(e) => {
-                    println!("\n[{name}] ({}) 推理失败: {e}", backend.as_config_str());
-                    continue;
-                }
-            };
-
-            let mut times = Vec::with_capacity(iters);
-            for _ in 0..iters {
-                let t = Instant::now();
-                let _ = engine.recognize_bgr_mat(&bgr).expect("OCR 失败");
-                times.push(t.elapsed().as_secs_f64() * 1000.0);
-            }
-            times.sort_by(|a, b| a.total_cmp(b));
-            let mean = times.iter().sum::<f64>() / times.len() as f64;
-            let min = times[0];
-            let p50 = times[times.len() / 2];
-            let p95 = times[((times.len() as f64 * 0.95).ceil() as usize)
-                .saturating_sub(1)
-                .min(times.len() - 1)];
-            let max = *times.last().unwrap();
-
-            let preview: Vec<String> = warm
-                .regions
-                .iter()
-                .take(5)
-                .map(|r| format!("{}({:.2})", r.text, r.score))
-                .collect();
-            println!("\n[{name}] ({})", backend.as_config_str());
-            println!("  冷加载: {load_ms:.1} ms");
-            println!(
-                "  耗时:   mean={mean:.1} ms  p50={p50:.1} ms  p95={p95:.1} ms  min={min:.1} ms  max={max:.1} ms"
-            );
-            println!("  识别数: {} 条  前5: {:?}", warm.regions.len(), preview);
+        let mut times = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t = Instant::now();
+            let _ = engine.recognize_bgr_view(bgr_view).expect("OCR 失败");
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
         }
+        times.sort_by(|a, b| a.total_cmp(b));
+        let mean = times.iter().sum::<f64>() / times.len() as f64;
+        let min = times[0];
+        let p50 = times[times.len() / 2];
+        let p95 = times[((times.len() as f64 * 0.95).ceil() as usize)
+            .saturating_sub(1)
+            .min(times.len() - 1)];
+        let max = *times.last().unwrap();
+
+        let preview: Vec<String> = warm
+            .regions
+            .iter()
+            .take(5)
+            .map(|r| format!("{}({:.2})", r.text, r.score))
+            .collect();
+        println!("\n[{name}] ({})", backend.as_config_str());
+        println!("  冷加载: {load_ms:.1} ms");
+        println!(
+            "  耗时:   mean={mean:.1} ms  p50={p50:.1} ms  p95={p95:.1} ms  min={min:.1} ms  max={max:.1} ms"
+        );
+        println!("  识别数: {} 条  前5: {:?}", warm.regions.len(), preview);
     }
 }
 

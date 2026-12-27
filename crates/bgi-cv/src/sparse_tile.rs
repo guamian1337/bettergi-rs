@@ -317,7 +317,7 @@ pub struct SparseTileGrayMap {
 impl SparseTileGrayMap {
     /// Splits a `CV_8UC1` `Mat` into `256x256` tiles, omitting uniform `fill_byte` tiles
     /// and LZ4-compressing non-empty tiles into a single contiguous arena.
-    pub fn from_gray_mat(gray: &Mat, fill_byte: u8) -> Result<Self, CvError> {
+    pub(crate) fn from_gray_mat(gray: &Mat, fill_byte: u8) -> Result<Self, CvError> {
         if gray.empty() || gray.typ() != core::CV_8UC1 {
             return Err(CvError::InvalidImage(
                 "SparseTileGrayMap 输入必须为非空 CV_8UC1".into(),

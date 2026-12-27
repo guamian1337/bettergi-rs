@@ -54,31 +54,88 @@ impl CvOcrServices {
         height: u32,
         is_bgr24: bool,
     ) -> Result<BigMapLayerButtons, String> {
-        let mut err_msg = None;
-        let btns_res = bgi_cv::matchers::with_frame_bgr_view(
-            bytes,
-            width,
-            height,
-            is_bgr24,
-            |full_bgr| {
-                let mut tpl = self.templates.lock().unwrap();
-                match self.ensure_ui_matcher_locked(&mut tpl) {
-                    Ok(matcher) => matcher.detect_bigmap_layer_buttons(full_bgr),
-                    Err(msg) => {
-                        err_msg = Some(msg);
-                        Err(bgi_cv::CvError::InvalidImage("ui_matcher".into()))
-                    }
-                }
-            },
-        );
-        let btns = match btns_res {
-            Ok(b) => b,
-            Err(e) => return Err(err_msg.unwrap_or_else(|| e.to_string())),
-        };
+        let btns = with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
+            let mut tpl = self.templates.lock().unwrap();
+            let matcher = self.ensure_ui_matcher_locked(&mut tpl)?;
+            matcher
+                .detect_bigmap_layer_buttons_view(full_bgr)
+                .map_err(|e| e.to_string())
+        })?;
         Ok(BigMapLayerButtons {
             underground_switch: btns.underground_switch.map(|(x, y, _)| (x, y)),
             to_ground: btns.to_ground.map(|(x, y, _)| (x, y)),
         })
+    }
+
+    pub(crate) fn detect_paimon_menu_step(
+        &self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<bool, String> {
+        let Some(paimon_rect) = paimon_menu_roi_rect(width, height) else {
+            return Ok(false);
+        };
+        let bpp = if is_bgr24 { 3usize } else { 4usize };
+        let stride = (width as usize)
+            .checked_mul(bpp)
+            .ok_or_else(|| "Frame stride overflow".to_string())?;
+        let start = (paimon_rect.y as usize)
+            .checked_mul(stride)
+            .and_then(|row| {
+                (paimon_rect.x as usize)
+                    .checked_mul(bpp)
+                    .and_then(|col| row.checked_add(col))
+            })
+            .ok_or_else(|| "Paimon ROI offset overflow".to_string())?;
+        let sub_slice = bytes
+            .get(start..)
+            .ok_or_else(|| "Frame buffer too small for Paimon ROI".to_string())?;
+        let mut tpl = self.templates.lock().unwrap();
+        let matcher = self.ensure_ui_screens_locked(&mut tpl)?;
+        with_strided_image_view(
+            sub_slice,
+            paimon_rect.width,
+            paimon_rect.height,
+            stride,
+            is_bgr24,
+            |roi_bgr| {
+                matcher
+                    .detect_paimon_menu_in_roi_view(roi_bgr, width as i32, height as i32)
+                    .map_err(|e| e.to_string())
+            },
+        )
+    }
+
+    pub(crate) fn detect_paimon_menu_view(
+        &self,
+        view: &bgi_capture::FrameView,
+    ) -> Result<bool, String> {
+        let Some(paimon_rect) = paimon_menu_roi_rect(view.full_width, view.full_height) else {
+            return Ok(false);
+        };
+        let (sub_slice, stride) = view
+            .subrect_view(paimon_rect)
+            .ok_or_else(|| "FrameView does not cover Paimon ROI".to_string())?;
+        let mut tpl = self.templates.lock().unwrap();
+        let matcher = self.ensure_ui_screens_locked(&mut tpl)?;
+        with_strided_image_view(
+            sub_slice,
+            paimon_rect.width,
+            paimon_rect.height,
+            stride,
+            view.format.is_bgr24(),
+            |roi_bgr| {
+                matcher
+                    .detect_paimon_menu_in_roi_view(
+                        roi_bgr,
+                        view.full_width as i32,
+                        view.full_height as i32,
+                    )
+                    .map_err(|e| e.to_string())
+            },
+        )
     }
 
     pub(crate) fn detect_motion_status_step(
@@ -107,17 +164,18 @@ impl CvOcrServices {
             .ok_or_else(|| "Frame buffer too small for motion status ROI".to_string())?;
         let mut tpl = self.templates.lock().unwrap();
         let matcher = self.ensure_ui_matcher_locked(&mut tpl)?;
-        let status = with_strided_bgr_view(
+        let status = with_strided_image_view(
             sub_slice,
             motion_rect.width,
             motion_rect.height,
             stride,
             is_bgr24,
             |motion_bgr| {
-                matcher.detect_motion_status_roi(motion_bgr, width as i32, height as i32)
+                matcher
+                    .detect_motion_status_roi_view(motion_bgr, width as i32, height as i32)
+                    .map_err(|e| e.to_string())
             },
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         Ok(map_motion_status(status))
     }
 
@@ -132,21 +190,22 @@ impl CvOcrServices {
             .ok_or_else(|| "FrameView does not cover motion status ROI".to_string())?;
         let mut tpl = self.templates.lock().unwrap();
         let matcher = self.ensure_ui_matcher_locked(&mut tpl)?;
-        let status = with_strided_bgr_view(
+        let status = with_strided_image_view(
             sub_slice,
             motion_rect.width,
             motion_rect.height,
             stride,
             view.format.is_bgr24(),
             |motion_bgr| {
-                matcher.detect_motion_status_roi(
-                    motion_bgr,
-                    view.full_width as i32,
-                    view.full_height as i32,
-                )
+                matcher
+                    .detect_motion_status_roi_view(
+                        motion_bgr,
+                        view.full_width as i32,
+                        view.full_height as i32,
+                    )
+                    .map_err(|e| e.to_string())
             },
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         Ok(map_motion_status(status))
     }
 
@@ -158,10 +217,60 @@ impl CvOcrServices {
         is_bgr24: bool,
         prev_override: Option<(f32, f32)>,
     ) -> Result<Option<MinimapObservation>, String> {
-        let Some(m) = with_minimap_bgr_view(bytes, width, height, is_bgr24, |minimap_bgr| {
-            Ok::<_, bgi_cv::CvError>(self.locate_minimap_from_bgr(minimap_bgr, prev_override))
-        })
-        .map_err(|e: bgi_cv::CvError| e.to_string())??
+        self.locate_minimap_step_ex(bytes, width, height, is_bgr24, prev_override, true)
+    }
+
+    pub(crate) fn locate_minimap_step_ex(
+        &self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        prev_override: Option<(f32, f32)>,
+        allow_global_fallback: bool,
+    ) -> Result<Option<MinimapObservation>, String> {
+        let rect = minimap_roi_rect(width, height);
+        let bpp = if is_bgr24 { 3usize } else { 4usize };
+        let stride = (width as usize)
+            .checked_mul(bpp)
+            .ok_or_else(|| "Frame stride overflow".to_string())?;
+        let start = (rect.y as usize)
+            .checked_mul(stride)
+            .and_then(|row| {
+                (rect.x as usize)
+                    .checked_mul(bpp)
+                    .and_then(|col| row.checked_add(col))
+            })
+            .ok_or_else(|| "Minimap ROI offset overflow".to_string())?;
+        let sub_slice = bytes
+            .get(start..)
+            .ok_or_else(|| "Frame buffer too small for minimap ROI".to_string())?;
+        let Some(m) = with_strided_image_view(
+            sub_slice,
+            rect.width,
+            rect.height,
+            stride,
+            is_bgr24,
+            |roi_bgr| {
+                if rect.width == 212 && rect.height == 212 {
+                    self.locate_minimap_from_bgr_ex(roi_bgr, prev_override, allow_global_fallback)
+                } else {
+                    let owned = bgi_cv::CvImage::from_view(roi_bgr).map_err(|e| e.to_string())?;
+                    let resized = if rect.width > 212 {
+                        owned.resize_area(212, 212)
+                    } else {
+                        owned.resize_cubic(212, 212)
+                    }
+                    .map_err(|e| e.to_string())?;
+                    let resized_view = resized.as_image_view().map_err(|e| e.to_string())?;
+                    self.locate_minimap_from_bgr_ex(
+                        resized_view,
+                        prev_override,
+                        allow_global_fallback,
+                    )
+                }
+            },
+        )?
         else {
             return Ok(None);
         };
@@ -178,36 +287,21 @@ impl CvOcrServices {
         }))
     }
 
-    pub(crate) fn locate_minimap_step_no_motion(
-        &self,
-        bytes: &[u8],
-        width: u32,
-        height: u32,
-        is_bgr24: bool,
-        prev_override: Option<(f32, f32)>,
-    ) -> Result<Option<MinimapObservation>, String> {
-        let Some(m) = with_minimap_bgr_view(bytes, width, height, is_bgr24, |minimap_bgr| {
-            Ok::<_, bgi_cv::CvError>(self.locate_minimap_from_bgr(minimap_bgr, prev_override))
-        })
-        .map_err(|e: bgi_cv::CvError| e.to_string())??
-        else {
-            return Ok(None);
-        };
-        Ok(Some(MinimapObservation {
-            game_x: m.game_x,
-            game_y: m.game_y,
-            confidence: m.confidence,
-            camera_angle: m.camera_angle,
-            camera_confidence: m.camera_confidence,
-            motion: MotionStatus::Normal,
-        }))
-    }
-
     pub(crate) fn locate_minimap_step_view(
         &self,
         view: &bgi_capture::FrameView,
         prev_override: Option<(f32, f32)>,
         include_motion: bool,
+    ) -> Result<Option<MinimapObservation>, String> {
+        self.locate_minimap_step_view_ex(view, prev_override, include_motion, true)
+    }
+
+    pub(crate) fn locate_minimap_step_view_ex(
+        &self,
+        view: &bgi_capture::FrameView,
+        prev_override: Option<(f32, f32)>,
+        include_motion: bool,
+        allow_global_fallback: bool,
     ) -> Result<Option<MinimapObservation>, String> {
         let rect = minimap_roi_rect(view.full_width, view.full_height);
         if !view.covers(rect) {
@@ -216,7 +310,7 @@ impl CvOcrServices {
         let (sub_slice, stride) = view
             .subrect_view(rect)
             .ok_or_else(|| "FrameView does not cover minimap ROI".to_string())?;
-        let Some(m) = with_strided_bgr_view(
+        let Some(m) = with_strided_image_view(
             sub_slice,
             rect.width,
             rect.height,
@@ -224,25 +318,24 @@ impl CvOcrServices {
             view.format.is_bgr24(),
             |roi_bgr| {
                 if rect.width == 212 && rect.height == 212 {
-                    Ok::<_, bgi_cv::CvError>(self.locate_minimap_from_bgr(roi_bgr, prev_override))
+                    self.locate_minimap_from_bgr_ex(roi_bgr, prev_override, allow_global_fallback)
                 } else {
-                    use opencv::core::{Mat, Size};
-                    use opencv::imgproc;
-                    let mut resized = Mat::default();
-                    let interp = if rect.width > 212 {
-                        imgproc::INTER_AREA
+                    let owned = bgi_cv::CvImage::from_view(roi_bgr).map_err(|e| e.to_string())?;
+                    let resized = if rect.width > 212 {
+                        owned.resize_area(212, 212)
                     } else {
-                        imgproc::INTER_CUBIC
-                    };
-                    imgproc::resize(roi_bgr, &mut resized, Size::new(212, 212), 0.0, 0.0, interp)
-                        .map_err(bgi_cv::CvError::from)?;
-                    Ok::<_, bgi_cv::CvError>(
-                        self.locate_minimap_from_bgr(&resized, prev_override),
+                        owned.resize_cubic(212, 212)
+                    }
+                    .map_err(|e| e.to_string())?;
+                    let resized_view = resized.as_image_view().map_err(|e| e.to_string())?;
+                    self.locate_minimap_from_bgr_ex(
+                        resized_view,
+                        prev_override,
+                        allow_global_fallback,
                     )
                 }
             },
-        )
-        .map_err(|e: bgi_cv::CvError| e.to_string())??
+        )?
         else {
             return Ok(None);
         };
@@ -252,18 +345,20 @@ impl CvOcrServices {
             {
                 let mut tpl = self.templates.lock().unwrap();
                 let matcher = self.ensure_ui_matcher_locked(&mut tpl)?;
-                with_strided_bgr_view(
+                with_strided_image_view(
                     motion_slice,
                     motion_rect.width,
                     motion_rect.height,
                     motion_stride,
                     view.format.is_bgr24(),
                     |motion_bgr| {
-                        matcher.detect_motion_status_roi(
-                            motion_bgr,
-                            view.full_width as i32,
-                            view.full_height as i32,
-                        )
+                        matcher
+                            .detect_motion_status_roi_view(
+                                motion_bgr,
+                                view.full_width as i32,
+                                view.full_height as i32,
+                            )
+                            .map_err(|e| e.to_string())
                     },
                 )
                 .map(map_motion_status)
@@ -284,12 +379,13 @@ impl CvOcrServices {
         }))
     }
 
-    fn locate_minimap_from_bgr(
+    fn locate_minimap_from_bgr_ex(
         &self,
-        minimap_bgr: &opencv::core::Mat,
+        minimap_bgr: bgi_cv::ImageView<'_>,
         prev_override: Option<(f32, f32)>,
+        allow_global_fallback: bool,
     ) -> Result<Option<bgi_cv::teyvat_minimap::MiniMapMatchOutput>, String> {
-        if !TeyvatMiniMapLocalizer::has_terrain_contrast(minimap_bgr) {
+        if !TeyvatMiniMapLocalizer::has_terrain_contrast_view(minimap_bgr).unwrap_or(false) {
             return Ok(None);
         }
         let mut map = self.map.lock().unwrap();
@@ -299,26 +395,31 @@ impl CvOcrServices {
         let mut located = if !active_map.is_teyvat() {
             let mut hit = self
                 .ensure_submap_locked(&mut map, active_map)?
-                .locate_minimap(minimap_bgr, hint)
+                .locate_minimap_view(minimap_bgr, hint)
                 .map_err(|e| e.to_string())?;
             if hit.is_none() && hint.is_some() {
+                // 子地图仅 1~2 层，全局回退开销很低，避免局部特征稀疏时彻底失配
                 hit = self
                     .ensure_submap_locked(&mut map, active_map)?
-                    .locate_minimap(minimap_bgr, None)
+                    .locate_minimap_view(minimap_bgr, None)
                     .map_err(|e| e.to_string())?;
             }
             hit
         } else if use_sift {
             self.ensure_minimap_sift_locked(&mut map)?
-                .locate(minimap_bgr, hint)
+                .locate_view(minimap_bgr, hint)
                 .map_err(|e| e.to_string())?
         } else {
             self.ensure_minimap_locked(&mut map)?
-                .locate(minimap_bgr, hint, 2)
+                .locate_view(minimap_bgr, hint, 2)
                 .map_err(|e| e.to_string())?
         };
         let mut used_global_fallback = false;
-        let global_started = if active_map.is_teyvat() && located.is_none() && hint.is_some() {
+        let global_started = if allow_global_fallback
+            && active_map.is_teyvat()
+            && located.is_none()
+            && hint.is_some()
+        {
             used_global_fallback = true;
             self.log_pub.emit(
                 LogLevel::Debug,
@@ -328,11 +429,11 @@ impl CvOcrServices {
             let t0 = Instant::now();
             located = if use_sift {
                 self.ensure_minimap_sift_locked(&mut map)?
-                    .locate(minimap_bgr, None)
+                    .locate_view(minimap_bgr, None)
                     .map_err(|e| e.to_string())?
             } else {
                 self.ensure_minimap_locked(&mut map)?
-                    .locate(minimap_bgr, None, 2)
+                    .locate_view(minimap_bgr, None, 2)
                     .map_err(|e| e.to_string())?
             };
             Some(t0)
@@ -351,7 +452,7 @@ impl CvOcrServices {
             {
                 if let Ok(Some(sift_hit)) = self
                     .ensure_minimap_sift_locked(&mut map)
-                    .and_then(|s| s.locate(minimap_bgr, hint).map_err(|e| e.to_string()))
+                    .and_then(|s| s.locate_view(minimap_bgr, hint).map_err(|e| e.to_string()))
                 {
                     self.log_pub.emit(
                         LogLevel::Info,
@@ -378,35 +479,36 @@ impl CvOcrServices {
                     .unwrap_or(0.0);
                 if jump > 250.0 {
                     drop(map);
-                    use opencv::prelude::MatTraitConstManual as _;
-                    let owned_contig;
-                    let dump_mat = if minimap_bgr.is_continuous() {
-                        minimap_bgr
-                    } else if let Ok(c) = minimap_bgr.try_clone() {
-                        owned_contig = c;
-                        &owned_contig
-                    } else {
-                        minimap_bgr
-                    };
                     let msg = format!(
                         "[小地图] 全图回退异常跳变 ({hx:.1},{hy:.1}) -> ({:.1},{:.1}) dist={jump:.1} floor={} conf={:.4} ({elapsed_ms:.0}ms)，已丢弃避免毒化提示",
                         m.game_x, m.game_y, m.floor, m.confidence
                     );
-                    let saved = if dump_mat.is_continuous()
-                        && let Ok(bytes) = dump_mat.data_bytes()
+                    let expected = (minimap_bgr.width as usize)
+                        .checked_mul(minimap_bgr.height as usize)
+                        .and_then(|px| px.checked_mul(3));
+                    let owned_contig;
+                    let bytes = if minimap_bgr.is_tight()
+                        && let Some(len) = expected
+                        && let Some(slice) = minimap_bgr.data.get(..len)
                     {
-                        self.record_failed_capture(
-                            "minimap_jump",
-                            &msg,
-                            bytes,
-                            dump_mat.cols().max(0) as u32,
-                            dump_mat.rows().max(0) as u32,
-                            true,
-                            true,
-                        )
+                        Some(slice)
+                    } else if minimap_bgr.validate().is_ok() {
+                        owned_contig = minimap_bgr.to_owned_image();
+                        Some(owned_contig.data())
                     } else {
                         None
                     };
+                    let saved = bytes.and_then(|b| {
+                        self.record_failed_capture(
+                            "minimap_jump",
+                            &msg,
+                            b,
+                            minimap_bgr.width,
+                            minimap_bgr.height,
+                            true,
+                            true,
+                        )
+                    });
                     if saved.is_none() {
                         self.log_pub.emit(LogLevel::Warn, "CV", msg);
                     }
@@ -450,38 +552,33 @@ impl CvOcrServices {
         let started = Instant::now();
         let mut setup_err = None;
         let mut skipped_ui_check = None;
-        let res = bgi_cv::matchers::with_frame_bgr_view(
-            bytes,
-            width,
-            height,
-            is_bgr24,
-            |full_bgr| {
-                let ui_check = bgi_cv::sift_map::BigMapSiftMatcher::inspect_bigmap_ui_visible(full_bgr);
-                if !ui_check.visible {
-                    skipped_ui_check = Some(ui_check);
-                    return Err(bgi_cv::CvError::MatchFailed("not_bigmap_ui".into()));
-                }
-                let mut map = self.map.lock().unwrap();
-                let kind = map.active_map;
-                if !kind.is_teyvat() {
-                    match self.ensure_submap_locked(&mut map, kind) {
-                        Ok(m) => m.locate_big_map_rect(full_bgr),
-                        Err(e) => {
-                            setup_err = Some(e);
-                            Err(bgi_cv::CvError::InvalidImage("submap".into()))
-                        }
-                    }
-                } else {
-                    match self.ensure_sift_locked(&mut map) {
-                        Ok(m) => m.locate_big_map_rect(full_bgr),
-                        Err(e) => {
-                            setup_err = Some(e);
-                            Err(bgi_cv::CvError::InvalidImage("sift".into()))
-                        }
+        let res = with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
+            let ui_check = bgi_cv::sift_map::BigMapSiftMatcher::inspect_bigmap_ui_visible_view(full_bgr)
+                .map_err(|e| e.to_string())?;
+            if !ui_check.visible {
+                skipped_ui_check = Some(ui_check);
+                return Err("not_bigmap_ui".to_string());
+            }
+            let mut map = self.map.lock().unwrap();
+            let kind = map.active_map;
+            if !kind.is_teyvat() {
+                match self.ensure_submap_locked(&mut map, kind) {
+                    Ok(m) => m.locate_big_map_rect_view(full_bgr).map_err(|e| e.to_string()),
+                    Err(e) => {
+                        setup_err = Some(e.clone());
+                        Err(e)
                     }
                 }
-            },
-        );
+            } else {
+                match self.ensure_sift_locked(&mut map) {
+                    Ok(m) => m.locate_big_map_rect_view(full_bgr).map_err(|e| e.to_string()),
+                    Err(e) => {
+                        setup_err = Some(e.clone());
+                        Err(e)
+                    }
+                }
+            }
+        });
         if let Some(msg) = setup_err {
             return Err(msg);
         }
@@ -592,29 +689,28 @@ impl CvOcrServices {
     ) -> Result<CvDebugResult, String> {
         let started = Instant::now();
         let (located, cam_angle, cam_conf, char_angle) =
-            with_frame_bgr_view(bytes, width, height, is_bgr24, |full_bgr| {
-                Ok((|| -> Result<(_, f32, f32, Option<i32>), String> {
-                    let minimap_bgr = extract_minimap_bgr(full_bgr).map_err(|e| e.to_string())?;
-                    let mut map = self.map.lock().unwrap();
-                    if map.orient.is_none() {
-                        map.orient = Some(MiniMapPreprocessor::new().map_err(|e| e.to_string())?);
-                    }
-                    let (cam_angle, cam_conf) = map
-                        .orient
-                        .as_mut()
-                        .unwrap()
-                        .compute_camera_orientation(&minimap_bgr)
-                        .map_err(|e| e.to_string())?;
-                    let char_angle =
-                        compute_character_orientation(&minimap_bgr).map_err(|e| e.to_string())?;
-                    let located = self
-                        .ensure_minimap_locked(&mut map)?
-                        .locate(&minimap_bgr, None, 2)
-                        .map_err(|e| e.to_string());
-                    Ok((located, cam_angle, cam_conf, char_angle))
-                })())
-            })
-            .map_err(|e| e.to_string())??;
+            with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
+                let minimap_bgr =
+                    extract_minimap_bgr_view(full_bgr).map_err(|e| e.to_string())?;
+                let minimap_view = minimap_bgr.as_image_view().map_err(|e| e.to_string())?;
+                let mut map = self.map.lock().unwrap();
+                if map.orient.is_none() {
+                    map.orient = Some(MiniMapPreprocessor::new().map_err(|e| e.to_string())?);
+                }
+                let (cam_angle, cam_conf) = map
+                    .orient
+                    .as_mut()
+                    .unwrap()
+                    .compute_camera_orientation_view(minimap_view)
+                    .map_err(|e| e.to_string())?;
+                let char_angle =
+                    compute_character_orientation_view(minimap_view).map_err(|e| e.to_string())?;
+                let located = self
+                    .ensure_minimap_locked(&mut map)?
+                    .locate_view(minimap_view, None, 2)
+                    .map_err(|e| e.to_string());
+                Ok((located, cam_angle, cam_conf, char_angle))
+            })?;
 
         let located = match located {
             Ok(opt) => opt,
@@ -686,33 +782,27 @@ impl CvOcrServices {
     ) -> Result<CvDebugResult, String> {
         let started = Instant::now();
         let mut setup_err = None;
-        let res = bgi_cv::matchers::with_frame_bgr_view(
-            bytes,
-            width,
-            height,
-            is_bgr24,
-            |full_bgr| {
-                let mut map = self.map.lock().unwrap();
-                let kind = map.active_map;
-                if !kind.is_teyvat() {
-                    match self.ensure_submap_locked(&mut map, kind) {
-                        Ok(m) => m.locate_big_map_rect(full_bgr),
-                        Err(e) => {
-                            setup_err = Some(e);
-                            Err(bgi_cv::CvError::InvalidImage("submap".into()))
-                        }
-                    }
-                } else {
-                    match self.ensure_sift_locked(&mut map) {
-                        Ok(m) => m.locate_big_map_rect(full_bgr),
-                        Err(e) => {
-                            setup_err = Some(e);
-                            Err(bgi_cv::CvError::InvalidImage("sift".into()))
-                        }
+        let res = with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
+            let mut map = self.map.lock().unwrap();
+            let kind = map.active_map;
+            if !kind.is_teyvat() {
+                match self.ensure_submap_locked(&mut map, kind) {
+                    Ok(m) => m.locate_big_map_rect_view(full_bgr).map_err(|e| e.to_string()),
+                    Err(e) => {
+                        setup_err = Some(e.clone());
+                        Err(e)
                     }
                 }
-            },
-        );
+            } else {
+                match self.ensure_sift_locked(&mut map) {
+                    Ok(m) => m.locate_big_map_rect_view(full_bgr).map_err(|e| e.to_string()),
+                    Err(e) => {
+                        setup_err = Some(e.clone());
+                        Err(e)
+                    }
+                }
+            }
+        });
         if let Some(msg) = setup_err {
             return Err(msg);
         }
@@ -805,15 +895,28 @@ pub(crate) fn minimap_roi_rect(width: u32, height: u32) -> bgi_capture::RoiRect 
     }
 }
 
-pub(crate) fn motion_status_roi_rect(width: u32, height: u32) -> Option<bgi_capture::RoiRect> {
-    let r = bgi_cv::ui_templates::motion_status_roi(width as i32, height as i32)?;
-    if r.x < 0 || r.y < 0 || r.width <= 0 || r.height <= 0 {
+pub(crate) fn paimon_menu_roi_rect(width: u32, height: u32) -> Option<bgi_capture::RoiRect> {
+    let r = bgi_cv::ui_templates::paimon_menu_pixel_rect(width as i32, height as i32)?;
+    if r.is_empty() {
         return None;
     }
     Some(bgi_capture::RoiRect {
-        x: r.x as u32,
-        y: r.y as u32,
-        width: r.width as u32,
-        height: r.height as u32,
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+    })
+}
+
+pub(crate) fn motion_status_roi_rect(width: u32, height: u32) -> Option<bgi_capture::RoiRect> {
+    let r = bgi_cv::ui_templates::motion_status_pixel_rect(width as i32, height as i32)?;
+    if r.is_empty() {
+        return None;
+    }
+    Some(bgi_capture::RoiRect {
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
     })
 }

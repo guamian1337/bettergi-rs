@@ -99,7 +99,17 @@ pub fn project_bigmap_click(
 pub fn is_bigmap_click_in_safe_zone(x: f32, y: f32, width: u32, height: u32) -> bool {
     let w = width as f32;
     let h = height as f32;
-    x >= w * 0.18 && x <= w * 0.72 && y >= h * 0.14 && y <= h * 0.84
+    let scale = (w / 1920.0).min(h / 1080.0).max(0.25);
+    // 实测 av1_1798395008：1080p 顶部浓缩/原粹树脂+深渊/剧诗+关闭按钮占 y=0..105（x=870..1920），
+    // 左侧缩放滑块占 x=0..135，右侧分层按钮占 x=w-120..w，底部地区/UID 占 y=h-100..h。
+    let left = 135.0 * scale;
+    let right = w - 120.0 * scale;
+    let top = 115.0 * scale;
+    let bottom = h - 100.0 * scale;
+    if x < left || x > right || y < top || y > bottom {
+        return false;
+    }
+    !hits_bigmap_ui_danger(x, y, w, h)
 }
 
 /// Estimates Genshin big-map zoom level (~1.0 zoomed in .. ~6.0 zoomed out)
@@ -143,6 +153,20 @@ pub fn compute_bigmap_drag(
     width: u32,
     height: u32,
 ) -> (i32, i32, i32, i32) {
+    compute_bigmap_drag_with_gain(click_x, click_y, width, height, None)
+}
+
+/// 带非对称损失（Newsvendor）余量补偿的拖拽规划：
+/// 欠拖 10px 的代价是 `+465ms`（多拖整整一步），而过拖 `120px` 的代价仅约 `+10ms`；
+/// 传入 `eff_gain`（如高倍 `0.85` / 中低倍 `0.72`）时按 `1/eff_gain` 适度放大单步位移
+/// （额外补偿上限 `160px * scale`，且不超出满屏跨度）。
+pub fn compute_bigmap_drag_with_gain(
+    click_x: f32,
+    click_y: f32,
+    width: u32,
+    height: u32,
+    eff_gain: Option<f64>,
+) -> (i32, i32, i32, i32) {
     let w = (width.max(320)) as f32;
     let h = (height.max(240)) as f32;
     let scale = (w / 1920.0).min(h / 1080.0);
@@ -154,15 +178,33 @@ pub fn compute_bigmap_drag(
 
     let cx = (min_x + max_x) * 0.5;
     let cy = (min_y + max_y) * 0.5;
-    let dx = cx - click_x;
-    let dy = cy - click_y;
-    let dist = (dx * dx + dy * dy).sqrt().max(1.0);
+    let raw_dx = cx - click_x;
+    let raw_dy = cy - click_y;
+    let raw_len = raw_dx.hypot(raw_dy);
+    let (dx, dy) = match eff_gain {
+        Some(g) if g > 0.5 && g < 0.999 && raw_len > 1e-3 => {
+            let target_len = (raw_len / g as f32).min(raw_len + 160.0 * scale);
+            let k = target_len / raw_len;
+            (raw_dx * k, raw_dy * k)
+        }
+        _ => (raw_dx, raw_dy),
+    };
+    // 终点允许贴近屏幕边缘（松手不触发点击），由 24px 收紧至 8px，1080p 下满跨度达 ~1787x957。
+    let end_margin = (8.0 * scale).clamp(4.0, 16.0);
 
-    // Uniformly scale drag vector so neither axis hits edge clamp independently and tilts the angle.
-    let max_drag = w.min(h) * 0.45;
-    let max_span_x = (max_x - min_x) * 0.90;
-    let max_span_y = (max_y - min_y) * 0.90;
-    let mut scale_factor = (max_drag / dist).min(1.0);
+    // 起点保持在可按下安全框内，终点允许拖至屏幕边缘（松手不触发点击）：
+    // 1080p 下纵向跨度由 ~663px 提升至 ~941px (+42%)，横向由 ~1180px 提升至 ~1745px (+48%)。
+    let max_span_x = if dx >= 0.0 {
+        w - end_margin - min_x
+    } else {
+        max_x - end_margin
+    };
+    let max_span_y = if dy >= 0.0 {
+        h - end_margin - min_y
+    } else {
+        max_y - end_margin
+    };
+    let mut scale_factor = 1.0f32;
     if dx.abs() > 1e-3 {
         scale_factor = scale_factor.min(max_span_x / dx.abs());
     }
@@ -172,29 +214,46 @@ pub fn compute_bigmap_drag(
 
     let step_x = dx * scale_factor;
     let step_y = dy * scale_factor;
-    let mut x1 = cx - step_x * 0.5;
-    let mut y1 = cy - step_y * 0.5;
-    let mut x2 = cx + step_x * 0.5;
-    let mut y2 = cy + step_y * 0.5;
+    let sx_min = min_x.max(end_margin - step_x);
+    let sx_max = max_x.min(w - end_margin - step_x);
+    let sy_min = min_y.max(end_margin - step_y);
+    let sy_max = max_y.min(h - end_margin - step_y);
+    let mut x1 = (cx - step_x * 0.5).clamp(sx_min, sx_max.max(sx_min));
+    let mut y1 = (cy - step_y * 0.5).clamp(sy_min, sy_max.max(sy_min));
+    let mut x2 = x1 + step_x;
+    let mut y2 = y1 + step_y;
 
-    // Avoid top-left map UI overlay (`< 390x220` at 1080p) by shifting downward if room permits.
+    // Avoid top-left map UI overlay (`< 390x220` at 1080p) by shifting down/right while keeping
+    // the endpoint on screen (`end_margin`), not pinned inside `max_x`/`max_y`.
     let forbid_x = 390.0 * scale;
     let forbid_y = 220.0 * scale;
     let hits_forbid = (x1 < forbid_x && y1 < forbid_y) || (x2 < forbid_x && y2 < forbid_y);
     if hits_forbid {
         let need_dy = (forbid_y + 12.0 - y1.min(y2)).max(0.0);
-        let room_dy = (max_y - y1.max(y2)).max(0.0);
+        let room_dy = (h - end_margin - y1.max(y2)).min(max_y - y1).max(0.0);
         let shift_y = need_dy.min(room_dy);
         y1 += shift_y;
         y2 += shift_y;
 
         if (x1 < forbid_x && y1 < forbid_y) || (x2 < forbid_x && y2 < forbid_y) {
             let need_dx = (forbid_x + 12.0 - x1.min(x2)).max(0.0);
-            let room_dx = (max_x - x1.max(x2)).max(0.0);
+            let room_dx = (w - end_margin - x1.max(x2)).min(max_x - x1).max(0.0);
             let shift_x = need_dx.min(room_dx);
             x1 += shift_x;
             x2 += shift_x;
         }
+    }
+
+    // 兜底：若起点仍落在任意 HUD 危险矩形内（如对角全屏拖拽被终点钉死在左上角），
+    // 按原方向适度缩短终点并移出危险区，避免鼠标按下被 UI 吞掉。
+    if hits_bigmap_ui_danger(x1, y1, w, h) {
+        let (rx1, ry1, rx2, ry2) = resolve_clear_drag_start(
+            x1, y1, step_x, step_y, w, h, min_x, min_y, max_x, max_y, end_margin,
+        );
+        x1 = rx1;
+        y1 = ry1;
+        x2 = rx2;
+        y2 = ry2;
     }
 
     (
@@ -236,8 +295,8 @@ const BIGMAP_UI_DANGER_1080: &[UiDangerRect] = &[
     UiDangerRect { anchor: UiAnchor::LeftCenter, ox: 0.0, oy: -240.0, w: 130.0, h: 520.0 },
     // Bottom-left underground layer switch (0..300, 820..1080)
     UiDangerRect { anchor: UiAnchor::BottomLeft, ox: 0.0, oy: 260.0, w: 300.0, h: 260.0 },
-    // Top-right close/resources (1460..1920, 0..160)
-    UiDangerRect { anchor: UiAnchor::TopRight, ox: 460.0, oy: 0.0, w: 460.0, h: 160.0 },
+    // Top-right resin/abyss/theater/close bar (870..1920, 0..110)
+    UiDangerRect { anchor: UiAnchor::TopRight, ox: 1050.0, oy: 0.0, w: 1050.0, h: 110.0 },
     // Bottom-right region switcher (1520..1920, 920..1080)
     UiDangerRect { anchor: UiAnchor::BottomRight, ox: 400.0, oy: 160.0, w: 400.0, h: 160.0 },
     // Right vertically centered edge buttons (1780..1920, 160..920)
@@ -246,23 +305,120 @@ const BIGMAP_UI_DANGER_1080: &[UiDangerRect] = &[
     UiDangerRect { anchor: UiAnchor::BottomCenter, ox: -161.0, oy: 96.0, w: 329.0, h: 88.0 },
 ];
 
+fn bigmap_ui_danger_rect(r: &UiDangerRect, width: f32, height: f32, scale: f32) -> (f32, f32, f32, f32) {
+    let (rx, ry) = match r.anchor {
+        UiAnchor::TopLeft => (r.ox * scale, r.oy * scale),
+        UiAnchor::LeftCenter => (r.ox * scale, height * 0.5 + r.oy * scale),
+        UiAnchor::BottomLeft => (r.ox * scale, height - r.oy * scale),
+        UiAnchor::TopRight => (width - r.ox * scale, r.oy * scale),
+        UiAnchor::BottomRight => (width - r.ox * scale, height - r.oy * scale),
+        UiAnchor::RightCenter => (width - r.ox * scale, height * 0.5 + r.oy * scale),
+        UiAnchor::BottomCenter => (width * 0.5 + r.ox * scale, height - r.oy * scale),
+    };
+    (rx, ry, r.w * scale, r.h * scale)
+}
+
 fn hits_bigmap_ui_danger(x: f32, y: f32, width: f32, height: f32) -> bool {
     let scale = (width / 1920.0).min(height / 1080.0).max(0.25);
     let pad = 10.0 * scale;
     BIGMAP_UI_DANGER_1080.iter().any(|r| {
-        let (rx, ry) = match r.anchor {
-            UiAnchor::TopLeft => (r.ox * scale, r.oy * scale),
-            UiAnchor::LeftCenter => (r.ox * scale, height * 0.5 + r.oy * scale),
-            UiAnchor::BottomLeft => (r.ox * scale, height - r.oy * scale),
-            UiAnchor::TopRight => (width - r.ox * scale, r.oy * scale),
-            UiAnchor::BottomRight => (width - r.ox * scale, height - r.oy * scale),
-            UiAnchor::RightCenter => (width - r.ox * scale, height * 0.5 + r.oy * scale),
-            UiAnchor::BottomCenter => (width * 0.5 + r.ox * scale, height - r.oy * scale),
-        };
-        let rw = r.w * scale;
-        let rh = r.h * scale;
+        let (rx, ry, rw, rh) = bigmap_ui_danger_rect(r, width, height, scale);
         x >= rx - pad && x <= rx + rw + pad && y >= ry - pad && y <= ry + rh + pad
     })
+}
+
+/// 保持拖拽方向不变，将终点 `(x1 + step_x, y1 + step_y)` 沿原向量等比缩放到屏幕边界内。
+fn drag_end_preserving_dir(
+    x1: f32,
+    y1: f32,
+    step_x: f32,
+    step_y: f32,
+    width: f32,
+    height: f32,
+    end_margin: f32,
+) -> (f32, f32, f32) {
+    let mut t = 1.0f32;
+    if step_x > 1e-3 {
+        t = t.min((width - end_margin - x1) / step_x);
+    } else if step_x < -1e-3 {
+        t = t.min((end_margin - x1) / step_x);
+    }
+    if step_y > 1e-3 {
+        t = t.min((height - end_margin - y1) / step_y);
+    } else if step_y < -1e-3 {
+        t = t.min((end_margin - y1) / step_y);
+    }
+    let t = t.clamp(0.0, 1.0);
+    let dx = step_x * t;
+    let dy = step_y * t;
+    (x1 + dx, y1 + dy, dx.hypot(dy))
+}
+
+/// 当拖拽起点落入任意 HUD 危险矩形时，优先贴合该矩形外缘移出（同时保留最大有效拖拽跨度），
+/// 若仍受阻则退回屏幕中心及内圈安全点，绝不把起点死锁在 HUD 角落。
+#[allow(clippy::too_many_arguments)]
+fn resolve_clear_drag_start(
+    x1: f32,
+    y1: f32,
+    step_x: f32,
+    step_y: f32,
+    width: f32,
+    height: f32,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    end_margin: f32,
+) -> (f32, f32, f32, f32) {
+    let scale = (width / 1920.0).min(height / 1080.0).max(0.25);
+    let pad = 10.0 * scale;
+    let exit_gap = 2.0 * scale;
+    let mut candidates: Vec<(f32, f32)> = Vec::with_capacity(16);
+
+    for r in BIGMAP_UI_DANGER_1080 {
+        let (rx, ry, rw, rh) = bigmap_ui_danger_rect(r, width, height, scale);
+        if x1 >= rx - pad && x1 <= rx + rw + pad && y1 >= ry - pad && y1 <= ry + rh + pad {
+            candidates.push((rx - pad - exit_gap, y1));
+            candidates.push((rx + rw + pad + exit_gap, y1));
+            candidates.push((x1, ry - pad - exit_gap));
+            candidates.push((x1, ry + rh + pad + exit_gap));
+        }
+    }
+    // 兜底内圈安全点：屏幕中心及四个象限中心
+    candidates.extend_from_slice(&[
+        (width * 0.5, height * 0.5),
+        (width * 0.3, height * 0.3),
+        (width * 0.7, height * 0.3),
+        (width * 0.3, height * 0.7),
+        (width * 0.7, height * 0.7),
+    ]);
+
+    let mut best: Option<((f32, f32, f32, f32), f32, f32)> = None;
+    for (cx, cy) in candidates {
+        let sx = cx.clamp(min_x, max_x);
+        let sy = cy.clamp(min_y, max_y);
+        if hits_bigmap_ui_danger(sx, sy, width, height) {
+            continue;
+        }
+        let (ex, ey, len) = drag_end_preserving_dir(sx, sy, step_x, step_y, width, height, end_margin);
+        let shift = (sx - x1).hypot(sy - y1);
+        let replace = match best {
+            None => true,
+            Some((_, best_len, best_shift)) => {
+                len > best_len + 1.0 || ((len - best_len).abs() <= 1.0 && shift < best_shift)
+            }
+        };
+        if replace {
+            best = Some(((sx, sy, ex, ey), len, shift));
+        }
+    }
+
+    if let Some((coords, _, _)) = best {
+        coords
+    } else {
+        let (ex, ey, _) = drag_end_preserving_dir(x1, y1, step_x, step_y, width, height, end_margin);
+        (x1, y1, ex, ey)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -288,7 +444,30 @@ pub fn compute_bigmap_drag_avoiding_icons(
     base_offset_1080: (f32, f32),
     extra_avoid_starts: &[(f32, f32)],
 ) -> BigMapDragPlan {
-    let (bx1, by1, bx2, by2) = compute_bigmap_drag(click_x, click_y, proj.frame_width, proj.frame_height);
+    compute_bigmap_drag_avoiding_icons_with_gain(
+        click_x,
+        click_y,
+        proj,
+        is_teyvat,
+        base_offset_1080,
+        extra_avoid_starts,
+        None,
+    )
+}
+
+/// 同 `compute_bigmap_drag_avoiding_icons`，并支持传入在线估计的有效拖拽增益 `eff_gain`
+/// 做非对称损失补偿（避免因 10~15% 死区损耗导致欠拖多出整整一步）。
+pub fn compute_bigmap_drag_avoiding_icons_with_gain(
+    click_x: f32,
+    click_y: f32,
+    proj: &BigMapProjection,
+    is_teyvat: bool,
+    base_offset_1080: (f32, f32),
+    extra_avoid_starts: &[(f32, f32)],
+    eff_gain: Option<f64>,
+) -> BigMapDragPlan {
+    let (bx1, by1, bx2, by2) =
+        compute_bigmap_drag_with_gain(click_x, click_y, proj.frame_width, proj.frame_height, eff_gain);
     let w = (proj.frame_width.max(320)) as f32;
     let h = (proj.frame_height.max(240)) as f32;
     let scale = (w / 1920.0).min(h / 1080.0).max(0.5);
@@ -296,7 +475,7 @@ pub fn compute_bigmap_drag_avoiding_icons(
     let pad_y = (115.0 * scale).clamp(36.0, h * 0.25);
     let max_x = (w - pad_x).max(pad_x);
     let max_y = (h - pad_y).max(pad_y);
-    let end_margin = (16.0 * scale).clamp(8.0, 32.0);
+    let end_margin = (8.0 * scale).clamp(4.0, 16.0);
     let icon_r = 34.0 * scale;
 
     // Project all visible Teyvat teleport waypoints once (842 points, ~µs),
@@ -364,69 +543,87 @@ pub fn compute_bigmap_drag_avoiding_icons(
     let by1_f = by1 as f32;
     let bx2_f = bx2 as f32;
     let by2_f = by2 as f32;
+    let step_x = bx2_f - bx1_f;
+    let step_y = by2_f - by1_f;
+    let base_len = step_x.hypot(step_y);
+    let min_drag_len = (base_len * 0.45).min(base_len);
     let base_clearance = min_clearance(
         bx1_f + base_offset_1080.0 * scale,
         by1_f + base_offset_1080.1 * scale,
     );
 
-    let mut best: Option<(BigMapDragPlan, f32)> = None;
-    for &(rx, ry) in RING_OFFSETS {
-        let ox = (base_offset_1080.0 + rx) * scale;
-        let oy = (base_offset_1080.1 + ry) * scale;
-        // Constrain start strictly to draggable safe interior; end only needs to stay on-screen.
-        let min_sx = (pad_x - bx1_f).max(end_margin - bx2_f);
-        let max_sx = (max_x - bx1_f).min(w - end_margin - bx2_f);
-        let min_sy = (pad_y - by1_f).max(end_margin - by2_f);
-        let max_sy = (max_y - by1_f).min(h - end_margin - by2_f);
-        let cx = if min_sx <= max_sx {
-            ox.clamp(min_sx, max_sx)
-        } else {
-            0.0
-        };
-        let cy = if min_sy <= max_sy {
-            oy.clamp(min_sy, max_sy)
-        } else {
-            0.0
-        };
-        let x1 = (bx1_f + cx).clamp(pad_x, max_x);
-        let y1 = (by1_f + cy).clamp(pad_y, max_y);
-        let x2 = (bx2_f + cx).clamp(end_margin, w - end_margin);
-        let y2 = (by2_f + cy).clamp(end_margin, h - end_margin);
+    let mut best: Option<(BigMapDragPlan, f32, f32)> = None;
+    let mut evaluate_candidate = |x1: f32, y1: f32, avoided: bool| -> Option<BigMapDragPlan> {
+        let x1 = x1.clamp(pad_x, max_x);
+        let y1 = y1.clamp(pad_y, max_y);
         // Only the mouse-down start point triggers UI buttons or map icons.
         if hits_bigmap_ui_danger(x1, y1, w, h) {
-            continue;
+            return None;
+        }
+        let (x2, y2, len) = drag_end_preserving_dir(x1, y1, step_x, step_y, w, h, end_margin);
+        if base_len > 20.0 * scale && len < min_drag_len {
+            return None;
         }
         let clearance = min_clearance(x1, y1);
+        let plan = BigMapDragPlan {
+            x1: x1.round() as i32,
+            y1: y1.round() as i32,
+            x2: x2.round() as i32,
+            y2: y2.round() as i32,
+            avoided_icon: avoided,
+            min_icon_clearance_px: clearance,
+        };
         if clearance >= icon_r {
-            return BigMapDragPlan {
-                x1: x1.round() as i32,
-                y1: y1.round() as i32,
-                x2: x2.round() as i32,
-                y2: y2.round() as i32,
-                avoided_icon: base_clearance < icon_r && (rx != 0.0 || ry != 0.0),
-                min_icon_clearance_px: clearance,
-            };
+            return Some(plan);
         }
         let replace = match &best {
             None => true,
-            Some((_, best_c)) => clearance > *best_c,
+            Some((_, best_c, best_len)) => {
+                clearance > *best_c + 1e-3
+                    || ((clearance - *best_c).abs() <= 1e-3 && len > *best_len)
+            }
         };
         if replace {
-            best = Some((
-                BigMapDragPlan {
-                    x1: x1.round() as i32,
-                    y1: y1.round() as i32,
-                    x2: x2.round() as i32,
-                    y2: y2.round() as i32,
-                    avoided_icon: rx != 0.0 || ry != 0.0,
-                    min_icon_clearance_px: clearance,
-                },
-                clearance,
-            ));
+            best = Some((plan, clearance, len));
+        }
+        None
+    };
+
+    for &(rx, ry) in RING_OFFSETS {
+        let x1 = bx1_f + (base_offset_1080.0 + rx) * scale;
+        let y1 = by1_f + (base_offset_1080.1 + ry) * scale;
+        let avoided = base_clearance < icon_r && (rx != 0.0 || ry != 0.0);
+        if let Some(plan) = evaluate_candidate(x1, y1, avoided) {
+            return plan;
         }
     }
 
-    best.map(|(p, _)| p).unwrap_or(BigMapDragPlan {
+    // 兜底：若基础起点周围 25 个偏移全部被 HUD 危险区或卡住起点挡住，
+    // 转而从屏幕中心及内圈安全点按原方向发起拖拽，防止重复死锁在原起点。
+    const FALLBACK_CENTER_OFFSETS: &[(f32, f32)] = &[
+        (0.0, 0.0),
+        (220.0, 0.0),
+        (-220.0, 0.0),
+        (0.0, 160.0),
+        (0.0, -160.0),
+        (220.0, 160.0),
+        (-220.0, 160.0),
+        (220.0, -160.0),
+        (-220.0, -160.0),
+        (420.0, 0.0),
+        (-420.0, 0.0),
+        (0.0, 280.0),
+        (0.0, -280.0),
+    ];
+    for &(ox, oy) in FALLBACK_CENTER_OFFSETS {
+        let x1 = w * 0.5 + ox * scale;
+        let y1 = h * 0.5 + oy * scale;
+        if let Some(plan) = evaluate_candidate(x1, y1, true) {
+            return plan;
+        }
+    }
+
+    best.map(|(p, _, _)| p).unwrap_or(BigMapDragPlan {
         x1: bx1,
         y1: by1,
         x2: bx2,
@@ -531,30 +728,168 @@ pub fn submap_switch_aliases(map_name: &str) -> Option<(&'static str, &'static [
     }
 }
 
-fn estimate_drag_steps_1080(world_dist: f64, zoom: f32) -> u32 {
-    let z = zoom.clamp(1.0, 6.0) as f64;
-    // 1080p baseline: ~2.361 px/unit at zoom=1.0, max drag = 1080 * 0.45 = 486 px,
-    // target enters safe zone once within ~280 px of screen center.
-    let px_dist = world_dist * 2.361 / z;
-    let px_needed = (px_dist - 280.0).max(0.0);
-    (px_needed / 486.0).ceil() as u32
+/// 实测 p3136.log（半正弦缓入缓出拖拽，基于后帧真实 `span / 1920`）：
+/// - 分缩放有效率：高倍 `zoom >= 4.5` 为 `~0.96`（med 0.973, loss_med 37~45px），中低倍 `zoom < 4.5` 为 `~0.82`（med 0.823）
+/// - 拖拽耗时线性：`t(d) ≈ 405 + 0.08 * d ms`（<700px: 458ms，700~1000px: 502ms，>=1000px: 538ms）
+/// - 单次滑块缩放耗时 ~336ms（与缩放跨度几乎无关）
+const SLIDER_ZOOM_COST_MS: f64 = 336.0;
+const OPTIMAL_PAN_ZOOM: f32 = 5.9;
+const CLICK_MAX_ZOOM_OPT: f32 = 3.4;
+const DRAG_MAX_SPAN_X_1080: f64 = 1769.0; // end_margin = 8px
+const DRAG_MAX_SPAN_Y_1080: f64 = 957.0;  // end_margin = 8px
+const SAFE_HALF_PX_X_1080: f64 = 640.0;
+const SAFE_HALF_PX_Y_1080: f64 = 340.0;
+
+/// 分缩放有效拖拽增益（半正弦实测：高倍 ~0.96，中低倍 ~0.82）。
+pub fn drag_efficiency_for_zoom(zoom: f32) -> f64 {
+    if zoom >= 4.5 { 0.96 } else { 0.82 }
 }
 
-fn estimate_pan_cost_ms(world_dist: f64, start_zoom: f32) -> (f64, u32) {
-    const DRAG_STEP_MS: f64 = 650.0;
-    const ZOOM_OUT_MS: f64 = 550.0;
-    const ZOOM_IN_MS: f64 = 450.0;
-    const CLICK_MAX_ZOOM: f32 = 3.4;
-    const Z_DRAG: f32 = 5.4;
+/// 1080p 单步拖拽耗时线性模型：`t(d) ≈ 405 + 0.08 * d (ms)`。
+pub fn estimate_drag_time_ms(drag_px_1080: f64) -> f64 {
+    405.0 + 0.08 * drag_px_1080.clamp(0.0, 2000.0)
+}
 
-    let direct_steps = estimate_drag_steps_1080(world_dist, start_zoom);
-    let direct_zoom_in = if start_zoom > CLICK_MAX_ZOOM { ZOOM_IN_MS } else { 0.0 };
-    let direct_cost = direct_steps as f64 * DRAG_STEP_MS + direct_zoom_in;
-    if start_zoom >= Z_DRAG - 0.3 {
+/// 轻量闭环增益估计器（分高/低倍两档 EMA），用于自适应不同分辨率/帧率/机器环境。
+#[derive(Debug, Clone, Copy)]
+pub struct DragGainTracker {
+    high_zoom_gain: f64,
+    low_zoom_gain: f64,
+}
+
+impl Default for DragGainTracker {
+    fn default() -> Self {
+        Self {
+            high_zoom_gain: 0.96,
+            low_zoom_gain: 0.82,
+        }
+    }
+}
+
+impl DragGainTracker {
+    /// 获取当前缩放档位的估计有效增益。
+    pub fn gain_for_zoom(&self, zoom: f32) -> f64 {
+        if zoom >= 4.5 {
+            self.high_zoom_gain
+        } else {
+            self.low_zoom_gain
+        }
+    }
+
+    /// 获取带非对称损失保护（×0.94）的补偿增益，避免欠拖多出整整一步。
+    pub fn compensated_gain_for_zoom(&self, zoom: f32) -> f64 {
+        (self.gain_for_zoom(zoom) * 0.94).clamp(0.65, 1.0)
+    }
+
+    /// 使用单次拖拽的真实屏幕位移与请求像素跨度更新对应档位的 EMA（`alpha=0.30`）。
+    /// 返回更新后的增益；若样本异常则忽略并返回 `None`。
+    pub fn observe(&mut self, zoom: f32, drag_px: f64, moved_px: f64) -> Option<f64> {
+        if drag_px < 200.0 || moved_px < 50.0 {
+            return None;
+        }
+        let ratio = moved_px / drag_px;
+        if !(0.45..=1.15).contains(&ratio) {
+            return None;
+        }
+        let sample = ratio.clamp(0.65, 1.05);
+        let slot = if zoom >= 4.5 {
+            &mut self.high_zoom_gain
+        } else {
+            &mut self.low_zoom_gain
+        };
+        *slot = (*slot * 0.70 + sample * 0.30).clamp(0.65, 1.02);
+        Some(*slot)
+    }
+}
+
+/// 根据目标周围官方锚点拥挤度选择最有利的点击缩放倍率（跨步 Bellman 最优）：
+/// - 密集区 (`< 110`) 选 `2.4`，防误点邻近图标；
+/// - 稀疏区 (`>= 110`) 选 `3.2`（留出 0.2 余量给 `BIGMAP_CLICK_MAX_ZOOM=3.4`，
+///   实测 p31904 目标设为 `3.4` 会停在 `3.46` 导致 27 次二次补缩放，浪费 ~6.3s）。
+pub fn recommended_bigmap_click_zoom(tp_x: f64, tp_y: f64, is_teyvat: bool) -> f32 {
+    if is_teyvat && crate::tp_db::nearest_neighbor_teyvat_tp_dist(tp_x, tp_y) >= 110.0 {
+        3.2
+    } else {
+        2.4
+    }
+}
+
+/// 切比雪夫（L∞）单步拖拽步数下界：使用分缩放真实拖拽效率与 `end_margin=8px` 满跨度，
+/// 并扣除目标缩放 `click_zoom` 的安全可点区半径（不必拖到正中心）。
+pub fn estimate_drag_steps_linf(dx_world: f64, dy_world: f64, zoom: f32, click_zoom: f32) -> u32 {
+    let z = zoom.clamp(1.0, 6.0) as f64;
+    let cz = click_zoom.clamp(1.0, CLICK_MAX_ZOOM_OPT) as f64;
+    let eff = drag_efficiency_for_zoom(zoom);
+    let px_x = (dx_world.abs() * 2.361 / z - SAFE_HALF_PX_X_1080 * (cz / z)).max(0.0);
+    let px_y = (dy_world.abs() * 2.361 / z - SAFE_HALF_PX_Y_1080 * (cz / z)).max(0.0);
+    let nx = (px_x / (DRAG_MAX_SPAN_X_1080 * eff)).ceil() as u32;
+    let ny = (px_y / (DRAG_MAX_SPAN_Y_1080 * eff)).ceil() as u32;
+    nx.max(ny)
+}
+
+fn estimate_direct_pan_cost_ms(dx_world: f64, dy_world: f64, zoom: f32, click_zoom: f32) -> (f64, u32) {
+    let steps = estimate_drag_steps_linf(dx_world, dy_world, zoom, click_zoom);
+    if steps == 0 {
+        return (0.0, 0);
+    }
+    let z = zoom.clamp(1.0, 6.0) as f64;
+    let cz = click_zoom.clamp(1.0, CLICK_MAX_ZOOM_OPT) as f64;
+    let eff = drag_efficiency_for_zoom(zoom);
+    let px_x = (dx_world.abs() * 2.361 / z - SAFE_HALF_PX_X_1080 * (cz / z)).max(0.0);
+    let px_y = (dy_world.abs() * 2.361 / z - SAFE_HALF_PX_Y_1080 * (cz / z)).max(0.0);
+    let step_px = (px_x.hypot(px_y) / eff / steps as f64).min(2000.0);
+    (steps as f64 * estimate_drag_time_ms(step_px), steps)
+}
+
+/// 闭式比较 `T_zoom_out` 与 `T_stay`（带特征安全约束）：
+/// 1. 仅当缩到 `5.9` 拖动再放回 `click_zoom` 的总耗时严格小于原地直拖时才触发缩小；
+/// 2. 若 `stay_steps >= 2` 且偏离屏幕中心超过 `1.15 * max_dim`（如 3000px 跨海盲拖），
+///    即使纯时间略优也先拉远至 `5.9`，避免低倍下拖入无特征海面导致 SIFT 失效。
+pub fn should_zoom_out_for_pan_linf(
+    dx_world: f64,
+    dy_world: f64,
+    cur_zoom: f32,
+    click_zoom: f32,
+) -> bool {
+    // 滑块一次拉远偶发停在 5.50 左右（p25276 task=52），禁止再花 ~290ms 补拉到 5.9。
+    if cur_zoom >= OPTIMAL_PAN_ZOOM - 0.65 {
+        return false;
+    }
+    let (direct_drag_ms, stay_steps) =
+        estimate_direct_pan_cost_ms(dx_world, dy_world, cur_zoom, click_zoom);
+    let stay_zoom_in = if cur_zoom > CLICK_MAX_ZOOM_OPT {
+        SLIDER_ZOOM_COST_MS
+    } else {
+        0.0
+    };
+    let t_stay = direct_drag_ms + stay_zoom_in;
+
+    let (far_drag_ms, _) =
+        estimate_direct_pan_cost_ms(dx_world, dy_world, OPTIMAL_PAN_ZOOM, click_zoom);
+    let t_zoom_out = SLIDER_ZOOM_COST_MS * 2.0 + far_drag_ms;
+    if t_zoom_out + 1e-6 < t_stay {
+        return true;
+    }
+    // 特征安全约束：跨海/超远距离（1080p > 2208px 且需 >=2 步）必须拉远保 SIFT 特征。
+    let off_px = (dx_world.hypot(dy_world)) * 2.361 / cur_zoom.clamp(1.0, 6.0) as f64;
+    stay_steps >= 2 && off_px > 1920.0 * 1.15
+}
+
+fn estimate_pan_cost_ms_linf(dx_world: f64, dy_world: f64, start_zoom: f32, click_zoom: f32) -> (f64, u32) {
+    let (direct_drag_ms, direct_steps) =
+        estimate_direct_pan_cost_ms(dx_world, dy_world, start_zoom, click_zoom);
+    let direct_zoom_in = if start_zoom > CLICK_MAX_ZOOM_OPT {
+        SLIDER_ZOOM_COST_MS
+    } else {
+        0.0
+    };
+    let direct_cost = direct_drag_ms + direct_zoom_in;
+    if start_zoom >= OPTIMAL_PAN_ZOOM - 0.2 {
         return (direct_cost, direct_steps);
     }
-    let far_steps = estimate_drag_steps_1080(world_dist, Z_DRAG);
-    let zoom_out_cost = ZOOM_OUT_MS + far_steps as f64 * DRAG_STEP_MS + ZOOM_IN_MS;
+    let (far_drag_ms, far_steps) =
+        estimate_direct_pan_cost_ms(dx_world, dy_world, OPTIMAL_PAN_ZOOM, click_zoom);
+    let zoom_out_cost = SLIDER_ZOOM_COST_MS * 2.0 + far_drag_ms;
     if zoom_out_cost < direct_cost {
         (zoom_out_cost, far_steps)
     } else {
@@ -580,46 +915,59 @@ pub fn evaluate_country_switch(
     target_x: f64,
     target_y: f64,
 ) -> Option<CountrySwitchEstimate> {
-    const SWITCH_FIXED_MS: f64 = 1400.0;
+    // 实测 p25276.log：命中地区坐标缓存切区->SIFT 为 1302ms（4/4 稳定），OCR 首次为 1524ms。
+    const SWITCH_FIXED_MS: f64 = 1300.0;
     const SWITCH_LAND_ZOOM: f32 = 2.5;
     const OCEAN_CROSSING_PENALTY_MS: f64 = 1800.0;
-    const HYSTERESIS_MS: f64 = 250.0;
+    const HYSTERESIS_MS: f64 = 80.0;
 
     let target_country = crate::tp_db::infer_teyvat_country(target_x as f32, target_y as f32)
         .filter(|&(_, dist)| dist <= 2500.0)
         .map(|(name, _)| name);
     let cur_country =
         crate::tp_db::infer_teyvat_country(cur_x as f32, cur_y as f32).map(|(name, _)| name);
+    let click_zoom = recommended_bigmap_click_zoom(target_x, target_y, true);
 
     let cur_dist = distance_2d(cur_x, cur_y, target_x, target_y);
-    let (mut stay_cost_ms, stay_steps) = estimate_pan_cost_ms(cur_dist, cur_zoom);
-    // Only add the ocean-crossing penalty when dragging takes multiple steps across Inazuma sea
-    // (1-step zoomed-out drags already keep both shorelines/islands in view).
+    let (mut stay_cost_ms, stay_steps) =
+        estimate_pan_cost_ms_linf(target_x - cur_x, target_y - cur_y, cur_zoom, click_zoom);
+    // Only add the ocean-crossing penalty when dragging across Inazuma sea takes multiple steps
+    // or spans a very long open-ocean distance (>3200 world units, e.g. Liyue -> Inazuma at 99% drag span).
     let stay_crosses_inazuma = (target_country == Some("稻妻")) != (cur_country == Some("稻妻"))
         && cur_dist > 1400.0
-        && stay_steps > 1;
+        && (stay_steps > 1 || cur_dist > 3200.0);
     if stay_crosses_inazuma {
         stay_cost_ms += OCEAN_CROSSING_PENALTY_MS;
     }
 
-    let (best_anchor, best_switch_cost) = TEYVAT_COUNTRY_ANCHORS
+    let (best_anchor, best_switch_cost, _) = TEYVAT_COUNTRY_ANCHORS
         .iter()
         .map(|anchor| {
             let anchor_dist = distance_2d(anchor.x, anchor.y, target_x, target_y);
-            let (pan_cost, pan_steps) = estimate_pan_cost_ms(anchor_dist, SWITCH_LAND_ZOOM);
+            let (pan_cost, pan_steps) = estimate_pan_cost_ms_linf(
+                target_x - anchor.x,
+                target_y - anchor.y,
+                SWITCH_LAND_ZOOM,
+                click_zoom,
+            );
             let anchor_crosses_inazuma =
                 (target_country == Some("稻妻")) != (anchor.name == "稻妻")
                     && anchor_dist > 1400.0
-                    && pan_steps > 1;
+                    && (pan_steps > 1 || anchor_dist > 3200.0);
             let ocean_penalty = if anchor_crosses_inazuma {
                 OCEAN_CROSSING_PENALTY_MS
             } else {
                 0.0
             };
-            (anchor, SWITCH_FIXED_MS + pan_cost + ocean_penalty)
+            (
+                anchor,
+                SWITCH_FIXED_MS + pan_cost + ocean_penalty,
+                anchor_dist,
+            )
         })
-        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)))?;
 
+    let best_anchor = best_anchor;
     let should_switch = best_switch_cost + HYSTERESIS_MS < stay_cost_ms;
 
     Some(CountrySwitchEstimate {
@@ -944,10 +1292,9 @@ mod tests {
 
     #[test]
     fn evaluate_country_switch_picks_closer_neighboring_anchor() {
-        // Target (2200, -400) is far from Mondstadt (-876, 2278), and closer to 须弥 anchor
-        // (2877, -374, dist=677) than 璃月 anchor (270, -666, dist=1948) even though it sits
-        // near the Liyue/Sumeru border.
-        let est = evaluate_country_switch(-876.0, 2278.0, 2.4, 2200.0, -400.0).unwrap();
+        // Target (2600, -400) needs 2 drags from Mondstadt (-876, 2278) even at zoom=5.9 (0.96 eff),
+        // and is closer to 须弥 anchor (2877, -374, dist=278, 0 drags) than 璃月 anchor (270, -666, dist=2345).
+        let est = evaluate_country_switch(-876.0, 2278.0, 2.4, 2600.0, -400.0).unwrap();
         assert!(est.should_switch, "expected switch, est={est:?}");
         assert_eq!(est.anchor.name, "须弥", "should pick closest anchor across all 8 countries");
     }
@@ -980,5 +1327,130 @@ mod tests {
         // Centered click stays in safe zone when zooming in.
         let (cx, cy) = predict_post_zoom_click(944.0, 540.0, 1920, 1080, z, 2.4);
         assert!(is_bigmap_click_in_safe_zone(cx, cy, 1920, 1080));
+    }
+
+    #[test]
+    fn bigmap_safe_zone_allows_clear_edges_and_drag_uses_full_span() {
+        // 实测 p1892/p32280 中位于空白区、可 0 步直点的位置
+        assert!(is_bigmap_click_in_safe_zone(800.0, 148.0, 1920, 1080));
+        assert!(is_bigmap_click_in_safe_zone(1088.0, 946.0, 1920, 1080));
+        assert!(is_bigmap_click_in_safe_zone(264.0, 420.0, 1920, 1080));
+        // 真实 UI 遮挡区域必须保持禁止（含 av1_1798395008 实测误点到原粹树脂的 (1117, 64)）
+        assert!(!is_bigmap_click_in_safe_zone(1117.0, 64.0, 1920, 1080)); // 顶部原粹树脂栏
+        assert!(!is_bigmap_click_in_safe_zone(883.0, 106.0, 1920, 1080)); // 贴近顶栏
+        assert!(!is_bigmap_click_in_safe_zone(200.0, 100.0, 1920, 1080)); // 左上标题
+        assert!(!is_bigmap_click_in_safe_zone(1600.0, 80.0, 1920, 1080)); // 右上活动/关闭
+        assert!(!is_bigmap_click_in_safe_zone(960.0, 1020.0, 1920, 1080)); // 底部居中 tab
+        assert!(!is_bigmap_click_in_safe_zone(50.0, 540.0, 1920, 1080)); // 左侧滑块
+        assert!(!is_bigmap_click_in_safe_zone(1840.0, 540.0, 1920, 1080)); // 右侧分层按钮
+
+        // 纵向大跨度拖拽应突破旧的 663px 上限（达到 ~900px+）
+        let (_, y1, _, y2) = compute_bigmap_drag(960.0, -400.0, 1920, 1080);
+        assert!(y2 - y1 >= 900, "expected >= 900px vertical drag, got {y1} -> {y2}");
+        // 横向大跨度拖拽应突破旧的 1180px 上限（达到 ~1650px+）
+        let (x1, _, x2, _) = compute_bigmap_drag(-1000.0, 540.0, 1920, 1080);
+        assert!(x2 - x1 >= 1650, "expected >= 1650px horizontal drag, got {x1} -> {x2}");
+    }
+
+    #[test]
+    fn linf_planner_prefers_direct_pan_for_horizontal_mid_range_and_zoom_out_for_far() {
+        // 1500px 水平距离 @ zoom=2.4：1 步搞定 (430ms) << 缩+拖+放 (1102ms)
+        assert!(!should_zoom_out_for_pan_linf(1500.0, 0.0, 2.4, 2.4));
+        // 1500px 垂直距离 @ zoom=2.4：2 步 (860ms) < 缩+拖+放 (1102ms)
+        assert!(!should_zoom_out_for_pan_linf(0.0, 1500.0, 2.4, 2.4));
+        // 3000px 垂直距离 @ zoom=2.4：需要 3+ 步，缩到 5.9 严格更优
+        assert!(should_zoom_out_for_pan_linf(0.0, 3000.0, 2.4, 2.4));
+        // 稀疏野外点选 3.2（避免 3.4 落地 3.46 触发二次补缩），密集主城点选 2.4
+        assert_eq!(recommended_bigmap_click_zoom(5746.1, -2664.3, true), 3.2);
+        assert_eq!(recommended_bigmap_click_zoom(118.0, 2651.5, true), 2.4);
+        // 滑块一次拉远停在 5.50 时（p25276 task=52），禁止再浪费 ~290ms 补拉到 5.90
+        assert!(!should_zoom_out_for_pan_linf(9675.0, 4050.0, 5.50, 3.2));
+    }
+
+    #[test]
+    fn complete_drag_model_updates_ema_and_applies_newsvendor_compensation() {
+        let mut tracker = DragGainTracker::default();
+        assert!((tracker.gain_for_zoom(5.9) - 0.96).abs() < 1e-6);
+        assert!((tracker.gain_for_zoom(3.2) - 0.82).abs() < 1e-6);
+
+        // 在线观测高倍实际达到 0.99 -> EMA 向上收敛且不影响低倍档位
+        let updated = tracker.observe(5.9, 1000.0, 990.0).unwrap();
+        assert!((updated - (0.96 * 0.70 + 0.99 * 0.30)).abs() < 1e-6);
+        assert!((tracker.gain_for_zoom(3.2) - 0.82).abs() < 1e-6);
+        // 异常极短/离群样本被忽略
+        assert!(tracker.observe(5.9, 80.0, 60.0).is_none());
+        assert!(tracker.observe(5.9, 1000.0, 1500.0).is_none());
+
+        // 非对称损失补偿：1 步可达拖拽（例如屏外左侧 600px）请求跨度应适度放大（<= +160px）
+        let (bx1, _, bx2, _) = compute_bigmap_drag(347.5, 540.0, 1920, 1080);
+        let (cx1, _, cx2, _) = compute_bigmap_drag_with_gain(347.5, 540.0, 1920, 1080, Some(0.85));
+        let base_span = bx2 - bx1;
+        let comp_span = cx2 - cx1;
+        assert!(comp_span > base_span, "expected overshoot buffer: base={base_span} comp={comp_span}");
+        assert!(comp_span - base_span <= 162, "buffer must stay bounded: diff={}", comp_span - base_span);
+        // 线性耗时模型贴合实测（<700px ~465ms, >=1000px ~538ms）
+        assert!(estimate_drag_time_ms(600.0) < estimate_drag_time_ms(1600.0));
+        assert!((estimate_drag_time_ms(600.0) - 453.0).abs() < 1e-3);
+        assert!((estimate_drag_time_ms(1600.0) - 533.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn bigmap_drag_escapes_all_corner_hud_zones_and_avoids_deadlocked_start() {
+        // 复现 p24656.log [7/823] 悠悠度假村：cur=(8973, -1880), tp=(15204, 1634), zoom=5.99
+        let proj = BigMapProjection {
+            game_tl_x: 8973.0 + 2436.0,
+            game_tl_y: -1880.0 + 1370.0,
+            game_br_x: 8973.0 - 2436.0,
+            game_br_y: -1880.0 - 1370.0,
+            frame_width: 1920,
+            frame_height: 1080,
+        };
+        let (cx, cy) = project_bigmap_click(&proj, 15204.2, 1634.1).unwrap();
+        let first = compute_bigmap_drag_avoiding_icons(cx, cy, &proj, true, (0.0, 0.0), &[]);
+        assert!(
+            !hits_bigmap_ui_danger(first.x1 as f32, first.y1 as f32, 1920.0, 1080.0),
+            "drag start must escape top-left HUD, got {first:?}"
+        );
+        assert!(first.x2 > first.x1 && first.y2 > first.y1, "must keep down-right direction, got {first:?}");
+        let first_len = ((first.x2 - first.x1) as f32).hypot((first.y2 - first.y1) as f32);
+        assert!(first_len >= 1200.0, "expected long diagonal pan, got len={first_len:.1} {first:?}");
+
+        // 模拟首点仍卡住：下次必须换到明显不同的起点且仍在 HUD 安全区内
+        let second = compute_bigmap_drag_avoiding_icons(
+            cx,
+            cy,
+            &proj,
+            true,
+            (0.0, 0.0),
+            &[(first.x1 as f32, first.y1 as f32)],
+        );
+        let moved = ((second.x1 - first.x1) as f32).hypot((second.y1 - first.y1) as f32);
+        assert!(
+            moved >= 34.0,
+            "must move away from stalled start ({},{}), got {second:?} moved={moved:.1}",
+            first.x1,
+            first.y1
+        );
+        assert!(!hits_bigmap_ui_danger(second.x1 as f32, second.y1 as f32, 1920.0, 1080.0));
+
+        // 四个极端对角 + 四个正交边缘方向：拖拽起点都必须避开全部 7 个 HUD 危险区
+        for &(tx, ty) in &[
+            (-1500.0, -850.0),
+            (3500.0, -850.0),
+            (-1500.0, 2000.0),
+            (3500.0, 2000.0),
+            (960.0, -900.0),
+            (960.0, 2000.0),
+            (-1500.0, 540.0),
+            (3500.0, 540.0),
+        ] {
+            let (x1, y1, x2, y2) = compute_bigmap_drag(tx, ty, 1920, 1080);
+            assert!(
+                !hits_bigmap_ui_danger(x1 as f32, y1 as f32, 1920.0, 1080.0),
+                "target=({tx},{ty}) produced HUD-blocked start ({x1},{y1})->({x2},{y2})"
+            );
+            assert!((x2 - x1) as f32 * (960.0 - tx) >= 0.0, "x inverted for ({tx},{ty})");
+            assert!((y2 - y1) as f32 * (540.0 - ty) >= 0.0, "y inverted for ({tx},{ty})");
+        }
     }
 }

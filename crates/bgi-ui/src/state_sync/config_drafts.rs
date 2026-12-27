@@ -29,13 +29,6 @@ pub(super) fn wgc_readback_mode_to_idx(mode: &str) -> i32 {
     }
 }
 
-pub(super) fn ocr_backend_to_idx(backend: &str) -> i32 {
-    match backend.trim().to_ascii_lowercase().as_str() {
-        "opencv" | "opencv_dnn" | "opencv-dnn" | "dnn" => 1,
-        _ => 0,
-    }
-}
-
 pub(super) fn opencv_threads_to_idx(threads: i32) -> i32 {
     match threads {
         1 => 1,
@@ -469,9 +462,6 @@ pub(super) fn hydrate_config_drafts(w: &AppWindow, cfg: &CoreConfig, prev: Optio
             w.global::<SettingsStore>().set_wgc_readback_mode_idx(wgc_readback_mode_to_idx(&cfg.wgc_readback_mode));
         }
     );
-    sync_field!(prev, |p: &CoreConfig| p.ocr_backend != cfg.ocr_backend, {
-        w.global::<SettingsStore>().set_ocr_backend_idx(ocr_backend_to_idx(&cfg.ocr_backend));
-    });
     sync_field!(prev, |p: &CoreConfig| p.opencv_threads != cfg.opencv_threads, {
         w.global::<SettingsStore>()
             .set_opencv_threads_idx(opencv_threads_to_idx(cfg.opencv_threads));
@@ -598,11 +588,6 @@ mod tests {
         assert_eq!(wgc_readback_mode_to_idx("Sync"), 1);
         assert_eq!(wgc_readback_mode_to_idx("pingpong"), 2);
         assert_eq!(wgc_readback_mode_to_idx("default"), 0);
-
-        assert_eq!(ocr_backend_to_idx("opencv"), 1);
-        assert_eq!(ocr_backend_to_idx("opencv-dnn"), 1);
-        assert_eq!(ocr_backend_to_idx("DNN"), 1);
-        assert_eq!(ocr_backend_to_idx("ort"), 0);
     }
 
     #[test]

@@ -84,7 +84,17 @@ impl AutoWoodMatcher {
         })
     }
 
-    pub fn detect(&self, full_bgr: &Mat) -> Result<AutoWoodObservation, CvError> {
+    /// 零拷贝视图入口：检测伐木界面状态。
+    pub fn detect_view(&self, full: crate::ImageView<'_>) -> Result<AutoWoodObservation, CvError> {
+        crate::with_mat_view(full, |m| self.detect(m))
+    }
+
+    /// 零拷贝视图入口：检测伐木界面各模板最高分。
+    pub fn probe_view(&self, full: crate::ImageView<'_>) -> Result<AutoWoodProbes, CvError> {
+        crate::with_mat_view(full, |m| self.probe(m))
+    }
+
+    pub(crate) fn detect(&self, full_bgr: &Mat) -> Result<AutoWoodObservation, CvError> {
         if full_bgr.empty() {
             return Ok(AutoWoodObservation::default());
         }
@@ -100,7 +110,7 @@ impl AutoWoodMatcher {
 
     /// Same ROIs as [`Self::detect`], but keeps the peak score of every template
     /// so callers can log near-misses as well as accepted hits.
-    pub fn probe(&self, full_bgr: &Mat) -> Result<AutoWoodProbes, CvError> {
+    pub(crate) fn probe(&self, full_bgr: &Mat) -> Result<AutoWoodProbes, CvError> {
         if full_bgr.empty() {
             return Ok(AutoWoodProbes::default());
         }

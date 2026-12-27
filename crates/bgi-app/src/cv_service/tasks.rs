@@ -10,30 +10,28 @@ impl CvOcrServices {
         height: u32,
         is_bgr24: bool,
     ) -> Result<(Option<(f32, f32, f32, f32, f32)>, Option<f32>), String> {
-        with_frame_bgr_view(bytes, width, height, is_bgr24, |full_bgr| {
-            Ok((|| -> Result<(Option<(f32, f32, f32, f32, f32)>, Option<f32>), String> {
-                let camera_angle = extract_minimap_bgr(full_bgr).ok().and_then(|minimap_bgr| {
-                    let mut map = self.map.lock().unwrap();
-                    if map.orient.is_none() {
-                        map.orient = MiniMapPreprocessor::new().ok();
-                    }
-                    map.orient
-                        .as_mut()
-                        .and_then(|o| o.compute_camera_orientation(&minimap_bgr).ok())
-                        .map(|(angle, _conf)| angle)
-                });
-                let mut infer = self.infer.lock().unwrap();
-                let tree_box = self
-                    .ensure_tree_detector_locked(&mut infer)?
-                    .detect_bgr(full_bgr)
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .max_by(|a, b| a.confidence.total_cmp(&b.confidence))
-                    .map(|d| (d.x, d.y, d.width, d.height, d.confidence));
-                Ok((tree_box, camera_angle))
-            })())
+        with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
+            let camera_angle = extract_minimap_bgr_view(full_bgr).ok().and_then(|minimap_bgr| {
+                let minimap_view = minimap_bgr.as_image_view().ok()?;
+                let mut map = self.map.lock().unwrap();
+                if map.orient.is_none() {
+                    map.orient = MiniMapPreprocessor::new().ok();
+                }
+                map.orient
+                    .as_mut()
+                    .and_then(|o| o.compute_camera_orientation_view(minimap_view).ok())
+                    .map(|(angle, _conf)| angle)
+            });
+            let mut infer = self.infer.lock().unwrap();
+            let tree_box = self
+                .ensure_tree_detector_locked(&mut infer)?
+                .detect_bgr_view(full_bgr)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .max_by(|a, b| a.confidence.total_cmp(&b.confidence))
+                .map(|d| (d.x, d.y, d.width, d.height, d.confidence));
+            Ok((tree_box, camera_angle))
         })
-        .map_err(|e| e.to_string())?
     }
 
     /// 仅计算当前小地图相机朝向角度（0..360，0°/360° 为正东，对齐 C# `CameraOrientation.Compute`）。
@@ -44,25 +42,23 @@ impl CvOcrServices {
         height: u32,
         is_bgr24: bool,
     ) -> Result<Option<f32>, String> {
-        with_frame_bgr_view(bytes, width, height, is_bgr24, |full_bgr| {
-            Ok((|| -> Result<Option<f32>, String> {
-                let Ok(minimap_bgr) = extract_minimap_bgr(full_bgr) else {
-                    return Ok(None);
-                };
-                let mut map = self.map.lock().unwrap();
-                if map.orient.is_none() {
-                    map.orient = Some(MiniMapPreprocessor::new().map_err(|e| e.to_string())?);
-                }
-                let (angle, _conf) = map
-                    .orient
-                    .as_mut()
-                    .unwrap()
-                    .compute_camera_orientation(&minimap_bgr)
-                    .map_err(|e| e.to_string())?;
-                Ok(Some(angle))
-            })())
+        with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
+            let Ok(minimap_bgr) = extract_minimap_bgr_view(full_bgr) else {
+                return Ok(None);
+            };
+            let minimap_view = minimap_bgr.as_image_view().map_err(|e| e.to_string())?;
+            let mut map = self.map.lock().unwrap();
+            if map.orient.is_none() {
+                map.orient = Some(MiniMapPreprocessor::new().map_err(|e| e.to_string())?);
+            }
+            let (angle, _conf) = map
+                .orient
+                .as_mut()
+                .unwrap()
+                .compute_camera_orientation_view(minimap_view)
+                .map_err(|e| e.to_string())?;
+            Ok(Some(angle))
         })
-        .map_err(|e| e.to_string())?
     }
 
     pub(crate) fn detect_weapon_step(
@@ -174,11 +170,15 @@ impl CvOcrServices {
     ) -> Result<Option<CharacterAttributeDetails>, String> {
         let roi = character_attribute_roi(width, height)
             .ok_or_else(|| "角色属性识别仅支持严格 16:9 的抓图分辨率".to_string())?;
-        let gate_image = with_frame_bgr_view(bytes, width, height, is_bgr24, attribute_tab_ocr_image)
+        let gate_image = with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
+            attribute_tab_ocr_image_view(full_bgr).map_err(|error| error.to_string())
+        })?;
+        let gate_view = gate_image
+            .as_image_view()
             .map_err(|error| error.to_string())?;
         let gate_started = Instant::now();
         let gate_result = self.with_ocr(|ocr| {
-            ocr.recognize_bgr_mat(&gate_image)
+            ocr.recognize_bgr_view(gate_view)
                 .map_err(|error| error.to_string())
         })?;
         let gate_hits: Vec<OcrHit> = gate_result
@@ -243,71 +243,85 @@ impl CvOcrServices {
         if width != 1920 || height != 1080 {
             return Err("奖励结果页识别仅支持 1920×1080 抓图分辨率".into());
         }
-        with_frame_bgr_view(bytes, width, height, is_bgr24, |full_bgr| {
-            Ok((|| -> Result<RewardPageObservation, String> {
-                let (band_x, band_y, band_width, band_height) = REWARD_BAND_ROI_1080P;
-                let band = opencv::core::Mat::roi(
-                    full_bgr,
-                    opencv::core::Rect::new(band_x, band_y, band_width, band_height),
-                )
+        with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
+            let (band_x, band_y, band_width, band_height) = REWARD_BAND_ROI_1080P;
+            let band = full_bgr
+                .subview(bgi_cv::PixelRect::new(
+                    band_x as u32,
+                    band_y as u32,
+                    band_width as u32,
+                    band_height as u32,
+                ))
                 .map_err(|error| error.to_string())?;
-                let rects = detect_reward_card_rects(&band).map_err(|error| error.to_string())?;
-                let mut cards = Vec::with_capacity(rects.len());
-                for (index, rect) in rects.into_iter().enumerate() {
-                    let card = opencv::core::Mat::roi(
-                        &band,
-                        opencv::core::Rect::new(rect.x, rect.y, rect.width, rect.height),
-                    )
-                    .map_err(|error| error.to_string())?;
-                    let prepared = prepare_reward_card(&card).map_err(|error| error.to_string())?;
-                    let icon_match = {
-                        let mut infer = self.infer.lock().unwrap();
-                        self.ensure_item_icon_recognizer_locked(&mut infer)?
-                            .recognize_item_bgr_125(&prepared.icon)
-                            .map_err(|error| {
-                                format!("奖励卡片 {} 的 ItemV2 识别失败: {error}", index + 1)
-                            })?
-                    };
-                    let identity = icon_match.map(|matched| RewardIdentity {
-                        name: matched.name,
-                        quality_level: (matched.quality_level > 0).then_some(matched.quality_level),
-                    });
-                    let count = if let Some(count_image) = &prepared.count {
-                        let result = self.with_ocr(|ocr| {
-                            ocr.recognize_cropped_bgr_mat(&count_image.normalized)
-                                .map_err(|error| {
-                                    format!("奖励卡片 {} 的数量 OCR 失败: {error}", index + 1)
-                                })
-                        })?;
-                        reward_count_from_ocr(&result, count_image)
-                    } else {
-                        None
-                    };
-                    self.log_pub.emit(
-                        LogLevel::Info,
-                        "CV",
-                        format!(
-                            "[奖励卡片] #{} 名称={} 数量={}",
-                            index + 1,
-                            identity.as_ref().map_or("未知", |item| item.name.as_str()),
-                            count.map_or_else(|| "未知".into(), |value| value.to_string())
-                        ),
-                    );
-                    cards.push(RewardCardObservation {
-                        rect: RewardCardRect {
-                            x: rect.x + band_x,
-                            y: rect.y + band_y,
-                            width: rect.width,
-                            height: rect.height,
-                        },
-                        identity,
-                        count,
-                    });
+            let rects = detect_reward_card_rects_view(band).map_err(|error| error.to_string())?;
+            let mut cards = Vec::with_capacity(rects.len());
+            for (index, rect) in rects.into_iter().enumerate() {
+                if rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 {
+                    return Err(format!("奖励卡片 {} 矩形无效: {rect:?}", index + 1));
                 }
-                Ok(RewardPageObservation(cards))
-            })())
+                let card = band
+                    .subview(bgi_cv::PixelRect::new(
+                        rect.x as u32,
+                        rect.y as u32,
+                        rect.width as u32,
+                        rect.height as u32,
+                    ))
+                    .map_err(|error| error.to_string())?;
+                let prepared =
+                    prepare_reward_card_view(card).map_err(|error| error.to_string())?;
+                let icon_view = prepared
+                    .icon
+                    .as_image_view()
+                    .map_err(|error| error.to_string())?;
+                let icon_match = {
+                    let mut infer = self.infer.lock().unwrap();
+                    self.ensure_item_icon_recognizer_locked(&mut infer)?
+                        .recognize_item_bgr_125_view(icon_view)
+                        .map_err(|error| {
+                            format!("奖励卡片 {} 的 ItemV2 识别失败: {error}", index + 1)
+                        })?
+                };
+                let identity = icon_match.map(|matched| RewardIdentity {
+                    name: matched.name,
+                    quality_level: (matched.quality_level > 0).then_some(matched.quality_level),
+                });
+                let count = if let Some(count_image) = &prepared.count {
+                    let count_view = count_image
+                        .normalized
+                        .as_image_view()
+                        .map_err(|error| error.to_string())?;
+                    let result = self.with_ocr(|ocr| {
+                        ocr.recognize_cropped_bgr_view(count_view).map_err(|error| {
+                            format!("奖励卡片 {} 的数量 OCR 失败: {error}", index + 1)
+                        })
+                    })?;
+                    reward_count_from_ocr(&result, count_image)
+                } else {
+                    None
+                };
+                self.log_pub.emit(
+                    LogLevel::Info,
+                    "CV",
+                    format!(
+                        "[奖励卡片] #{} 名称={} 数量={}",
+                        index + 1,
+                        identity.as_ref().map_or("未知", |item| item.name.as_str()),
+                        count.map_or_else(|| "未知".into(), |value| value.to_string())
+                    ),
+                );
+                cards.push(RewardCardObservation {
+                    rect: RewardCardRect {
+                        x: rect.x + band_x,
+                        y: rect.y + band_y,
+                        width: rect.width,
+                        height: rect.height,
+                    },
+                    identity,
+                    count,
+                });
+            }
+            Ok(RewardPageObservation(cards))
         })
-        .map_err(|error| error.to_string())?
     }
 
     pub(crate) fn detect_artifact_salvage_step(
@@ -317,40 +331,39 @@ impl CvOcrServices {
         height: u32,
         is_bgr24: bool,
     ) -> Result<ArtifactSalvageStep, String> {
-        with_frame_bgr_view(bytes, width, height, is_bgr24, |full_bgr| {
-            Ok((|| -> Result<ArtifactSalvageStep, String> {
-                let observation = {
-                    let mut tpl = self.templates.lock().unwrap();
-                    self.ensure_artifact_salvage_matcher_locked(&mut tpl)?
-                        .detect(full_bgr)
-                        .map_err(|e| e.to_string())?
-                };
-                let mut icon_matches = vec![None; MAX_SALVAGE_CELLS_PER_PAGE];
-                if observation.salvage_page_visible()
-                    && let Some(grid) = observation.grid
-                    && grid.cells.iter().any(|cell| cell.present)
-                {
-                    let mut infer = self.infer.lock().unwrap();
-                    let recognizer = self.ensure_item_icon_recognizer_locked(&mut infer)?;
-                    for cell in grid.cells {
-                        if !cell.present {
-                            continue;
-                        }
-                        let icon =
-                            resize_card_for_icon(full_bgr, cell.rect).map_err(|e| e.to_string())?;
-                        icon_matches[cell.index as usize] =
-                            recognizer.recognize_bgr_125(&icon).map_err(|error| {
-                                format!("圣遗物格子 {} 的 ItemV2 识别失败: {error}", cell.index)
-                            })?;
+        with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
+            let observation = {
+                let mut tpl = self.templates.lock().unwrap();
+                self.ensure_artifact_salvage_matcher_locked(&mut tpl)?
+                    .detect_view(full_bgr)
+                    .map_err(|e| e.to_string())?
+            };
+            let mut icon_matches = vec![None; MAX_SALVAGE_CELLS_PER_PAGE];
+            if observation.salvage_page_visible()
+                && let Some(grid) = observation.grid
+                && grid.cells.iter().any(|cell| cell.present)
+            {
+                let mut infer = self.infer.lock().unwrap();
+                let recognizer = self.ensure_item_icon_recognizer_locked(&mut infer)?;
+                for cell in grid.cells {
+                    if !cell.present {
+                        continue;
                     }
+                    let icon = resize_card_for_icon_view(full_bgr, cell.rect)
+                        .map_err(|e| e.to_string())?;
+                    let icon_view = icon.as_image_view().map_err(|e| e.to_string())?;
+                    icon_matches[cell.index as usize] = recognizer
+                        .recognize_bgr_125_view(icon_view)
+                        .map_err(|error| {
+                            format!("圣遗物格子 {} 的 ItemV2 识别失败: {error}", cell.index)
+                        })?;
                 }
-                Ok(ArtifactSalvageStep {
-                    observation,
-                    icon_matches,
-                })
-            })())
+            }
+            Ok(ArtifactSalvageStep {
+                observation,
+                icon_matches,
+            })
         })
-        .map_err(|e| e.to_string())?
     }
 
     pub(crate) fn detect_auto_wood_step(
@@ -361,31 +374,28 @@ impl CvOcrServices {
         is_bgr24: bool,
     ) -> Result<(AutoWoodObservation, bool), String> {
         let started = Instant::now();
-        with_frame_bgr_view(bytes, width, height, is_bgr24, |full_bgr| {
-            Ok((|| -> Result<(AutoWoodObservation, bool), String> {
-                let mut tpl = self.templates.lock().unwrap();
-                let wood = self
-                    .ensure_auto_wood_matcher_locked(&mut tpl)?
-                    .probe(full_bgr)
-                    .map_err(|e| e.to_string())?;
-                let screens = self
-                    .ensure_ui_screens_locked(&mut tpl)?
-                    .probe(full_bgr)
-                    .map_err(|e| e.to_string())?;
-                let gameplay = screens.is_gameplay();
-                self.report_auto_wood_locked(
-                    &mut tpl,
-                    &wood,
-                    &screens,
-                    gameplay,
-                    width,
-                    height,
-                    started.elapsed(),
-                );
-                Ok((wood.observation(width, height), gameplay))
-            })())
+        with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
+            let mut tpl = self.templates.lock().unwrap();
+            let wood = self
+                .ensure_auto_wood_matcher_locked(&mut tpl)?
+                .probe_view(full_bgr)
+                .map_err(|e| e.to_string())?;
+            let screens = self
+                .ensure_ui_screens_locked(&mut tpl)?
+                .probe_view(full_bgr)
+                .map_err(|e| e.to_string())?;
+            let gameplay = screens.is_gameplay();
+            self.report_auto_wood_locked(
+                &mut tpl,
+                &wood,
+                &screens,
+                gameplay,
+                width,
+                height,
+                started.elapsed(),
+            );
+            Ok((wood.observation(width, height), gameplay))
         })
-        .map_err(|e| e.to_string())?
     }
 
     /// Emits the full auto-wood detection result so a failed "必须处于游戏画面"
@@ -485,13 +495,12 @@ impl CvOcrServices {
             .map_err(|e| e.to_string())
         })?;
         let bite_text = (!ocr.text.trim().is_empty()).then_some(ocr.text.as_str());
-        with_frame_bgr_view(bytes, width, height, is_bgr24, |full_bgr| {
+        with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
             let mut tpl = self.templates.lock().unwrap();
-            Ok(self
-                .ensure_fishing_matcher_locked(&mut tpl)
-                .and_then(|m| m.detect(full_bgr, bite_text).map_err(|e| e.to_string())))
+            self.ensure_fishing_matcher_locked(&mut tpl)?
+                .detect_view(full_bgr, bite_text)
+                .map_err(|e| e.to_string())
         })
-        .map_err(|e| e.to_string())?
     }
 
     pub(crate) fn detect_expedition_observation(
@@ -501,13 +510,12 @@ impl CvOcrServices {
         height: u32,
         is_bgr24: bool,
     ) -> Result<ExpeditionObservation, String> {
-        with_frame_bgr_view(bytes, width, height, is_bgr24, |full_bgr| {
+        with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
             let mut tpl = self.templates.lock().unwrap();
-            Ok(self
-                .ensure_expedition_matcher_locked(&mut tpl)
-                .and_then(|m| m.observe(full_bgr).map_err(|e| e.to_string())))
+            self.ensure_expedition_matcher_locked(&mut tpl)?
+                .observe_view(full_bgr)
+                .map_err(|e| e.to_string())
         })
-        .map_err(|e| e.to_string())?
     }
 
     pub(crate) fn detect_expedition_step(
@@ -567,13 +575,12 @@ impl CvOcrServices {
         is_bgr24: bool,
         prefer_right: bool,
     ) -> Result<MiningObservation, String> {
-        let detections = with_frame_bgr_view(bytes, width, height, is_bgr24, |full_bgr| {
+        let detections = with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
             let mut infer = self.infer.lock().unwrap();
-            Ok(self
-                .ensure_mining_detector_locked(&mut infer)
-                .and_then(|d| d.detect_bgr(full_bgr).map_err(|error| error.to_string())))
-        })
-        .map_err(|error| error.to_string())??;
+            self.ensure_mining_detector_locked(&mut infer)?
+                .detect_bgr_view(full_bgr)
+                .map_err(|error| error.to_string())
+        })?;
         let detections = detections
             .into_iter()
             .map(|detection| MiningDetection {
@@ -764,7 +771,7 @@ pub(super) fn character_attribute_details_from_hits(hits: &[OcrHit]) -> Option<C
     parse_character_level_pair(&join_ocr_hits(hits))
 }
 
-pub(super) fn reward_count_from_ocr(result: &OcrResult, prepared: &RewardCountPreparation) -> Option<u32> {
+pub(super) fn reward_count_from_ocr(result: &OcrResult, prepared: &RewardCountPreparationView) -> Option<u32> {
     if result.regions.len() != 1
         || result.regions.iter().any(|region| {
             !region.score.is_finite() || region.score < REWARD_COUNT_MIN_OCR_CONFIDENCE

@@ -6,7 +6,7 @@ use super::layout::{CombatLayout, CombatTemplateMatch, LayoutSource, is_intersec
 use super::matcher::{clipped_roi, require_gray};
 use super::GRASS_DEW_OFFSET;
 
-pub fn grass_dew_white_point_count(image: &Mat, index_rects: &[Rect]) -> Result<usize, CvError> {
+pub(crate) fn grass_dew_white_point_count(image: &Mat, index_rects: &[Rect]) -> Result<usize, CvError> {
     if image.empty() || !matches!(image.channels(), 1 | 3 | 4) || image.depth() != core::CV_8U {
         return Err(CvError::InvalidImage(
             "草露检测需要 8 位 BGR/BGRA/灰度图".into(),
@@ -38,7 +38,7 @@ pub fn grass_dew_white_point_count(image: &Mat, index_rects: &[Rect]) -> Result<
     Ok(count)
 }
 
-pub fn apply_grass_dew_offset(
+pub(crate) fn apply_grass_dew_offset(
     image: &Mat,
     index_rects: &mut [Rect],
     avatar_rois: &mut [Rect],
@@ -118,14 +118,19 @@ fn count_gray_range(image: &Mat, low: u8, high: u8) -> Result<u32, CvError> {
     Ok(core::count_non_zero(&mask)? as u32)
 }
 
-pub fn is_white_rect(image: &Mat) -> Result<bool, CvError> {
+/// 零拷贝视图入口：判断编号框灰度图是否为白色选中态。
+pub fn is_white_rect_view(image: crate::ImageView<'_>) -> Result<bool, CvError> {
+    crate::with_mat_view(image, is_white_rect)
+}
+
+pub(crate) fn is_white_rect(image: &Mat) -> Result<bool, CvError> {
     require_gray(image, "编号框")?;
     let white = count_gray_range(image, 251, 255)?;
     let black_text = count_gray_range(image, 50, 54)?;
     Ok(f64::from(white + black_text) / (image.total() as f64) > 0.35)
 }
 
-pub fn calculate_white_edge_pixels_ratio(image: &Mat) -> Result<f64, CvError> {
+pub(crate) fn calculate_white_edge_pixels_ratio(image: &Mat) -> Result<f64, CvError> {
     require_gray(image, "编号框边缘图")?;
     let (width, height) = (image.cols(), image.rows());
     let total = 2 * (width + height - 2);
@@ -169,7 +174,7 @@ fn unknown_active(method: ActiveMethod, evidence: Vec<ActiveSlotEvidence>) -> Ac
     }
 }
 
-pub fn find_active_index_by_edge_color(images: &[Mat]) -> Result<ActiveDetection, CvError> {
+pub(crate) fn find_active_index_by_edge_color(images: &[Mat]) -> Result<ActiveDetection, CvError> {
     if images.is_empty() || images.len() > 4 {
         return Err(CvError::InvalidImage("边缘识别需要 1..=4 张编号框".into()));
     }
@@ -253,13 +258,14 @@ fn four_image_votes(images: &[Mat]) -> Result<[u8; 4], CvError> {
 
 /// C# voting algorithm, returning a zero-based index. Ties vote for the first
 /// encountered image and all-identical images cast no vote.
-pub fn find_most_different_image(images: &[Mat]) -> Result<Option<usize>, CvError> {
+#[cfg(test)]
+pub(crate) fn find_most_different_image(images: &[Mat]) -> Result<Option<usize>, CvError> {
     Ok(four_image_votes(images)?
         .iter()
         .position(|count| *count >= 3))
 }
 
-pub fn find_active_index_by_color(gray: &Mat, rects: &[Rect]) -> Result<ActiveDetection, CvError> {
+pub(crate) fn find_active_index_by_color(gray: &Mat, rects: &[Rect]) -> Result<ActiveDetection, CvError> {
     require_gray(gray, "当前角色灰度图")?;
     if rects.is_empty() || rects.len() > 4 {
         return Err(CvError::InvalidImage(
@@ -320,7 +326,7 @@ pub fn find_active_index_by_color(gray: &Mat, rects: &[Rect]) -> Result<ActiveDe
     Ok(unknown_active(ActiveMethod::Unknown, evidence))
 }
 
-pub fn active_index_from_arrow_rect(arrow: Rect, index_rects: &[Rect]) -> Option<u8> {
+pub(crate) fn active_index_from_arrow_rect(arrow: Rect, index_rects: &[Rect]) -> Option<u8> {
     if index_rects.is_empty() || index_rects.len() > 4 {
         return None;
     }
@@ -338,7 +344,7 @@ pub fn active_index_from_arrow_rect(arrow: Rect, index_rects: &[Rect]) -> Option
 /// Stateful C#-compatible active check. The first arrow hit returns `-2`; the
 /// second cumulative hit for that slot succeeds. Unknown frames do not reset
 /// arrow counters, matching the approved baseline.
-pub fn check_active_avatar_with_arrow(
+pub(crate) fn check_active_avatar_with_arrow(
     gray: &Mat,
     index_rects: &[Rect],
     arrow: Option<CombatTemplateMatch>,

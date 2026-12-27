@@ -142,7 +142,6 @@ pub enum CoreCommand {
     SetRestoreFocusOnLost(bool),
     SetUiRenderMode(String),
     SetWgcReadbackMode(String),
-    SetOcrBackend(String),
     SetMapZoomWheelIntervalMs(u64),
     SetOpenCvThreads(i32),
     SetEnableESkillClassify(bool),

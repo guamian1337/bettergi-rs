@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bgi-image.workspace = true
 opencv.workspace = true
 bgi-task = { path = "../bgi-task" }
 serde.workspace = true

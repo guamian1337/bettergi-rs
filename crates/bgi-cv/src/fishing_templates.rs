@@ -50,7 +50,16 @@ impl FishingMatcher {
         })
     }
 
-    pub fn detect(
+    /// 零拷贝视图入口：检测钓鱼界面与状态。
+    pub fn detect_view(
+        &self,
+        full: crate::ImageView<'_>,
+        bite_text: Option<&str>,
+    ) -> Result<FishingObservation, CvError> {
+        crate::with_mat_view(full, |m| self.detect(m, bite_text))
+    }
+
+    pub(crate) fn detect(
         &self,
         full_bgr: &Mat,
         bite_text: Option<&str>,

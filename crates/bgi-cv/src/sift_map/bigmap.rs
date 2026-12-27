@@ -172,10 +172,17 @@ impl BigMapSiftMatcher {
     }
 
     /// 极轻量大地图 UI 预检（`< 0.05 ms`）：通过 1080p 缩放坐标下左下齿轮、右上关闭钮 `X`、
+    /// 零拷贝视图入口：检测帧是否包含完整大地图 UI 并返回三处按钮占比。
+    pub fn inspect_bigmap_ui_visible_view(
+        frame: crate::ImageView<'_>,
+    ) -> Result<BigMapUiCheck, CvError> {
+        crate::with_mat_view(frame, |m| Ok(Self::inspect_bigmap_ui_visible(m)))
+    }
+
     /// 检测帧是否包含完整大地图 UI，并返回三处固定米白按钮实测像素占比。
     ///
     /// 对单通道灰度测试图、小图、非 16:9 裁剪图或 ROI 越界默认放行 (`visible: true`，占比记 `-1.0`)。
-    pub fn inspect_bigmap_ui_visible(frame_bgr: &Mat) -> BigMapUiCheck {
+    pub(crate) fn inspect_bigmap_ui_visible(frame_bgr: &Mat) -> BigMapUiCheck {
         let bypass = BigMapUiCheck {
             visible: true,
             bl_gear: -1.0,
@@ -263,7 +270,8 @@ impl BigMapSiftMatcher {
     /// 右下切区钮三处固定米白按钮像素占比，拦截主世界误入帧与右侧地区抽屉展开帧。
     ///
     /// 对单通道灰度测试图或非 16:9 裁剪测试图默认放行 (`true`)，避免影响离线单测。
-    pub fn is_bigmap_ui_visible(frame_bgr: &Mat) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_bigmap_ui_visible(frame_bgr: &Mat) -> bool {
         Self::inspect_bigmap_ui_visible(frame_bgr).visible
     }
 
@@ -426,8 +434,24 @@ impl BigMapSiftMatcher {
         })
     }
 
+    /// 零拷贝视图入口：执行大地图 SIFT 定位并返回视口范围。
+    pub fn locate_big_map_rect_view(
+        &mut self,
+        frame: crate::ImageView<'_>,
+    ) -> Result<BigMapRectMatch, CvError> {
+        crate::with_mat_view(frame, |m| self.locate_big_map_rect(m))
+    }
+
+    /// 零拷贝视图入口：执行大地图 SIFT 定位并返回中心坐标与内点数。
+    pub fn locate_big_map_view(
+        &mut self,
+        frame: crate::ImageView<'_>,
+    ) -> Result<(f32, f32, usize), CvError> {
+        crate::with_mat_view(frame, |m| self.locate_big_map(m))
+    }
+
     /// Big-map SIFT match with projected viewport bounds in Genshin world coordinates.
-    pub fn locate_big_map_rect(
+    pub(crate) fn locate_big_map_rect(
         &mut self,
         frame_bgr_or_gray: &Mat,
     ) -> Result<BigMapRectMatch, CvError> {
@@ -539,7 +563,7 @@ impl BigMapSiftMatcher {
     }
 
     /// Locates big-map screenshot (grayscale or BGR) and returns `(game_x, game_y)` plus `inliers`.
-    pub fn locate_big_map(
+    pub(crate) fn locate_big_map(
         &mut self,
         frame_bgr_or_gray: &Mat,
     ) -> Result<(f32, f32, usize), CvError> {

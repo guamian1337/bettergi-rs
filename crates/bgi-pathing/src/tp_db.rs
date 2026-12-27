@@ -243,6 +243,46 @@ pub fn infer_teyvat_country(x: f32, y: f32) -> Option<(&'static str, f32)> {
     Some((name, best_d2.sqrt()))
 }
 
+/// 查找 `max_dist` 范围内距离 `(x, y)` 最近的官方提瓦特传送点坐标 `(tx, ty, dist)`。
+/// 仅在点击未命中传送确认面板（如坐标写偏弹出自定义标记面板）时按需调用，正常路径零开销。
+pub fn nearest_teyvat_tp_point(x: f64, y: f64, max_dist: f64) -> Option<(f64, f64, f64)> {
+    let mut best_d2 = max_dist * max_dist;
+    let mut best: Option<(f64, f64)> = None;
+    for &(px, py, _) in TEYVAT_TP_POINTS {
+        let dx = x - px as f64;
+        let dy = y - py as f64;
+        let d2 = dx * dx + dy * dy;
+        if d2 <= best_d2 {
+            best_d2 = d2;
+            best = Some((px as f64, py as f64));
+        }
+    }
+    best.map(|(px, py)| (px, py, best_d2.sqrt()))
+}
+
+/// 返回 `(x, y)` 处官方锚点的最近邻间距（用于判断目标是否位于密集城区）。
+/// 若 `(x, y)` 与最近点距离 `< 30`（视为锚点本身），返回第二近点的距离；否则返回最近点距离。
+pub fn nearest_neighbor_teyvat_tp_dist(x: f64, y: f64) -> f64 {
+    let mut best1 = f64::INFINITY;
+    let mut best2 = f64::INFINITY;
+    for &(px, py, _) in TEYVAT_TP_POINTS {
+        let dx = x - px as f64;
+        let dy = y - py as f64;
+        let d2 = dx * dx + dy * dy;
+        if d2 < best1 {
+            best2 = best1;
+            best1 = d2;
+        } else if d2 < best2 {
+            best2 = d2;
+        }
+    }
+    if best1 < 30.0 * 30.0 {
+        best2.sqrt()
+    } else {
+        best1.sqrt()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

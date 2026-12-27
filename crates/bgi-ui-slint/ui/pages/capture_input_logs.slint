@@ -226,8 +226,8 @@ export component CapturePage inherits VerticalLayout {
 
             BgiCollapsibleCard {
                 alt: true;
-                title: @tr("高级调试：帧录制与压测");
-                subtitle: @tr("仅用于排查抓图性能或异常画面，普通玩家无需调整。");
+                title: @tr("高级调试：AV1 录制与回放");
+                subtitle: @tr("通过外部 ffmpeg (CPU libsvtav1) 将抓帧保存为 AV1 MP4 与时间戳 sidecar，供回放测试。");
                 expanded: false;
                 BgiToggleRow {
                     max-width: 560px;
@@ -243,13 +243,13 @@ export component CapturePage inherits VerticalLayout {
                         horizontal-stretch: 1;
                         preferred-width: 0px;
                         min-width: 0px;
-                        label: @tr("录制目录");
+                        label: @tr("录制路径");
                         label-width: 58px;
                         text <=> CaptureStore.record-dir-draft;
-                        placeholder: @tr("输入帧录制或回放目录路径…");
+                        placeholder: @tr("留空默认 log/replay/*.mp4，或填写 .mp4/目录路径…");
                     }
                     BgiButton {
-                        label: CaptureStore.frame-recording ? @tr("停止录制") : @tr("录制帧");
+                        label: CaptureStore.frame-recording ? @tr("停止录制") : @tr("录制 AV1");
                         variant: CaptureStore.frame-recording ? ButtonVariant.danger : ButtonVariant.subtle;
                         enabled: !CaptureStore.frame-replaying;
                         compact: true;
@@ -257,7 +257,7 @@ export component CapturePage inherits VerticalLayout {
                         clicked => { CaptureStore.toggle-frame-recording(); }
                     }
                     BgiButton {
-                        label: CaptureStore.frame-replaying ? @tr("停止回放") : @tr("回放帧");
+                        label: CaptureStore.frame-replaying ? @tr("停止回放") : @tr("回放 MP4");
                         variant: CaptureStore.frame-replaying ? ButtonVariant.danger : ButtonVariant.subtle;
                         enabled: !CaptureStore.frame-recording;
                         compact: true;
@@ -269,22 +269,22 @@ export component CapturePage inherits VerticalLayout {
                     spacing: 8px;
                     BgiInputRow {
                         max-width: 480px;
-                        label: @tr("录制目录");
+                        label: @tr("录制路径");
                         label-width: 58px;
                         text <=> CaptureStore.record-dir-draft;
-                        placeholder: @tr("输入帧录制或回放目录路径…");
+                        placeholder: @tr("留空默认 log/replay/*.mp4，或填写 .mp4/目录路径…");
                     }
                     HorizontalLayout {
                         spacing: 8px;
                         BgiButton {
-                            label: CaptureStore.frame-recording ? @tr("停止录制") : @tr("录制帧");
+                            label: CaptureStore.frame-recording ? @tr("停止录制") : @tr("录制 AV1");
                             variant: CaptureStore.frame-recording ? ButtonVariant.danger : ButtonVariant.subtle;
                             enabled: !CaptureStore.frame-replaying;
                             compact: true;
                             clicked => { CaptureStore.toggle-frame-recording(); }
                         }
                         BgiButton {
-                            label: CaptureStore.frame-replaying ? @tr("停止回放") : @tr("回放帧");
+                            label: CaptureStore.frame-replaying ? @tr("停止回放") : @tr("回放 MP4");
                             variant: CaptureStore.frame-replaying ? ButtonVariant.danger : ButtonVariant.subtle;
                             enabled: !CaptureStore.frame-recording;
                             compact: true;

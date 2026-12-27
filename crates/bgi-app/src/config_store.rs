@@ -247,6 +247,12 @@ pub fn load_config(path: &Path) -> Result<CoreConfig, String> {
         .task_limits
         .validate()
         .map_err(|error| format!("配置文件任务限制无效: {error}"))?;
+    if let Some(old_backend) = config.normalize_ocr_backend() {
+        tracing::warn!(
+            old_backend = %old_backend,
+            "OCR 推理后端已移除 OpenCV DNN，已将旧配置 ocr_backend={old_backend:?} 归一化为 \"ort\""
+        );
+    }
     config.normalize_one_dragon_profiles();
     Ok(config)
 }

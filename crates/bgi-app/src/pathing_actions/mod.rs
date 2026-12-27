@@ -63,14 +63,14 @@ pub(super) fn cancelled(host: &CorePathingHost) -> bool {
 /// 通用模板探测（assets/index.json `ui.*` 模板，灰度匹配 0.8 阈值）。
 pub(super) fn find_template(
     host: &mut CorePathingHost,
-    frame: &opencv::core::Mat,
+    frame: &bgi_cv::CvImage,
     template_id: &str,
 ) -> Result<Option<(i32, i32, f64)>, String> {
     let guard = &host.cv_ocr;
     guard.find_template_step(frame, template_id, 0.8)
 }
 
-pub(super) fn frame_or_none(host: &mut CorePathingHost) -> Option<opencv::core::Mat> {
+pub(super) fn frame_or_none(host: &mut CorePathingHost) -> Option<bgi_cv::CvImage> {
     host.capture_bgr_frame().ok()
 }
 

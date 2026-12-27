@@ -1,18 +1,63 @@
+#[cfg(not(test))]
+use std::collections::HashMap;
+#[cfg(not(test))]
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bgi_control::LogLevel;
 
+/// 会话级右侧地区抽屉按钮坐标缓存（key = `(width, height, display_name)`）。
+/// 实测跨账号 8 大国与子地图位置偏差 < 10px，命中时可跳过 129ms OCR。
+#[cfg(not(test))]
+fn drawer_coord_cache() -> &'static Mutex<HashMap<(u32, u32, String), (i32, i32)>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u32, u32, String), (i32, i32)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_drawer_coord(width: u32, height: u32, display_name: &str) -> Option<(i32, i32)> {
+    #[cfg(test)]
+    {
+        let _ = (width, height, display_name);
+        return None;
+    }
+    #[cfg(not(test))]
+    drawer_coord_cache()
+        .lock()
+        .ok()?
+        .get(&(width, height, display_name.to_string()))
+        .copied()
+}
+
+fn store_drawer_coord(width: u32, height: u32, display_name: &str, pos: (i32, i32)) {
+    #[cfg(not(test))]
+    if let Ok(mut guard) = drawer_coord_cache().lock() {
+        guard.insert((width, height, display_name.to_string()), pos);
+    }
+    #[cfg(test)]
+    let _ = (width, height, display_name, pos);
+}
+
+fn evict_drawer_coord(width: u32, height: u32, display_name: &str) {
+    #[cfg(not(test))]
+    if let Ok(mut guard) = drawer_coord_cache().lock() {
+        guard.remove(&(width, height, display_name.to_string()));
+    }
+    #[cfg(test)]
+    let _ = (width, height, display_name);
+}
+
 use crate::planner::{
-    CountryAnchor, compute_bigmap_drag_avoiding_icons, distance_2d, estimate_bigmap_zoom_level,
-    evaluate_country_switch, is_bigmap_click_in_safe_zone, is_teyvat_map,
-    normalize_region_ocr_text, predict_post_zoom_click, project_bigmap_click,
-    should_switch_country, submap_switch_aliases,
+    CountryAnchor, DragGainTracker, compute_bigmap_drag_avoiding_icons_with_gain, distance_2d,
+    estimate_bigmap_zoom_level, evaluate_country_switch, is_bigmap_click_in_safe_zone,
+    is_teyvat_map, normalize_region_ocr_text, predict_post_zoom_click, project_bigmap_click,
+    recommended_bigmap_click_zoom, should_switch_country, should_zoom_out_for_pan_linf,
+    submap_switch_aliases,
 };
 
 use super::{
     BIGMAP_CLICK_MAX_ZOOM, BIGMAP_CLICK_TARGET_ZOOM, BIGMAP_MAX_WHEEL_BATCH,
     BIGMAP_ZOOM_OUT_TARGET_ZOOM, BIGMAP_ZOOM_PER_NOTCH, BigMapObservation, PathingHost, VK_ESCAPE,
-    VK_M,
+    VK_F, VK_M,
 };
 
 /// 1080p 实测左侧缩放滑块中心 X（菱形与 +/- 按钮均对齐 x=47.5，对齐截图实测）。
@@ -82,11 +127,15 @@ impl TpTask {
         let open_ms = open_started.elapsed().as_millis();
 
         let nav_started = Instant::now();
-        if let Err(err) = Self::select_and_confirm_teleport(host, bigmap, tp_x, tp_y) {
-            host.key_tap(VK_ESCAPE, 40);
-            host.sleep_ms(300);
-            return Err(err);
-        }
+        let (arrive_x, arrive_y) =
+            match Self::select_and_confirm_teleport(host, bigmap, tp_x, tp_y) {
+                Ok(target) => target,
+                Err(err) => {
+                    host.key_tap(VK_ESCAPE, 40);
+                    host.sleep_ms(300);
+                    return Err(err);
+                }
+            };
         let nav_ms = nav_started.elapsed().as_millis();
 
         // Wait briefly for the teleport transition/loading screen to begin so we do not
@@ -95,21 +144,25 @@ impl TpTask {
         host.reset_minimap_prev_pos();
 
         let started = Instant::now();
+        let mut saw_loading = false;
+        let mut in_world_streak = 0u32;
+        let mut bigmap_verify_attempts = 0u32;
         while started.elapsed() < Duration::from_secs(25) {
             if host.is_cancelled() {
                 return Err("已取消".to_string());
             }
-            if let Ok(Some(obs)) = host.capture_minimap(Some((tp_x as f32, tp_y as f32))) {
-                let arrived_dist = distance_2d(obs.game_x as f64, obs.game_y as f64, tp_x, tp_y);
+            if let Ok(Some(obs)) = host.capture_minimap_local_only((arrive_x as f32, arrive_y as f32)) {
+                let arrived_dist =
+                    distance_2d(obs.game_x as f64, obs.game_y as f64, arrive_x, arrive_y);
                 if obs.confidence >= 0.72 && arrived_dist <= 160.0 {
                     host.set_minimap_prev_pos(obs.game_x, obs.game_y);
-                    host.sleep_ms(600);
+                    host.sleep_ms(250);
                     let load_ms = started.elapsed().as_millis();
                     let total_ms = total_started.elapsed().as_millis();
                     host.on_log(
                         LogLevel::Info,
                         format!(
-                            "TpTask: 传送完成 pos=({:.1}, {:.1}) -> target=({tp_x:.1}, {tp_y:.1}) 耗时={total_ms}ms (开图={open_ms}ms 寻点确认={nav_ms}ms 加载={load_ms}ms)",
+                            "TpTask: 传送完成 pos=({:.1}, {:.1}) -> target=({arrive_x:.1}, {arrive_y:.1}) 耗时={total_ms}ms (开图={open_ms}ms 寻点确认={nav_ms}ms 加载={load_ms}ms)",
                             obs.game_x, obs.game_y
                         ),
                     );
@@ -124,7 +177,62 @@ impl TpTask {
                 );
                 host.reset_minimap_prev_pos();
             }
-            host.sleep_ms(350);
+
+            // 针对空之神殿等大面积空白/灰雾导致小地图 SIFT 特征稀疏的场景：
+            // 检测到已离开加载屏并稳定回到大世界（派蒙菜单可见）后，用大地图 SIFT 兜底核实到达。
+            if bigmap_verify_attempts < 2 {
+                match host.detect_loading() {
+                    Ok(true) => {
+                        saw_loading = true;
+                        in_world_streak = 0;
+                    }
+                    Ok(false) => {
+                        in_world_streak = in_world_streak.saturating_add(1);
+                    }
+                    Err(_) => {}
+                }
+                let ready_for_bigmap = in_world_streak >= 6
+                    && (saw_loading || started.elapsed() >= Duration::from_secs(7));
+                if ready_for_bigmap {
+                    bigmap_verify_attempts += 1;
+                    in_world_streak = 0;
+                    let (verified, _retried) = Self::open_bigmap_with_m_retry(host)?;
+                    if verified.is_some() || !matches!(host.detect_loading(), Ok(false)) {
+                        host.key_tap(VK_ESCAPE, 40);
+                        host.sleep_ms(180);
+                    }
+                    if let Some(bm) = verified {
+                        let cx = ((bm.projection.game_tl_x + bm.projection.game_br_x) * 0.5) as f64;
+                        let cy = ((bm.projection.game_tl_y + bm.projection.game_br_y) * 0.5) as f64;
+                        let dist = distance_2d(cx, cy, arrive_x, arrive_y);
+                        if dist <= 320.0 {
+                            let load_ms = started.elapsed().as_millis();
+                            let total_ms = total_started.elapsed().as_millis();
+                            host.on_log(
+                                LogLevel::Info,
+                                format!(
+                                    "TpTask: 传送完成（小地图特征稀疏，已通过大地图核实）pos=({cx:.1}, {cy:.1}) -> target=({arrive_x:.1}, {arrive_y:.1}) dist={dist:.1} inliers={} 耗时={total_ms}ms (开图={open_ms}ms 寻点确认={nav_ms}ms 加载={load_ms}ms)",
+                                    bm.inliers
+                                ),
+                            );
+                            return Ok(());
+                        }
+                        host.on_log(
+                            LogLevel::Warn,
+                            format!(
+                                "TpTask: 大地图兜底核实距离过远 pos=({cx:.1}, {cy:.1}) target=({arrive_x:.1}, {arrive_y:.1}) dist={dist:.1}，继续等待加载"
+                            ),
+                        );
+                    } else {
+                        host.on_log(
+                            LogLevel::Warn,
+                            "TpTask: 小地图未命中且大地图兜底核实失败，继续等待加载".to_string(),
+                        );
+                    }
+                }
+            }
+
+            host.sleep_ms(120);
         }
 
         Err("TpTask: 等待传送加载回到大世界超时 (25s)".to_string())
@@ -186,8 +294,10 @@ impl TpTask {
             host.mouse_drag_client_raw(x1, y1, x2, y2, 6, 6, 30);
             host.sleep_ms(delay_ms);
             let after_opt = host.capture_bigmap()?;
+            // 实测 p32520：沙漠低纹理区域缩放到 2.45 后可能只有 7~11 个 RANSAC 内点，但投影误差仅 ~1px；
+            // 只要过了 SIFT 最小内点阈值 (>=7) 且缩放确实变化 (>=0.15)，绝不能误判成「滑块未生效」而盲补 +36 滚轮顶到 zoom=1.0。
             if let Some(after) = &after_opt
-                && after.inliers >= 12
+                && after.inliers >= 7
                 && (estimate_bigmap_zoom_level(&after.projection) - cur_zoom).abs() >= 0.15
             {
                 return Ok(after_opt);
@@ -207,11 +317,12 @@ impl TpTask {
         mut bigmap: BigMapObservation,
         tp_x: f64,
         tp_y: f64,
-    ) -> Result<(), String> {
+    ) -> Result<(f64, f64), String> {
         let cur_x = ((bigmap.projection.game_tl_x + bigmap.projection.game_br_x) * 0.5) as f64;
         let cur_y = ((bigmap.projection.game_tl_y + bigmap.projection.game_br_y) * 0.5) as f64;
         let cur_zoom = estimate_bigmap_zoom_level(&bigmap.projection);
         let is_teyvat = is_teyvat_map(host.active_map_name());
+        let target_click_zoom = recommended_bigmap_click_zoom(tp_x, tp_y, is_teyvat);
         let already_visible = project_bigmap_click(&bigmap.projection, tp_x, tp_y)
             .is_some_and(|(cx, cy)| {
                 is_bigmap_click_in_safe_zone(
@@ -281,6 +392,7 @@ impl TpTask {
         let mut last_drag_start: Option<(f32, f32)> = None;
         let mut failed_drag_starts: Vec<(f32, f32)> = Vec::new();
         let mut recovery_reanchored = false;
+        let mut gain_tracker = DragGainTracker::default();
 
         for step in 0..22 {
             if host.is_cancelled() {
@@ -298,17 +410,26 @@ impl TpTask {
             let in_safe_zone = is_bigmap_click_in_safe_zone(cx, cy, w, h);
             if in_safe_zone {
                 if est_zoom > BIGMAP_CLICK_MAX_ZOOM && zoom_ins < 4 {
-                    let (pred_x, pred_y) =
-                        predict_post_zoom_click(cx, cy, w, h, est_zoom, BIGMAP_CLICK_TARGET_ZOOM);
-                    if is_bigmap_click_in_safe_zone(pred_x, pred_y, w, h) {
-                        let notches = ((est_zoom - BIGMAP_CLICK_TARGET_ZOOM)
-                            / BIGMAP_ZOOM_PER_NOTCH)
+                    // 跨步最优：极稀疏区直接放大至 3.4（面积较 3.2 再 +13%）；中稀疏区 3.2；密集区优先 2.4，出界时退回 3.2。
+                    let candidates: &[f32] = if target_click_zoom >= 3.35 {
+                        &[3.4, 3.2]
+                    } else if target_click_zoom >= 3.0 {
+                        &[3.2]
+                    } else {
+                        &[BIGMAP_CLICK_TARGET_ZOOM, 3.2]
+                    };
+                    let target_zoom = candidates.iter().copied().find(|&tz| {
+                        let (px, py) = predict_post_zoom_click(cx, cy, w, h, est_zoom, tz);
+                        is_bigmap_click_in_safe_zone(px, py, w, h)
+                    });
+                    if let Some(tz) = target_zoom {
+                        let notches = ((est_zoom - tz) / BIGMAP_ZOOM_PER_NOTCH)
                             .round()
                             .clamp(2.0, BIGMAP_MAX_WHEEL_BATCH) as i32;
                         host.on_log(
                             LogLevel::Info,
                             format!(
-                                "TpTask: 当前大地图过小 (zoom≈{est_zoom:.2} > {BIGMAP_CLICK_MAX_ZOOM:.1})，滚轮放大 (+{notches}) 后再点击"
+                                "TpTask: 当前大地图过小 (zoom≈{est_zoom:.2} > {BIGMAP_CLICK_MAX_ZOOM:.1})，缩放至 {tz:.1} (+{notches}) 后点击"
                             ),
                         );
                         zoom_ins += 1;
@@ -318,15 +439,15 @@ impl TpTask {
                             w,
                             h,
                             est_zoom,
-                            BIGMAP_CLICK_TARGET_ZOOM,
+                            tz,
                             notches,
-                            240,
+                            170,
                         )? {
-                            Some(bm) if bm.inliers >= 12 => bm,
+                            Some(bm) if bm.inliers >= 7 => bm,
                             _ => {
                                 zoom_ins = 4;
-                                match Self::capture_bigmap_after_zoom(host, w, h, -3, 240)? {
-                                    Some(bm) if bm.inliers >= 12 => bm,
+                                match Self::capture_bigmap_after_zoom(host, w, h, -15, 240)? {
+                                    Some(bm) if bm.inliers >= 7 => bm,
                                     _ => {
                                         return Err("滚轮放大后大地图 SIFT 定位失效".to_string());
                                     }
@@ -335,10 +456,12 @@ impl TpTask {
                         };
                         continue;
                     }
+                    let (pred_x, pred_y) =
+                        predict_post_zoom_click(cx, cy, w, h, est_zoom, 3.2);
                     host.on_log(
                         LogLevel::Debug,
                         format!(
-                            "TpTask: 目标 ({cx:.0}, {cy:.0}) 放大后可能出界 ({pred_x:.0}, {pred_y:.0})，先向中心拖动"
+                            "TpTask: 目标 ({cx:.0}, {cy:.0}) 放大至 3.2 后仍可能出界 ({pred_x:.0}, {pred_y:.0})，先向中心拖动"
                         ),
                     );
                 } else {
@@ -350,19 +473,23 @@ impl TpTask {
                         ),
                     );
                     host.mouse_left_click_client(cx.round() as i32, cy.round() as i32);
-                    host.sleep_ms(450);
                     selected_click = Some((cx, cy));
                     break;
                 }
             }
 
-            let off_dist = ((cx - w as f32 * 0.5).powi(2) + (cy - h as f32 * 0.5).powi(2)).sqrt();
-            let max_dim = w.max(h) as f32;
+            let cur_x = ((bigmap.projection.game_tl_x + bigmap.projection.game_br_x) * 0.5) as f64;
+            let cur_y = ((bigmap.projection.game_tl_y + bigmap.projection.game_br_y) * 0.5) as f64;
             let should_zoom_out_for_pan = !in_safe_zone
                 && zoom_outs < 4
-                && est_zoom < BIGMAP_ZOOM_OUT_TARGET_ZOOM - 0.15
-                && (off_dist > max_dim * 1.15 || (est_zoom < 3.6 && off_dist > max_dim * 0.65));
+                && should_zoom_out_for_pan_linf(
+                    tp_x - cur_x,
+                    tp_y - cur_y,
+                    est_zoom,
+                    target_click_zoom,
+                );
             if should_zoom_out_for_pan {
+                let off_dist = ((cx - w as f32 * 0.5).powi(2) + (cy - h as f32 * 0.5).powi(2)).sqrt();
                 let notches = -(((BIGMAP_ZOOM_OUT_TARGET_ZOOM - est_zoom) / BIGMAP_ZOOM_PER_NOTCH)
                     .ceil()
                     .clamp(5.0, BIGMAP_MAX_WHEEL_BATCH) as i32);
@@ -371,7 +498,7 @@ impl TpTask {
                 host.on_log(
                     LogLevel::Debug,
                     format!(
-                        "TpTask: 目标偏离屏外较远 ({off_dist:.0}px, zoom≈{est_zoom:.2})，缩小大地图 -> {BIGMAP_ZOOM_OUT_TARGET_ZOOM:.1} ({notches}, {zoom_outs}/4)"
+                        "TpTask: L∞ 最优判定缩小更省时 ({off_dist:.0}px, zoom≈{est_zoom:.2} -> {BIGMAP_ZOOM_OUT_TARGET_ZOOM:.1}, {zoom_outs}/4)"
                     ),
                 );
                 if let Some(bm) = Self::capture_bigmap_after_zoom_to(
@@ -381,17 +508,26 @@ impl TpTask {
                     est_zoom,
                     BIGMAP_ZOOM_OUT_TARGET_ZOOM,
                     notches,
-                    240,
+                    170,
                 )?
                     && bm.inliers >= 12
                 {
+                    let after_zoom = estimate_bigmap_zoom_level(&bm.projection);
                     bigmap = bm;
-                    continue;
+                    // 若滑块与滚轮回退均未改变缩放（如 p14004 连续 4 次停在 3.25），立即停止重试避免白耗 4s。
+                    if (after_zoom - est_zoom).abs() < 0.15 {
+                        zoom_outs = 4;
+                        host.on_log(
+                            LogLevel::Warn,
+                            format!(
+                                "TpTask: 滑块与滚轮缩小均未生效 (zoom≈{after_zoom:.2})，跳过剩余缩小重试"
+                            ),
+                        );
+                    } else {
+                        continue;
+                    }
                 }
             }
-
-            let cur_x = ((bigmap.projection.game_tl_x + bigmap.projection.game_br_x) * 0.5) as f64;
-            let cur_y = ((bigmap.projection.game_tl_y + bigmap.projection.game_br_y) * 0.5) as f64;
             if let Some((px, py)) = last_center {
                 let moved = distance_2d(px, py, cur_x, cur_y);
                 if moved < 25.0 {
@@ -426,13 +562,14 @@ impl TpTask {
             } else {
                 (0.0, 0.0)
             };
-            let drag = compute_bigmap_drag_avoiding_icons(
+            let drag = compute_bigmap_drag_avoiding_icons_with_gain(
                 cx,
                 cy,
                 &bigmap.projection,
                 is_teyvat,
                 stall_offset,
                 &failed_drag_starts,
+                Some(gain_tracker.compensated_gain_for_zoom(est_zoom)),
             );
             let (x1, y1, x2, y2) = (drag.x1, drag.y1, drag.x2, drag.y2);
             last_drag_start = Some((x1 as f32, y1 as f32));
@@ -454,11 +591,37 @@ impl TpTask {
                     bigmap.inliers
                 ),
             );
-            host.mouse_drag_client(x1, y1, x2, y2);
-            host.sleep_ms(320);
+            let drag_dist = (((x2 - x1) as f64).powi(2) + ((y2 - y1) as f64).powi(2)).sqrt();
+            // 实测 p16660：(dist/90, 8ms, hold=40ms) 在 zoom≈6 下偶发触发原神大地图惯性甩飞（最高 4.28x，飞出 10580 单位）。
+            // 将松键前驻留提至 80ms（30fps 下 >= 2.4 帧静止）并略微放缓步频至 10ms，消除惯性过冲与丢步。
+            let drag_steps = ((drag_dist / 80.0).ceil() as u32).clamp(6, 16);
+            host.mouse_drag_client_raw(x1, y1, x2, y2, drag_steps, 10, 80);
+            host.sleep_ms(200);
 
+            let before_zoom = est_zoom;
+            let before_center = (cur_x, cur_y);
             bigmap = match host.capture_bigmap()? {
-                Some(bm) if bm.inliers >= 12 => bm,
+                Some(bm) if bm.inliers >= 12 => {
+                    let after_zoom = estimate_bigmap_zoom_level(&bm.projection);
+                    let after_x = ((bm.projection.game_tl_x + bm.projection.game_br_x) * 0.5) as f64;
+                    let after_y = ((bm.projection.game_tl_y + bm.projection.game_br_y) * 0.5) as f64;
+                    let span_x = (bm.projection.game_tl_x - bm.projection.game_br_x).abs() as f64;
+                    if (after_zoom - before_zoom).abs() <= 0.25 && span_x > 10.0 {
+                        let moved_px = distance_2d(before_center.0, before_center.1, after_x, after_y)
+                            * (bm.projection.frame_width.max(1) as f64 / span_x);
+                        if let Some(updated_gain) = gain_tracker.observe(before_zoom, drag_dist, moved_px) {
+                            host.on_log(
+                                LogLevel::Debug,
+                                format!(
+                                    "TpTask: 更新拖拽增益 EMA (zoom≈{before_zoom:.2}, eff={:.3} -> {:.3})",
+                                    moved_px / drag_dist.max(1.0),
+                                    updated_gain
+                                ),
+                            );
+                        }
+                    }
+                    bm
+                }
                 _ => {
                     last_center = None;
                     host.sleep_ms(250);
@@ -499,7 +662,7 @@ impl TpTask {
                                         rz,
                                         BIGMAP_ZOOM_OUT_TARGET_ZOOM,
                                         -12,
-                                        260,
+                                        170,
                                     )?
                                     && zoomed.inliers >= 12
                                 {
@@ -529,91 +692,192 @@ impl TpTask {
             return Err(format!("拖拽超过上限仍未接近传送点 ({tp_x:.1}, {tp_y:.1})"));
         };
 
-        let first_outcome = Self::confirm_teleport_panel(host)?;
+        let first_outcome = Self::wait_and_confirm_teleport_panel(host)?;
         if first_outcome == ConfirmPanelOutcome::Confirmed {
-            return Ok(());
+            return Ok((tp_x, tp_y));
         }
 
-        // First click missed the teleport button — close accidental pin popup if present,
-        // then retry click once and fallback to slight zoom-in + re-locate + click.
+        // 统一的重试状态机：
+        // 1. 恢复完整大地图 UI（闭环等待 AddPinPopup 关闭；若陷入无面板半选中态，点空白解除而非调用 ensure_bigmap_open 误切地区）。
+        // 2. 优先级：切回地表图层 -> 按需吸附最近官方锚点 -> 轻微放大 (+3) 重试一次 -> 退出。
+        // 3. 唯一点击出口严格受 `is_bigmap_click_in_safe_zone` 守卫，从结构上杜绝屏幕外盲点。
         let w = bigmap.projection.frame_width;
         let h = bigmap.projection.frame_height;
-        let mut retry_x = click_x;
-        let mut retry_y = click_y - 6.0;
-        if first_outcome == ConfirmPanelOutcome::AddPinPopup {
-            host.on_log(
-                LogLevel::Warn,
-                format!(
-                    "TpTask: 首次点击 ({:.0}, {:.0}) 误触空地弹出标记面板，关闭面板后重新定位点击",
-                    click_x, click_y
-                ),
-            );
-            host.key_tap(VK_ESCAPE, 40);
-            host.sleep_ms(260);
-            let recovered_bm = match host.capture_bigmap()? {
-                Some(bm) if bm.inliers >= 12 => Some(bm),
-                _ => match Self::ensure_bigmap_open(host, tp_x, tp_y) {
-                    Ok(bm) => Some(bm),
-                    Err(err) => {
-                        host.on_log(
-                            LogLevel::Warn,
-                            format!("TpTask: 误触标记面板后重新打开大地图失败: {err}"),
-                        );
-                        None
-                    }
-                },
-            };
-            if let Some(bm) = recovered_bm
-                && let Some((rx, ry)) = project_bigmap_click(&bm.projection, tp_x, tp_y)
-            {
-                retry_x = rx;
-                retry_y = ry;
+        let mut current_bm: BigMapObservation;
+        let mut effective_tp = (tp_x, tp_y);
+        let mut last_outcome = first_outcome;
+        let mut last_click = (click_x, click_y);
+        let mut switched_to_ground = false;
+        let mut snapped_nearest = false;
+        let mut tried_zoom_in = false;
+        let mut consecutive_add_pin = usize::from(first_outcome == ConfirmPanelOutcome::AddPinPopup);
+
+        for _retry in 0..4 {
+            if host.is_cancelled() {
+                return Err("已取消".to_string());
             }
-        } else {
-            host.on_log(
-                LogLevel::Warn,
-                format!(
-                    "TpTask: 首次点击 ({:.0}, {:.0}) 未识别到传送确认按钮，重试点击一次",
-                    click_x, click_y
-                ),
-            );
-        }
-        host.mouse_left_click_client(retry_x.round() as i32, retry_y.round() as i32);
-        host.sleep_ms(450);
-        let second_outcome = Self::confirm_teleport_panel(host)?;
-        if second_outcome == ConfirmPanelOutcome::Confirmed {
-            return Ok(());
-        }
-        if second_outcome == ConfirmPanelOutcome::AddPinPopup {
-            host.key_tap(VK_ESCAPE, 40);
-            host.sleep_ms(260);
-            if !matches!(host.capture_bigmap()?, Some(bm) if bm.inliers >= 12)
-                && let Err(err) = Self::ensure_bigmap_open(host, tp_x, tp_y)
-            {
+            if last_outcome == ConfirmPanelOutcome::AddPinPopup {
                 host.on_log(
                     LogLevel::Warn,
-                    format!("TpTask: 二次误触标记面板后重新打开大地图失败: {err}"),
+                    format!(
+                        "TpTask: 点击 ({:.0}, {:.0}) 误触空地弹出标记面板，关闭面板并恢复大地图 UI",
+                        last_click.0, last_click.1
+                    ),
+                );
+                host.key_tap(VK_ESCAPE, 40);
+            } else {
+                host.on_log(
+                    LogLevel::Warn,
+                    format!(
+                        "TpTask: 点击 ({:.0}, {:.0}) 未识别到传送确认按钮，检查分层与兜底重试",
+                        last_click.0, last_click.1
+                    ),
                 );
             }
-        }
 
-        host.on_log(
-            LogLevel::Warn,
-            "TpTask: 重试点击仍未命中传送面板，尝试轻微放大 (+3) 后重新定位点击".to_string(),
-        );
-        if let Some(bm) = Self::capture_bigmap_after_zoom(host, w, h, 3, 240)?
-            && bm.inliers >= 12
-            && let Some((rx, ry)) = project_bigmap_click(&bm.projection, tp_x, tp_y)
-        {
+            if let Some(bm) = Self::recover_clean_bigmap(
+                host,
+                w,
+                h,
+                last_outcome == ConfirmPanelOutcome::AddPinPopup,
+            )? {
+                current_bm = bm;
+            } else {
+                host.key_tap(VK_ESCAPE, 40);
+                return Err("TpTask: 大地图 UI 未恢复，中止重试避免误切地区".to_string());
+            }
+
+            if !switched_to_ground && Self::switch_to_ground_map_layer_if_needed(host)? {
+                switched_to_ground = true;
+                consecutive_add_pin = 0;
+                host.on_log(
+                    LogLevel::Info,
+                    "TpTask: 已从地下/分层视图切回地表图层，重新定位目标锚点".to_string(),
+                );
+                host.sleep_ms(280);
+                if let Some(bm) = host.capture_bigmap()?
+                    && bm.inliers >= 12
+                {
+                    current_bm = bm;
+                }
+            } else if !snapped_nearest
+                && is_teyvat
+                && let Some((nx, ny, dist)) =
+                    crate::tp_db::nearest_teyvat_tp_point(tp_x, tp_y, 250.0)
+                && dist > 4.0
+            {
+                effective_tp = (nx, ny);
+                snapped_nearest = true;
+                consecutive_add_pin = 0;
+                host.on_log(
+                    LogLevel::Warn,
+                    format!(
+                        "TpTask: 原坐标 ({tp_x:.1}, {tp_y:.1}) 未命中传送面板，兜底吸附最近官方锚点 ({nx:.1}, {ny:.1}) (dist={dist:.1})"
+                    ),
+                );
+            } else if consecutive_add_pin >= 2 {
+                host.key_tap(VK_ESCAPE, 40);
+                return Err(
+                    "TpTask: 连续两次点击均弹出标记面板（目标点位可能未解锁或在迷雾中）".to_string(),
+                );
+            } else if !tried_zoom_in {
+                tried_zoom_in = true;
+                host.on_log(
+                    LogLevel::Warn,
+                    "TpTask: 重试点击仍未命中传送面板，尝试轻微放大 (+3) 后重新定位点击"
+                        .to_string(),
+                );
+                let Some(bm) = Self::capture_bigmap_after_zoom(host, w, h, 3, 240)? else {
+                    break;
+                };
+                if bm.inliers < 12 {
+                    break;
+                }
+                current_bm = bm;
+            } else {
+                break;
+            }
+
+            let Some((rx, ry)) =
+                project_bigmap_click(&current_bm.projection, effective_tp.0, effective_tp.1)
+            else {
+                break;
+            };
+            if !is_bigmap_click_in_safe_zone(
+                rx,
+                ry,
+                current_bm.projection.frame_width,
+                current_bm.projection.frame_height,
+            ) {
+                host.on_log(
+                    LogLevel::Warn,
+                    format!(
+                        "TpTask: 目标坐标 ({rx:.0}, {ry:.0}) 不在当前安全可视区内，跳过盲点并结束重试"
+                    ),
+                );
+                break;
+            }
+            last_click = (rx, ry);
             host.mouse_left_click_client(rx.round() as i32, ry.round() as i32);
-            host.sleep_ms(450);
-            if Self::confirm_teleport_panel(host)? == ConfirmPanelOutcome::Confirmed {
-                return Ok(());
+            last_outcome = Self::wait_and_confirm_teleport_panel(host)?;
+            if last_outcome == ConfirmPanelOutcome::Confirmed {
+                return Ok(effective_tp);
+            }
+            if last_outcome == ConfirmPanelOutcome::AddPinPopup {
+                consecutive_add_pin += 1;
+            } else {
+                consecutive_add_pin = 0;
             }
         }
 
         host.key_tap(VK_ESCAPE, 40);
         Err("TpTask: 点击地图点位后未识别到「传送」确认按钮".to_string())
+    }
+
+    /// 闭环恢复完整的大地图 UI（不调用 `ensure_bigmap_open`，避免在半残 UI 上误点右下角切走地区）。
+    /// 若发现外围 UI 全消失（例如 `s_25_6` 半选中态），点一次地图空白处解除后再复检。
+    fn recover_clean_bigmap<H: PathingHost + ?Sized>(
+        host: &mut H,
+        frame_width: u32,
+        frame_height: u32,
+        waited_after_esc: bool,
+    ) -> Result<Option<BigMapObservation>, String> {
+        let polls = if waited_after_esc { 8 } else { 3 };
+        if waited_after_esc {
+            host.sleep_ms(100);
+        }
+        for _ in 0..polls {
+            if host.is_cancelled() {
+                return Err("已取消".to_string());
+            }
+            if let Ok(Some(bm)) = host.probe_bigmap()
+                && bm.inliers >= 12
+            {
+                return Ok(Some(bm));
+            }
+            host.sleep_ms(50);
+        }
+        // 外围 UI 可能因半选中态被隐藏，点一次居中偏左的空白处解除选中，绝不点击右下角地区按钮。
+        let blank_x = (frame_width.max(320) as f32 * 0.45).round() as i32;
+        let blank_y = (frame_height.max(240) as f32 * 0.50).round() as i32;
+        host.on_log(
+            LogLevel::Warn,
+            format!("TpTask: 大地图 UI 未完整恢复，点击空白处 ({blank_x}, {blank_y}) 解除选中态"),
+        );
+        host.mouse_left_click_client(blank_x, blank_y);
+        host.sleep_ms(160);
+        for _ in 0..4 {
+            if host.is_cancelled() {
+                return Err("已取消".to_string());
+            }
+            if let Ok(Some(bm)) = host.probe_bigmap()
+                && bm.inliers >= 12
+            {
+                return Ok(Some(bm));
+            }
+            host.sleep_ms(50);
+        }
+        Ok(None)
     }
 
     fn switch_to_ground_map_layer_if_needed<H: PathingHost + ?Sized>(
@@ -660,6 +924,49 @@ impl TpTask {
         }
 
         Ok(clicked_ground || clicked_switch)
+    }
+
+    /// 发送 `M` 打开大地图并以派蒙图标消失为闭环反馈：
+    /// 实测 av1_1798393397：有效 `M` 按下后 132~165ms 派蒙必消失，495~561ms 大地图就绪；
+    /// 刚传送落地 200~700ms 处于输入锁定期时首下 `M` 会被吞且派蒙始终保持可见，此时立即补按。
+    fn open_bigmap_with_m_retry<H: PathingHost + ?Sized>(
+        host: &mut H,
+    ) -> Result<(Option<BigMapObservation>, bool), String> {
+        let mut retried = false;
+        host.key_tap(VK_M, 50);
+        host.sleep_ms(200);
+        for retry in 0..4 {
+            if host.is_cancelled() {
+                return Err("已取消".to_string());
+            }
+            if !matches!(host.detect_loading(), Ok(false)) {
+                break;
+            }
+            retried = true;
+            host.on_log(
+                LogLevel::Warn,
+                format!(
+                    "TpTask: 检测到仍在大世界 HUD（M 可能在落地过渡期被吞），立即补按 M (第 {} 次)",
+                    retry + 1
+                ),
+            );
+            host.key_tap(VK_M, 50);
+            host.sleep_ms(200);
+        }
+        // 已确认进入开图动画（或补按耗尽）：再等 300ms（合计 >= 500ms）后高频轮询 probe_bigmap
+        host.sleep_ms(300);
+        for _poll in 0..9 {
+            if host.is_cancelled() {
+                return Err("已取消".to_string());
+            }
+            if let Ok(Some(bm)) = host.probe_bigmap()
+                && bm.inliers >= 12
+            {
+                return Ok((Some(bm), retried));
+            }
+            host.sleep_ms(50);
+        }
+        Ok((None, retried))
     }
 
     fn ensure_bigmap_open<H: PathingHost + ?Sized>(
@@ -724,23 +1031,28 @@ impl TpTask {
             }
 
             if attempt == 0 {
-                host.key_tap(VK_M, 50);
-                host.sleep_ms(1050);
+                let (opened, retried) = Self::open_bigmap_with_m_retry(host)?;
+                if retried {
+                    retried_open_m = true;
+                }
+                if let Some(bm) = opened {
+                    return Ok(bm);
+                }
                 continue;
             }
 
-            // 按 M 后首次复检未命中时，先补等 350ms 避开大地图开图淡入尾声，
+            // 按 M 后首次复检未命中时，先补等 250ms 避开大地图开图淡入尾声，
             // 避免急着点击右下角地区抽屉把已在目标附近的地图拉到默认国家中心。
             if !waited_post_open_fade {
                 waited_post_open_fade = true;
                 host.on_log(
                     LogLevel::Info,
                     format!(
-                        "TpTask: 开图后首检未命中 (map={})，补等 350ms 等待大地图淡入后再重试",
+                        "TpTask: 开图后首检未命中 (map={})，补等 250ms 等待大地图淡入后再重试",
                         host.active_map_name()
                     ),
                 );
-                host.sleep_ms(350);
+                host.sleep_ms(250);
                 continue;
             }
 
@@ -844,19 +1156,40 @@ impl TpTask {
         host.mouse_left_click_client(btn_x, btn_y);
         host.sleep_ms(120);
 
+        if let Some((cx, cy)) = lookup_drawer_coord(frame_width, frame_height, display_name) {
+            host.on_log(
+                LogLevel::Debug,
+                format!("TpTask: 命中地区抽屉坐标缓存 [{display_name}] -> ({cx}, {cy})"),
+            );
+            host.mouse_left_click_client(cx, cy);
+            host.sleep_ms(480);
+            if let Ok(Some(bm)) = host.probe_bigmap()
+                && bm.inliers >= 12
+            {
+                return Ok(AreaSwitchOutcome::Switched);
+            }
+            // 若缓存点击后未正常进入大地图，清除缓存并回退完整 OCR 流程
+            evict_drawer_coord(frame_width, frame_height, display_name);
+            host.mouse_left_click_client(btn_x, btn_y);
+            host.sleep_ms(120);
+        }
+
         let aliases: Vec<String> = raw_aliases
             .iter()
             .map(|a| normalize_region_ocr_text(a))
             .collect();
         let mut last_candidates = Vec::new();
         let mut world_hud_streak = 0usize;
+        let mut stable_menu_streak = 0usize;
+        let mut retried_drawer_click = false;
 
         for _attempt in 0..16 {
             if host.is_cancelled() {
                 return Err("已取消".to_string());
             }
-            let hits = host.capture_ocr_roi(0.66, 0.0, 1.0, 1.0)?;
-            last_candidates = hits.iter().map(|h| h.text.clone()).collect();
+            // 收窄右侧抽屉 OCR ROI（排除顶部活动栏与底部 UID）
+            let hits = host.capture_ocr_roi(0.66, 0.12, 0.99, 0.96)?;
+            let candidates: Vec<String> = hits.iter().map(|h| h.text.clone()).collect();
 
             let matched = hits
                 .iter()
@@ -867,6 +1200,7 @@ impl TpTask {
                 .max_by_key(|hit| hit.center_y);
 
             if let Some(hit) = matched {
+                store_drawer_coord(frame_width, frame_height, display_name, (hit.center_x, hit.center_y));
                 host.on_log(
                     LogLevel::Info,
                     format!(
@@ -879,18 +1213,26 @@ impl TpTask {
                 return Ok(AreaSwitchOutcome::Switched);
             }
 
-            let has_map_label = hits.iter().any(|h| h.text.contains("地图"));
-            let skill_keys = ["E", "Q", "R"]
+            let has_map_label = hits.iter().any(|h| {
+                ["地图", "蒙德", "璃月", "稻妻", "须弥", "枫丹", "纳塔", "挪德卡莱", "至冬"]
+                    .iter()
+                    .any(|kw| h.text.contains(kw))
+            });
+            let skill_keys = ["E", "Q", "R", "Z"]
                 .iter()
                 .filter(|k| hits.iter().any(|h| h.text.trim() == **k))
                 .count();
-            if !has_map_label && skill_keys >= 2 {
+            let party_slots = ["1", "2", "3", "4"]
+                .iter()
+                .filter(|k| hits.iter().any(|h| h.text.trim() == **k))
+                .count();
+            if !has_map_label && (skill_keys >= 2 || party_slots >= 2) {
                 world_hud_streak += 1;
                 if world_hud_streak >= 2 {
                     host.on_log(
                         LogLevel::Warn,
                         format!(
-                            "TpTask: 切换地区 [{display_name}] 连续检测到世界 HUD（E/Q/R），提前退出并判定地图未打开"
+                            "TpTask: 切换地区 [{display_name}] 连续检测到世界 HUD（技能键={skill_keys}, 队伍槽={party_slots}），提前退出并判定地图未打开"
                         ),
                     );
                     return Ok(AreaSwitchOutcome::StillInWorld);
@@ -898,6 +1240,38 @@ impl TpTask {
             } else {
                 world_hud_streak = 0;
             }
+            if !candidates.is_empty() && candidates == last_candidates {
+                stable_menu_streak += 1;
+                if !has_map_label && !retried_drawer_click && stable_menu_streak >= 1 {
+                    // 首次点击右下角地区按钮可能未成功展开抽屉，补点一次再继续识别
+                    retried_drawer_click = true;
+                    stable_menu_streak = 0;
+                    host.on_log(
+                        LogLevel::Warn,
+                        format!(
+                            "TpTask: 地区抽屉似乎未展开（无「地图」标题），补点一次 ({btn_x},{btn_y})"
+                        ),
+                    );
+                    host.mouse_left_click_client(btn_x, btn_y);
+                    host.sleep_ms(140);
+                    continue;
+                }
+                if stable_menu_streak >= 2 {
+                    host.on_log(
+                        LogLevel::Warn,
+                        format!(
+                            "TpTask: 右侧 OCR 连续稳定显示 {} 项且不含 [{display_name}]（抽屉={}），提前退出",
+                            candidates.len(),
+                            if has_map_label { "已展开" } else { "未展开" }
+                        ),
+                    );
+                    last_candidates = candidates;
+                    break;
+                }
+            } else {
+                stable_menu_streak = 0;
+            }
+            last_candidates = candidates;
             host.sleep_ms(80);
         }
 
@@ -949,6 +1323,37 @@ impl TpTask {
             .to_ascii_lowercase()
     }
 
+    /// 点击锚点后优先通过 `GoTeleport.png` 纯图标模板高频轮询确认（实测 +93~126ms 命中，
+    /// <0.1ms/次且 100% 跨多语言）；若轮询未命中，则回退 OCR 识别自定义标记面板/不可传送提示/特殊文案。
+    fn wait_and_confirm_teleport_panel<H: PathingHost + ?Sized>(
+        host: &mut H,
+    ) -> Result<ConfirmPanelOutcome, String> {
+        let poll_started = Instant::now();
+        host.sleep_ms(90);
+        for poll in 0..12 {
+            if host.is_cancelled() {
+                return Err("已取消".to_string());
+            }
+            if let Ok(Some((bx, by))) = host.detect_teleport_confirm_button() {
+                host.on_log(
+                    LogLevel::Info,
+                    format!(
+                        "TpTask: 模板命中传送按钮图标 @ ({bx},{by})，按 F 传送 (第 {} 次轮询, wait={}ms)",
+                        poll + 1,
+                        poll_started.elapsed().as_millis()
+                    ),
+                );
+                host.key_tap(VK_F, 40);
+                host.sleep_ms(120);
+                return Ok(ConfirmPanelOutcome::Confirmed);
+            }
+            if poll < 11 {
+                host.sleep_ms(30);
+            }
+        }
+        Self::confirm_teleport_panel(host)
+    }
+
     fn confirm_teleport_panel<H: PathingHost + ?Sized>(
         host: &mut H,
     ) -> Result<ConfirmPanelOutcome, String> {
@@ -981,11 +1386,37 @@ impl TpTask {
                 })
                 .max_by_key(|h| h.center_y);
 
+            // 未解锁/秘境入口等非传送点会显示「*与秘境入口交互后开启传送」+「追踪」，
+            // 严禁将其误判为可点击的「传送」按钮。
+            let non_teleportable_hint = exact.is_none()
+                && hits.iter().any(|h| {
+                    let norm = Self::normalize_teleport_ocr(&h.text);
+                    norm.contains("交互后开启传送")
+                        || norm.contains("无法传送")
+                        || norm.contains("未解锁")
+                });
+            if non_teleportable_hint {
+                host.on_log(
+                    LogLevel::Warn,
+                    format!(
+                        "TpTask: 检测到不可传送提示文案（非传送按钮），跳过重试 (ocr={ocr_ms}ms): {last_hits:?}"
+                    ),
+                );
+                return Ok(ConfirmPanelOutcome::NotFound);
+            }
+
             let fallback = if exact.is_none() {
                 hits.iter()
                     .filter(|h| {
                         let norm = Self::normalize_teleport_ocr(&h.text);
-                        (norm.contains("传送") && !norm.contains("锚点")) || norm == "teleport"
+                        (norm.contains("传送")
+                            && norm.chars().count() <= 4
+                            && !norm.contains("锚点")
+                            && !norm.contains("秘境")
+                            && !norm.contains("开启")
+                            && !norm.contains("交互")
+                            && !norm.contains("无法"))
+                            || norm == "teleport"
                     })
                     .max_by_key(|h| h.center_y)
             } else {
@@ -996,15 +1427,15 @@ impl TpTask {
                 host.on_log(
                     LogLevel::Info,
                     format!(
-                        "TpTask: 确认传送按钮 '{}' @ ({},{}) (第 {} 次, roi={roi_label}, ocr={ocr_ms}ms)",
+                        "TpTask: 确认传送按钮 '{}' @ ({},{})，按 F 传送 (第 {} 次, roi={roi_label}, ocr={ocr_ms}ms)",
                         tp_btn.text,
                         tp_btn.center_x,
                         tp_btn.center_y,
                         attempt + 1
                     ),
                 );
-                host.mouse_left_click_client(tp_btn.center_x, tp_btn.center_y);
-                host.sleep_ms(200);
+                host.key_tap(VK_F, 40);
+                host.sleep_ms(120);
                 return Ok(ConfirmPanelOutcome::Confirmed);
             }
 
@@ -1030,11 +1461,13 @@ impl TpTask {
                 return Ok(ConfirmPanelOutcome::AddPinPopup);
             }
 
-            if attempt < 4
-                && let Some(cand) = hits.iter().find(|h| {
+            let overlap_cand = if attempt < 4 {
+                let keyword_hit = hits.iter().find(|h| {
                     let norm = Self::normalize_teleport_ocr(&h.text);
                     let is_pin = norm.contains("传送锚点")
                         || norm.contains("七天神像")
+                        || norm.contains("新月神像")
+                        || norm.contains("聚所")
                         || norm.contains("秘境")
                         || norm.contains("anchor")
                         || norm.contains("statue")
@@ -1047,8 +1480,48 @@ impl TpTask {
                             && (h.center_x - px).abs() <= 20
                             && (h.center_y - py).abs() <= 20
                     })
+                });
+                // 几何兜底：部分一次性秘境/Boss（如「千门虚舟」+「恒常机关阵列」）不含「秘境/锚点」关键词，
+                // 但会在右侧重叠列表列（1080p x=1330..1490, y=620..940）呈现纵向等距排布（Δy=55..90, |Δx|<=50）。
+                keyword_hit.or_else(|| {
+                    let has_track = hits.iter().any(|h| {
+                        let norm = Self::normalize_teleport_ocr(&h.text);
+                        norm == "追踪" || norm == "track"
+                    });
+                    if has_track {
+                        return None;
+                    }
+                    let mut col: Vec<_> = hits
+                        .iter()
+                        .filter(|h| {
+                            let norm = Self::normalize_teleport_ocr(&h.text);
+                            h.center_x >= 1330
+                                && h.center_x <= 1490
+                                && h.center_y >= 620
+                                && h.center_y <= 940
+                                && !norm.is_empty()
+                                && !clicked_candidates.iter().any(|(prev_norm, px, py)| {
+                                    prev_norm == &norm
+                                        && (h.center_x - px).abs() <= 20
+                                        && (h.center_y - py).abs() <= 20
+                                })
+                        })
+                        .collect();
+                    col.sort_by_key(|h| h.center_y);
+                    for pair in col.windows(2) {
+                        let dy = pair[1].center_y - pair[0].center_y;
+                        let dx = (pair[1].center_x - pair[0].center_x).abs();
+                        // 长短名混排时中心 X 偏差可达 ~60px（如「神庙·煅石之轮」@1419 与「皈礼熔炉」@1361）。
+                        if (55..=90).contains(&dy) && dx <= 75 {
+                            return Some(pair[0]);
+                        }
+                    }
+                    None
                 })
-            {
+            } else {
+                None
+            };
+            if let Some(cand) = overlap_cand {
                 let norm = Self::normalize_teleport_ocr(&cand.text);
                 clicked_candidates.push((norm, cand.center_x, cand.center_y));
                 host.on_log(
@@ -1170,5 +1643,608 @@ mod tests {
         assert_eq!(host.rois[0], (0.76, 0.85, 0.99, 0.98));
         assert_eq!(host.rois[1], (0.55, 0.25, 0.99, 0.98));
         assert!(host.sleeps.is_empty(), "must widen immediately without sleeping");
+    }
+
+    #[test]
+    fn confirm_teleport_panel_rejects_domain_hint_text() {
+        struct DomainHintHost {
+            clicks: Vec<(i32, i32)>,
+        }
+        impl PathingHost for DomainHintHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> { Ok(None) }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> {
+                Ok(vec![
+                    OcrHit { text: "*与秘境入口交互后开启传送".into(), center_x: 1673, center_y: 957, confidence: 1.0 },
+                    OcrHit { text: "追踪".into(), center_x: 1691, center_y: 1007, confidence: 1.0 },
+                ])
+            }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, _: u16, _: u64) {}
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, x: i32, y: i32) { self.clicks.push((x, y)); }
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn mouse_wheel(&mut self, _: i32) {}
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+        let mut host = DomainHintHost { clicks: Vec::new() };
+        let outcome = TpTask::confirm_teleport_panel(&mut host).unwrap();
+        assert_eq!(outcome, ConfirmPanelOutcome::NotFound);
+        assert!(host.clicks.is_empty(), "must never click domain hint text");
+    }
+
+    #[test]
+    fn confirm_teleport_panel_expands_nod_krai_meeting_point_and_moon_statue() {
+        struct OverlapHost {
+            ocr_calls: usize,
+            clicks: Vec<(i32, i32)>,
+            keys: Vec<u16>,
+        }
+        impl PathingHost for OverlapHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> { Ok(None) }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> {
+                self.ocr_calls += 1;
+                if self.clicks.is_empty() {
+                    Ok(vec![
+                        OcrHit { text: "「聚所·望崖营壁」".into(), center_x: 1445, center_y: 734, confidence: 1.0 },
+                        OcrHit { text: "新月神像".into(), center_x: 1384, center_y: 808, confidence: 1.0 },
+                    ])
+                } else {
+                    Ok(vec![
+                        OcrHit { text: "传送".into(), center_x: 1691, center_y: 1007, confidence: 1.0 },
+                    ])
+                }
+            }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, vk: u16, _: u64) { self.keys.push(vk); }
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, x: i32, y: i32) { self.clicks.push((x, y)); }
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn mouse_wheel(&mut self, _: i32) {}
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+        let mut host = OverlapHost { ocr_calls: 0, clicks: Vec::new(), keys: Vec::new() };
+        let outcome = TpTask::confirm_teleport_panel(&mut host).unwrap();
+        assert_eq!(outcome, ConfirmPanelOutcome::Confirmed);
+        assert_eq!(host.clicks, vec![(1445, 734)]);
+        assert_eq!(host.keys, vec![super::VK_F]);
+    }
+
+    #[test]
+    fn confirm_teleport_panel_expands_stacked_domain_without_keyword() {
+        struct StackedDomainHost {
+            clicks: Vec<(i32, i32)>,
+            keys: Vec<u16>,
+        }
+        impl PathingHost for StackedDomainHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> { Ok(None) }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> {
+                if self.clicks.is_empty() {
+                    Ok(vec![
+                        OcrHit { text: "千门虚舟".into(), center_x: 1383, center_y: 734, confidence: 1.0 },
+                        OcrHit { text: "申里屋敷".into(), center_x: 1096, center_y: 772, confidence: 1.0 },
+                        OcrHit { text: "恒常机关阵列".into(), center_x: 1411, center_y: 807, confidence: 1.0 },
+                    ])
+                } else {
+                    Ok(vec![OcrHit { text: "传送".into(), center_x: 1691, center_y: 1007, confidence: 1.0 }])
+                }
+            }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, vk: u16, _: u64) { self.keys.push(vk); }
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, x: i32, y: i32) { self.clicks.push((x, y)); }
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn mouse_wheel(&mut self, _: i32) {}
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+        let mut host = StackedDomainHost { clicks: Vec::new(), keys: Vec::new() };
+        let outcome = TpTask::confirm_teleport_panel(&mut host).unwrap();
+        assert_eq!(outcome, ConfirmPanelOutcome::Confirmed);
+        assert_eq!(host.clicks, vec![(1383, 734)]);
+        assert_eq!(host.keys, vec![super::VK_F]);
+    }
+
+    #[test]
+    fn switch_area_exits_early_when_menu_stabilizes_without_target() {
+        struct StableMenuHost {
+            ocr_calls: usize,
+        }
+        impl PathingHost for StableMenuHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> { Ok(None) }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> {
+                self.ocr_calls += 1;
+                Ok(vec![
+                    OcrHit { text: "地图".into(), center_x: 1341, center_y: 36, confidence: 1.0 },
+                    OcrHit { text: "蒙德".into(), center_x: 1361, center_y: 179, confidence: 1.0 },
+                    OcrHit { text: "须弥".into(), center_x: 1658, center_y: 282, confidence: 1.0 },
+                ])
+            }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, _: u16, _: u64) {}
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, _: i32, _: i32) {}
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn mouse_wheel(&mut self, _: i32) {}
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+        let mut host = StableMenuHost { ocr_calls: 0 };
+        let outcome = TpTask::switch_area_by_aliases_ex(&mut host, "渊下宫", &["渊下宫"], 1920, 1080).unwrap();
+        assert!(matches!(outcome, super::AreaSwitchOutcome::NotFound));
+        assert_eq!(host.ocr_calls, 3, "must exit early after 2 identical menu reads");
+    }
+
+    #[test]
+    fn switch_area_retries_drawer_click_then_exits_early_when_closed() {
+        struct ClosedDrawerHost {
+            ocr_calls: usize,
+            clicks: Vec<(i32, i32)>,
+        }
+        impl PathingHost for ClosedDrawerHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> { Ok(None) }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> {
+                self.ocr_calls += 1;
+                Ok(vec![
+                    OcrHit { text: "黎翡区".into(), center_x: 1750, center_y: 1003, confidence: 1.0 },
+                    OcrHit { text: "探索度100%".into(), center_x: 1725, center_y: 1034, confidence: 1.0 },
+                ])
+            }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, _: u16, _: u64) {}
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, x: i32, y: i32) { self.clicks.push((x, y)); }
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn mouse_wheel(&mut self, _: i32) {}
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+        let mut host = ClosedDrawerHost { ocr_calls: 0, clicks: Vec::new() };
+        let outcome = TpTask::switch_area_by_aliases_ex(&mut host, "空之神殿", &["空之神殿"], 1920, 1080).unwrap();
+        assert!(matches!(outcome, super::AreaSwitchOutcome::NotFound));
+        assert_eq!(host.clicks.first(), Some(&(1760, 1020)));
+        assert_eq!(host.clicks.get(1), Some(&(1760, 1020)), "must retry clicking drawer button once");
+        assert!(host.ocr_calls <= 5, "must exit early instead of looping 16 OCR calls, got {}", host.ocr_calls);
+    }
+
+    #[test]
+    fn teleport_falls_back_to_bigmap_verify_on_sparse_minimap() {
+        struct SparseMinimapHost {
+            bigmap_open: bool,
+            loading_checks: usize,
+            pressed_keys: Vec<u16>,
+        }
+        impl SparseMinimapHost {
+            fn obs(&self) -> BigMapObservation {
+                BigMapObservation {
+                    projection: crate::planner::BigMapProjection {
+                        game_tl_x: 1171.6,
+                        game_tl_y: 910.0,
+                        game_br_x: -330.4,
+                        game_br_y: 67.4,
+                        frame_width: 1920,
+                        frame_height: 1080,
+                    },
+                    inliers: 210,
+                }
+            }
+        }
+        impl PathingHost for SparseMinimapHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn detect_loading(&mut self) -> Result<bool, String> {
+                self.loading_checks += 1;
+                Ok(self.loading_checks <= 2)
+            }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> {
+                // 模拟空之神殿等稀疏区域小地图 SIFT 始终未命中
+                Ok(None)
+            }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+                Ok(self.bigmap_open.then(|| self.obs()))
+            }
+            fn probe_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+                Ok(self.bigmap_open.then(|| self.obs()))
+            }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> {
+                Ok(vec![OcrHit { text: "传送".into(), center_x: 1691, center_y: 1006, confidence: 1.0 }])
+            }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, vk: u16, _: u64) {
+                self.pressed_keys.push(vk);
+                if vk == super::VK_M {
+                    self.bigmap_open = true;
+                } else if vk == super::VK_ESCAPE {
+                    self.bigmap_open = false;
+                }
+            }
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, _: i32, _: i32) {}
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn mouse_wheel(&mut self, _: i32) {}
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+        let mut host = SparseMinimapHost {
+            bigmap_open: true,
+            loading_checks: 0,
+            pressed_keys: Vec::new(),
+        };
+        TpTask::teleport(&mut host, 420.6, 488.7).unwrap();
+        assert!(!host.bigmap_open, "must close bigmap after verification");
+        assert!(host.pressed_keys.contains(&super::VK_F));
+        assert!(host.pressed_keys.contains(&super::VK_M));
+        assert!(host.pressed_keys.contains(&super::VK_ESCAPE));
+    }
+
+    #[test]
+    fn ensure_bigmap_open_retries_m_when_still_in_world() {
+        struct SwallowedMHost {
+            m_presses: usize,
+            bigmap_open: bool,
+        }
+        impl PathingHost for SwallowedMHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn detect_loading(&mut self) -> Result<bool, String> {
+                // 派蒙仍可见 => Ok(false) 表示仍在大世界
+                Ok(self.bigmap_open)
+            }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+                Ok(self.bigmap_open.then(|| BigMapObservation {
+                    projection: crate::planner::BigMapProjection {
+                        game_tl_x: 6400.0,
+                        game_tl_y: -1500.0,
+                        game_br_x: 4400.0,
+                        game_br_y: -2600.0,
+                        frame_width: 1920,
+                        frame_height: 1080,
+                    },
+                    inliers: 80,
+                }))
+            }
+            fn probe_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+                self.capture_bigmap()
+            }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> { Ok(Vec::new()) }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, vk: u16, _: u64) {
+                if vk == super::VK_M {
+                    self.m_presses += 1;
+                    // 模拟第一下 M 被吞，第二下 M 才打开大地图
+                    if self.m_presses >= 2 {
+                        self.bigmap_open = true;
+                    }
+                }
+            }
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, _: i32, _: i32) {}
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn mouse_wheel(&mut self, _: i32) {}
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+        let mut host = SwallowedMHost { m_presses: 0, bigmap_open: false };
+        let bm = TpTask::ensure_bigmap_open(&mut host, 5500.0, -2000.0).unwrap();
+        assert_eq!(host.m_presses, 2);
+        assert_eq!(bm.inliers, 80);
+    }
+
+    #[test]
+    fn confirm_teleport_template_hits_without_ocr() {
+        struct TemplateOnlyHost {
+            polls: usize,
+            ocr_calls: usize,
+            keys: Vec<u16>,
+        }
+        impl PathingHost for TemplateOnlyHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> { Ok(None) }
+            fn detect_teleport_confirm_button(&mut self) -> Result<Option<(i32, i32)>, String> {
+                self.polls += 1;
+                Ok((self.polls >= 2).then_some((1473, 1007)))
+            }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> {
+                self.ocr_calls += 1;
+                Ok(Vec::new())
+            }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, vk: u16, _: u64) { self.keys.push(vk); }
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, _: i32, _: i32) {}
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn mouse_wheel(&mut self, _: i32) {}
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+        let mut host = TemplateOnlyHost { polls: 0, ocr_calls: 0, keys: Vec::new() };
+        let out = TpTask::wait_and_confirm_teleport_panel(&mut host).unwrap();
+        assert_eq!(out, ConfirmPanelOutcome::Confirmed);
+        assert_eq!(host.polls, 2);
+        assert_eq!(host.ocr_calls, 0, "must bypass OCR when GoTeleport icon matches");
+        assert_eq!(host.keys, vec![super::VK_F]);
+    }
+
+    #[test]
+    fn select_and_confirm_switches_to_ground_layer_after_miss() {
+        use crate::executor::BigMapLayerButtons;
+        struct UndergroundHost {
+            on_ground_layer: bool,
+            clicks: Vec<(i32, i32)>,
+            keys: Vec<u16>,
+        }
+        impl UndergroundHost {
+            fn bm(&self) -> BigMapObservation {
+                BigMapObservation {
+                    projection: crate::planner::BigMapProjection {
+                        game_tl_x: 6737.2,
+                        game_tl_y: -861.9,
+                        game_br_x: 4747.7,
+                        game_br_y: -1981.0,
+                        frame_width: 1920,
+                        frame_height: 1080,
+                    },
+                    inliers: 72,
+                }
+            }
+        }
+        impl PathingHost for UndergroundHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> { Ok(Some(self.bm())) }
+            fn detect_bigmap_layer_buttons(&mut self) -> Result<BigMapLayerButtons, String> {
+                Ok(if self.on_ground_layer {
+                    BigMapLayerButtons::default()
+                } else {
+                    BigMapLayerButtons {
+                        underground_switch: Some((1843, 612)),
+                        to_ground: Some((1843, 472)),
+                    }
+                })
+            }
+            fn detect_teleport_confirm_button(&mut self) -> Result<Option<(i32, i32)>, String> {
+                // 只有在切回地表层后点击才出现传送确认图标
+                Ok(self.on_ground_layer.then_some((1473, 1007)))
+            }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> {
+                Ok(Vec::new())
+            }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, vk: u16, _: u64) { self.keys.push(vk); }
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, x: i32, y: i32) {
+                self.clicks.push((x, y));
+                if (x, y) == (1843, 472) {
+                    self.on_ground_layer = true;
+                }
+            }
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn mouse_wheel(&mut self, _: i32) {}
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+        let mut host = UndergroundHost {
+            on_ground_layer: false,
+            clicks: Vec::new(),
+            keys: Vec::new(),
+        };
+        let bm = host.bm();
+        TpTask::select_and_confirm_teleport(&mut host, bm, 5665.9, -1167.4).unwrap();
+        assert!(host.on_ground_layer, "must switch from underground to ground layer");
+        assert!(host.clicks.contains(&(1843, 472)));
+        assert!(host.keys.contains(&super::VK_F));
+    }
+
+    #[test]
+    fn select_and_confirm_snaps_to_nearest_tp_on_add_pin_popup() {
+        struct OffsetWpHost {
+            snapped_click: bool,
+            clicks: Vec<(i32, i32)>,
+            keys: Vec<u16>,
+        }
+        impl OffsetWpHost {
+            fn bm(&self) -> BigMapObservation {
+                BigMapObservation {
+                    projection: crate::planner::BigMapProjection {
+                        game_tl_x: 6737.2,
+                        game_tl_y: -861.9,
+                        game_br_x: 4747.7,
+                        game_br_y: -1981.0,
+                        frame_width: 1920,
+                        frame_height: 1080,
+                    },
+                    inliers: 72,
+                }
+            }
+        }
+        impl PathingHost for OffsetWpHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> { Ok(Some(self.bm())) }
+            fn detect_teleport_confirm_button(&mut self) -> Result<Option<(i32, i32)>, String> {
+                Ok(self.snapped_click.then_some((1473, 1007)))
+            }
+            fn capture_ocr_roi(&mut self, x0: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> {
+                if !self.snapped_click && x0 < 0.70 {
+                    Ok(vec![OcrHit { text: "总标记128/350".into(), center_x: 1535, center_y: 930, confidence: 1.0 }])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, vk: u16, _: u64) { self.keys.push(vk); }
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, x: i32, y: i32) {
+                self.clicks.push((x, y));
+                // id=633 (5762.7, -1302.3) 投影约为 (940, 425)
+                if (x - 940).abs() <= 5 && (y - 425).abs() <= 5 {
+                    self.snapped_click = true;
+                }
+            }
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn mouse_wheel(&mut self, _: i32) {}
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+        let mut host = OffsetWpHost {
+            snapped_click: false,
+            clicks: Vec::new(),
+            keys: Vec::new(),
+        };
+        let bm = host.bm();
+        let (eff_x, eff_y) =
+            TpTask::select_and_confirm_teleport(&mut host, bm, 5665.9, -1167.4).unwrap();
+        assert!((eff_x - 5762.7).abs() < 0.5 && (eff_y - (-1302.3)).abs() < 0.5);
+        assert!(host.snapped_click, "must click snapped official anchor id=633");
+        assert!(host.keys.contains(&super::VK_F));
+    }
+
+    #[test]
+    fn slider_zoom_accepts_low_inlier_desert_match_without_wheel_fallback() {
+        struct LowInlierSliderHost {
+            wheel_calls: usize,
+        }
+        impl PathingHost for LowInlierSliderHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+                // 模拟 p32520 沙漠缩放到 2.45 后仅剩 10 个 RANSAC 内点
+                Ok(Some(BigMapObservation {
+                    projection: crate::planner::BigMapProjection {
+                        game_tl_x: 6977.2,
+                        game_tl_y: -2025.5,
+                        game_br_x: 4985.2,
+                        game_br_y: -3146.0,
+                        frame_width: 1920,
+                        frame_height: 1080,
+                    },
+                    inliers: 10,
+                }))
+            }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> { Ok(Vec::new()) }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, _: u16, _: u64) {}
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, _: i32, _: i32) {}
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn mouse_wheel(&mut self, _: i32) { self.wheel_calls += 1; }
+            fn mouse_wheel_zoom(&mut self, _: i32) { self.wheel_calls += 1; }
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+        let mut host = LowInlierSliderHost { wheel_calls: 0 };
+        let res = TpTask::capture_bigmap_after_zoom_to(&mut host, 1920, 1080, 5.99, 2.40, 36, 0).unwrap();
+        assert!(res.is_some());
+        assert_eq!(host.wheel_calls, 0, "must not fire +36 fallback wheel when slider already zoomed");
     }
 }

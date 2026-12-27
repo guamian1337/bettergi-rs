@@ -34,9 +34,19 @@ pub struct AutoPickObservation {
 /// 已裁剪的拾取文字紧凑图像，供 `PaddleOcrEngine::recognize_cropped_bgr_mat`（rec-only）使用。
 #[derive(Debug, Clone)]
 pub struct AutoPickFastOcrCrop {
-    pub rec_only_bgr: Option<Mat>,
+    pub(crate) rec_only_bgr: Option<Mat>,
     pub center_x: i32,
     pub center_y: i32,
+}
+
+impl AutoPickFastOcrCrop {
+    /// 以零拷贝方式借出 `rec_only_bgr` 的只读 [`crate::ImageView`]。
+    pub fn rec_only_image_view(&self) -> Result<Option<crate::ImageView<'_>>, CvError> {
+        self.rec_only_bgr
+            .as_ref()
+            .map(crate::image::mat_as_image_view)
+            .transpose()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -71,9 +81,17 @@ impl AutoPickPromptMatcher {
         })
     }
 
-    pub fn observe(&self, full_bgr: &Mat) -> Result<AutoPickObservation, CvError> {
+    pub(crate) fn observe(&self, full_bgr: &Mat) -> Result<AutoPickObservation, CvError> {
         let (observation, _) = self.observe_mat(full_bgr, true, false)?;
         Ok(observation)
+    }
+
+    /// 零拷贝视图入口：检测自动拾取提示。
+    pub fn observe_view(
+        &self,
+        full: crate::ImageView<'_>,
+    ) -> Result<AutoPickObservation, CvError> {
+        crate::with_mat_view(full, |m| self.observe(m))
     }
 
     /// Directly observes packed `BGR24` or `BGRA` frame bytes without cloning the full frame or

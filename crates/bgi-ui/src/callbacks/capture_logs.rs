@@ -57,10 +57,10 @@ pub(super) fn wire_capture_logs(
         window.global::<CaptureStore>().on_toggle_frame_recording(move || {
             let mut st = super::try_borrow_state!(st, "capture_logs.toggle_frame_recording");
             if st.last_snapshot.frame_recording {
-                st.send_cmd("停止帧录制", CoreCommand::StopFrameRecording);
+                st.send_cmd("停止 AV1 录制", CoreCommand::StopFrameRecording);
             } else if let Some(w) = w_weak.upgrade() {
                 st.send_cmd(
-                    "开始帧录制",
+                    "开始 AV1 录制",
                     CoreCommand::StartFrameRecording(
                         w.global::<CaptureStore>().get_record_dir_draft().trim().to_string(),
                     ),
@@ -74,10 +74,10 @@ pub(super) fn wire_capture_logs(
         window.global::<CaptureStore>().on_toggle_frame_replaying(move || {
             let mut st = super::try_borrow_state!(st, "capture_logs.toggle_frame_replaying");
             if st.last_snapshot.frame_replaying {
-                st.send_cmd("停止帧回放", CoreCommand::StopFrameReplay);
+                st.send_cmd("停止 AV1 回放", CoreCommand::StopFrameReplay);
             } else if let Some(w) = w_weak.upgrade() {
                 st.send_cmd(
-                    "开始帧回放",
+                    "开始 AV1 回放",
                     CoreCommand::StartFrameReplay(
                         w.global::<CaptureStore>().get_record_dir_draft().trim().to_string(),
                     ),

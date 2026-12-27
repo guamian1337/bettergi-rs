@@ -2,7 +2,6 @@
 
 use bgi_pathing::PathingHost;
 use bgi_task::fight::io::{FightLogLevel, fight_vk};
-use opencv::core::{MatTraitConst, Vec3b};
 
 use crate::pathing_host::CorePathingHost;
 
@@ -85,7 +84,7 @@ fn detect_leaf(host: &mut CorePathingHost) -> bool {
             if px_x < 0 || px_y < 0 || px_x >= frame.cols() || px_y >= frame.rows() {
                 return false;
             }
-            match frame.at_2d::<Vec3b>(px_y, px_x) {
+            match frame.at_bgr(px_y, px_x) {
                 Ok(px) => px[0] >= 245 && px[1] >= 245 && px[2] >= 245,
                 Err(_) => false,
             }

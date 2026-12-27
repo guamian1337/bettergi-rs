@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use bgi_capture::{CapturedFrame, FrameBufferPool, FrameRecorder, FrameReplay};
 use bgi_control::{CoreEndpoint, LogLevel, TriggerLeaseStatus, UiSnapshot};
@@ -36,6 +36,7 @@ pub(crate) struct TriggerRuntime {
     dispatcher: TriggerDispatcher,
     pool: FrameBufferPool,
     recorder: Option<FrameRecorder>,
+    last_recorded_at: Option<Instant>,
     replay: Option<FrameReplay>,
     pending_pathing: Option<(String, String)>,
     pending_auto_pick: bool,
@@ -64,6 +65,7 @@ impl TriggerRuntime {
             dispatcher: TriggerDispatcher::new(TriggerMode::Config),
             pool: FrameBufferPool::new(2),
             recorder: None,
+            last_recorded_at: None,
             replay: None,
             pending_pathing: None,
             pending_auto_pick: false,
@@ -497,43 +499,80 @@ impl TriggerRuntime {
         self.dispatcher.replace_triggers(triggers)
     }
 
-    pub(crate) fn start_recording(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
+    pub(crate) fn start_recording(&mut self, path: impl AsRef<Path>) -> Result<std::path::PathBuf, String> {
         if self.recorder.is_some() {
-            return Err("帧录制已在进行".into());
+            return Err("AV1 帧录制已在进行".into());
         }
-        let raw = path.as_ref();
-        let target = if raw.as_os_str().is_empty() {
-            let secs = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            std::path::PathBuf::from(format!("log/replay/frames_{secs}.bgi"))
-        } else {
-            raw.to_path_buf()
-        };
-        if let Some(parent) = target.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| format!("创建帧录制目录失败: {e}"))?;
+        if self.replay.is_some() {
+            return Err("请先停止回放再开始录制".into());
         }
-        self.recorder = Some(FrameRecorder::create(target).map_err(|e| e.to_string())?);
-        Ok(())
+        let recorder = FrameRecorder::create(path).map_err(|e| e.to_string())?;
+        let output_path = recorder.path().to_path_buf();
+        self.recorder = Some(recorder);
+        self.last_recorded_at = None;
+        Ok(output_path)
     }
 
     pub(crate) fn is_recording(&self) -> bool {
         self.recorder.is_some()
     }
 
-    pub(crate) fn stop_recording(&mut self) -> Result<(), String> {
-        let Some(recorder) = self.recorder.take() else {
+    pub(crate) fn record_view(
+        &mut self,
+        seq: u64,
+        view: &bgi_capture::FrameView,
+    ) -> Result<(), String> {
+        let Some(recorder) = self.recorder.as_mut() else {
             return Ok(());
         };
-        recorder.finish().map_err(|e| e.to_string()).map(|_| ())
+        let Some(full_bytes) = view.as_full_slice() else {
+            return Ok(());
+        };
+        // 轻微节流到 ~30fps（留 5ms 容差），真实 1:1 时间轴由编码器按 ts_ns CFR 对齐补帧
+        let now = view.captured_at;
+        if let Some(prev) = self.last_recorded_at
+            && now.saturating_duration_since(prev) < Duration::from_millis(28)
+        {
+            return Ok(());
+        }
+        let queued = recorder
+            .record_pixels(
+                seq,
+                SystemTime::now(),
+                view.frame_ts,
+                view.full_width,
+                view.full_height,
+                view.format,
+                full_bytes,
+            )
+            .map_err(|e| e.to_string())?;
+        if queued {
+            self.last_recorded_at = Some(now);
+        }
+        Ok(())
     }
 
-    pub(crate) fn set_replay(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
-        self.replay = Some(FrameReplay::open(path).map_err(|e| e.to_string())?);
-        Ok(())
+    pub(crate) fn stop_recording(&mut self) -> Result<Option<bgi_capture::RecordSummary>, String> {
+        let Some(recorder) = self.recorder.take() else {
+            return Ok(None);
+        };
+        self.last_recorded_at = None;
+        recorder.finish().map(Some).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn abort_recording(&mut self) {
+        self.recorder = None;
+        self.last_recorded_at = None;
+    }
+
+    pub(crate) fn set_replay(&mut self, path: impl AsRef<Path>) -> Result<std::path::PathBuf, String> {
+        if self.recorder.is_some() {
+            return Err("请先停止录制再开始回放".into());
+        }
+        let replay = FrameReplay::open(path).map_err(|e| e.to_string())?;
+        let resolved = replay.path().to_path_buf();
+        self.replay = Some(replay);
+        Ok(resolved)
     }
 
     pub(crate) fn clear_replay(&mut self) {
@@ -568,26 +607,6 @@ impl TriggerRuntime {
         ui: UiCategory,
         core: &CoreEndpoint,
     ) -> Result<Vec<Decision>, RuntimeError> {
-        if let Some(recorder) = self.recorder.as_mut()
-            && let Some(full_bytes) = frame.as_full_slice()
-        {
-            let recorded = CapturedFrame {
-                width: frame.full_width,
-                height: frame.full_height,
-                format: frame.format,
-                data: self.pool.checkout_copy(full_bytes),
-                reused: false,
-                frame_ts: frame.frame_ts,
-                captured_at: frame.captured_at,
-            };
-            recorder
-                .record_frame(seq, SystemTime::now(), &recorded)
-                .map_err(|e| RuntimeError::Trigger {
-                    name: "FrameRecorder".into(),
-                    callback: "record",
-                    message: e.to_string(),
-                })?;
-        }
         let foreground = snapshot.selected_window.as_ref().is_some_and(|window| {
             let hwnd = HWND(window.hwnd as *mut _);
             let active = unsafe { GetForegroundWindow() };

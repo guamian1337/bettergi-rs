@@ -574,6 +574,7 @@ export component BgiComboBox inherits Rectangle {
     in property <string> a11y-label: "";
     callback selected(string);
 
+    accessible-role: groupbox;
     accessible-label: root.a11y-label;
     border-radius: Theme.radius-block;
     border-width: cb.has-focus ? 1.5px : 1px;

@@ -358,18 +358,6 @@ pub(super) async fn try_handle(
             );
             Ok(())
         }
-        CoreCommand::SetOcrBackend(mode) => {
-            let backend = bgi_infer::paddle_ocr::OcrBackend::from_config_str(&mode);
-            let normalized = backend.as_config_str().to_string();
-            snapshot.config.ocr_backend = normalized.clone();
-            cv_ocr.set_ocr_backend(backend);
-            core.emit_log(
-                LogLevel::Info,
-                "OCR",
-                format!("OCR 推理后端已设为: {normalized}（即时生效）"),
-            );
-            Ok(())
-        }
         CoreCommand::SetMapZoomWheelIntervalMs(interval_ms) => {
             let clamped = crate::pathing_host::normalize_map_zoom_wheel_interval_ms(interval_ms);
             snapshot.config.map_zoom_wheel_interval_ms = clamped;

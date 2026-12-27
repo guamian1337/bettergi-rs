@@ -199,17 +199,15 @@ pub(super) fn click_result(runtime: &ScriptHostRuntime, result: &RegionResult) -
     )
 }
 
-pub(super) fn asset_scale(source: &Mat) -> f64 {
+pub(super) fn asset_scale(source: &CvImage) -> f64 {
     (source.cols() as f64 / 1920.0).min(source.rows() as f64 / 1080.0)
 }
 
-pub(super) fn party_choose_roi(source: &Mat, scale: f64) -> Rect {
-    Rect::new(
-        0,
-        source.rows() - (120.0 * scale) as i32,
-        source.cols() / 7,
-        (120.0 * scale) as i32,
-    )
+pub(super) fn party_choose_roi(source: &CvImage, scale: f64) -> PixelRect {
+    let h = (120.0 * scale).max(1.0) as i32;
+    let y = (source.rows() - h).max(0);
+    let w = (source.cols() / 7).max(1);
+    PixelRect::new(0, y as u32, w as u32, h.min(source.rows() - y).max(1) as u32)
 }
 
 pub(super) fn required_runtime(

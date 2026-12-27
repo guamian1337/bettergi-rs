@@ -7,6 +7,7 @@ pub mod chest_templates;
 pub mod combat_templates;
 pub mod expedition;
 pub mod fishing_templates;
+pub mod image;
 pub mod matchers;
 pub mod orientation;
 pub mod quick_triggers;
@@ -16,6 +17,18 @@ pub mod sift_map;
 pub mod sparse_tile;
 pub mod teyvat_minimap;
 pub mod ui_templates;
+
+pub use image::{
+    CvImage, ImageError, ImageFormat, ImageView, MinMaxLoc, OwnedImage, PixelRect, color_code,
+    crop_roi_to_bgr_owned, hsv_white_mask_view, rgb_in_range_connected_rects_4_view,
+    rgb_in_range_mask_view, with_mat_view,
+};
+
+/// 设置 OpenCV 内部线程池线程数并返回实际生效值。
+pub fn set_num_threads(n: i32) -> Result<i32, CvError> {
+    opencv::core::set_num_threads(n)?;
+    Ok(opencv::core::get_num_threads()?)
+}
 
 use thiserror::Error;
 

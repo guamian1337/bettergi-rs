@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/bgi-image",
     "crates/bgi-control",
     "crates/bgi-capture",
     "crates/bgi-input",
@@ -21,6 +22,7 @@ version = "0.67.0"
 license = "GPL-3.0-only"
 
 [workspace.dependencies]
+bgi-image = { path = "crates/bgi-image" }
 arc-swap = "1.9"
 image = { version = "0.25", default-features = false, features = ["png"] }
 json5 = "0.4"
@@ -52,7 +54,6 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dyn
 opencv = { version = "0.102.0", default-features = false, features = [
     "calib3d",
     "clang-runtime",
-    "dnn",
     "features2d",
     "geometry",
     "imgcodecs",
@@ -113,6 +114,3 @@ codegen-units = 1
 debug = false
 incremental = false
 strip = "symbols"
-
-[patch.crates-io]
-opencv-binding-generator = { path = "vendor/opencv-binding-generator" }

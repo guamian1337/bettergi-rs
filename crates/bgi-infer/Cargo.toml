@@ -7,12 +7,17 @@ license.workspace = true
 [features]
 default = []
 ort-dynamic = ["dep:ort"]
-paddle-ocr = ["ort-dynamic", "dep:bgi-cv", "dep:opencv"]
-combat = ["ort-dynamic", "dep:bgi-cv", "dep:opencv"]
+paddle-ocr = ["ort-dynamic", "dep:bgi-cv", "dep:bgi-image", "dep:opencv"]
+combat = ["ort-dynamic", "dep:bgi-cv", "dep:bgi-image", "dep:opencv"]
 
 [dependencies]
 bgi-cv = { path = "../bgi-cv", optional = true }
+bgi-image = { workspace = true, optional = true }
 opencv = { workspace = true, optional = true }
 ort = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
+
+[[example]]
+name = "bench_ocr"
+required-features = ["paddle-ocr"]

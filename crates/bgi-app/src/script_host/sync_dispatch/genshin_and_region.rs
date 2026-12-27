@@ -122,9 +122,7 @@ impl CoreHostKernel {
                     };
                     let rect = clamp_roi(source.cols(), source.rows(), Some(req_roi))?
                         .ok_or_else(|| HostError::InvalidArgs("region.deriveCrop".into(), "裁剪区域无效".into()))?;
-                    let mat = Mat::roi(source, rect)
-                        .and_then(|v| v.try_clone())
-                        .map_err(cv_runtime)?;
+                    let mat = source.crop_clone(rect).map_err(cv_runtime)?;
                     (mat, rect)
                 };
                 let (mat, rect) = cropped;

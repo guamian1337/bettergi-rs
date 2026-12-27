@@ -54,7 +54,23 @@ impl ExpeditionMatcher {
         })
     }
 
-    pub fn observe(&self, full_bgr: &Mat) -> Result<ExpeditionObservation, CvError> {
+    /// 零拷贝视图入口：观测派遣界面状态。
+    pub fn observe_view(
+        &self,
+        full: crate::ImageView<'_>,
+    ) -> Result<ExpeditionObservation, CvError> {
+        crate::with_mat_view(full, |m| self.observe(m))
+    }
+
+    /// 零拷贝视图入口：判定派遣页面阶段。
+    pub fn detect_view(
+        &self,
+        full: crate::ImageView<'_>,
+    ) -> Result<Option<ExpeditionPageState>, CvError> {
+        crate::with_mat_view(full, |m| self.detect(m))
+    }
+
+    pub(crate) fn observe(&self, full_bgr: &Mat) -> Result<ExpeditionObservation, CvError> {
         if full_bgr.empty() || full_bgr.channels() != 3 {
             return Err(CvError::InvalidImage(
                 "派遣状态识别需要非空三通道 BGR 图像".into(),
@@ -90,7 +106,7 @@ impl ExpeditionMatcher {
         })
     }
 
-    pub fn detect(&self, full_bgr: &Mat) -> Result<Option<ExpeditionPageState>, CvError> {
+    pub(crate) fn detect(&self, full_bgr: &Mat) -> Result<Option<ExpeditionPageState>, CvError> {
         Ok(self.observe(full_bgr)?.state())
     }
 }

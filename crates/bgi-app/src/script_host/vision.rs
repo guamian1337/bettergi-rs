@@ -41,18 +41,18 @@ impl RegionResult {
 }
 
 pub(super) enum RecognitionKind {
-    Template { bgr: Mat, gray: Mat },
+    Template { bgr: CvImage, gray: CvImage },
     Ocr,
 }
 
 pub(super) struct RecognitionSpec {
     pub(super) kind: RecognitionKind,
-    pub(super) roi: Option<Rect>,
+    pub(super) roi: Option<PixelRect>,
 }
 
 pub(super) enum ResourceValue {
-    Mat(Mat),
-    MatRoi { parent_id: u64, rect: Rect },
+    Mat(CvImage),
+    MatRoi { parent_id: u64, rect: PixelRect },
     Recognition(RecognitionSpec),
     Region(RegionResult),
 }
@@ -61,7 +61,7 @@ pub(super) struct ResourceEntry {
     pub(super) kind: &'static str,
     pub(super) value: ResourceValue,
     /// 对齐 C# `ImageRegion.CacheGreyMat`：单通道灰度缓存，避免拾取循环每帧对百个模板重复 BGR→GRAY。
-    pub(super) gray_cache: Option<Mat>,
+    pub(super) gray_cache: Option<CvImage>,
 }
 
 
@@ -79,11 +79,11 @@ impl CoreHostKernel {
         id
     }
 
-    pub(super) fn alloc_mat(&self, kind: &'static str, mat: Mat) -> HostValue {
+    pub(super) fn alloc_mat(&self, kind: &'static str, mat: CvImage) -> HostValue {
         self.alloc_mat_at(kind, mat, 0, 0)
     }
 
-    pub(super) fn alloc_mat_at(&self, kind: &'static str, mat: Mat, x: i32, y: i32) -> HostValue {
+    pub(super) fn alloc_mat_at(&self, kind: &'static str, mat: CvImage, x: i32, y: i32) -> HostValue {
         let cols = mat.cols();
         let rows = mat.rows();
         let id = self.alloc_resource(kind, ResourceValue::Mat(mat));
@@ -120,41 +120,38 @@ impl CoreHostKernel {
             .ok_or_else(|| HostError::InvalidArgs("handle".into(), "缺少有效句柄".into()))
     }
 
-    pub(super) fn resource_kind(&self, id: u64) -> Result<&'static str, HostError> {
-        self.handles
-            .lock()
-            .unwrap()
-            .get(&id)
-            .map(|entry| entry.kind)
-            .ok_or_else(|| HostError::Runtime("region".into(), "句柄已释放".into()))
+    pub(super) fn with_mat_or_roi_locked<R>(
+        guard: &HashMap<u64, ResourceEntry>,
+        value: &Value,
+        f: impl FnOnce(&CvImage) -> Result<R, HostError>,
+    ) -> Result<R, HostError> {
+        let id = Self::handle_id(value)?;
+        match guard.get(&id) {
+            Some(entry) => match &entry.value {
+                ResourceValue::Mat(mat) => f(mat),
+                ResourceValue::MatRoi { parent_id, rect } => {
+                    let Some(ResourceEntry {
+                        value: ResourceValue::Mat(parent_mat),
+                        ..
+                    }) = guard.get(parent_id)
+                    else {
+                        return Err(HostError::Runtime("Mat".into(), "父 Mat 句柄已释放".into()));
+                    };
+                    let cropped = parent_mat.crop_clone(*rect).map_err(cv_runtime)?;
+                    f(&cropped)
+                }
+                _ => Err(HostError::InvalidArgs(
+                    "handle".into(),
+                    format!("句柄类型 {} 不是图像区域或 Mat", entry.kind),
+                )),
+            },
+            None => Err(HostError::Runtime("region".into(), "句柄已释放".into())),
+        }
     }
 
-    pub(super) fn clone_mat(&self, value: &Value) -> Result<Mat, HostError> {
-        let id = Self::handle_id(value)?;
-        let kind = self.resource_kind(id)?;
+    pub(super) fn clone_mat(&self, value: &Value) -> Result<CvImage, HostError> {
         let guard = self.handles.lock().unwrap();
-        match &guard.get(&id).map(|entry| &entry.value) {
-            Some(ResourceValue::Mat(mat)) => mat
-                .try_clone()
-                .map_err(|e| HostError::Runtime("Mat".into(), e.to_string())),
-            Some(ResourceValue::MatRoi { parent_id, rect }) => {
-                let Some(ResourceEntry {
-                    value: ResourceValue::Mat(parent_mat),
-                    ..
-                }) = guard.get(parent_id)
-                else {
-                    return Err(HostError::Runtime("Mat".into(), "父 Mat 句柄已释放".into()));
-                };
-                Mat::roi(parent_mat, *rect)
-                    .map_err(cv_runtime)?
-                    .try_clone()
-                    .map_err(cv_runtime)
-            }
-            _ => Err(HostError::InvalidArgs(
-                "handle".into(),
-                format!("句柄类型 {kind} 不是图像区域或 Mat"),
-            )),
-        }
+        Self::with_mat_or_roi_locked(&guard, value, |mat| mat.clone_deep().map_err(cv_runtime))
     }
 
     pub(super) fn clone_region(&self, value: &Value) -> Result<RegionResult, HostError> {
@@ -281,9 +278,12 @@ impl CoreHostKernel {
             RecognitionKind::Ocr => {
                 let source_cols = source.cols();
                 let source_rows = source.rows();
-                let rect = roi.unwrap_or(Rect::new(0, 0, source_cols, source_rows));
-                let roi_mat = Mat::roi(source, rect)
-                    .and_then(|view| view.try_clone())
+                let rect = roi.unwrap_or_else(|| {
+                    PixelRect::new(0, 0, source_cols.max(0) as u32, source_rows.max(0) as u32)
+                });
+                // 仅深拷贝 ROI 以释放 handles 锁，避免阻塞期间长时间持锁。
+                let roi_mat = source
+                    .crop_clone(rect)
                     .map_err(|e| HostError::Runtime("OCR".into(), e.to_string()))?;
                 drop(guard);
                 let mut ocr_result = self
@@ -328,7 +328,33 @@ impl CoreHostKernel {
     }
 }
 
-pub(super) fn parse_roi(args: &[Value], start: usize) -> Result<Option<Rect>, HostError> {
+pub(super) fn rect_from_signed(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<PixelRect, HostError> {
+    if width <= 0 || height <= 0 {
+        return Err(HostError::InvalidArgs(
+            "roi".into(),
+            "宽高必须大于 0".into(),
+        ));
+    }
+    let x0 = (x as i64).max(0);
+    let y0 = (y as i64).max(0);
+    // 兼容旧版 parse_roi + clamp_roi：负坐标完全越界（如 x=-10, width=5）时
+    // 裁剪前缀后至少保留 1px 宽/高，交给 clamp_roi 进一步夹紧到图像边界。
+    let x1 = (x as i64 + width as i64).max(x0 + 1);
+    let y1 = (y as i64 + height as i64).max(y0 + 1);
+    Ok(PixelRect::new(
+        x0 as u32,
+        y0 as u32,
+        (x1 - x0) as u32,
+        (y1 - y0) as u32,
+    ))
+}
+
+pub(super) fn parse_roi(args: &[Value], start: usize) -> Result<Option<PixelRect>, HostError> {
     if let Some(obj) = args.get(start).and_then(Value::as_object) {
         let rx = obj.get("x").or_else(|| obj.get("X")).and_then(value_f64);
         let ry = obj.get("y").or_else(|| obj.get("Y")).and_then(value_f64);
@@ -341,18 +367,18 @@ pub(super) fn parse_roi(args: &[Value], start: usize) -> Result<Option<Rect>, Ho
             .or_else(|| obj.get("Height"))
             .and_then(value_f64);
         if let (Some(x), Some(y), Some(w), Some(h)) = (rx, ry, rw, rh) {
-            if w <= 0.0 || h <= 0.0 {
+            if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
                 return Err(HostError::InvalidArgs(
                     "roi".into(),
                     "宽高必须大于 0".into(),
                 ));
             }
-            return Ok(Some(Rect::new(
+            return Ok(Some(rect_from_signed(
                 x.round() as i32,
                 y.round() as i32,
                 w.round() as i32,
                 h.round() as i32,
-            )));
+            )?));
         }
     }
     if args.len() < start + 4 {
@@ -370,26 +396,35 @@ pub(super) fn parse_roi(args: &[Value], start: usize) -> Result<Option<Rect>, Ho
             "宽高必须大于 0".into(),
         ));
     }
-    Ok(Some(Rect::new(
+    Ok(Some(rect_from_signed(
         values[0].round() as i32,
         values[1].round() as i32,
         values[2].round() as i32,
         values[3].round() as i32,
-    )))
+    )?))
 }
 
-pub(super) fn clamp_roi(width: i32, height: i32, roi: Option<Rect>) -> Result<Option<Rect>, HostError> {
+pub(super) fn clamp_roi(
+    width: i32,
+    height: i32,
+    roi: Option<PixelRect>,
+) -> Result<Option<PixelRect>, HostError> {
     let Some(roi) = roi else {
         return Ok(None);
     };
-    if width <= 0 || height <= 0 || roi.width <= 0 || roi.height <= 0 {
+    if width <= 0 || height <= 0 || roi.is_empty() {
         return Err(HostError::InvalidArgs("roi".into(), "识别区域为空".into()));
     }
-    let x0 = roi.x.clamp(0, width - 1);
-    let y0 = roi.y.clamp(0, height - 1);
-    let x1 = (roi.x as i64 + roi.width as i64).clamp(x0 as i64 + 1, width as i64) as i32;
-    let y1 = (roi.y as i64 + roi.height as i64).clamp(y0 as i64 + 1, height as i64) as i32;
-    Ok(Some(Rect::new(x0, y0, x1 - x0, y1 - y0)))
+    let x0 = (roi.x as i64).clamp(0, width as i64 - 1);
+    let y0 = (roi.y as i64).clamp(0, height as i64 - 1);
+    let x1 = (roi.x as i64 + roi.width as i64).clamp(x0 + 1, width as i64);
+    let y1 = (roi.y as i64 + roi.height as i64).clamp(y0 + 1, height as i64);
+    Ok(Some(PixelRect::new(
+        x0 as u32,
+        y0 as u32,
+        (x1 - x0) as u32,
+        (y1 - y0) as u32,
+    )))
 }
 
 pub(super) fn recognition_threshold(value: &Value) -> f64 {
@@ -400,9 +435,9 @@ pub(super) fn recognition_threshold(value: &Value) -> f64 {
         .unwrap_or(0.8)
 }
 
-pub(super) fn parse_scalar(value: &Value) -> Scalar {
+pub(super) fn parse_scalar(value: &Value) -> [f64; 4] {
     if let Some(n) = value_f64(value) {
-        return Scalar::all(n);
+        return [n; 4];
     }
     let v0 = value
         .get("val0")
@@ -424,87 +459,81 @@ pub(super) fn parse_scalar(value: &Value) -> Scalar {
         .or_else(|| value.get("Val3"))
         .and_then(value_f64)
         .unwrap_or(0.0);
-    Scalar::new(v0, v1, v2, v3)
+    [v0, v1, v2, v3]
 }
 
 /// 将脚本全局 `cancel` 与可选 `CancellationTokenSource` 标志合并：任一置位即取消任务。
 
-pub(super) fn to_gray_mat(src: &Mat) -> Result<Mat, HostError> {
-    if src.empty() || src.channels() == 1 {
-        return src.try_clone().map_err(cv_runtime);
-    }
-    let code = if src.channels() == 4 {
-        imgproc::COLOR_BGRA2GRAY
-    } else {
-        imgproc::COLOR_BGR2GRAY
-    };
-    let mut gray = Mat::default();
-    imgproc::cvt_color(
-        src,
-        &mut gray,
-        code,
-        0,
-        opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
-    )
-    .map_err(cv_runtime)?;
-    Ok(gray)
+pub(super) fn to_gray_mat(src: &CvImage) -> Result<CvImage, HostError> {
+    src.to_gray().map_err(cv_runtime)
 }
 
 pub(super) fn template_find_one(
-    source: &Mat,
-    template: &Mat,
-    roi: Option<Rect>,
+    source: &CvImage,
+    template: &CvImage,
+    roi: Option<PixelRect>,
     recognition: &Value,
 ) -> Result<RegionResult, HostError> {
     let threshold = recognition_threshold(recognition);
-    let rect = roi.unwrap_or(Rect::new(0, 0, source.cols(), source.rows()));
+    let full = PixelRect::new(0, 0, source.cols().max(0) as u32, source.rows().max(0) as u32);
+    let rect = roi.unwrap_or(full);
     if template.cols() <= 0
         || template.rows() <= 0
-        || template.cols() > rect.width
-        || template.rows() > rect.height
+        || template.cols() as u32 > rect.width
+        || template.rows() as u32 > rect.height
     {
         return Ok(RegionResult::empty());
     }
-    let search = Mat::roi(source, rect).map_err(cv_runtime)?;
-    let (point, score) = match_template_subpix(&search, template, imgproc::TM_CCOEFF_NORMED, None)
+    let cropped;
+    let search = if rect == full {
+        source
+    } else {
+        // `CvImage` 暂未暴露零拷贝 ROI 匹配接口，仅对非全图 ROI 执行裁剪拷贝。
+        cropped = source.crop_clone(rect).map_err(cv_runtime)?;
+        &cropped
+    };
+    let matched = search
+        .match_template_subpix_ccoeff_normed(template)
         .map_err(|e| HostError::Runtime("TemplateMatch".into(), e.to_string()))?;
-    let exists = score.is_finite() && score >= threshold;
+    let exists = matched.score.is_finite() && matched.score >= threshold;
     Ok(RegionResult {
-        x: rect.x as f64 + point.x as f64,
-        y: rect.y as f64 + point.y as f64,
+        x: rect.x as f64 + matched.x,
+        y: rect.y as f64 + matched.y,
         width: template.cols() as f64,
         height: template.rows() as f64,
-        score,
+        score: matched.score,
         text: String::new(),
         exists,
     })
 }
 
 pub(super) fn template_find_multi(
-    source: &Mat,
-    template: &Mat,
-    roi: Option<Rect>,
+    source: &CvImage,
+    template: &CvImage,
+    roi: Option<PixelRect>,
     recognition: &Value,
 ) -> Result<Vec<RegionResult>, HostError> {
     let threshold = recognition_threshold(recognition);
-    let rect = roi.unwrap_or(Rect::new(0, 0, source.cols(), source.rows()));
+    let full = PixelRect::new(0, 0, source.cols().max(0) as u32, source.rows().max(0) as u32);
+    let rect = roi.unwrap_or(full);
     if template.cols() <= 0
         || template.rows() <= 0
-        || template.cols() > rect.width
-        || template.rows() > rect.height
+        || template.cols() as u32 > rect.width
+        || template.rows() as u32 > rect.height
     {
         return Ok(Vec::new());
     }
-    let search = Mat::roi(source, rect).map_err(cv_runtime)?;
-    let mut scores = Mat::default();
-    imgproc::match_template(
-        &search,
-        template,
-        &mut scores,
-        imgproc::TM_CCOEFF_NORMED,
-        &no_array(),
-    )
-    .map_err(cv_runtime)?;
+    let cropped;
+    let search = if rect == full {
+        source
+    } else {
+        // `CvImage` 暂未暴露零拷贝 ROI 匹配接口，仅对非全图 ROI 执行裁剪拷贝。
+        cropped = source.crop_clone(rect).map_err(cv_runtime)?;
+        &cropped
+    };
+    let mut scores = search
+        .match_template_ccoeff_normed(template)
+        .map_err(cv_runtime)?;
     let max_matches = recognition
         .get("maxMatchCount")
         .or_else(|| recognition.get("MaxMatchCount"))
@@ -512,25 +541,15 @@ pub(super) fn template_find_multi(
         .unwrap_or(-1);
     let mut results = Vec::new();
     for _ in 0..1000 {
-        let mut min_value = 0.0;
-        let mut max_value = 0.0;
-        let mut min_location = Point::default();
-        let mut max_location = Point::default();
-        min_max_loc(
-            &scores,
-            Some(&mut min_value),
-            Some(&mut max_value),
-            Some(&mut min_location),
-            Some(&mut max_location),
-            &no_array(),
-        )
-        .map_err(cv_runtime)?;
+        let loc = scores.min_max_loc().map_err(cv_runtime)?;
+        let max_value = loc.max_val;
+        let [max_x, max_y] = loc.max_loc;
         if !max_value.is_finite() || max_value < threshold {
             break;
         }
         results.push(RegionResult {
-            x: (rect.x + max_location.x) as f64,
-            y: (rect.y + max_location.y) as f64,
+            x: (rect.x as i32 + max_x) as f64,
+            y: (rect.y as i32 + max_y) as f64,
             width: template.cols() as f64,
             height: template.rows() as f64,
             score: max_value,
@@ -540,29 +559,31 @@ pub(super) fn template_find_multi(
         if max_matches >= 0 && results.len() >= max_matches as usize {
             break;
         }
-        let suppress = Rect::new(
-            max_location.x,
-            max_location.y,
-            template.cols().min(scores.cols() - max_location.x),
-            template.rows().min(scores.rows() - max_location.y),
-        );
-        if suppress.width <= 0 || suppress.height <= 0 {
+        if max_x < 0 || max_y < 0 {
             break;
         }
-        imgproc::rectangle(
-            &mut scores,
-            suppress,
-            Scalar::all(-1.0),
-            -1,
-            imgproc::LINE_8,
-            0,
-        )
-        .map_err(cv_runtime)?;
+        let suppress_w = template.cols().min(scores.cols() - max_x);
+        let suppress_h = template.rows().min(scores.rows() - max_y);
+        if suppress_w <= 0 || suppress_h <= 0 {
+            break;
+        }
+        scores
+            .draw_rectangle(
+                PixelRect::new(
+                    max_x as u32,
+                    max_y as u32,
+                    suppress_w as u32,
+                    suppress_h as u32,
+                ),
+                [-1.0; 3],
+                -1,
+            )
+            .map_err(cv_runtime)?;
     }
     Ok(results)
 }
 
-pub(super) fn cv_runtime(error: opencv::Error) -> HostError {
+pub(super) fn cv_runtime(error: bgi_cv::CvError) -> HostError {
     HostError::Runtime("OpenCV".into(), error.to_string())
 }
 

@@ -183,7 +183,7 @@ impl MaskCalculator {
         co_calc.predict_rotation(&roi_mat, &self.out_mask)
     }
 
-    pub fn process1(&mut self, bgr: &Mat) -> Result<(Mat, Mat), CvError> {
+    pub(crate) fn process1(&mut self, bgr: &Mat) -> Result<(Mat, Mat), CvError> {
         let off = (bgr.cols() - MINIMAP_SIZE).max(0) / 2;
         let roi = Mat::roi(bgr, Rect::new(off, off, MINIMAP_SIZE, MINIMAP_SIZE))?;
         let src = roi.try_clone()?;
@@ -192,7 +192,7 @@ impl MaskCalculator {
         Ok((src, self.out_mask.try_clone()?))
     }
 
-    pub fn process2(&mut self, angle: f32) -> Result<(Mat, Mat), CvError> {
+    pub(crate) fn process2(&mut self, angle: f32) -> Result<(Mat, Mat), CvError> {
         let mut sector_mask = self.alpha_mask2.try_clone()?;
         let a = angle.round() as f64;
         imgproc::ellipse(
@@ -491,7 +491,7 @@ impl CameraOrientationCalculator {
         Ok(Self { samples, exp_lut })
     }
 
-    pub fn predict_rotation(&self, src: &Mat, mask: &Mat) -> Result<(f32, f32), CvError> {
+    pub(crate) fn predict_rotation(&self, src: &Mat, mask: &Mat) -> Result<(f32, f32), CvError> {
         let channels = src.channels() as usize;
         if src.empty()
             || src.rows() < MINIMAP_SIZE
@@ -901,7 +901,7 @@ thread_local! {
 }
 
 /// Fallback orientation estimator mirroring `CameraOrientationFromGia.cs`.
-pub fn compute_camera_gia_fallback(minimap_bgr: &Mat) -> Result<f32, CvError> {
+pub(crate) fn compute_camera_gia_fallback(minimap_bgr: &Mat) -> Result<f32, CvError> {
     let mut gray = Mat::default();
     if minimap_bgr.channels() == 3 {
         imgproc::cvt_color(
@@ -1005,8 +1005,15 @@ fn find_peaks(arr: &[f32], negate: bool) -> Vec<usize> {
     peaks
 }
 
+/// 零拷贝视图入口：计算小地图角色三角箭头朝向（度）。
+pub fn compute_character_orientation_view(
+    minimap: crate::ImageView<'_>,
+) -> Result<Option<i32>, CvError> {
+    crate::with_mat_view(minimap, compute_character_orientation)
+}
+
 /// Computes player character triangle arrow direction in degrees (mirroring `CharacterOrientation.cs`).
-pub fn compute_character_orientation(minimap_bgr: &Mat) -> Result<Option<i32>, CvError> {
+pub(crate) fn compute_character_orientation(minimap_bgr: &Mat) -> Result<Option<i32>, CvError> {
     let mut ch = Vector::<Mat>::new();
     core::split(minimap_bgr, &mut ch)?;
     let b = ch.get(0)?;
@@ -1121,7 +1128,7 @@ impl MiniMapPreprocessor {
         })
     }
 
-    pub fn predict_rotation_with_confidence(
+    pub(crate) fn predict_rotation_with_confidence(
         &mut self,
         minimap_bgr: &Mat,
     ) -> Result<(f32, f32), CvError> {
@@ -1129,7 +1136,15 @@ impl MiniMapPreprocessor {
             .process1_and_predict(minimap_bgr, &self.co_calc)
     }
 
-    pub fn compute_camera_orientation(&mut self, minimap_bgr: &Mat) -> Result<(f32, f32), CvError> {
+    /// 零拷贝视图入口：计算小地图镜头朝向及置信度。
+    pub fn compute_camera_orientation_view(
+        &mut self,
+        minimap: crate::ImageView<'_>,
+    ) -> Result<(f32, f32), CvError> {
+        crate::with_mat_view(minimap, |m| self.compute_camera_orientation(m))
+    }
+
+    pub(crate) fn compute_camera_orientation(&mut self, minimap_bgr: &Mat) -> Result<(f32, f32), CvError> {
         let (angle, conf) = self.predict_rotation_with_confidence(minimap_bgr)?;
         if conf < 0.2 {
             let fallback = compute_camera_gia_fallback(minimap_bgr)?;
@@ -1146,7 +1161,7 @@ impl MiniMapPreprocessor {
         }
     }
 
-    pub fn get_minimap_and_mask(
+    pub(crate) fn get_minimap_and_mask(
         &mut self,
         minimap_bgr: &Mat,
     ) -> Result<(Mat, Mat, f32, f32), CvError> {

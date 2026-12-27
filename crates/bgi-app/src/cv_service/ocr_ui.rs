@@ -6,46 +6,63 @@ impl CvOcrServices {
         let is_bgr24 = view.format.is_bgr24();
         let full_w = view.full_width as i32;
         let full_h = view.full_height as i32;
-        if let Some(tl_rect) =
-            bgi_cv::ui_templates::ui_classify_top_left_roi(view.full_width, view.full_height)
-                .and_then(cv_rect_to_roi_rect)
-            && let Some((tl_slice, tl_stride)) = view.subrect_view(tl_rect)
+        if let Some(tl_px) =
+            bgi_cv::ui_templates::ui_classify_top_left_pixel_rect(view.full_width, view.full_height)
+            && !tl_px.is_empty()
+            && let Some((tl_slice, tl_stride)) = view.subrect_view(bgi_capture::RoiRect {
+                x: tl_px.x,
+                y: tl_px.y,
+                width: tl_px.width,
+                height: tl_px.height,
+            })
         {
-            let inv_view =
-                bgi_cv::ui_templates::ui_classify_inventory_roi(view.full_width, view.full_height)
-                    .and_then(cv_rect_to_roi_rect)
-                    .and_then(|inv_rect| {
-                        view.subrect_view(inv_rect)
-                            .map(|(slice, stride)| (inv_rect, slice, stride))
-                    });
+            let inv_view = bgi_cv::ui_templates::ui_classify_inventory_pixel_rect(
+                view.full_width,
+                view.full_height,
+            )
+            .filter(|r| !r.is_empty())
+            .and_then(|inv_px| {
+                let inv_rect = bgi_capture::RoiRect {
+                    x: inv_px.x,
+                    y: inv_px.y,
+                    width: inv_px.width,
+                    height: inv_px.height,
+                };
+                view.subrect_view(inv_rect)
+                    .map(|(slice, stride)| (inv_rect, slice, stride))
+            });
             let mut tpl = self.templates.lock().unwrap();
             if let Ok(matcher) = self.ensure_ui_screens_locked(&mut tpl) {
-                let detected: Result<bgi_cv::ui_templates::UiScreens, bgi_cv::CvError> =
-                    with_strided_bgr_view(
+                let detected: Result<bgi_cv::ui_templates::UiScreens, String> =
+                    with_strided_image_view(
                         tl_slice,
-                        tl_rect.width,
-                        tl_rect.height,
+                        tl_px.width,
+                        tl_px.height,
                         tl_stride,
                         is_bgr24,
                         |tl_bgr| {
                             if let Some((inv_rect, inv_slice, inv_stride)) = inv_view {
-                                with_strided_bgr_view(
+                                with_strided_image_view(
                                     inv_slice,
                                     inv_rect.width,
                                     inv_rect.height,
                                     inv_stride,
                                     is_bgr24,
                                     |inv_bgr| {
-                                        matcher.detect_from_rois(
-                                            tl_bgr,
-                                            Some(inv_bgr),
-                                            full_w,
-                                            full_h,
-                                        )
+                                        matcher
+                                            .detect_from_rois_view(
+                                                tl_bgr,
+                                                Some(inv_bgr),
+                                                full_w,
+                                                full_h,
+                                            )
+                                            .map_err(|e| e.to_string())
                                     },
                                 )
                             } else {
-                                matcher.detect_from_rois(tl_bgr, None, full_w, full_h)
+                                matcher
+                                    .detect_from_rois_view(tl_bgr, None, full_w, full_h)
+                                    .map_err(|e| e.to_string())
                             }
                         },
                     );
@@ -60,11 +77,11 @@ impl CvOcrServices {
         UiCategory::Unknown
     }
 
-    pub(crate) fn classify_ui_from_bgr(&self, full_bgr: &opencv::core::Mat) -> UiCategory {
+    pub(crate) fn classify_ui_from_bgr(&self, full_bgr: bgi_cv::ImageView<'_>) -> UiCategory {
         let mut tpl = self.templates.lock().unwrap();
         if let Ok(screens) = self
             .ensure_ui_screens_locked(&mut tpl)
-            .and_then(|matcher| matcher.detect(full_bgr).map_err(|e| e.to_string()))
+            .and_then(|matcher| matcher.detect_view(full_bgr).map_err(|e| e.to_string()))
         {
             let category = classify_screens(&screens);
             if category != UiCategory::Unknown {
@@ -81,7 +98,7 @@ impl CvOcrServices {
         height: u32,
         is_bgr24: bool,
     ) -> UiCategory {
-        with_frame_bgr_view(bytes, width, height, is_bgr24, |full_bgr| {
+        with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
             Ok(self.classify_ui_from_bgr(full_bgr))
         })
         .unwrap_or(UiCategory::Unknown)
@@ -89,13 +106,13 @@ impl CvOcrServices {
 
     pub(crate) fn detect_auto_eat_from_bgr(
         &self,
-        frame: &opencv::core::Mat,
+        frame: bgi_cv::ImageView<'_>,
     ) -> bgi_task::AutoEatObservation {
         let mut tpl = self.templates.lock().unwrap();
         let detected = self
             .ensure_ui_screens_locked(&mut tpl)
             .ok()
-            .and_then(|matcher| matcher.detect_auto_eat(frame).ok());
+            .and_then(|matcher| matcher.detect_auto_eat_view(frame).ok());
         match detected {
             Some((low_hp, recovery_icon, resurrection_icon)) => bgi_task::AutoEatObservation {
                 low_hp,
@@ -108,16 +125,16 @@ impl CvOcrServices {
 
     pub(crate) fn detect_auto_skip_option_target_from_bgr(
         &self,
-        frame: &opencv::core::Mat,
+        frame: bgi_cv::ImageView<'_>,
         option_mode: bgi_control::AutoSkipOptionMode,
         custom_keywords: &[String],
     ) -> Option<(i32, i32, String, Vec<String>)> {
         let (excl, rows) = {
             let mut tpl = self.templates.lock().unwrap();
             let matcher = self.ensure_auto_skip_matcher_locked(&mut tpl).ok()?;
-            let excl = matcher.detect_exclamation(frame).ok().flatten();
+            let excl = matcher.detect_exclamation_view(frame).ok().flatten();
             let rows = if excl.is_none() {
-                matcher.detect_option_rows(frame).ok()?
+                matcher.detect_option_rows_view(frame).ok()?
             } else {
                 Vec::new()
             };
@@ -144,13 +161,22 @@ impl CvOcrServices {
 
         let mut row_texts: Vec<String> = Vec::with_capacity(rows.len().min(5));
         for row in rows.iter().take(5) {
-            let roi = opencv::core::Rect::new(row.ocr_x, row.ocr_y, row.ocr_w, row.ocr_h);
-            let text = opencv::core::Mat::roi(frame, roi)
-                .ok()
-                .and_then(|sub| sub.try_clone().ok())
-                .and_then(|sub_owned| self.ocr_rec_only_mat(&sub_owned).ok())
-                .map(|ocr_res| ocr_res.text.trim().to_string())
-                .unwrap_or_default();
+            let text = if row.ocr_x >= 0 && row.ocr_y >= 0 && row.ocr_w > 0 && row.ocr_h > 0 {
+                let roi = bgi_cv::PixelRect::new(
+                    row.ocr_x as u32,
+                    row.ocr_y as u32,
+                    row.ocr_w as u32,
+                    row.ocr_h as u32,
+                );
+                frame
+                    .subview(roi)
+                    .ok()
+                    .and_then(|sub| self.ocr_rec_only_view(sub).ok())
+                    .map(|ocr_res| ocr_res.text.trim().to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             if let Some(matched) = custom_keywords
                 .iter()
                 .find(|kw| text.contains(kw.as_str()))
@@ -200,23 +226,23 @@ impl CvOcrServices {
 
     pub(crate) fn detect_auto_skip_black_screen_from_bgr(
         &self,
-        frame: &opencv::core::Mat,
+        frame: bgi_cv::ImageView<'_>,
     ) -> Option<(i32, i32)> {
         let mut tpl = self.templates.lock().unwrap();
         self.ensure_auto_skip_matcher_locked(&mut tpl)
             .ok()?
-            .black_screen_click_target(frame)
+            .black_screen_click_target_view(frame)
             .ok()?
     }
 
     pub(crate) fn detect_quick_teleport_from_bgr(
         &self,
-        frame: &opencv::core::Mat,
+        frame: bgi_cv::ImageView<'_>,
     ) -> Result<QuickTeleportProbe, String> {
         let mut probe = {
             let mut tpl = self.templates.lock().unwrap();
             self.ensure_quick_teleport_matcher_locked(&mut tpl)?
-                .detect(frame)
+                .detect_view(frame)
                 .map_err(|e| e.to_string())?
         };
         // 仅当右侧已展开详情面板（遮住了右上角关闭按钮）、非地区列表且模板未命中候选/按钮时才兜底 OCR，
@@ -227,15 +253,20 @@ impl CvOcrServices {
             && !probe.has_map_choose
             && probe.top_candidate.is_none()
         {
-            let cw = frame.cols();
-            let ch = frame.rows();
+            let cw = frame.width as i32;
+            let ch = frame.height as i32;
             let scale = (cw as f64 / 1920.0).min(ch as f64 / 1080.0);
             let roi_x = (1440.0 * scale).round().max(0.0) as i32;
             let roi_y = (ch as f64 - 120.0 * scale).round().max(0.0) as i32;
             let roi_w = (cw - roi_x - (20.0 * scale).round() as i32).max(1);
             let roi_h = (ch - roi_y - (10.0 * scale).round() as i32).max(1);
-            let roi = opencv::core::Rect::new(roi_x, roi_y, roi_w, roi_h);
-            if let Ok(ocr) = self.ocr_script_mat(frame, Some(roi))
+            let roi = bgi_cv::PixelRect::new(
+                roi_x.max(0) as u32,
+                roi_y.max(0) as u32,
+                roi_w as u32,
+                roi_h as u32,
+            );
+            if let Ok(ocr) = self.ocr_script_view(frame, Some(roi))
                 && let Some(hit) = ocr.regions.iter().find(|r| {
                     let t = r.text.trim();
                     (t.contains("传送") && !t.contains("锚点") && !t.contains("传送点"))
@@ -249,6 +280,22 @@ impl CvOcrServices {
             }
         }
         Ok(probe)
+    }
+
+    /// 轻量模板检测右下角「传送」确认按钮图标（`GoTeleport.png`，无文字跨多语言）。
+    pub(crate) fn detect_teleport_confirm_button_step(
+        &self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) -> Result<Option<(i32, i32)>, String> {
+        with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
+            let mut tpl = self.templates.lock().unwrap();
+            self.ensure_quick_teleport_matcher_locked(&mut tpl)?
+                .detect_teleport_confirm_button_view(full_bgr)
+                .map_err(|e| e.to_string())
+        })
     }
 
     pub(crate) fn reset_cooking_ui_cache(&self) {
@@ -280,66 +327,69 @@ impl CvOcrServices {
                 });
             }
         }
-        with_frame_bgr_view(bytes, width, height, is_bgr24, |full_bgr| {
-            Ok((|| -> Result<CookingUiState, String> {
-                let mut tpl = self.templates.lock().unwrap();
-                let matcher = self.ensure_ui_screens_locked(&mut tpl)?;
-                let screens = matcher.detect(full_bgr).map_err(|e| e.to_string())?;
-                let (confirm, recover) = if screens.cooking_page {
-                    (
-                        matcher
-                            .find_white_confirm(full_bgr)
-                            .map_err(|e| e.to_string())?,
-                        matcher
-                            .find_white_recover(full_bgr)
-                            .map_err(|e| e.to_string())?,
-                    )
-                } else {
-                    (None, None)
-                };
-                tpl.cooking_page = screens.cooking_page;
-                tpl.cooking_confirm = confirm;
-                tpl.cooking_recover = recover;
-                tpl.cooking_ui_checked = Some(Instant::now());
-                Ok(CookingUiState {
-                    page_visible: tpl.cooking_page,
-                    white_confirm: tpl.cooking_confirm,
-                    recover_visible: tpl.cooking_recover.is_some(),
-                })
-            })())
+        with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
+            let mut tpl = self.templates.lock().unwrap();
+            let matcher = self.ensure_ui_screens_locked(&mut tpl)?;
+            let screens = matcher.detect_view(full_bgr).map_err(|e| e.to_string())?;
+            let (confirm, recover) = if screens.cooking_page {
+                (
+                    matcher
+                        .find_white_confirm_view(full_bgr)
+                        .map_err(|e| e.to_string())?,
+                    matcher
+                        .find_white_recover_view(full_bgr)
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                (None, None)
+            };
+            tpl.cooking_page = screens.cooking_page;
+            tpl.cooking_confirm = confirm;
+            tpl.cooking_recover = recover;
+            tpl.cooking_ui_checked = Some(Instant::now());
+            Ok(CookingUiState {
+                page_visible: tpl.cooking_page,
+                white_confirm: tpl.cooking_confirm,
+                recover_visible: tpl.cooking_recover.is_some(),
+            })
         })
-        .map_err(|e| e.to_string())?
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// JS `ImageRegion.find/findMulti` 的通用 OCR 入口。
-    /// 返回坐标统一平移到输入 Mat 坐标系，避免把 ROI 内坐标误当屏幕坐标。
+    /// JS `ImageRegion.find/findMulti` 的通用 OCR 入口（[`bgi_cv::CvImage`] 包装）。
+    /// 返回坐标统一平移到输入图像坐标系，避免把 ROI 内坐标误当屏幕坐标。
     pub(crate) fn ocr_script_mat(
         &self,
-        source: &opencv::core::Mat,
-        roi: Option<opencv::core::Rect>,
+        source: &bgi_cv::CvImage,
+        roi: Option<bgi_cv::PixelRect>,
     ) -> Result<OcrResult, String> {
-        let width = source.cols();
-        let height = source.rows();
-        if width <= 0 || height <= 0 {
+        let view = source.as_image_view().map_err(|e| e.to_string())?;
+        self.ocr_script_view(view, roi)
+    }
+
+    /// 零拷贝视图版通用 OCR 入口：直接使用带 stride 的 `ImageView::subview` 传入 `recognize_bgr_view`。
+    pub(crate) fn ocr_script_view(
+        &self,
+        source: bgi_cv::ImageView<'_>,
+        roi: Option<bgi_cv::PixelRect>,
+    ) -> Result<OcrResult, String> {
+        let width = source.width;
+        let height = source.height;
+        if width == 0 || height == 0 {
             return Err("OCR 输入图像为空".into());
         }
-        let full = opencv::core::Rect::new(0, 0, width, height);
+        let full = bgi_cv::PixelRect::new(0, 0, width, height);
         let requested = roi.unwrap_or(full);
-        let x0 = requested.x.clamp(0, width - 1);
-        let y0 = requested.y.clamp(0, height - 1);
-        let x1 = (requested.x + requested.width).clamp(x0 + 1, width);
-        let y1 = (requested.y + requested.height).clamp(y0 + 1, height);
-        if requested.width <= 0 || requested.height <= 0 {
+        if requested.is_empty() {
             return Err(format!("OCR 区域无效: {requested:?}"));
         }
-        let rect = opencv::core::Rect::new(x0, y0, x1 - x0, y1 - y0);
-        let view = opencv::core::Mat::roi(source, rect).map_err(|e| e.to_string())?;
-        let contiguous = view.try_clone().map_err(|e| e.to_string())?;
-        let mut result = self.with_ocr(|ocr| {
-            ocr.recognize_bgr_mat(&contiguous)
-                .map_err(|e| e.to_string())
-        })?;
+        let x0 = requested.x.min(width - 1);
+        let y0 = requested.y.min(height - 1);
+        let x1 = requested.x.saturating_add(requested.width).clamp(x0 + 1, width);
+        let y1 = requested.y.saturating_add(requested.height).clamp(y0 + 1, height);
+        let rect = bgi_cv::PixelRect::new(x0, y0, x1 - x0, y1 - y0);
+        let sub = source.subview(rect).map_err(|e| e.to_string())?;
+        let mut result = self.with_ocr(|ocr| ocr.recognize_bgr_view(sub).map_err(|e| e.to_string()))?;
         for region in &mut result.regions {
             region.x += x0 as f32;
             region.y += y0 as f32;
@@ -512,10 +562,9 @@ impl CvOcrServices {
         seq: u64,
     ) -> Result<CvDebugResult, String> {
         let started = Instant::now();
-        let res = with_frame_bgr_view(bytes, width, height, is_bgr24, |bgr| {
-            Ok(self.with_ocr(|ocr| ocr.recognize_bgr_mat(bgr).map_err(|e| e.to_string())))
-        })
-        .map_err(|e| e.to_string())??;
+        let res = with_frame_image_view(bytes, width, height, is_bgr24, |bgr| {
+            self.with_ocr(|ocr| ocr.recognize_bgr_view(bgr).map_err(|e| e.to_string()))
+        })?;
 
         Ok(CvDebugResult {
             updated_seq: seq,
@@ -548,16 +597,4 @@ pub(super) fn classify_screens(screens: &bgi_cv::ui_templates::UiScreens) -> UiC
     } else {
         UiCategory::Unknown
     }
-}
-
-pub(super) fn cv_rect_to_roi_rect(r: opencv::core::Rect) -> Option<bgi_capture::RoiRect> {
-    if r.x < 0 || r.y < 0 || r.width <= 0 || r.height <= 0 {
-        return None;
-    }
-    Some(bgi_capture::RoiRect {
-        x: r.x as u32,
-        y: r.y as u32,
-        width: r.width as u32,
-        height: r.height as u32,
-    })
 }

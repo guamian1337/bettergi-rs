@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use bgi_image::{ImageFormat, ImageView};
 use opencv::core::{CV_8UC3, Mat, MatTraitConst, MatTraitConstManual};
 use ort::session::Session;
 use ort::value::TensorRef;
@@ -78,7 +79,7 @@ impl ItemIconRecognizer {
 
     /// Recognizes any ItemV2 icon at the C# match threshold.
     /// Non-relic matches have `quality_level == 0`.
-    pub fn recognize_item_bgr_125(
+    fn recognize_item_bgr_125(
         &mut self,
         bgr: &Mat,
     ) -> Result<Option<ItemIconMatch>, InferError> {
@@ -159,17 +160,52 @@ impl ItemIconRecognizer {
         res
     }
 
+    /// Recognizes any ItemV2 icon from a BGR24 view at the C# match threshold.
+    /// Non-relic matches have `quality_level == 0`.
+    pub fn recognize_item_bgr_125_view(
+        &mut self,
+        view: ImageView<'_>,
+    ) -> Result<Option<ItemIconMatch>, InferError> {
+        with_bgr_view(view, |mat| self.recognize_item_bgr_125(mat))
+    }
+
     /// Recognizes only relic icons; non-relic matches are negative evidence.
-    pub fn recognize_bgr_125(&mut self, bgr: &Mat) -> Result<Option<ItemIconMatch>, InferError> {
+    fn recognize_bgr_125(&mut self, bgr: &Mat) -> Result<Option<ItemIconMatch>, InferError> {
         Ok(self
             .recognize_item_bgr_125(bgr)?
             .filter(|matched| matched.quality_level > 0))
+    }
+
+    /// Recognizes only relic icons from a BGR24 view; non-relic matches are negative evidence.
+    pub fn recognize_bgr_125_view(
+        &mut self,
+        view: ImageView<'_>,
+    ) -> Result<Option<ItemIconMatch>, InferError> {
+        with_bgr_view(view, |mat| self.recognize_bgr_125(mat))
     }
 
     /// Returns the validated asset paths held by this recognizer.
     pub fn paths(&self) -> &ItemIconPaths {
         &self.paths
     }
+}
+
+fn with_bgr_view<R>(
+    view: ImageView<'_>,
+    f: impl FnOnce(&Mat) -> Result<R, InferError>,
+) -> Result<R, InferError> {
+    if view.format != ImageFormat::Bgr24 {
+        return Err(InferError::Runtime(format!(
+            "ItemV2 输入必须为 Bgr24 图像，实际为 {:?}",
+            view.format
+        )));
+    }
+    let mut res = None;
+    bgi_cv::with_mat_view(view, |mat| {
+        res = Some(f(mat));
+        Ok(())
+    })?;
+    res.expect("with_mat_view must invoke closure on Ok")
 }
 
 #[cfg(test)]

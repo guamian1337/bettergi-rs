@@ -49,14 +49,6 @@ pub(super) fn wire_settings(
                         CoreCommand::SetWgcReadbackMode(readback_mode.to_string()),
                     );
                 }
-                let ocr_backend = ocr_backend_from_idx(w.global::<SettingsStore>().get_ocr_backend_idx());
-                let cur_ocr_backend = cur_cfg.ocr_backend.trim().to_ascii_lowercase();
-                if ocr_backend != cur_ocr_backend {
-                    st.send_cmd_silent(
-                        "保存文字识别引擎",
-                        CoreCommand::SetOcrBackend(ocr_backend.to_string()),
-                    );
-                }
                 let opencv_threads =
                     opencv_threads_from_idx(w.global::<SettingsStore>().get_opencv_threads_idx());
                 if opencv_threads != cur_cfg.opencv_threads {
@@ -200,13 +192,6 @@ fn wgc_readback_mode_from_idx(idx: i32) -> &'static str {
     }
 }
 
-fn ocr_backend_from_idx(idx: i32) -> &'static str {
-    match idx {
-        1 => "opencv_dnn",
-        _ => "ort",
-    }
-}
-
 pub(crate) fn opencv_threads_from_idx(idx: i32) -> i32 {
     match idx {
         1 => 1,
@@ -229,8 +214,8 @@ pub(crate) fn map_zoom_wheel_interval_from_idx(idx: i32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        map_zoom_wheel_interval_from_idx, ocr_backend_from_idx, opencv_threads_from_idx,
-        ui_render_mode_from_idx, wgc_readback_mode_from_idx,
+        map_zoom_wheel_interval_from_idx, opencv_threads_from_idx, ui_render_mode_from_idx,
+        wgc_readback_mode_from_idx,
     };
 
     #[test]
@@ -241,8 +226,6 @@ mod tests {
         assert_eq!(wgc_readback_mode_from_idx(1), "sync");
         assert_eq!(wgc_readback_mode_from_idx(2), "pingpong");
         assert_eq!(wgc_readback_mode_from_idx(-1), "auto");
-        assert_eq!(ocr_backend_from_idx(1), "opencv_dnn");
-        assert_eq!(ocr_backend_from_idx(0), "ort");
     }
 
     #[test]

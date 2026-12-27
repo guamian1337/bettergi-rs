@@ -1,4 +1,4 @@
-//! 截屏、Mat 与 OpenCV 图像处理同步 API。
+//! 截屏、Mat 与图像处理同步 API。
 
 #[allow(unused_imports)]
 use super::super::*;
@@ -23,7 +23,7 @@ impl CoreHostKernel {
             }
             "mat.new" => {
                 if args.is_empty() {
-                    return Ok(self.alloc_mat("Mat", Mat::default()));
+                    return Ok(self.alloc_mat("Mat", CvImage::empty()));
                 }
                 let parent_id = Self::handle_id(Self::arg(args, 0)?)?;
                 let rect = parse_roi(args, 1)?.ok_or_else(|| {
@@ -66,14 +66,13 @@ impl CoreHostKernel {
                             "父 Mat 句柄已释放".into(),
                         ));
                     };
-                    let mut sub = Mat::roi_mut(parent_mat, rect).map_err(cv_runtime)?;
-                    sub.set_to(&scalar, &no_array()).map_err(cv_runtime)?;
+                    parent_mat.fill_roi(rect, scalar).map_err(cv_runtime)?;
                 } else if let Some(ResourceEntry {
                     value: ResourceValue::Mat(mat),
                     ..
                 }) = guard.get_mut(&target_id)
                 {
-                    mat.set_to(&scalar, &no_array()).map_err(cv_runtime)?;
+                    mat.set_to(scalar).map_err(cv_runtime)?;
                 }
                 Ok(Value::Null)
             }
@@ -84,7 +83,7 @@ impl CoreHostKernel {
                 let guard = self.handles.lock().unwrap();
                 let (mat, row, col) = match guard.get(&target_id).map(|e| &e.value) {
                     Some(ResourceValue::MatRoi { parent_id, rect }) => {
-                        if row < 0 || col < 0 || row >= rect.height || col >= rect.width {
+                        if row < 0 || col < 0 || row >= rect.height as i32 || col >= rect.width as i32 {
                             return Err(HostError::InvalidArgs(
                                 "mat.get".into(),
                                 format!(
@@ -103,7 +102,7 @@ impl CoreHostKernel {
                                 "父 Mat 句柄已释放".into(),
                             ));
                         };
-                        (parent_mat, rect.y + row, rect.x + col)
+                        (parent_mat, rect.y as i32 + row, rect.x as i32 + col)
                     }
                     Some(ResourceValue::Mat(mat)) => (mat, row, col),
                     _ => {
@@ -125,47 +124,44 @@ impl CoreHostKernel {
                 }
                 let pixel = match mat.channels() {
                     1 => {
-                        let v = *mat.at_2d::<u8>(row, col).map_err(cv_runtime)?;
+                        let v = mat.at_u8(row, col).map_err(cv_runtime)?;
                         json!({ "Item0": v, "Item1": v, "Item2": v })
                     }
                     4 => {
-                        let v = *mat
-                            .at_2d::<opencv::core::Vec4b>(row, col)
-                            .map_err(cv_runtime)?;
+                        let v = mat.at_bgra(row, col).map_err(cv_runtime)?;
                         json!({ "Item0": v[0], "Item1": v[1], "Item2": v[2], "Item3": v[3] })
                     }
                     _ => {
-                        let v = *mat
-                            .at_2d::<opencv::core::Vec3b>(row, col)
-                            .map_err(cv_runtime)?;
+                        let v = mat.at_bgr(row, col).map_err(cv_runtime)?;
                         json!({ "Item0": v[0], "Item1": v[1], "Item2": v[2] })
                     }
                 };
                 Ok(pixel)
             }
             "cv2.cvtColor" => {
-                let src = self.clone_mat(Self::arg(args, 0)?)?;
+                let src_arg = Self::arg(args, 0)?;
                 let dst_id = Self::handle_id(Self::arg(args, 1)?)?;
                 let code = Self::arg_i64(args, 2)? as i32;
-                let mut dst = Mat::default();
-                imgproc::cvt_color(&src, &mut dst, code, 0, opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT)
-                    .map_err(cv_runtime)?;
-                let (cols, rows) = (dst.cols(), dst.rows());
                 let mut guard = self.handles.lock().unwrap();
+                let dst = Self::with_mat_or_roi_locked(&guard, src_arg, |src| {
+                    src.cvt_color(code).map_err(cv_runtime)
+                })?;
+                let (cols, rows) = (dst.cols(), dst.rows());
                 if let Some(entry) = guard.get_mut(&dst_id) {
                     entry.value = ResourceValue::Mat(dst);
                 }
                 Ok(json!({ "cols": cols, "rows": rows }))
             }
             "cv2.inRange" => {
-                let src = self.clone_mat(Self::arg(args, 0)?)?;
+                let src_arg = Self::arg(args, 0)?;
                 let lower = parse_scalar(Self::arg(args, 1)?);
                 let upper = parse_scalar(Self::arg(args, 2)?);
                 let dst_id = Self::handle_id(Self::arg(args, 3)?)?;
-                let mut dst = Mat::default();
-                opencv::core::in_range(&src, &lower, &upper, &mut dst).map_err(cv_runtime)?;
-                let (cols, rows) = (dst.cols(), dst.rows());
                 let mut guard = self.handles.lock().unwrap();
+                let dst = Self::with_mat_or_roi_locked(&guard, src_arg, |src| {
+                    src.in_range(lower, upper).map_err(cv_runtime)
+                })?;
+                let (cols, rows) = (dst.cols(), dst.rows());
                 if let Some(entry) = guard.get_mut(&dst_id) {
                     entry.value = ResourceValue::Mat(dst);
                 }
@@ -186,62 +182,41 @@ impl CoreHostKernel {
                     .and_then(value_f64)
                     .unwrap_or(3.0)
                     .round() as i32;
-                let kernel = imgproc::get_structuring_element(
-                    shape,
-                    Size::new(w.max(1), h.max(1)),
-                    Point::new(-1, -1),
-                )
-                .map_err(cv_runtime)?;
+                let kernel = CvImage::get_structuring_element(shape, w.max(1), h.max(1))
+                    .map_err(cv_runtime)?;
                 Ok(self.alloc_mat("Mat", kernel))
             }
             "cv2.morphologyEx" => {
-                let src = self.clone_mat(Self::arg(args, 0)?)?;
+                let src_arg = Self::arg(args, 0)?;
                 let dst_id = Self::handle_id(Self::arg(args, 1)?)?;
                 let op = Self::arg_i64(args, 2)? as i32;
-                let kernel = self.clone_mat(Self::arg(args, 3)?)?;
-                let mut dst = Mat::default();
-                imgproc::morphology_ex(
-                    &src,
-                    &mut dst,
-                    op,
-                    &kernel,
-                    Point::new(-1, -1),
-                    1,
-                    BORDER_CONSTANT,
-                    imgproc::morphology_default_border_value().map_err(cv_runtime)?,
-                )
-                .map_err(cv_runtime)?;
-                let (cols, rows) = (dst.cols(), dst.rows());
+                let kernel_arg = Self::arg(args, 3)?;
                 let mut guard = self.handles.lock().unwrap();
+                let dst = Self::with_mat_or_roi_locked(&guard, src_arg, |src| {
+                    Self::with_mat_or_roi_locked(&guard, kernel_arg, |kernel| {
+                        src.morphology_ex_with_kernel(op, kernel)
+                            .map_err(cv_runtime)
+                    })
+                })?;
+                let (cols, rows) = (dst.cols(), dst.rows());
                 if let Some(entry) = guard.get_mut(&dst_id) {
                     entry.value = ResourceValue::Mat(dst);
                 }
                 Ok(json!({ "cols": cols, "rows": rows }))
             }
             "cv2.findContours" => {
-                let src = self.clone_mat(Self::arg(args, 0)?)?;
+                let src_arg = Self::arg(args, 0)?;
+                // 默认值对齐 OpenCV RetrievalModes::RETR_EXTERNAL (0) 与 ContourApproximationModes::CHAIN_APPROX_SIMPLE (2)。
                 let mode = args.get(1).and_then(Value::as_i64).unwrap_or(0) as i32;
                 let method = args.get(2).and_then(Value::as_i64).unwrap_or(2) as i32;
-                let mut contours = Vector::<Vector<Point>>::new();
-                let mut hierarchy = Vector::<Vec4i>::new();
-                imgproc::find_contours_with_hierarchy(
-                    &src,
-                    &mut contours,
-                    &mut hierarchy,
-                    mode,
-                    method,
-                    Point::new(0, 0),
-                )
-                .map_err(cv_runtime)?;
-                let contours_json: Vec<Vec<[i32; 2]>> = contours
-                    .iter()
-                    .map(|c| c.iter().map(|p| [p.x, p.y]).collect())
-                    .collect();
-                let hierarchy_json: Vec<[i32; 4]> =
-                    hierarchy.iter().map(|h| [h[0], h[1], h[2], h[3]]).collect();
+                let guard = self.handles.lock().unwrap();
+                let (contours, hierarchy) = Self::with_mat_or_roi_locked(&guard, src_arg, |src| {
+                    src.find_contours_with_hierarchy(mode, method)
+                        .map_err(cv_runtime)
+                })?;
                 Ok(json!({
-                    "contours": contours_json,
-                    "hierarchy": hierarchy_json,
+                    "contours": contours,
+                    "hierarchy": hierarchy,
                 }))
             }
             "recognitionObject.templateMatch"

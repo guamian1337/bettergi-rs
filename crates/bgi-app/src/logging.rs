@@ -8,7 +8,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bgi_control::{LogEntry, LogLevel, LogPublisher, LogSink};
 use image::RgbImage;
-use opencv::core::{CV_8UC3, Mat, MatTraitConst, MatTraitConstManual};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::prelude::*;
@@ -237,28 +236,32 @@ pub fn save_failed_image(
     save_failed_image_in_dir(&failed_dir_path(), tag, width, height, is_bgr24, bytes)
 }
 
-pub fn save_failed_mat(tag: &str, mat: &Mat) -> Result<PathBuf, String> {
-    if mat.rows() <= 0 || mat.cols() <= 0 || mat.typ() != CV_8UC3 {
+pub fn save_failed_view(tag: &str, view: bgi_cv::ImageView<'_>) -> Result<PathBuf, String> {
+    if view.is_empty() || view.format != bgi_cv::ImageFormat::Bgr24 {
         return Err(format!(
-            "失败截图必须是有效的 CV_8UC3 Mat，实际为 {}x{}、类型 {}",
-            mat.cols(),
-            mat.rows(),
-            mat.typ()
+            "失败截图必须是有效的 Bgr24 ImageView，实际为 {}x{}、格式 {:?}",
+            view.width, view.height, view.format
         ));
     }
-    let contiguous;
-    let mat = if mat.is_continuous() {
-        mat
+    let expected = (view.width as usize)
+        .checked_mul(view.height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| "失败截图尺寸计算溢出".to_string())?;
+    let owned;
+    let bytes = if view.is_tight() {
+        view.data.get(..expected).ok_or_else(|| {
+            format!(
+                "失败截图缓冲区不足 ({}x{}, 期望 {expected}, 实际 {})",
+                view.width,
+                view.height,
+                view.data.len()
+            )
+        })?
     } else {
-        contiguous = mat
-            .try_clone()
-            .map_err(|e| format!("复制失败截图 Mat 出错: {e}"))?;
-        &contiguous
+        owned = view.to_owned_image();
+        owned.data()
     };
-    let bytes = mat
-        .data_bytes()
-        .map_err(|e| format!("读取失败截图 Mat 出错: {e}"))?;
-    save_failed_image(tag, mat.cols() as u32, mat.rows() as u32, true, bytes)
+    save_failed_image(tag, view.width, view.height, true, bytes)
 }
 
 fn save_failed_image_in_dir(

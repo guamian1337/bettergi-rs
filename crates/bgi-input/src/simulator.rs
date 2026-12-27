@@ -468,9 +468,9 @@ pub fn mouse_left_click_client_checked(hwnd: isize, client_x: i32, client_y: i32
 
 pub fn mouse_drag_client(hwnd: isize, x1: i32, y1: i32, x2: i32, y2: i32) {
     mouse_move_to_client(hwnd, x1, y1);
-    std::thread::sleep(std::time::Duration::from_millis(45));
+    std::thread::sleep(std::time::Duration::from_millis(30));
     mouse_left_down();
-    std::thread::sleep(std::time::Duration::from_millis(45));
+    std::thread::sleep(std::time::Duration::from_millis(30));
 
     let dx = (x2 - x1) as f64;
     let dy = (y2 - y1) as f64;
@@ -493,7 +493,10 @@ pub fn mouse_drag_client(hwnd: isize, x1: i32, y1: i32, x2: i32, y2: i32) {
     std::thread::sleep(std::time::Duration::from_millis(50));
 }
 
-/// Cosine-eased client drag (`w[i] = cos(i * PI / (2 * steps))`).
+/// Half-sine ease-in-out client drag (`w[i] = sin((i + 0.5) * PI / steps)`).
+/// 相比原 `cos`（首步 `i=0` 即为最大跳变 153~172px，实测 p19256+p31904 正好被原神首帧吞掉
+/// 约 `1.45 * step_0`），半正弦起手仅 ~16px、末步 ~16px、中段峰值低于原 `cos`，
+/// 零额外耗时同时兼顾减少首步丢步与防末尾惯性甩飞。
 pub fn mouse_drag_client_raw(
     hwnd: isize,
     x1: i32,
@@ -505,9 +508,9 @@ pub fn mouse_drag_client_raw(
     hold_before_up_ms: u64,
 ) {
     mouse_move_to_client(hwnd, x1, y1);
-    std::thread::sleep(std::time::Duration::from_millis(45));
+    std::thread::sleep(std::time::Duration::from_millis(30));
     mouse_left_down();
-    std::thread::sleep(std::time::Duration::from_millis(45));
+    std::thread::sleep(std::time::Duration::from_millis(30));
 
     let clamped_steps = steps.clamp(3, 40) as usize;
     let dx = (x2 - x1) as f64;
@@ -516,7 +519,7 @@ pub fn mouse_drag_client_raw(
     let mut weights = Vec::with_capacity(clamped_steps);
     let mut weight_sum = 0.0f64;
     for i in 0..clamped_steps {
-        let w = ((i as f64) * std::f64::consts::FRAC_PI_2 / (clamped_steps as f64)).cos();
+        let w = (((i as f64) + 0.5) * std::f64::consts::PI / (clamped_steps as f64)).sin();
         weights.push(w);
         weight_sum += w;
     }

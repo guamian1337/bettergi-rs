@@ -13,11 +13,11 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use opencv::core::{Mat, MatTraitConst, MatTraitConstManual, Rect, Scalar as CvScalar, Vec3b};
-use opencv::imgproc;
-
 use bgi_control::AutoFightConfig;
-use bgi_cv::matchers::frame_to_bgr_mat;
+use bgi_cv::{
+    CvImage, ImageFormat, ImageView, PixelRect, color_code, crop_roi_to_bgr_owned,
+    hsv_white_mask_view, rgb_in_range_connected_rects_4_view,
+};
 use bgi_pathing::PathingHost;
 use bgi_task::fight::engine::{FightOutcome, FightParam, execute_once, run};
 use bgi_task::fight::finish::FinishDetectConfig;
@@ -61,57 +61,6 @@ fn asset_scale(width: i32, height: i32) -> f32 {
     (width as f32 / 1920.0).min(height as f32 / 1080.0)
 }
 
-/// HSV 白字掩膜（`OpenCvCommonHelper.InRangeHsv`，HSV H 0-180 范围）。
-pub(crate) fn hsv_white_mask(bgr: &Mat, rect: Rect) -> Result<Mat, String> {
-    let view = Mat::roi(bgr, rect).map_err(|e| e.to_string())?;
-    let mut hsv = Mat::default();
-    imgproc::cvt_color(
-        &view,
-        &mut hsv,
-        imgproc::COLOR_BGR2HSV,
-        0,
-        opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
-    )
-    .map_err(|e| e.to_string())?;
-    let mut mask = Mat::default();
-    opencv::core::in_range(
-        &hsv,
-        &CvScalar::new(0.0, 0.0, 235.0, 0.0),
-        &CvScalar::new(0.0, 25.0, 255.0, 0.0),
-        &mut mask,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(mask)
-}
-
-/// BGR 图裁剪后转 RGB 并按 RGB 精确/范围阈值取掩膜（`OpenCvCommonHelper.Threshold`）。
-fn rgb_in_range_mask(
-    bgr: &Mat,
-    rect: Rect,
-    lo: (f64, f64, f64),
-    hi: (f64, f64, f64),
-) -> Result<Mat, String> {
-    let view = Mat::roi(bgr, rect).map_err(|e| e.to_string())?;
-    let mut rgb = Mat::default();
-    imgproc::cvt_color(
-        &view,
-        &mut rgb,
-        imgproc::COLOR_BGR2RGB,
-        0,
-        opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
-    )
-    .map_err(|e| e.to_string())?;
-    let mut mask = Mat::default();
-    opencv::core::in_range(
-        &rgb,
-        &CvScalar::new(lo.0, lo.1, lo.2, 0.0),
-        &CvScalar::new(hi.0, hi.1, hi.2, 0.0),
-        &mut mask,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(mask)
-}
-
 /// 仅保留中文字符（`StringUtils.ExtractChinese`）。
 pub(crate) fn extract_chinese(text: &str) -> String {
     text.chars()
@@ -137,34 +86,25 @@ pub(crate) fn try_parse_double(text: &str) -> Option<f64> {
     slice.parse::<f64>().ok()
 }
 
-/// 连通域数量（标签 0 为背景）。
-fn connected_component_count(mask: &Mat) -> i32 {
-    let mut labels = Mat::default();
-    let mut stats = Mat::default();
-    let mut centroids = Mat::default();
-    opencv::imgproc::connected_components_with_stats(
-        mask,
-        &mut labels,
-        &mut stats,
-        &mut centroids,
-        4,
-        opencv::core::CV_32S,
-    )
-    .unwrap_or(0)
-}
-
 impl CorePathingHost {
-    pub(crate) fn capture_bgr_frame(&self) -> Result<Mat, String> {
+    pub(crate) fn capture_bgr_frame(&self) -> Result<CvImage, String> {
         let frame = self
             .capture_raw_frame()?
             .ok_or_else(|| "当前帧尚未就绪".to_string())?;
-        frame_to_bgr_mat(
-            frame.data.as_slice(),
-            frame.width,
-            frame.height,
-            frame.format.is_bgr24(),
-        )
-        .map_err(|e| e.to_string())
+        let format = if frame.format.is_bgr24() {
+            ImageFormat::Bgr24
+        } else {
+            ImageFormat::Bgra32
+        };
+        let view = ImageView::from_tight(frame.data.as_slice(), frame.width, frame.height, format)
+            .map_err(|e| e.to_string())?;
+        if format == ImageFormat::Bgr24 {
+            CvImage::from_view(view).map_err(|e| e.to_string())
+        } else {
+            let owned = crop_roi_to_bgr_owned(view, PixelRect::new(0, 0, frame.width, frame.height))
+                .map_err(|e| e.to_string())?;
+            CvImage::from_owned(&owned).map_err(|e| e.to_string())
+        }
     }
 
     /// 扫描拾取相机回正并下移视角（对齐 C# `ScanPickTask.ResetCamera`）。
@@ -176,26 +116,39 @@ impl CorePathingHost {
         PathingHost::sleep_ms(self, 100);
     }
 
-    /// Zero-copy BGR24 frame view scoped to closure `f` (avoids 1080p full-frame Mat clone in hot loops).
-    pub(crate) fn with_captured_bgr<R>(&self, f: impl FnOnce(&Mat) -> R) -> Result<R, String> {
+    /// Zero-copy BGR24 `ImageView` scoped to closure `f` (avoids 1080p full-frame copy in hot loops).
+    pub(crate) fn with_captured_bgr<R>(&self, f: impl FnOnce(ImageView<'_>) -> R) -> Result<R, String> {
         let frame = self
             .capture_raw_frame()?
             .ok_or_else(|| "当前帧尚未就绪".to_string())?;
-        bgi_cv::matchers::with_frame_bgr_view(
-            frame.data.as_slice(),
-            frame.width,
-            frame.height,
-            frame.format.is_bgr24(),
-            |mat| Ok(f(mat)),
-        )
-        .map_err(|e| e.to_string())
+        if frame.format.is_bgr24() {
+            let view = ImageView::from_tight(
+                frame.data.as_slice(),
+                frame.width,
+                frame.height,
+                ImageFormat::Bgr24,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(f(view))
+        } else {
+            let bgra = ImageView::from_tight(
+                frame.data.as_slice(),
+                frame.width,
+                frame.height,
+                ImageFormat::Bgra32,
+            )
+            .map_err(|e| e.to_string())?;
+            let owned = crop_roi_to_bgr_owned(bgra, PixelRect::new(0, 0, frame.width, frame.height))
+                .map_err(|e| e.to_string())?;
+            Ok(f(owned.as_view()))
+        }
     }
 
     /// 使用 `BgiWorld` YOLO 检测当前画面可拾取物品（`"drops"` / `"ore"`，对齐 `ScanPickTask.DetectPickableItems`）。
     fn scan_pick_detect_items(&mut self) -> Result<(Vec<(f32, f32, f32, f32)>, (f32, f32)), String> {
         self.with_captured_bgr(|frame| {
-            let scale_x = 1920.0 / (frame.cols().max(1) as f32);
-            let scale_y = 1080.0 / (frame.rows().max(1) as f32);
+            let scale_x = 1920.0 / (frame.width.max(1) as f32);
+            let scale_y = 1080.0 / (frame.height.max(1) as f32);
             let dets = self.cv_ocr.detect_world_items_step(frame)?;
             let items: Vec<(f32, f32, f32, f32)> = dets
                 .into_iter()
@@ -476,30 +429,26 @@ impl FightIo for CorePathingHost {
     fn read_skill_cd(&mut self, config: &bgi_task::fight::avatar::CombatAvatar) -> Option<f64> {
         let bgr_mask = self
             .with_captured_bgr(|frame| {
-                let width = frame.cols();
-                let height = frame.rows();
+                let width = frame.width as i32;
+                let height = frame.height as i32;
                 let scale = asset_scale(width, height);
                 let s = |v: i32| (v as f32 * scale).round() as i32;
-                let rect = Rect::new(
-                    (width - s(E_COOLDOWN_X_FROM_RIGHT)).max(0),
-                    (height - s(E_COOLDOWN_Y_FROM_BOTTOM)).max(0),
-                    s(E_COOLDOWN_SIZE.0).max(1),
-                    s(E_COOLDOWN_SIZE.1).max(1),
-                );
-                let mask = hsv_white_mask(frame, rect).ok()?;
-                let mut bgr_mask = Mat::default();
-                imgproc::cvt_color(
-                    &mask,
-                    &mut bgr_mask,
-                    imgproc::COLOR_GRAY2BGR,
-                    0,
-                    opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
+                let rect = PixelRect::new(
+                    (width - s(E_COOLDOWN_X_FROM_RIGHT)).max(0) as u32,
+                    (height - s(E_COOLDOWN_Y_FROM_BOTTOM)).max(0) as u32,
+                    s(E_COOLDOWN_SIZE.0).max(1) as u32,
+                    s(E_COOLDOWN_SIZE.1).max(1) as u32,
                 )
-                .ok()?;
-                Some(bgr_mask)
+                .clamp_to(frame.width, frame.height)?;
+                let mask = hsv_white_mask_view(frame, rect).ok()?;
+                mask.cvt_color(color_code::GRAY2BGR).ok()
             })
             .ok()??;
-        let text = self.cv_ocr.ocr_rec_only_mat(&bgr_mask).ok()?.text;
+        let text = self
+            .cv_ocr
+            .ocr_rec_only_view(bgr_mask.as_image_view().ok()?)
+            .ok()?
+            .text;
         let cd = try_parse_double(&text)?;
         // 合法性校验（0 < cd ≤ 配置技能CD）与 C# ReadSkillCdByOcr 一致
         (cd > 0.0 && cd <= config.skill_cd).then_some(cd)
@@ -507,15 +456,17 @@ impl FightIo for CorePathingHost {
 
     fn party_progress_pixels(&mut self) -> Option<[(u8, u8, u8); 2]> {
         self.with_captured_bgr(|frame| {
-            let scale = asset_scale(frame.cols(), frame.rows());
+            let scale = asset_scale(frame.width as i32, frame.height as i32);
             let read_px = |x: i32, y: i32| -> Option<(u8, u8, u8)> {
                 let px_x = (x as f32 * scale).round() as i32;
                 let px_y = (y as f32 * scale).round() as i32;
-                if px_x < 0 || px_y < 0 || px_x >= frame.cols() || px_y >= frame.rows() {
+                if px_x < 0 || px_y < 0 || px_x >= frame.width as i32 || px_y >= frame.height as i32
+                {
                     return None;
                 }
-                let px: &Vec3b = frame.at_2d(px_y, px_x).ok()?;
-                Some((px[0], px[1], px[2]))
+                let row = frame.row(px_y as u32)?;
+                let off = (px_x as usize) * 3;
+                Some((row[off], row[off + 1], row[off + 2]))
             };
             Some([
                 read_px(PARTY_WHITE_TILE.0, PARTY_WHITE_TILE.1)?,
@@ -548,7 +499,7 @@ impl FightIo for CorePathingHost {
 
     fn is_skill_icon_on_cd_by_white_pixels(&mut self, is_burst: bool) -> bool {
         self.with_captured_bgr(|frame| {
-            bgi_cv::combat_templates::is_skill_icon_on_cd_by_white_pixels(frame, is_burst)
+            bgi_cv::combat_templates::is_skill_icon_on_cd_by_white_pixels_view(frame, is_burst)
                 .unwrap_or(false)
         })
         .unwrap_or(false)
@@ -556,15 +507,17 @@ impl FightIo for CorePathingHost {
 
     fn is_background_burst_ready(&mut self, slot: usize) -> bool {
         self.with_captured_bgr(|frame| {
-            bgi_cv::combat_templates::is_background_burst_ready_by_hough(frame, slot)
+            bgi_cv::combat_templates::is_background_burst_ready_by_hough_view(frame, slot)
                 .unwrap_or(false)
         })
         .unwrap_or(false)
     }
 
     fn is_sandrone_overheated(&mut self) -> bool {
-        self.with_captured_bgr(bgi_cv::combat_templates::is_sandrone_overheated)
-            .unwrap_or(false)
+        self.with_captured_bgr(|frame| {
+            bgi_cv::combat_templates::is_sandrone_overheated_view(frame).unwrap_or(false)
+        })
+        .unwrap_or(false)
     }
 
     fn has_raw_f_key(&mut self) -> bool {
@@ -584,47 +537,50 @@ impl FightIo for CorePathingHost {
 
     fn swimming_confirm(&mut self) -> bool {
         self.with_captured_bgr(|frame| {
-            let scale = asset_scale(frame.cols(), frame.rows());
+            let scale = asset_scale(frame.width as i32, frame.height as i32);
             let s = |v: i32| (v as f32 * scale).round() as i32;
-            let rect = Rect::new(
-                s(SWIM_RECT.0),
-                s(SWIM_RECT.1),
-                s(SWIM_RECT.2).max(1),
-                s(SWIM_RECT.3).max(1),
-            );
-            rgb_in_range_mask(frame, rect, SWIM_LO, SWIM_HI)
-                .map(|mask| connected_component_count(&mask) > 1)
-                .unwrap_or(false)
+            let Some(rect) = PixelRect::new(
+                s(SWIM_RECT.0).max(0) as u32,
+                s(SWIM_RECT.1).max(0) as u32,
+                s(SWIM_RECT.2).max(1) as u32,
+                s(SWIM_RECT.3).max(1) as u32,
+            )
+            .clamp_to(frame.width, frame.height) else {
+                return false;
+            };
+            rgb_in_range_connected_rects_4_view(
+                frame,
+                rect,
+                [SWIM_LO.0, SWIM_LO.1, SWIM_LO.2],
+                [SWIM_HI.0, SWIM_HI.1, SWIM_HI.2],
+            )
+            .map(|rects| !rects.is_empty())
+            .unwrap_or(false)
         })
         .unwrap_or(false)
     }
 
     fn find_blood_bars(&mut self) -> Vec<(i32, i32, i32, i32)> {
         self.with_captured_bgr(|frame| {
-            let scale = asset_scale(frame.cols(), frame.rows());
+            let scale = asset_scale(frame.width as i32, frame.height as i32);
             let s = |v: i32| (v as f32 * scale).round() as i32;
-            let crop_w = s(BLOOD_CROP.0).min(frame.cols()).max(1);
-            let crop_h = s(BLOOD_CROP.1).min(frame.rows()).max(1);
-            let rect = Rect::new(0, 0, crop_w, crop_h);
-            let Ok(mask) = rgb_in_range_mask(frame, rect, BLOOD_RGB, BLOOD_RGB) else {
+            let crop_w = (s(BLOOD_CROP.0).max(1) as u32).min(frame.width);
+            let crop_h = (s(BLOOD_CROP.1).max(1) as u32).min(frame.height);
+            let rect = PixelRect::new(0, 0, crop_w, crop_h);
+            let Ok(rects) = rgb_in_range_connected_rects_4_view(
+                frame,
+                rect,
+                [BLOOD_RGB.0, BLOOD_RGB.1, BLOOD_RGB.2],
+                [BLOOD_RGB.0, BLOOD_RGB.1, BLOOD_RGB.2],
+            ) else {
                 return Vec::new();
             };
-            let count = connected_component_count(&mask);
             let left_ui_x = (BLOOD_LEFT_UI_X as f32 * scale).round() as i32;
-            let mut bars = Vec::new();
-            let Ok(stats) = stats_of_last_cc(&mask) else {
-                return Vec::new();
-            };
-            for label in 1..count {
-                let Ok(row) = stats.at_row::<i32>(label) else {
-                    continue;
-                };
-                let (x, y, w, h) = (row[0], row[1], row[2], row[3]);
-                if x > left_ui_x {
-                    bars.push((x, y, w, h));
-                }
-            }
-            bars
+            rects
+                .into_iter()
+                .filter(|[x, _, _, _]| *x > left_ui_x)
+                .map(|[x, y, w, h]| (x, y, w, h))
+                .collect()
         })
         .unwrap_or_default()
     }
@@ -783,23 +739,6 @@ impl FightIo for CorePathingHost {
         PathingHost::release_all_keys(self);
         PathingHost::key_tap(self, fight_vk::DROP, 40);
     }
-}
-
-/// 取出连通域 stats 矩阵（供 find_blood_bars 复用）。
-fn stats_of_last_cc(mask: &Mat) -> Result<Mat, String> {
-    let mut labels = Mat::default();
-    let mut stats = Mat::default();
-    let mut centroids = Mat::default();
-    opencv::imgproc::connected_components_with_stats(
-        mask,
-        &mut labels,
-        &mut stats,
-        &mut centroids,
-        4,
-        opencv::core::CV_32S,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(stats)
 }
 
 // ---------------------------------------------------------------------------

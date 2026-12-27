@@ -87,85 +87,107 @@ impl CvOcrServices {
         height: u32,
         is_bgr24: bool,
     ) -> Result<SkillCdTeamSnapshot, String> {
-        with_frame_bgr_view(bytes, width, height, is_bgr24, |bgr| {
-            Ok((|| -> Result<SkillCdTeamSnapshot, String> {
-                let (matcher, layout, scale, mut names, ocr_fallbacks) = {
-                    let mut infer = self.infer.lock().unwrap();
-                    let matcher = self.ensure_combat_matcher_locked(&mut infer)?.clone();
-                    let scale = asset_scale(bgr.cols(), bgr.rows());
-                    let multiplayer = matcher.detect_multiplayer(bgr).map_err(|e| e.to_string())?;
-                    let layout = matcher
-                        .discover_layout_or_fixed(bgr, multiplayer.status, scale)
-                        .map_err(|e| e.to_string())?;
+        let format = if is_bgr24 {
+            bgi_cv::ImageFormat::Bgr24
+        } else {
+            bgi_cv::ImageFormat::Bgra32
+        };
+        let raw_view = bgi_cv::ImageView::from_tight(bytes, width, height, format)
+            .map_err(|e| e.to_string())?;
+        let owned_bgr = if is_bgr24 {
+            None
+        } else {
+            Some(
+                bgi_cv::crop_roi_to_bgr_owned(raw_view, bgi_cv::PixelRect::new(0, 0, width, height))
+                    .map_err(|e| e.to_string())?,
+            )
+        };
+        let bgr = match owned_bgr.as_ref() {
+            Some(owned) => owned.as_view(),
+            None => raw_view,
+        };
 
-                    let slot_count = layout.avatar_rois.len().min(4);
-                    let mut names: [String; 4] = Default::default();
-                    let mut ocr_fallbacks: Vec<(usize, opencv::core::Rect)> = Vec::new();
-                    if slot_count > 0 {
-                        let load_e = infer.combat_load_e.unwrap_or(false);
-                        let _ = self.ensure_combat_classifier_locked(&mut infer, load_e)?;
-                        for (idx, (&avatar_roi, &ocr_roi)) in layout
-                            .avatar_rois
-                            .iter()
-                            .zip(&layout.ocr_rois)
-                            .take(4)
-                            .enumerate()
-                        {
-                            let mut resolved: Option<String> = None;
-                            if let Ok(view) = opencv::core::Mat::roi(bgr, avatar_roi)
-                                && let Ok(crop) = view.try_clone()
-                                && let Some(classifier) = infer.combat_classifier.as_mut()
-                                && let Ok(classification) = classifier.classify_avatar(&crop)
-                                && let Ok((name, _)) =
-                                    crate::combat_vision::avatar_identity_from_label(&classification)
-                            {
-                                resolved = Some(name);
-                            }
-                            if let Some(name) = resolved {
-                                names[idx] = name;
-                            } else {
-                                ocr_fallbacks.push((idx, ocr_roi));
-                            }
-                        }
+        let (matcher, layout, scale, mut names, ocr_fallbacks) = {
+            let mut infer = self.infer.lock().unwrap();
+            let matcher = self.ensure_combat_matcher_locked(&mut infer)?.clone();
+            let scale = asset_scale(bgr.width as i32, bgr.height as i32);
+            let multiplayer = matcher
+                .detect_multiplayer_view(bgr)
+                .map_err(|e| e.to_string())?;
+            let layout = matcher
+                .discover_layout_or_fixed_view(bgr, multiplayer.status, scale)
+                .map_err(|e| e.to_string())?;
+
+            let avatar_rois = layout.avatar_pixel_rois();
+            let ocr_rois = layout.ocr_pixel_rois();
+            let slot_count = avatar_rois.len().min(4);
+            let mut names: [String; 4] = Default::default();
+            let mut ocr_fallbacks: Vec<(usize, bgi_cv::PixelRect)> = Vec::new();
+            if slot_count > 0 {
+                let load_e = infer.combat_load_e.unwrap_or(false);
+                let _ = self.ensure_combat_classifier_locked(&mut infer, load_e)?;
+                for (idx, (avatar_roi, ocr_roi)) in avatar_rois
+                    .into_iter()
+                    .zip(ocr_rois)
+                    .take(4)
+                    .enumerate()
+                {
+                    let mut resolved: Option<String> = None;
+                    if let Some(avatar_roi) = avatar_roi
+                        && let Ok(crop_view) = bgr.subview(avatar_roi)
+                        && let Some(classifier) = infer.combat_classifier.as_mut()
+                        && let Ok(classification) = classifier.classify_avatar_view(crop_view)
+                        && let Ok((name, _)) =
+                            crate::combat_vision::avatar_identity_from_label(&classification)
+                    {
+                        resolved = Some(name);
                     }
-                    (matcher, layout, scale, names, ocr_fallbacks)
-                };
-
-                // OCR fallback runs strictly after releasing `infer` lock.
-                if !ocr_fallbacks.is_empty() {
-                    let table = bgi_task::fight::avatar::CombatAvatarTable::global();
-                    for (idx, ocr_roi) in ocr_fallbacks {
-                        if let Ok(ocr) = self.ocr_script_mat(bgr, Some(ocr_roi)) {
-                            let chinese = crate::fight_host::extract_chinese(&ocr.text);
-                            if let Some(name) = table
-                                .standardize_name(&chinese)
-                                .filter(|n| table.is_known_avatar_name(n) && *n != "未知角色")
-                            {
-                                names[idx] = name.to_string();
-                            }
-                        }
+                    if let Some(name) = resolved {
+                        names[idx] = name;
+                    } else if let Some(ocr_roi) = ocr_roi {
+                        ocr_fallbacks.push((idx, ocr_roi));
                     }
                 }
+            }
+            (matcher, layout, scale, names, ocr_fallbacks)
+        };
 
-                let slot_count = layout.avatar_rois.len().min(4);
-                let active_slot = to_gray(bgr).ok().and_then(|gray| {
-                    let mut active_ctx = AvatarActiveCheckContext::default();
-                    matcher
-                        .detect_active_avatar(&gray, &layout.index_rects, scale, &mut active_ctx)
-                        .ok()
-                        .and_then(|res| res.detection.index)
-                        .and_then(|idx| usize::from(idx).checked_sub(1))
-                        .filter(|slot| *slot < 4)
-                });
-                let complete = slot_count > 0 && names[..slot_count].iter().all(|s| !s.is_empty());
-                Ok(SkillCdTeamSnapshot {
-                    names,
-                    active_slot,
-                    complete,
-                })
-            })())
+        // OCR fallback runs strictly after releasing `infer` lock.
+        if !ocr_fallbacks.is_empty() {
+            let table = bgi_task::fight::avatar::CombatAvatarTable::global();
+            for (idx, ocr_roi) in ocr_fallbacks {
+                if let Ok(ocr) = self.ocr_script_view(bgr, Some(ocr_roi)) {
+                    let chinese = crate::fight_host::extract_chinese(&ocr.text);
+                    if let Some(name) = table
+                        .standardize_name(&chinese)
+                        .filter(|n| table.is_known_avatar_name(n) && *n != "未知角色")
+                    {
+                        names[idx] = name.to_string();
+                    }
+                }
+            }
+        }
+
+        let slot_count = layout.avatar_rois.len().min(4);
+        let active_slot = bgi_cv::CvImage::from_view(bgr)
+            .and_then(|img| img.to_gray())
+            .ok()
+            .and_then(|gray| {
+                let gray_view = gray.as_image_view().ok()?;
+                let mut active_ctx = AvatarActiveCheckContext::default();
+                matcher
+                    .detect_active_avatar_view(gray_view, &layout.index_rects, scale, &mut active_ctx)
+                    .ok()
+                    .and_then(|res| res.detection.index)
+                    .and_then(|idx| usize::from(idx).checked_sub(1))
+                    .filter(|slot| *slot < 4)
+            });
+        let complete = slot_count > 0 && names[..slot_count].iter().all(|s| !s.is_empty());
+        Ok(SkillCdTeamSnapshot {
+            names,
+            active_slot,
+            complete,
         })
-        .map_err(|e| e.to_string())?
     }
 
     pub(crate) fn auto_pick_matcher_cache(
@@ -227,12 +249,12 @@ impl CvOcrServices {
     /// C# `TextRectExtractor + OcrWithoutDetector` 口径：仅运行 rec 模型识别裁剪后的拾取文字条。
     pub(crate) fn ocr_rec_only_auto_pick_step(
         &self,
-        bgr_crop: &opencv::core::Mat,
+        bgr_crop: bgi_cv::ImageView<'_>,
         center_x: i32,
         center_y: i32,
     ) -> Result<Vec<OcrHit>, String> {
         let started = Instant::now();
-        let res = self.ocr_rec_only_mat(bgr_crop)?;
+        let res = self.ocr_rec_only_view(bgr_crop)?;
         let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
         let hits: Vec<OcrHit> = res
             .regions
@@ -258,9 +280,9 @@ impl CvOcrServices {
     }
 
     /// rec-only OCR（小面积白字裁剪，如 E 技能 CD 数字）。
-    pub(crate) fn ocr_rec_only_mat(&self, mat: &opencv::core::Mat) -> Result<OcrResult, String> {
+    pub(crate) fn ocr_rec_only_view(&self, view: bgi_cv::ImageView<'_>) -> Result<OcrResult, String> {
         self.with_ocr(|ocr| {
-            ocr.recognize_cropped_bgr_mat(mat)
+            ocr.recognize_cropped_bgr_view(view)
                 .map_err(|e| e.to_string())
         })
     }
@@ -268,12 +290,12 @@ impl CvOcrServices {
     /// 派蒙图标可见（`Bv.IsInMainUi` 主判定：派蒙菜单可见且不在复苏确认弹窗或全队死亡复苏界面）。
     pub(crate) fn detect_paimon_visible_step(
         &self,
-        frame: &opencv::core::Mat,
+        frame: bgi_cv::ImageView<'_>,
     ) -> Result<bool, String> {
         let paimon_menu = {
             let mut tpl = self.templates.lock().unwrap();
             self.ensure_ui_screens_locked(&mut tpl)?
-                .detect(frame)
+                .detect_view(frame)
                 .map_err(|e| e.to_string())?
                 .paimon_menu
         };
@@ -294,19 +316,19 @@ impl CvOcrServices {
     /// 2. 命中后 OCR 上半屏确认包含「复苏」/「復甦」/「Revive」。
     pub(crate) fn detect_revive_prompt_step(
         &self,
-        frame: &opencv::core::Mat,
+        frame: bgi_cv::ImageView<'_>,
     ) -> Result<bool, String> {
         let has_confirm = {
             let mut infer = self.infer.lock().unwrap();
             self.ensure_combat_matcher_locked(&mut infer)?
-                .has_revive_confirm(frame)
+                .has_revive_confirm_view(frame)
                 .map_err(|e| e.to_string())?
         };
         if !has_confirm {
             return Ok(false);
         }
-        let top_half = opencv::core::Rect::new(0, 0, frame.cols(), (frame.rows() / 2).max(1));
-        let ocr = self.ocr_script_mat(frame, Some(top_half))?;
+        let top_half = bgi_cv::PixelRect::new(0, 0, frame.width, (frame.height / 2).max(1));
+        let ocr = self.ocr_script_view(frame, Some(top_half))?;
         let text = ocr.text.as_str();
         Ok(text.contains("复苏")
             || text.contains("復甦")
@@ -317,20 +339,20 @@ impl CvOcrServices {
     /// 仅匹配底部按钮 ROI `(0.25w, 0.88h, 0.50w, 0.10h)` 内的按钮短文本，排除说明文案。
     pub(crate) fn detect_revive_modal_step(
         &self,
-        frame: &opencv::core::Mat,
+        frame: bgi_cv::ImageView<'_>,
     ) -> Result<bool, String> {
-        let cw = frame.cols();
-        let ch = frame.rows();
+        let cw = frame.width;
+        let ch = frame.height;
         if cw < 320 || ch < 240 {
             return Ok(false);
         }
-        let roi = opencv::core::Rect::new(
-            (f64::from(cw) * 0.25) as i32,
-            (f64::from(ch) * 0.88) as i32,
-            ((f64::from(cw) * 0.50) as i32).max(1),
-            ((f64::from(ch) * 0.10) as i32).max(1),
+        let roi = bgi_cv::PixelRect::new(
+            (f64::from(cw) * 0.25) as u32,
+            (f64::from(ch) * 0.88) as u32,
+            ((f64::from(cw) * 0.50) as u32).max(1),
+            ((f64::from(ch) * 0.10) as u32).max(1),
         );
-        let ocr = self.ocr_script_mat(frame, Some(roi))?;
+        let ocr = self.ocr_script_view(frame, Some(roi))?;
         let is_revive_button = |raw: &str| -> bool {
             let normalized: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
             for label in ["复苏", "復甦", "Revive"] {
@@ -360,7 +382,7 @@ impl CvOcrServices {
     /// 供 `ScanPickTask` 检测 `"drops"` / `"ore"` 与战斗目标检测使用。
     pub(crate) fn detect_world_items_step(
         &self,
-        frame: &opencv::core::Mat,
+        frame: bgi_cv::ImageView<'_>,
     ) -> Result<Vec<WorldDetection>, String> {
         let mut infer = self.infer.lock().unwrap();
         if infer.world_detector.is_none() {
@@ -372,7 +394,7 @@ impl CvOcrServices {
             .world_detector
             .as_mut()
             .expect("world_detector initialized")
-            .detect_bgr(frame)
+            .detect_bgr_view(frame)
             .map_err(|e| e.to_string())
     }
 
@@ -380,56 +402,29 @@ impl CvOcrServices {
     /// `template_id` 来自 assets/index.json 的 `ui.*` 键。
     pub(crate) fn find_template_step(
         &self,
-        frame: &opencv::core::Mat,
+        frame: &bgi_cv::CvImage,
         template_id: &str,
         threshold: f64,
     ) -> Result<Option<(i32, i32, f64)>, String> {
         let path = self.load_asset_template(template_id)?;
-        let template = opencv::imgcodecs::imread(
-            &*path.to_string_lossy(),
-            opencv::imgcodecs::IMREAD_GRAYSCALE,
-        )
-        .map_err(|e| format!("读取模板 {template_id} 失败: {e}"))?;
-        if template.empty() {
+        let template = bgi_cv::CvImage::imread_gray(&path)
+            .map_err(|e| format!("读取模板 {template_id} 失败: {e}"))?;
+        if template.is_empty() {
             return Err(format!("模板 {template_id} 为空"));
         }
-        let mut grey = opencv::core::Mat::default();
-        opencv::imgproc::cvt_color(
-            frame,
-            &mut grey,
-            opencv::imgproc::COLOR_BGR2GRAY,
-            0,
-            opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
-        )
-        .map_err(|e| e.to_string())?;
-        let mut result = opencv::core::Mat::default();
-        opencv::imgproc::match_template(
-            &grey,
-            &template,
-            &mut result,
-            opencv::imgproc::TM_CCOEFF_NORMED,
-            &opencv::core::no_array(),
-        )
-        .map_err(|e| e.to_string())?;
-        let mut min_val = 0.0;
-        let mut max_val = 0.0;
-        let mut min_loc = opencv::core::Point::default();
-        let mut max_loc = opencv::core::Point::default();
-        opencv::core::min_max_loc(
-            &result,
-            Some(&mut min_val),
-            Some(&mut max_val),
-            Some(&mut min_loc),
-            Some(&mut max_loc),
-            &opencv::core::no_array(),
-        )
-        .map_err(|e| e.to_string())?;
-        if max_val < threshold {
+        let grey = frame
+            .cvt_color(bgi_cv::color_code::BGR2GRAY)
+            .map_err(|e| e.to_string())?;
+        let result = grey
+            .match_template_ccoeff_normed(&template)
+            .map_err(|e| e.to_string())?;
+        let loc = result.min_max_loc().map_err(|e| e.to_string())?;
+        if loc.max_val < threshold {
             return Ok(None);
         }
-        let x = max_loc.x + template.cols() / 2;
-        let y = max_loc.y + template.rows() / 2;
-        Ok(Some((x, y, max_val)))
+        let x = loc.max_loc[0] + template.cols() / 2;
+        let y = loc.max_loc[1] + template.rows() / 2;
+        Ok(Some((x, y, loc.max_val)))
     }
 
     pub(crate) fn detect_chest_step(
@@ -439,22 +434,36 @@ impl CvOcrServices {
         height: u32,
         is_bgr24: bool,
     ) -> Result<(ChestObservation, bool), String> {
-        with_frame_bgr_view(bytes, width, height, is_bgr24, |full_bgr| {
-            Ok((|| -> Result<(ChestObservation, bool), String> {
-                let mut tpl = self.templates.lock().unwrap();
-                let chest = self
-                    .ensure_chest_matcher_locked(&mut tpl)?
-                    .detect(full_bgr)
-                    .map_err(|e| e.to_string())?;
-                let gameplay = self
-                    .ensure_ui_screens_locked(&mut tpl)?
-                    .detect(full_bgr)
-                    .map_err(|e| e.to_string())?
-                    .is_gameplay();
-                Ok((chest, gameplay))
-            })())
-        })
-        .map_err(|e| e.to_string())?
+        let format = if is_bgr24 {
+            bgi_cv::ImageFormat::Bgr24
+        } else {
+            bgi_cv::ImageFormat::Bgra32
+        };
+        let raw_view = bgi_cv::ImageView::from_tight(bytes, width, height, format)
+            .map_err(|e| e.to_string())?;
+        let owned_bgr = if is_bgr24 {
+            None
+        } else {
+            Some(
+                bgi_cv::crop_roi_to_bgr_owned(raw_view, bgi_cv::PixelRect::new(0, 0, width, height))
+                    .map_err(|e| e.to_string())?,
+            )
+        };
+        let full_bgr = match owned_bgr.as_ref() {
+            Some(owned) => owned.as_view(),
+            None => raw_view,
+        };
+        let mut tpl = self.templates.lock().unwrap();
+        let chest = self
+            .ensure_chest_matcher_locked(&mut tpl)?
+            .detect_view(full_bgr)
+            .map_err(|e| e.to_string())?;
+        let gameplay = self
+            .ensure_ui_screens_locked(&mut tpl)?
+            .detect_view(full_bgr)
+            .map_err(|e| e.to_string())?
+            .is_gameplay();
+        Ok((chest, gameplay))
     }
 
     pub(crate) fn detect_rewards_step(
@@ -464,12 +473,27 @@ impl CvOcrServices {
         height: u32,
         is_bgr24: bool,
     ) -> Result<(Vec<bgi_task::RewardCandidate>, bool), String> {
-        with_frame_bgr_view(bytes, width, height, is_bgr24, |full_bgr| {
-            let mut tpl = self.templates.lock().unwrap();
-            Ok(self
-                .ensure_reward_matcher_locked(&mut tpl)
-                .and_then(|m| m.detect(full_bgr).map_err(|e| e.to_string())))
-        })
-        .map_err(|e| e.to_string())?
+        let format = if is_bgr24 {
+            bgi_cv::ImageFormat::Bgr24
+        } else {
+            bgi_cv::ImageFormat::Bgra32
+        };
+        let raw_view = bgi_cv::ImageView::from_tight(bytes, width, height, format)
+            .map_err(|e| e.to_string())?;
+        let owned_bgr = if is_bgr24 {
+            None
+        } else {
+            Some(
+                bgi_cv::crop_roi_to_bgr_owned(raw_view, bgi_cv::PixelRect::new(0, 0, width, height))
+                    .map_err(|e| e.to_string())?,
+            )
+        };
+        let full_bgr = match owned_bgr.as_ref() {
+            Some(owned) => owned.as_view(),
+            None => raw_view,
+        };
+        let mut tpl = self.templates.lock().unwrap();
+        self.ensure_reward_matcher_locked(&mut tpl)
+            .and_then(|m| m.detect_view(full_bgr).map_err(|e| e.to_string()))
     }
 }

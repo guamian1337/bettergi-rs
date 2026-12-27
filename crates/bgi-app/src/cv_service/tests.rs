@@ -6,8 +6,8 @@ use bgi_cv::ui_templates::UiScreens;
 
 #[test]
 fn reward_count_ocr_rejects_low_confidence_and_preserves_structural_corrections() {
-    let preparation = |width: i32, components: usize| RewardCountPreparation {
-        normalized: opencv::core::Mat::default(),
+    let preparation = |width: i32, components: usize| RewardCountPreparationView {
+        normalized: bgi_cv::CvImage::empty(),
         component_count: components,
         foreground_bounds: Some(bgi_task::RewardCardRect {
             x: 0,
@@ -389,7 +389,7 @@ fn lock_domains_are_independent_and_do_not_block_each_other() {
         let _map_guard = services.map.lock().unwrap();
         let s = services.clone();
         let h = std::thread::spawn(move || {
-            s.set_ocr_backend(bgi_infer::paddle_ocr::OcrBackend::OpenCvDnn);
+            drop(s.ocr.try_lock().expect("ocr lock must stay free while map is held"));
             drop(s.infer.try_lock().expect("infer lock must stay free while map is held"));
             drop(s.templates.try_lock().expect("templates lock must stay free while map is held"));
         });

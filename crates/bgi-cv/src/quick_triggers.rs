@@ -31,6 +31,10 @@ const TRAIN_PNG: &[u8] = include_bytes!("../assets/ui/Train.png");
 const OPTION_THRESHOLD: f64 = 0.80;
 const TELEPORT_BUTTON_THRESHOLD: f64 = 0.76;
 const TELEPORT_CORE_THRESHOLD: f64 = 0.80;
+/// `TpTask` 快速确认传送专用阈值：高于自定义标记空心圆环（实测 full=0.54, core=0.51），
+/// 低于传送面板图标（实测 full=0.97, core=0.99）。
+const TELEPORT_CONFIRM_BUTTON_THRESHOLD: f64 = 0.82;
+const TELEPORT_CONFIRM_CORE_THRESHOLD: f64 = 0.84;
 const MAP_SETTINGS_THRESHOLD: f64 = 0.74;
 const MAP_CHROME_THRESHOLD: f64 = 0.78;
 
@@ -57,7 +61,31 @@ impl AutoSkipTemplateMatcher {
         })
     }
 
-    pub fn detect_exclamation(&self, full_bgr: &Mat) -> Result<Option<(i32, i32)>, CvError> {
+    /// 零拷贝视图入口：检测对话感叹号按钮位置。
+    pub fn detect_exclamation_view(
+        &self,
+        full: crate::ImageView<'_>,
+    ) -> Result<Option<(i32, i32)>, CvError> {
+        crate::with_mat_view(full, |m| self.detect_exclamation(m))
+    }
+
+    /// 零拷贝视图入口：返回按屏幕从上到下排序的对话气泡选项行。
+    pub fn detect_option_rows_view(
+        &self,
+        full: crate::ImageView<'_>,
+    ) -> Result<Vec<DialogueOptionRow>, CvError> {
+        crate::with_mat_view(full, |m| self.detect_option_rows(m))
+    }
+
+    /// 零拷贝视图入口：检查对话后屏幕中段黑屏比例是否落入可点击过场区间。
+    pub fn black_screen_click_target_view(
+        &self,
+        full: crate::ImageView<'_>,
+    ) -> Result<Option<(i32, i32)>, CvError> {
+        crate::with_mat_view(full, |m| self.black_screen_click_target(m))
+    }
+
+    pub(crate) fn detect_exclamation(&self, full_bgr: &Mat) -> Result<Option<(i32, i32)>, CvError> {
         let cw = full_bgr.cols();
         let ch = full_bgr.rows();
         if cw < 320 || ch < 240 {
@@ -88,7 +116,7 @@ impl AutoSkipTemplateMatcher {
     }
 
     /// 返回按屏幕从上到下排序的对话气泡选项行。
-    pub fn detect_option_rows(&self, full_bgr: &Mat) -> Result<Vec<DialogueOptionRow>, CvError> {
+    pub(crate) fn detect_option_rows(&self, full_bgr: &Mat) -> Result<Vec<DialogueOptionRow>, CvError> {
         let cw = full_bgr.cols();
         let ch = full_bgr.rows();
         if cw < 320 || ch < 240 {
@@ -132,7 +160,7 @@ impl AutoSkipTemplateMatcher {
     }
 
     /// 检查对话后屏幕中段黑屏比例是否落入可点击过场的区间 `[0.50, 0.99)`。
-    pub fn black_screen_click_target(&self, full_bgr: &Mat) -> Result<Option<(i32, i32)>, CvError> {
+    pub(crate) fn black_screen_click_target(&self, full_bgr: &Mat) -> Result<Option<(i32, i32)>, CvError> {
         let cw = full_bgr.cols();
         let ch = full_bgr.rows();
         if cw < 320 || ch < 240 {
@@ -264,7 +292,89 @@ impl QuickTeleportMatcher {
         })
     }
 
-    pub fn detect(&self, full_bgr: &Mat) -> Result<QuickTeleportProbe, CvError> {
+    /// 零拷贝视图入口：探测快速传送相关按钮。
+    pub fn detect_view(
+        &self,
+        full: crate::ImageView<'_>,
+    ) -> Result<QuickTeleportProbe, CvError> {
+        crate::with_mat_view(full, |m| self.detect(m))
+    }
+
+    /// 零拷贝视图入口：仅检测右下角传送按钮图标（`GoTeleport.png`），
+    /// 无需 OCR、跨多语言通用且耗时 < 0.1ms，用于 `TpTask` 点击锚点后的快速确认轮询。
+    pub fn detect_teleport_confirm_button_view(
+        &self,
+        full: crate::ImageView<'_>,
+    ) -> Result<Option<(i32, i32)>, CvError> {
+        crate::with_mat_view(full, |m| self.detect_teleport_confirm_button(m))
+    }
+
+    pub(crate) fn detect_teleport_confirm_button(
+        &self,
+        full_bgr: &Mat,
+    ) -> Result<Option<(i32, i32)>, CvError> {
+        let cw = full_bgr.cols();
+        let ch = full_bgr.rows();
+        if cw < 640 || ch < 360 {
+            return Ok(None);
+        }
+        let scale = (cw as f64 / 1920.0).min(ch as f64 / 1080.0);
+        Ok(self.match_teleport_button_in_bottom_right(
+            full_bgr,
+            cw,
+            ch,
+            scale,
+            TELEPORT_CONFIRM_BUTTON_THRESHOLD,
+            TELEPORT_CONFIRM_CORE_THRESHOLD,
+        ))
+    }
+
+    fn match_teleport_button_in_bottom_right(
+        &self,
+        full_bgr: &Mat,
+        cw: i32,
+        ch: i32,
+        scale: f64,
+        full_threshold: f64,
+        core_threshold: f64,
+    ) -> Option<(i32, i32)> {
+        let log_cv_err = |stage: &'static str, err: CvError| {
+            tracing::debug!(target: "bgi::vision", stage, error = %err, "QuickTeleportMatcher OpenCV call failed");
+        };
+        let roi = clamp_roi(
+            (1430.0 * scale).round() as i32,
+            ch - (125.0 * scale).round() as i32,
+            ((cw as f64) - 1600.0 * scale).max(200.0 * scale).round() as i32,
+            (125.0 * scale).round() as i32,
+            cw,
+            ch,
+        )?;
+        let sub = roi_to_gray(full_bgr, roi)
+            .map_err(|e| log_cv_err("go_teleport.gray", e))
+            .ok()?;
+        if let Some((x, y, _)) =
+            match_scaled_template(&sub, &self.go_teleport_gray, roi, scale, full_threshold)
+                .map_err(|e| log_cv_err("go_teleport.match", e))
+                .ok()?
+        {
+            return Some((x, y));
+        }
+        let (cx, cy, _) = match_scaled_template(
+            &sub,
+            &self.go_teleport_core_gray,
+            roi,
+            scale,
+            core_threshold,
+        )
+        .map_err(|e| log_cv_err("go_teleport_core.match", e))
+        .ok()??;
+        let half_w = (14.0 * scale).round() as i32;
+        let half_h = (14.0 * scale).round() as i32;
+        let patch_roi = clamp_roi(cx - half_w, cy - half_h, half_w * 2, half_h * 2, cw, ch)?;
+        region_has_yellow_teleport_pin(full_bgr, patch_roi).then_some((cx, cy))
+    }
+
+    pub(crate) fn detect(&self, full_bgr: &Mat) -> Result<QuickTeleportProbe, CvError> {
         let cw = full_bgr.cols();
         let ch = full_bgr.rows();
         if cw < 640 || ch < 360 {
@@ -305,44 +415,14 @@ impl QuickTeleportMatcher {
             return Ok(QuickTeleportProbe::default());
         }
 
-        let teleport_button = clamp_roi(
-            (1430.0 * scale).round() as i32,
-            ch - (125.0 * scale).round() as i32,
-            ((cw as f64) - 1600.0 * scale).max(200.0 * scale).round() as i32,
-            (125.0 * scale).round() as i32,
+        let teleport_button = self.match_teleport_button_in_bottom_right(
+            full_bgr,
             cw,
             ch,
-        )
-        .and_then(|roi| {
-            let sub = roi_to_gray(full_bgr, roi)
-                .map_err(|e| log_cv_err("go_teleport.gray", e))
-                .ok()?;
-            if let Some((x, y, _)) = match_scaled_template(
-                &sub,
-                &self.go_teleport_gray,
-                roi,
-                scale,
-                TELEPORT_BUTTON_THRESHOLD,
-            )
-            .map_err(|e| log_cv_err("go_teleport.match", e))
-            .ok()?
-            {
-                return Some((x, y));
-            }
-            let (cx, cy, _) = match_scaled_template(
-                &sub,
-                &self.go_teleport_core_gray,
-                roi,
-                scale,
-                TELEPORT_CORE_THRESHOLD,
-            )
-            .map_err(|e| log_cv_err("go_teleport_core.match", e))
-            .ok()??;
-            let half_w = (14.0 * scale).round() as i32;
-            let half_h = (14.0 * scale).round() as i32;
-            let patch_roi = clamp_roi(cx - half_w, cy - half_h, half_w * 2, half_h * 2, cw, ch)?;
-            region_has_yellow_teleport_pin(full_bgr, patch_roi).then_some((cx, cy))
-        });
+            scale,
+            TELEPORT_BUTTON_THRESHOLD,
+            TELEPORT_CORE_THRESHOLD,
+        );
 
         if teleport_button.is_some() {
             return Ok(QuickTeleportProbe {
@@ -645,6 +725,63 @@ mod tests {
         assert!(
             probe_close.has_map_close,
             "expected shifted MapCloseButton detection near x=1877: {probe_close:?}"
+        );
+    }
+
+    #[test]
+    fn teleport_confirm_button_matches_go_teleport_and_ignores_hollow_ring() {
+        use opencv::imgcodecs::{IMREAD_COLOR, imdecode};
+        use opencv::imgproc;
+        let matcher = QuickTeleportMatcher::new().unwrap();
+        let teleport_bgr = imdecode(
+            &opencv::core::Vector::<u8>::from_slice(GO_TELEPORT_PNG),
+            IMREAD_COLOR,
+        )
+        .unwrap();
+
+        let mut canvas = Mat::new_rows_cols_with_default(
+            1080,
+            1920,
+            opencv::core::CV_8UC3,
+            Scalar::new(90.0, 80.0, 70.0, 0.0),
+        )
+        .unwrap();
+        teleport_bgr
+            .copy_to(
+                &mut Mat::roi_mut(
+                    &mut canvas,
+                    Rect::new(1452, 987, teleport_bgr.cols(), teleport_bgr.rows()),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            matcher.detect_teleport_confirm_button(&canvas).unwrap().is_some(),
+            "expected GoTeleport icon to match without map settings check"
+        );
+
+        // 模拟自定义标记面板左侧的黄色空心圆环，不得误判为传送按钮。
+        let mut ring_canvas = Mat::new_rows_cols_with_default(
+            1080,
+            1920,
+            opencv::core::CV_8UC3,
+            Scalar::new(90.0, 80.0, 70.0, 0.0),
+        )
+        .unwrap();
+        imgproc::circle(
+            &mut ring_canvas,
+            core::Point::new(1473, 1007),
+            16,
+            Scalar::new(40.0, 210.0, 240.0, 0.0),
+            3,
+            imgproc::LINE_AA,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            matcher.detect_teleport_confirm_button(&ring_canvas).unwrap(),
+            None,
+            "hollow ring from AddPinPopup must not match GoTeleport"
         );
     }
 

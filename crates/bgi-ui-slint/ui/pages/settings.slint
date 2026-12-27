@@ -251,17 +251,14 @@ export component SettingsPage inherits VerticalLayout {
     private property <bool> engine-preset-daily:
         SettingsStore.ui-render-mode-idx == 0
         && SettingsStore.wgc-readback-mode-idx == 1
-        && SettingsStore.ocr-backend-idx == 0
         && SettingsStore.opencv-threads-idx == 2;
     private property <bool> engine-preset-multibox:
         SettingsStore.ui-render-mode-idx == 1
         && SettingsStore.wgc-readback-mode-idx == 0
-        && SettingsStore.ocr-backend-idx == 1
         && SettingsStore.opencv-threads-idx == 1;
     private property <bool> engine-preset-perf:
         SettingsStore.ui-render-mode-idx == 0
         && SettingsStore.wgc-readback-mode-idx == 2
-        && SettingsStore.ocr-backend-idx == 0
         && SettingsStore.opencv-threads-idx == 0;
     private property <bool> limit-preset-default:
         SettingsStore.limit-reward-clicks == "30"
@@ -511,36 +508,33 @@ export component SettingsPage inherits VerticalLayout {
                             spacing: 8px;
                             PresetCard {
                                 title: "日常推荐";
-                                subtitle: "自动渲染 · 低延迟同步 · 标准高精度 · 2 线程";
+                                subtitle: "自动渲染 · 低延迟同步 · 2 线程";
                                 active: root.engine-preset-daily;
                                 clicked => {
                                     SettingsStore.ui-render-mode-idx = 0;
                                     SettingsStore.wgc-readback-mode-idx = 1;
-                                    SettingsStore.ocr-backend-idx = 0;
                                     SettingsStore.opencv-threads-idx = 2;
                                     SettingsStore.save-general-settings();
                                 }
                             }
                             PresetCard {
                                 title: "多开 / 远程桌面";
-                                subtitle: "纯 CPU · 自动缓冲 · 轻量省内存 · 1 线程";
+                                subtitle: "纯 CPU · 自动缓冲 · 1 线程";
                                 active: root.engine-preset-multibox;
                                 clicked => {
                                     SettingsStore.ui-render-mode-idx = 1;
                                     SettingsStore.wgc-readback-mode-idx = 0;
-                                    SettingsStore.ocr-backend-idx = 1;
                                     SettingsStore.opencv-threads-idx = 1;
                                     SettingsStore.save-general-settings();
                                 }
                             }
                             PresetCard {
                                 title: "本地高性能";
-                                subtitle: "自动渲染 · 双缓冲高帧 · 标准高精度 · 自动线程";
+                                subtitle: "自动渲染 · 双缓冲高帧 · 自动线程";
                                 active: root.engine-preset-perf;
                                 clicked => {
                                     SettingsStore.ui-render-mode-idx = 0;
                                     SettingsStore.wgc-readback-mode-idx = 2;
-                                    SettingsStore.ocr-backend-idx = 0;
                                     SettingsStore.opencv-threads-idx = 0;
                                     SettingsStore.save-general-settings();
                                 }
@@ -550,36 +544,33 @@ export component SettingsPage inherits VerticalLayout {
                             spacing: 8px;
                             PresetCard {
                                 title: "日常推荐";
-                                subtitle: "自动渲染 · 低延迟同步 · 标准高精度 · 2 线程";
+                                subtitle: "自动渲染 · 低延迟同步 · 2 线程";
                                 active: root.engine-preset-daily;
                                 clicked => {
                                     SettingsStore.ui-render-mode-idx = 0;
                                     SettingsStore.wgc-readback-mode-idx = 1;
-                                    SettingsStore.ocr-backend-idx = 0;
                                     SettingsStore.opencv-threads-idx = 2;
                                     SettingsStore.save-general-settings();
                                 }
                             }
                             PresetCard {
                                 title: "多开 / 远程桌面";
-                                subtitle: "纯 CPU · 自动缓冲 · 轻量省内存 · 1 线程";
+                                subtitle: "纯 CPU · 自动缓冲 · 1 线程";
                                 active: root.engine-preset-multibox;
                                 clicked => {
                                     SettingsStore.ui-render-mode-idx = 1;
                                     SettingsStore.wgc-readback-mode-idx = 0;
-                                    SettingsStore.ocr-backend-idx = 1;
                                     SettingsStore.opencv-threads-idx = 1;
                                     SettingsStore.save-general-settings();
                                 }
                             }
                             PresetCard {
                                 title: "本地高性能";
-                                subtitle: "自动渲染 · 双缓冲高帧 · 标准高精度 · 自动线程";
+                                subtitle: "自动渲染 · 双缓冲高帧 · 自动线程";
                                 active: root.engine-preset-perf;
                                 clicked => {
                                     SettingsStore.ui-render-mode-idx = 0;
                                     SettingsStore.wgc-readback-mode-idx = 2;
-                                    SettingsStore.ocr-backend-idx = 0;
                                     SettingsStore.opencv-threads-idx = 0;
                                     SettingsStore.save-general-settings();
                                 }
@@ -613,18 +604,6 @@ export component SettingsPage inherits VerticalLayout {
                             options: ["自动", "低延迟同步", "双缓冲高帧"];
                             current-index: SettingsStore.wgc-readback-mode-idx;
                             selected(idx) => { SettingsStore.wgc-readback-mode-idx = idx; SettingsStore.save-general-settings(); }
-                        }
-
-                        SettingSegmentRow {
-                            stacked: root.width < 620px;
-                            title: "文字识别引擎";
-                            badge-label: "即时生效";
-                            description: SettingsStore.ocr-backend-idx == 0
-                                ? "标准高精度识别，准确度与兼容性最佳，推荐日常使用"
-                                : "轻量省内存识别，内存占用更低，适合多开挂机";
-                            options: ["标准高精度", "轻量省内存"];
-                            current-index: SettingsStore.ocr-backend-idx;
-                            selected(idx) => { SettingsStore.ocr-backend-idx = idx; SettingsStore.save-general-settings(); }
                         }
 
                         SettingSegmentRow {
@@ -1065,7 +1044,7 @@ export component SettingsPage inherits VerticalLayout {
                             Rectangle { horizontal-stretch: 1; }
                         }
                         Text {
-                            text: "开源免费的原神自动化辅助工具（Rust 原生重构版），基于 Slint 桌面界面、OpenCV 5.1 图像识别与双引擎文字识别（OCR）。";
+                            text: "开源免费的原神自动化辅助工具（Rust 原生重构版），基于 Slint 桌面界面、OpenCV 5.1 图像识别与 ONNX Runtime 文字识别（OCR）。";
                             font-size: Theme.font-body;
                             color: Theme.text-secondary;
                             wrap: word-wrap;

@@ -12,18 +12,19 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bgi_control::LogLevel;
+use bgi_cv::{CvImage, PixelRect};
 use bgi_pathing::{PathExecutor, PathingTaskFile, TpTask};
 use bgi_script::error::HostError;
 use bgi_script::kernel::{HostFuture, HostHandle, HostValue, NativeHostKernel};
 use bgi_script::native_op::{
     LogLevel as ScriptLogLevel, MouseButton as ScriptMouseButton, NativeAsyncOp, NativeSyncOp, Roi,
 };
-use opencv::core::{Mat, MatTraitConst, Rect, Size, Vector};
-use opencv::{imgcodecs, imgproc};
 use serde_json::{Value, json};
 
 use super::helpers::{parse_vk, required_runtime, run_blocking, write_text};
-use super::vision::{RegionResult, ResourceValue, clamp_roi, cv_runtime, template_find_one};
+use super::vision::{
+    RegionResult, ResourceValue, clamp_roi, cv_runtime, rect_from_signed, template_find_one,
+};
 use super::{CoreHostKernel, ScriptHostRuntime};
 
 fn frame_meta_json(id: u64, width: i32, height: i32, origin_x: i32, origin_y: i32) -> Value {
@@ -37,17 +38,11 @@ fn frame_meta_json(id: u64, width: i32, height: i32, origin_x: i32, origin_y: i3
     })
 }
 
-fn roi_to_rect(roi: Option<Roi>) -> Result<Option<Rect>, HostError> {
+fn roi_to_rect(roi: Option<Roi>) -> Result<Option<PixelRect>, HostError> {
     let Some(r) = roi else {
         return Ok(None);
     };
-    if r.width <= 0 || r.height <= 0 {
-        return Err(HostError::InvalidArgs(
-            "roi".into(),
-            "宽高必须大于 0".into(),
-        ));
-    }
-    Ok(Some(Rect::new(r.x, r.y, r.width, r.height)))
+    Ok(Some(rect_from_signed(r.x, r.y, r.width, r.height)?))
 }
 
 fn ocr_regions_to_json(ocr: bgi_infer::OcrResult) -> Vec<Value> {
@@ -211,67 +206,86 @@ fn collect_dir_entries(
 }
 
 /// 根据相对路径（优先脚本项目目录，其次宿主资产目录）加载并缓存模板图像。
-/// 使用 `std::fs::read` + `imdecode`，避免 OpenCV `imread` 在 Windows 中文路径下乱码。
+/// 使用 `std::fs::read` + `imdecode`，避免底层 `imread` 在 Windows 中文路径下乱码。
 fn load_template_cached(
     runtime: &ScriptHostRuntime,
     project_dir: &Path,
     raw_path: &str,
-) -> Result<Mat, HostError> {
+) -> Result<Arc<CvImage>, HostError> {
     let path = match resolve_under_canonical(project_dir, raw_path) {
         Ok(p) if p.is_file() => p,
         _ => runtime.resolve_asset(raw_path),
     };
     let mut cache = runtime.template_cache.lock().unwrap();
     if let Some(mat) = cache.get(&path) {
-        return mat
-            .try_clone()
-            .map_err(|e| HostError::Runtime("template".into(), e.to_string()));
+        return Ok(Arc::clone(mat));
     }
     let bytes = std::fs::read(&path)
         .map_err(|e| HostError::Io(format!("无法读取模板 {}: {e}", path.display())))?;
-    let mat = imgcodecs::imdecode(&Vector::<u8>::from_slice(&bytes), imgcodecs::IMREAD_COLOR)
+    let mat = CvImage::imdecode_color(&bytes)
         .map_err(|e| HostError::Runtime("template".into(), e.to_string()))?;
-    if mat.empty() {
+    if mat.is_empty() {
         return Err(HostError::Io(format!(
             "模板不存在或无法解码: {}",
             path.display()
         )));
     }
-    cache.insert(path, mat.try_clone().map_err(cv_runtime)?);
-    Ok(mat)
+    let shared = Arc::new(mat);
+    cache.insert(path, Arc::clone(&shared));
+    Ok(shared)
+}
+
+pub(super) fn translate_roi_match(
+    mut matched: RegionResult,
+    base: PixelRect,
+    is_roi: bool,
+) -> RegionResult {
+    // 仅在真正命中时平移坐标，避免模板过大返回的 empty (0, 0) 被改成负坐标。
+    if is_roi && matched.exists {
+        matched.x -= base.x as f64;
+        matched.y -= base.y as f64;
+    }
+    matched
+}
+
+fn match_template_with_loaded(
+    source: &CvImage,
+    template: &CvImage,
+    roi: Option<PixelRect>,
+    threshold: Option<f64>,
+    scale_base: (i32, i32),
+) -> Result<RegionResult, HostError> {
+    let scale = (scale_base.0 as f64 / 1920.0)
+        .min(scale_base.1 as f64 / 1080.0)
+        .max(0.01);
+    let thr = threshold.unwrap_or(0.8);
+    if (scale - 1.0).abs() > 0.01 {
+        let w = (template.cols() as f64 * scale).round().max(1.0) as u32;
+        let h = (template.rows() as f64 * scale).round().max(1.0) as u32;
+        let resized = template.resize_area(w, h).map_err(cv_runtime)?;
+        template_find_one(source, &resized, roi, &json!({ "threshold": thr }))
+    } else {
+        template_find_one(source, template, roi, &json!({ "threshold": thr }))
+    }
 }
 
 fn match_template_on_mat(
     runtime: &ScriptHostRuntime,
     project_dir: &Path,
-    source: &Mat,
+    source: &CvImage,
     template_path: &str,
     roi: Option<Roi>,
     threshold: Option<f64>,
 ) -> Result<RegionResult, HostError> {
-    let mut template = load_template_cached(runtime, project_dir, template_path)?;
-    let scale = (source.cols() as f64 / 1920.0)
-        .min(source.rows() as f64 / 1080.0)
-        .max(0.01);
-    if (scale - 1.0).abs() > 0.01 {
-        let mut resized = Mat::default();
-        imgproc::resize(
-            &template,
-            &mut resized,
-            Size::new(
-                (template.cols() as f64 * scale).round().max(1.0) as i32,
-                (template.rows() as f64 * scale).round().max(1.0) as i32,
-            ),
-            0.0,
-            0.0,
-            imgproc::INTER_AREA,
-        )
-        .map_err(cv_runtime)?;
-        template = resized;
-    }
+    let template = load_template_cached(runtime, project_dir, template_path)?;
     let clamped = clamp_roi(source.cols(), source.rows(), roi_to_rect(roi)?)?;
-    let thr = threshold.unwrap_or(0.8);
-    template_find_one(source, &template, clamped, &json!({ "threshold": thr }))
+    match_template_with_loaded(
+        source,
+        &template,
+        clamped,
+        threshold,
+        (source.cols(), source.rows()),
+    )
 }
 
 fn canonical_trigger_name(name: &str) -> Result<&'static str, HostError> {
@@ -342,12 +356,16 @@ async fn sleep_cancelable_async(cancel: &Arc<std::sync::atomic::AtomicBool>, ms:
 }
 
 impl CoreHostKernel {
-    fn clone_frame_mat(&self, frame_id: u64) -> Result<Mat, HostError> {
-        let guard = self.handles.lock().unwrap();
+    fn resolve_frame_locked<'a>(
+        guard: &'a std::collections::HashMap<u64, super::vision::ResourceEntry>,
+        frame_id: u64,
+    ) -> Result<(&'a CvImage, PixelRect, bool), HostError> {
         match guard.get(&frame_id).map(|e| &e.value) {
-            Some(ResourceValue::Mat(mat)) => mat
-                .try_clone()
-                .map_err(|e| HostError::Runtime("Mat".into(), e.to_string())),
+            Some(ResourceValue::Mat(mat)) => Ok((
+                mat,
+                PixelRect::new(0, 0, mat.cols().max(0) as u32, mat.rows().max(0) as u32),
+                false,
+            )),
             Some(ResourceValue::MatRoi { parent_id, rect }) => {
                 let Some(super::vision::ResourceEntry {
                     value: ResourceValue::Mat(parent_mat),
@@ -356,10 +374,7 @@ impl CoreHostKernel {
                 else {
                     return Err(HostError::Runtime("Mat".into(), "父 Mat 句柄已释放".into()));
                 };
-                Mat::roi(parent_mat, *rect)
-                    .map_err(cv_runtime)?
-                    .try_clone()
-                    .map_err(cv_runtime)
+                Ok((parent_mat, *rect, true))
             }
             Some(_) => Err(HostError::InvalidArgs(
                 "frameId".into(),
@@ -438,38 +453,88 @@ impl CoreHostKernel {
                 Ok(frame_meta_json(id, w, h, 0, 0))
             }
             NativeSyncOp::CvFrameCrop(args) => {
-                let source = self.clone_frame_mat(args.frame_id)?;
                 let req = roi_to_rect(Some(args.roi))?;
-                let rect = clamp_roi(source.cols(), source.rows(), req)?.ok_or_else(|| {
-                    HostError::InvalidArgs("cv.frame.crop".into(), "裁剪区域无效".into())
-                })?;
-                let cropped = Mat::roi(&source, rect)
-                    .and_then(|v| v.try_clone())
-                    .map_err(cv_runtime)?;
+                let (cropped, rect) = {
+                    let guard = self.handles.lock().unwrap();
+                    let (source, base, _is_roi) = Self::resolve_frame_locked(&guard, args.frame_id)?;
+                    let clamped =
+                        clamp_roi(base.width as i32, base.height as i32, req)?.ok_or_else(|| {
+                            HostError::InvalidArgs("cv.frame.crop".into(), "裁剪区域无效".into())
+                        })?;
+                    let abs_rect = PixelRect::new(
+                        base.x + clamped.x,
+                        base.y + clamped.y,
+                        clamped.width,
+                        clamped.height,
+                    );
+                    let cropped = source.crop_clone(abs_rect).map_err(cv_runtime)?;
+                    (cropped, clamped)
+                };
                 let id = self.alloc_resource("Mat", ResourceValue::Mat(cropped));
-                Ok(frame_meta_json(id, rect.width, rect.height, rect.x, rect.y))
+                Ok(frame_meta_json(
+                    id,
+                    rect.width as i32,
+                    rect.height as i32,
+                    rect.x as i32,
+                    rect.y as i32,
+                ))
             }
             NativeSyncOp::CvFrameOcr(args) => {
-                let source = self.clone_frame_mat(args.frame_id)?;
-                let roi = clamp_roi(source.cols(), source.rows(), roi_to_rect(args.roi)?)?;
-                let result = self
+                let req = roi_to_rect(args.roi)?;
+                let (roi_img, rel_rect) = {
+                    let guard = self.handles.lock().unwrap();
+                    let (source, base, _is_roi) = Self::resolve_frame_locked(&guard, args.frame_id)?;
+                    let rel_rect = clamp_roi(base.width as i32, base.height as i32, req)?
+                        .unwrap_or_else(|| PixelRect::new(0, 0, base.width, base.height));
+                    let abs_rect = PixelRect::new(
+                        base.x + rel_rect.x,
+                        base.y + rel_rect.y,
+                        rel_rect.width,
+                        rel_rect.height,
+                    );
+                    // 仅深拷贝 OCR 目标 ROI 以释放 handles 锁。
+                    let cropped = source.crop_clone(abs_rect).map_err(cv_runtime)?;
+                    (cropped, rel_rect)
+                };
+                let mut result = self
                     .runtime()?
                     .cv_ocr
-                    .ocr_script_mat(&source, roi)
+                    .ocr_script_mat(&roi_img, None)
                     .map_err(|e| HostError::Runtime("OCR".into(), e))?;
+                for item in &mut result.regions {
+                    item.x += rel_rect.x as f32;
+                    item.y += rel_rect.y as f32;
+                }
                 Ok(Value::Array(ocr_regions_to_json(result)))
             }
             NativeSyncOp::CvFrameFindTemplate(args) => {
-                let source = self.clone_frame_mat(args.frame_id)?;
                 let runtime = self.runtime()?;
-                let matched = match_template_on_mat(
-                    runtime,
-                    &self.project_dir,
-                    &source,
-                    &args.template_path,
-                    args.roi,
+                // 先在 handles 锁外加载模板，避免跨锁顺序依赖。
+                let template = load_template_cached(runtime, &self.project_dir, &args.template_path)?;
+                let req = roi_to_rect(args.roi)?;
+                let guard = self.handles.lock().unwrap();
+                let (source, base, is_roi) = Self::resolve_frame_locked(&guard, args.frame_id)?;
+                let rel_roi = clamp_roi(base.width as i32, base.height as i32, req)?;
+                let abs_roi = if is_roi {
+                    let rel = rel_roi.unwrap_or_else(|| PixelRect::new(0, 0, base.width, base.height));
+                    Some(PixelRect::new(
+                        base.x + rel.x,
+                        base.y + rel.y,
+                        rel.width,
+                        rel.height,
+                    ))
+                } else {
+                    rel_roi
+                };
+                let matched = match_template_with_loaded(
+                    source,
+                    &template,
+                    abs_roi,
                     args.threshold,
+                    (base.width as i32, base.height as i32),
                 )?;
+                let matched = translate_roi_match(matched, base, is_roi);
+                drop(guard);
                 Ok(template_match_to_json(&matched))
             }
             NativeSyncOp::CvOcr(args) => {

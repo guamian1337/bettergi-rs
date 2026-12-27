@@ -45,7 +45,15 @@ impl RewardTemplateMatcher {
         })
     }
 
-    pub fn detect(&self, full_bgr: &Mat) -> Result<(Vec<RewardCandidate>, bool), CvError> {
+    /// 零拷贝视图入口：检测领奖按钮候选及继续提示。
+    pub fn detect_view(
+        &self,
+        full: crate::ImageView<'_>,
+    ) -> Result<(Vec<RewardCandidate>, bool), CvError> {
+        crate::with_mat_view(full, |m| self.detect(m))
+    }
+
+    pub(crate) fn detect(&self, full_bgr: &Mat) -> Result<(Vec<RewardCandidate>, bool), CvError> {
         if full_bgr.empty() {
             return Ok((Vec::new(), false));
         }

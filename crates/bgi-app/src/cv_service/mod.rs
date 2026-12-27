@@ -1,30 +1,27 @@
-use opencv::prelude::MatTraitConst;
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bgi_control::{CvDebugResult, LogLevel, LogPublisher};
 use bgi_cv::artifact_salvage::{
-    ArtifactSalvageMatcher, ArtifactSalvageObservation, resize_card_for_icon,
+    ArtifactSalvageMatcher, ArtifactSalvageObservation, resize_card_for_icon_view,
 };
 use bgi_cv::assets::{AssetCatalog, teyvat_map_dir_override};
-use bgi_cv::attribute_page::attribute_tab_ocr_image;
+use bgi_cv::attribute_page::attribute_tab_ocr_image_view;
 use bgi_cv::auto_pick_templates::{AutoPickObservation, AutoPickPromptMatcher};
 use bgi_cv::auto_wood_templates::{AutoWoodMatcher, AutoWoodObservation, AutoWoodProbes};
 use bgi_cv::chest_templates::{ChestMatcher, ChestObservation};
 use bgi_cv::combat_templates::{
-    AvatarActiveCheckContext, CombatTemplateMatcher, asset_scale, to_gray,
+    AvatarActiveCheckContext, CombatTemplateMatcher, asset_scale,
 };
 use bgi_cv::expedition::{ExpeditionMatcher, ExpeditionObservation};
 use bgi_cv::fishing_templates::FishingMatcher;
-use bgi_cv::matchers::{
-    extract_minimap_bgr, with_frame_bgr_view, with_minimap_bgr_view, with_strided_bgr_view,
-};
-use bgi_cv::orientation::{MiniMapPreprocessor, compute_character_orientation};
+use bgi_cv::matchers::extract_minimap_bgr_view;
+use bgi_cv::orientation::{MiniMapPreprocessor, compute_character_orientation_view};
 use bgi_cv::quick_triggers::{AutoSkipTemplateMatcher, QuickTeleportMatcher, QuickTeleportProbe};
 use bgi_cv::reward_cards::{
-    REWARD_BAND_ROI_1080P, RewardCountPreparation, detect_reward_card_rects, prepare_reward_card,
+    REWARD_BAND_ROI_1080P, RewardCountPreparationView, detect_reward_card_rects_view,
+    prepare_reward_card_view,
 };
 use bgi_cv::reward_templates::RewardTemplateMatcher;
 use bgi_cv::sift_map::{BigMapSiftMatcher, MiniMapSiftLocalizer, SceneMapKind, SubMapSiftMatcher};
@@ -33,7 +30,7 @@ use bgi_cv::ui_templates::{
     MotionStatus as CvMotionStatus, ScreenProbe, UiScreenMatcher, UiScreenProbes, UiTemplateMatcher,
 };
 use bgi_infer::combat_classifier::{CombatClassifier, CombatModelKind};
-use bgi_infer::paddle_ocr::{NormalizedRoi, OcrBackend, PaddleOcrEngine, PaddleOcrPaths};
+use bgi_infer::paddle_ocr::{NormalizedRoi, PaddleOcrEngine, PaddleOcrPaths};
 use bgi_infer::{
     ItemIconMatch, ItemIconRecognizer, MiningDetector, OcrResult, WeaponNameCatalog,
     WorldDetection, WorldDetector,
@@ -53,7 +50,7 @@ use crate::pathing_host::to_projection;
 
 mod combat_pick;
 mod map;
-pub(crate) use map::{minimap_roi_rect, motion_status_roi_rect};
+pub(crate) use map::{minimap_roi_rect, motion_status_roi_rect, paimon_menu_roi_rect};
 mod ocr_ui;
 mod tasks;
 #[cfg(test)]
@@ -79,6 +76,61 @@ struct AutoWoodReport {
     at: Instant,
 }
 
+/// Builds a validated `Bgr24` [`bgi_cv::ImageView`] from a tightly packed BGR24/BGRA32 frame.
+/// BGR24 is zero-copy; BGRA32 converts once via [`bgi_cv::CvImage`].
+pub(crate) fn with_frame_image_view<R>(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    is_bgr24: bool,
+    f: impl FnOnce(bgi_cv::ImageView<'_>) -> Result<R, String>,
+) -> Result<R, String> {
+    let format = if is_bgr24 {
+        bgi_cv::ImageFormat::Bgr24
+    } else {
+        bgi_cv::ImageFormat::Bgra32
+    };
+    let view = bgi_cv::ImageView::from_tight(bytes, width, height, format)
+        .map_err(|e| e.to_string())?;
+    if is_bgr24 {
+        f(view)
+    } else {
+        let bgr = bgi_cv::CvImage::from_view(view)
+            .and_then(|img| img.cvt_color(bgi_cv::color_code::BGRA2BGR))
+            .map_err(|e| e.to_string())?;
+        let bgr_view = bgr.as_image_view().map_err(|e| e.to_string())?;
+        f(bgr_view)
+    }
+}
+
+/// Builds a validated `Bgr24` [`bgi_cv::ImageView`] from a strided BGR24/BGRA32 ROI slice.
+/// BGR24 is zero-copy; BGRA32 converts only the ROI via [`bgi_cv::CvImage`].
+pub(crate) fn with_strided_image_view<R>(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    is_bgr24: bool,
+    f: impl FnOnce(bgi_cv::ImageView<'_>) -> Result<R, String>,
+) -> Result<R, String> {
+    let format = if is_bgr24 {
+        bgi_cv::ImageFormat::Bgr24
+    } else {
+        bgi_cv::ImageFormat::Bgra32
+    };
+    let view = bgi_cv::ImageView::try_new(bytes, width, height, stride, format)
+        .map_err(|e| e.to_string())?;
+    if is_bgr24 {
+        f(view)
+    } else {
+        let bgr = bgi_cv::CvImage::from_view(view)
+            .and_then(|img| img.cvt_color(bgi_cv::color_code::BGRA2BGR))
+            .map_err(|e| e.to_string())?;
+        let bgr_view = bgr.as_image_view().map_err(|e| e.to_string())?;
+        f(bgr_view)
+    }
+}
+
 /// Renders one template result as `name=score` or `name=score@(x,y)` on a hit.
 fn probe_text(label: &str, best: f64, hit: Option<(i32, i32, f64)>) -> String {
     match hit {
@@ -100,7 +152,6 @@ pub(crate) struct SkillCdTeamSnapshot {
 /// Domain 1: PaddleOCR engine and idle-unload tracking.
 struct OcrState {
     ocr: Option<PaddleOcrEngine>,
-    backend: OcrBackend,
     last_used: Option<Instant>,
 }
 
@@ -187,7 +238,6 @@ impl CvOcrServices {
             last_failed_save: Mutex::new(None),
             ocr: Mutex::new(OcrState {
                 ocr: None,
-                backend: OcrBackend::Ort,
                 last_used: None,
             }),
             map: Mutex::new(MapState {
@@ -436,17 +486,13 @@ impl CvOcrServices {
                 LogLevel::Info,
                 "OCR",
                 format!(
-                    "已配置 PaddleOCR 模型: backend={}, det={}, rec={}",
-                    state.backend.as_config_str(),
+                    "已配置 PaddleOCR 模型: backend=ort, det={}, rec={}",
                     paths.det_model_path.display(),
                     paths.rec_model_path.display()
                 ),
             );
-            let mut engine = PaddleOcrEngine::new(paths);
-            engine.set_backend(state.backend);
+            let engine = PaddleOcrEngine::new(paths);
             state.ocr = Some(engine);
-        } else if let Some(engine) = state.ocr.as_mut() {
-            engine.set_backend(state.backend);
         }
         state.last_used = Some(Instant::now());
         Ok(())
@@ -467,16 +513,6 @@ impl CvOcrServices {
                 "OCR",
                 format!("PaddleOCR 空闲超过 {}s，已释放推理会话", idle_ttl.as_secs()),
             );
-        }
-    }
-
-    pub(crate) fn set_ocr_backend(&self, backend: OcrBackend) {
-        let mut state = self.ocr.lock().unwrap();
-        if state.backend != backend {
-            state.backend = backend;
-            if let Some(engine) = state.ocr.as_mut() {
-                engine.set_backend(backend);
-            }
         }
     }
 

@@ -194,19 +194,50 @@ pub(super) async fn try_handle(
             res
         }
         CoreCommand::StartFrameRecording(path) => {
-            ensure_task_inactive(snapshot)?;
-            trigger_runtime.start_recording(path)
+            if snapshot.selected_window.is_none() {
+                return Err("请先选择目标窗口后再开始录制".into());
+            }
+            let out_path = trigger_runtime.start_recording(path)?;
+            snapshot.frame_recording = true;
+            core.emit_log(
+                LogLevel::Info,
+                "Capture",
+                format!("已开始 AV1 CPU (libsvtav1) 录制: {}", out_path.display()),
+            );
+            Ok(())
         }
         CoreCommand::StopFrameRecording => {
-            ensure_task_inactive(snapshot)?;
-            trigger_runtime.stop_recording()
+            let summary = trigger_runtime.stop_recording()?;
+            snapshot.frame_recording = false;
+            if let Some(summary) = summary {
+                core.emit_log(
+                    LogLevel::Info,
+                    "Capture",
+                    format!(
+                        "AV1 录制已保存: {}（已编码 {} 帧，丢弃 {} 帧）",
+                        summary.path.display(),
+                        summary.frames,
+                        summary.dropped_frames
+                    ),
+                );
+            }
+            Ok(())
         }
         CoreCommand::StartFrameReplay(path) => {
             ensure_task_inactive(snapshot)?;
-            trigger_runtime.set_replay(path)
+            let replay_path = trigger_runtime.set_replay(path)?;
+            snapshot.frame_replaying = true;
+            core.emit_log(
+                LogLevel::Info,
+                "Capture",
+                format!("已开始 AV1 回放: {}", replay_path.display()),
+            );
+            Ok(())
         }
         CoreCommand::StopFrameReplay => {
             trigger_runtime.clear_replay();
+            snapshot.frame_replaying = false;
+            core.emit_log(LogLevel::Info, "Capture", "已停止 AV1 回放");
             Ok(())
         }
         other => return Ok(Some(other)),

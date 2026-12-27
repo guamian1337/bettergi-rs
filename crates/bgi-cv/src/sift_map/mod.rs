@@ -79,7 +79,7 @@ pub fn load_keypoints_with_response_and_angle_bin(
     Ok((pts, responses, angles))
 }
 
-pub fn load_descriptors_png_u8(mat_path: impl AsRef<Path>) -> Result<Mat, CvError> {
+pub(crate) fn load_descriptors_png_u8(mat_path: impl AsRef<Path>) -> Result<Mat, CvError> {
     let path_str = mat_path.as_ref().to_string_lossy();
     let img = imread(&*path_str, IMREAD_GRAYSCALE)?;
     if img.empty() {

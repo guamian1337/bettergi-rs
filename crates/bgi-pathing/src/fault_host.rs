@@ -41,6 +41,15 @@ impl<H: PathingHost> PathingHost for FaultHost<H> {
         self.inner.capture_minimap(prev)
     }
 
+    fn capture_minimap_local_only(
+        &mut self,
+        hint: (f32, f32),
+    ) -> Result<Option<MinimapObservation>, String> {
+        self.injector.check(FaultBoundary::Capture)?;
+        self.injector.check(FaultBoundary::Minimap)?;
+        self.inner.capture_minimap_local_only(hint)
+    }
+
     fn capture_minimap_for_turn(&mut self) -> Result<Option<MinimapObservation>, String> {
         self.injector.check(FaultBoundary::Capture)?;
         self.injector.check(FaultBoundary::Minimap)?;
@@ -177,6 +186,11 @@ impl<H: PathingHost> PathingHost for FaultHost<H> {
     fn detect_bigmap_layer_buttons(&mut self) -> Result<BigMapLayerButtons, String> {
         self.injector.check(FaultBoundary::Capture)?;
         self.inner.detect_bigmap_layer_buttons()
+    }
+
+    fn detect_teleport_confirm_button(&mut self) -> Result<Option<(i32, i32)>, String> {
+        self.injector.check(FaultBoundary::Capture)?;
+        self.inner.detect_teleport_confirm_button()
     }
 
     fn detect_motion_status(&mut self) -> Result<MotionStatus, String> {

@@ -234,14 +234,14 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
                         let ocr_cd = if probe.source
                             == crate::skill_cd::SkillCdProbeSource::Switch
                             && let Some(crop_data) = probe.pre_switch_e_crop
-                            && let Some(crop_mat) = crop_data.to_mat()
+                            && let Some(crop_view) = crop_data.as_image_view()
                         {
-                            crate::skill_cd::ocr_e_cooldown_from_crop(guard, &crop_mat)
+                            crate::skill_cd::ocr_e_cooldown_from_crop(guard, crop_view)
                         } else {
                             crate::skill_cd::extract_e_cooldown_crop_from_view(&view_for_vision)
-                                .and_then(|crop_data| crop_data.to_mat())
-                                .and_then(|crop_mat| {
-                                    crate::skill_cd::ocr_e_cooldown_from_crop(guard, &crop_mat)
+                                .and_then(|crop_data| {
+                                    let crop_view = crop_data.as_image_view()?;
+                                    crate::skill_cd::ocr_e_cooldown_from_crop(guard, crop_view)
                                 })
                         };
                         Some((probe.slot, ocr_cd))
@@ -273,7 +273,7 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
                         || want_map_mask;
                     let (auto_eat, skip_option, black_screen, quick_tp, is_big_map) =
                         if need_full_bgr {
-                            bgi_cv::matchers::with_frame_bgr_view(
+                            crate::cv_service::with_frame_image_view(
                                 data,
                                 width,
                                 height,
@@ -486,10 +486,10 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
                         Ok((obs.prompt, Vec::new()))
                     } else if let Some(prompt) = obs.prompt {
                         let hits = if let Some(crop) = fast_crop
-                            && let Some(rec_bgr) = crop.rec_only_bgr
+                            && let Ok(Some(rec_bgr)) = crop.rec_only_image_view()
                         {
                             cv.ocr_rec_only_auto_pick_step(
-                                &rec_bgr,
+                                rec_bgr,
                                 crop.center_x,
                                 crop.center_y,
                             )?
@@ -525,19 +525,14 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
                             if let Some((sub_slice, row_stride)) =
                                 view_for_pick.subrect_view(roi_rect)
                             {
-                                let ocr_res = bgi_cv::matchers::with_strided_bgr_view(
+                                let ocr_res = crate::cv_service::with_strided_image_view(
                                     sub_slice,
                                     roi_rect.width,
                                     roi_rect.height,
                                     row_stride,
                                     is_bgr24,
-                                    |mat| {
-                                        Ok::<_, bgi_cv::CvError>(
-                                            cv.ocr_script_mat(mat, None),
-                                        )
-                                    },
-                                )
-                                .map_err(|e| e.to_string())??;
+                                    |view| cv.ocr_script_view(view, None),
+                                )?;
                                 ocr_res
                                     .regions
                                     .into_iter()

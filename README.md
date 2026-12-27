@@ -8,7 +8,7 @@ BetterGI Rust 原生重构仓库（独立 Cargo Workspace，解耦控制面 + Sl
 - `crates/bgi-capture`: Win32 窗口枚举、WGC 抓屏（支持同步低延迟 / 双缓冲高吞吐回读策略）与固定容量帧池
 - `crates/bgi-input`: `SendInput` 键鼠模拟 + 进程级单例 `RawInputHub` 全局热键监听
 - `crates/bgi-cv`: OpenCV 5.1.0 视觉匹配、小地图定位与大地图 SIFT 识别
-- `crates/bgi-infer`: PaddleOCR 双后端推理（支持 `ONNX Runtime` 与 `OpenCV 5.1 DNN` 实时切换）
+- `crates/bgi-infer`: PaddleOCR 推理（基于 `ONNX Runtime`）
 - `crates/bgi-mask`: 悬浮遮罩层（地图点位遮罩、后台角色技能 CD 悬浮提示、自定义 HTML HUD）
 - `crates/bgi-pathing`: 路径 `.json` 解析、两段式到达判定、默认传送与基米传送执行器
 - `crates/bgi-script`: 原生 JS 自动化脚本运行时、键鼠录制回放与任务合集编排
@@ -29,8 +29,6 @@ BetterGI Rust 原生重构仓库（独立 Cargo Workspace，解耦控制面 + Sl
 - LLVM / `libclang`（默认 `C:\Program Files\LLVM\bin`，或设置环境变量 `LIBCLANG_PATH`）
 - OpenCV 5.1.0 Windows SDK（手动解压至 `vendor/opencv51/opencv`，包含 `build/include`、`build/x64/vc16/lib/opencv_world510.lib` 与 `build/x64/vc16/bin/opencv_world510.dll`；`setup_native_deps.ps1` 的 `-DownloadOpenCv` 自动下载已移除）
 - ONNX Runtime 动态库（通过 `-OrtSourceDir <包含 onnxruntime.dll 的目录>` 复制至 `vendor/ort/`）
-
-> 注：`vendor/opencv-binding-generator` 是针对 OpenCV 5.1.0 `dnn` 缺失导出符号（`cv_dnn_Net_argType_const_Arg`、`cv_dnn_GlobalAveragePoolLayer_create_const_LayerParamsR`）的最小 patch，已纳入 Git 跟踪。
 
 ## 构建与资产准备
 

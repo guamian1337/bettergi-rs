@@ -6,7 +6,16 @@ use opencv::{
 
 use crate::CvError;
 
-pub fn attribute_tab_ocr_image(frame: &Mat) -> Result<Mat, CvError> {
+/// 零拷贝视图入口：提取角色属性页左侧标签二值 OCR 图像。
+pub fn attribute_tab_ocr_image_view(
+    frame: crate::ImageView<'_>,
+) -> Result<crate::CvImage, CvError> {
+    crate::with_mat_view(frame, |m| {
+        attribute_tab_ocr_image(m).map(crate::CvImage::from_mat)
+    })
+}
+
+pub(crate) fn attribute_tab_ocr_image(frame: &Mat) -> Result<Mat, CvError> {
     let width = frame.cols();
     let height = frame.rows();
     let left_width = width / 5;

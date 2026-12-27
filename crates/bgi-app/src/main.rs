@@ -355,9 +355,7 @@ fn configure_opencv_threads(threads: i32) -> (i32, Option<Result<i32, String>>) 
         return (0, None);
     }
     // Must be called on the main thread before spawning worker threads; cv::setNumThreads is not thread-safe.
-    let res = opencv::core::set_num_threads(normalized)
-        .and_then(|()| opencv::core::get_num_threads())
-        .map_err(|e| e.message);
+    let res = bgi_cv::set_num_threads(normalized).map_err(|e| e.to_string());
     (normalized, Some(res))
 }
 

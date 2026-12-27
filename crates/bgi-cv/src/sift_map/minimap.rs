@@ -733,7 +733,16 @@ impl MiniMapSiftLocalizer {
         Ok(())
     }
 
-    pub fn locate(
+    /// 零拷贝视图入口：执行小地图 SIFT 定位。
+    pub fn locate_view(
+        &mut self,
+        minimap: crate::ImageView<'_>,
+        prev_game_pos: Option<(f32, f32)>,
+    ) -> Result<Option<MiniMapMatchOutput>, CvError> {
+        crate::with_mat_view(minimap, |m| self.locate(m, prev_game_pos))
+    }
+
+    pub(crate) fn locate(
         &mut self,
         minimap_bgr: &Mat,
         prev_game_pos: Option<(f32, f32)>,

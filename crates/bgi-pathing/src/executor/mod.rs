@@ -17,7 +17,7 @@ use crate::{PathingTaskFile, Waypoint};
 
 const BIGMAP_CLICK_MAX_ZOOM: f32 = 3.4;
 const BIGMAP_CLICK_TARGET_ZOOM: f32 = 2.4;
-const BIGMAP_ZOOM_OUT_TARGET_ZOOM: f32 = 5.4;
+const BIGMAP_ZOOM_OUT_TARGET_ZOOM: f32 = 5.9;
 const BIGMAP_ZOOM_PER_NOTCH: f32 = 0.085;
 const BIGMAP_MAX_WHEEL_BATCH: f32 = 36.0;
 
@@ -167,6 +167,14 @@ pub trait PathingHost {
         &mut self,
         prev_pos: Option<(f32, f32)>,
     ) -> Result<Option<MinimapObservation>, String>;
+    /// 仅在目标坐标局部窗口内匹配小地图（禁用耗时 ~600ms 的全图回退），
+    /// 专用于传送加载等待阶段，避免在黑屏/淡入过渡帧上误触发全图跳变。
+    fn capture_minimap_local_only(
+        &mut self,
+        hint: (f32, f32),
+    ) -> Result<Option<MinimapObservation>, String> {
+        self.capture_minimap(Some(hint))
+    }
     /// 原地转向后抓图：跳过转头动作前或尚未生效期间采集的旧 Hub 帧，
     /// 避免在游戏响应输入前重复发送转向输入。默认回退到 `capture_minimap(None)`。
     fn capture_minimap_for_turn(&mut self) -> Result<Option<MinimapObservation>, String> {
@@ -224,6 +232,11 @@ pub trait PathingHost {
     }
     fn detect_bigmap_layer_buttons(&mut self) -> Result<BigMapLayerButtons, String> {
         Ok(BigMapLayerButtons::default())
+    }
+    /// 轻量模板检测右下角「传送」按钮图标（`GoTeleport.png`），跨多语言通用且无需 OCR。
+    /// 返回 `Some((x, y))` 表示确认面板已出现，可直接按 `F` 传送。
+    fn detect_teleport_confirm_button(&mut self) -> Result<Option<(i32, i32)>, String> {
+        Ok(None)
     }
     fn detect_motion_status(&mut self) -> Result<MotionStatus, String> {
         Ok(MotionStatus::Normal)

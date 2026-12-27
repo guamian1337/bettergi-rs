@@ -222,7 +222,12 @@ impl PathingHost for MockHost {
         if vk == VK_M {
             self.bigmap_open = true;
         } else if vk == VK_F {
-            self.events.push("press_F".into());
+            if self.bigmap_open {
+                self.clicked_tp_btn = true;
+                self.events.push("confirm_tp_F".into());
+            } else {
+                self.events.push("press_F".into());
+            }
         }
     }
     fn mouse_move_rel(&mut self, dx: i32, _: i32) {
@@ -600,6 +605,8 @@ impl PathingHost for CrossRegionMockHost {
     fn key_tap(&mut self, vk: u16, _: u64) {
         if vk == VK_M {
             self.bigmap_open = true;
+        } else if vk == VK_F && self.bigmap_open {
+            self.clicked_tp_btn = true;
         }
     }
     fn mouse_move_rel(&mut self, _: i32, _: i32) {}
@@ -686,7 +693,7 @@ fn mock_cross_region_teleport_skips_country_switch_when_target_visible() {
         host.events
     );
     assert!(
-        !host.events.iter().any(|e| e.starts_with("click(17") || e.starts_with("click(18")),
+        !host.events.iter().any(|e| e.starts_with("click(1760,") || e.starts_with("click(170") || e.starts_with("click(18")),
         "should not click bottom-right region switcher, events={:?}",
         host.events
     );
@@ -805,6 +812,8 @@ impl PathingHost for ZoomInMockHost {
     fn key_tap(&mut self, vk: u16, _: u64) {
         if vk == VK_M {
             self.bigmap_open = true;
+        } else if vk == VK_F && self.bigmap_open {
+            self.clicked_tp_btn = true;
         } else if vk == VK_ESCAPE {
             self.bigmap_open = false;
         }
@@ -955,7 +964,11 @@ impl PathingHost for LoadingFalsePositiveHost {
     fn sleep_ms(&mut self, _: u64) {}
     fn key_down(&mut self, _: u16) {}
     fn key_up(&mut self, _: u16) {}
-    fn key_tap(&mut self, _: u16, _: u64) {}
+    fn key_tap(&mut self, vk: u16, _: u64) {
+        if vk == VK_F {
+            self.clicked_tp_btn = true;
+        }
+    }
     fn mouse_move_rel(&mut self, _: i32, _: i32) {}
     fn mouse_left_click(&mut self) {}
     fn mouse_left_click_client(&mut self, x: i32, y: i32) {
@@ -1060,6 +1073,8 @@ impl PathingHost for LayeredMapMockHost {
     fn key_tap(&mut self, vk: u16, _: u64) {
         if vk == VK_M {
             self.bigmap_open = true;
+        } else if vk == VK_F && self.bigmap_open {
+            self.clicked_tp_btn = true;
         }
     }
     fn mouse_move_rel(&mut self, _: i32, _: i32) {}
@@ -1693,6 +1708,8 @@ fn mock_far_resort_zooms_out_past_5_before_dragging() {
         fn key_tap(&mut self, vk: u16, _: u64) {
             if vk == VK_M {
                 self.bigmap_open = true;
+            } else if vk == VK_F && self.bigmap_open {
+                self.clicked_tp_btn = true;
             }
         }
         fn mouse_move_rel(&mut self, _: i32, _: i32) {}

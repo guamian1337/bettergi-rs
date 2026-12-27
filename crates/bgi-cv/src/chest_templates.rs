@@ -46,7 +46,12 @@ impl ChestMatcher {
         })
     }
 
-    pub fn detect(&self, full_bgr: &Mat) -> Result<ChestObservation, CvError> {
+    /// 零拷贝视图入口：检测宝箱交互状态。
+    pub fn detect_view(&self, full: crate::ImageView<'_>) -> Result<ChestObservation, CvError> {
+        crate::with_mat_view(full, |m| self.detect(m))
+    }
+
+    pub(crate) fn detect(&self, full_bgr: &Mat) -> Result<ChestObservation, CvError> {
         if full_bgr.empty() {
             return Ok(ChestObservation::default());
         }

@@ -117,7 +117,15 @@ impl ArtifactSalvageMatcher {
         })
     }
 
-    pub fn detect(&self, full_bgr: &Mat) -> Result<ArtifactSalvageObservation, CvError> {
+    /// 零拷贝视图入口：检测圣遗物分解界面元素。
+    pub fn detect_view(
+        &self,
+        full: crate::ImageView<'_>,
+    ) -> Result<ArtifactSalvageObservation, CvError> {
+        crate::with_mat_view(full, |m| self.detect(m))
+    }
+
+    pub(crate) fn detect(&self, full_bgr: &Mat) -> Result<ArtifactSalvageObservation, CvError> {
         if full_bgr.empty() {
             return Ok(ArtifactSalvageObservation::default());
         }
@@ -281,9 +289,19 @@ fn card_presence(cell: &impl MatTraitConst) -> Result<(bool, f64), CvError> {
 }
 
 /// Matches C# `GetGridIcon`: resize the whole card to 125x153, then keep its upper 125x125 icon.
-pub fn resize_card_for_icon(full_bgr: &Mat, rect: PixelRect) -> Result<Mat, CvError> {
+pub(crate) fn resize_card_for_icon(full_bgr: &Mat, rect: PixelRect) -> Result<Mat, CvError> {
     let resized = resize_card(&Mat::roi(full_bgr, rect.to_opencv())?)?;
     Ok(Mat::roi(&resized, Rect::new(0, 0, 125, 125))?.try_clone()?)
+}
+
+/// 零拷贝视图入口：裁剪圣遗物卡片并缩放到 125x125 图标区域。
+pub fn resize_card_for_icon_view(
+    full: crate::ImageView<'_>,
+    rect: PixelRect,
+) -> Result<crate::CvImage, CvError> {
+    crate::with_mat_view(full, |m| {
+        resize_card_for_icon(m, rect).map(crate::CvImage::from_mat)
+    })
 }
 
 fn resize_card(cell: &impl MatTraitConst) -> Result<Mat, CvError> {

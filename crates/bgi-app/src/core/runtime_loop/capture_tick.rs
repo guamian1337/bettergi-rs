@@ -358,6 +358,14 @@ pub(super) fn handle_capture_tick(
                     &log_pub,
                 );
             }
+            if !reused && !trigger_runtime.is_replaying() && trigger_runtime.is_recording() {
+                if let Err(err) = trigger_runtime.record_view(seq, &view) {
+                    trigger_runtime.abort_recording();
+                    snapshot.frame_recording = false;
+                    core.emit_log(LogLevel::Warn, "Capture", format!("AV1 录制中断: {err}"));
+                    core.publish_snapshot(Arc::new(snapshot.clone()));
+                }
+            }
             if should_publish_hub && trigger_runtime.is_replaying() {
                 latest_frame_hub.publish_arc_view(Arc::clone(&view));
             }
@@ -384,7 +392,14 @@ pub(super) fn handle_capture_tick(
                 }
             }
         }
-        Ok(None) => {}
+        Ok(None) => {
+            if trigger_runtime.is_replaying() {
+                trigger_runtime.clear_replay();
+                snapshot.frame_replaying = false;
+                core.emit_log(LogLevel::Info, "Capture", "AV1 回放已完成");
+                core.publish_snapshot(Arc::new(snapshot.clone()));
+            }
+        }
         Err(err) => {
             core.emit_log(LogLevel::Warn, "Capture", format!("抓图停止: {err}"));
             snapshot.preview_enabled = false;

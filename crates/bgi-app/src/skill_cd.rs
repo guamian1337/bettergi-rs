@@ -7,11 +7,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use bgi_cv::combat_templates::{asset_scale, combat_rois};
+use bgi_cv::combat_templates::{
+    asset_scale, combat_rois_pixel, cooldown_bgr_white_mask_bgr, cooldown_hsv_white_mask_bgr,
+};
+use bgi_cv::{CvImage, ImageFormat, ImageView, PixelRect, crop_roi_to_bgr_owned};
 use bgi_mask::{MaskDrawingBoard, MaskGroup, MaskShape, MaskSink, Pt, Rgba, TextStyle};
 use bgi_task::fight::avatar::CombatAvatarTable;
-use opencv::core::{CV_8UC3, CV_8UC4, Mat, MatTraitConst, MatTraitConstManual, Rect, Scalar, in_range};
-use opencv::imgproc;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 use crate::combat_vision::global_mask_board;
@@ -45,24 +46,14 @@ pub struct SkillCdCropData {
 }
 
 impl SkillCdCropData {
-    pub fn to_mat(&self) -> Option<Mat> {
-        let expected = (self.width as usize)
-            .checked_mul(self.height as usize)?
-            .checked_mul(3)?;
-        if self.width <= 0 || self.height <= 0 || self.bgr.len() < expected {
+    /// 借出紧凑 `BGR24` 只读视图（无拷贝、无 OpenCV）。
+    pub fn as_image_view(&self) -> Option<ImageView<'_>> {
+        let width = u32::try_from(self.width).ok()?;
+        let height = u32::try_from(self.height).ok()?;
+        if width == 0 || height == 0 {
             return None;
         }
-        let view = unsafe {
-            Mat::new_rows_cols_with_data_unsafe(
-                self.height,
-                self.width,
-                CV_8UC3,
-                self.bgr.as_ptr() as *mut std::ffi::c_void,
-                opencv::core::Mat_AUTO_STEP,
-            )
-        }
-        .ok()?;
-        view.try_clone().ok()
+        ImageView::from_tight(&self.bgr, width, height, ImageFormat::Bgr24).ok()
     }
 }
 
@@ -444,26 +435,24 @@ pub fn parse_custom_cd_rules(raw: &str) -> HashMap<String, Option<f64>> {
     map
 }
 
-pub fn e_cooldown_roi_for_size(width: i32, height: i32) -> Option<Rect> {
+pub fn e_cooldown_roi_for_size(width: i32, height: i32) -> Option<PixelRect> {
     if width <= 0 || height <= 0 {
         return None;
     }
     let scale = asset_scale(width, height);
-    let rois = combat_rois(width, height, scale).ok()?;
+    let rois = combat_rois_pixel(width, height, scale).ok()?;
     let r = rois.e_cooldown;
-    if r.x < 0 || r.y < 0 || r.width <= 0 || r.height <= 0 || r.x + r.width > width || r.y + r.height > height {
-        return None;
-    }
-    Some(r)
+    r.clamp_to(width as u32, height as u32)
+        .filter(|clamped| *clamped == r)
 }
 
 pub fn e_cooldown_roi_rect(width: u32, height: u32) -> Option<bgi_capture::RoiRect> {
     let r = e_cooldown_roi_for_size(width as i32, height as i32)?;
     Some(bgi_capture::RoiRect {
-        x: r.x as u32,
-        y: r.y as u32,
-        width: r.width as u32,
-        height: r.height as u32,
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
     })
 }
 
@@ -473,104 +462,45 @@ pub fn extract_e_cooldown_crop_from_view(
 ) -> Option<SkillCdCropData> {
     let rect = e_cooldown_roi_rect(view.full_width, view.full_height)?;
     let (sub_slice, stride) = view.subrect_view(rect)?;
-    let is_bgr24 = view.format.is_bgr24();
-    let channels = if is_bgr24 { 3usize } else { 4usize };
-    let row_bytes = (rect.width as usize).checked_mul(channels)?;
-    let required = (rect.height as usize)
-        .checked_sub(1)?
-        .checked_mul(stride)?
-        .checked_add(row_bytes)?;
-    if sub_slice.len() < required {
-        return None;
-    }
-    let src_type = if is_bgr24 { CV_8UC3 } else { CV_8UC4 };
-    let roi = unsafe {
-        Mat::new_rows_cols_with_data_unsafe(
-            rect.height as i32,
-            rect.width as i32,
-            src_type,
-            sub_slice.as_ptr() as *mut std::ffi::c_void,
-            stride,
-        )
-    }
-    .ok()?;
-    let bgr = if is_bgr24 {
-        roi.try_clone().ok()?
+    let format = if view.format.is_bgr24() {
+        ImageFormat::Bgr24
     } else {
-        let mut dst = Mat::default();
-        imgproc::cvt_color(
-            &roi,
-            &mut dst,
-            imgproc::COLOR_BGRA2BGR,
-            0,
-            opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
-        )
-        .ok()?;
-        dst
+        ImageFormat::Bgra32
     };
-    let bytes = bgr.data_bytes().ok()?;
+    let sub_view = ImageView::try_new(sub_slice, rect.width, rect.height, stride, format).ok()?;
+    let owned =
+        crop_roi_to_bgr_owned(sub_view, PixelRect::new(0, 0, rect.width, rect.height)).ok()?;
+    let width = owned.width() as i32;
+    let height = owned.height() as i32;
     Some(SkillCdCropData {
-        bgr: bytes.to_vec(),
-        width: rect.width as i32,
-        height: rect.height as i32,
+        bgr: owned.into_raw(),
+        width,
+        height,
     })
 }
 
-fn ocr_masked_cooldown(cv: &CvOcrServices, mask_gray: &Mat) -> Option<f64> {
-    let mut mask_bgr = Mat::default();
-    imgproc::cvt_color(
-        mask_gray,
-        &mut mask_bgr,
-        imgproc::COLOR_GRAY2BGR,
-        0,
-        opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
-    )
-    .ok()?;
+fn ocr_masked_cooldown(cv: &CvOcrServices, mask_bgr: &CvImage) -> Option<f64> {
+    let view = mask_bgr.as_image_view().ok()?;
     // 必须走 rec-only（`OcrWithoutDetector` 口径），DBNet 检测器无法在 41x18 二值小图上框出数字
-    let ocr = cv.ocr_rec_only_mat(&mask_bgr).ok()?;
+    let ocr = cv.ocr_rec_only_view(view).ok()?;
     let val = try_parse_double(&ocr.text)?;
     (val > 0.0 && val < 60.0).then(|| (val - PROBE_COMPENSATION_SECS).max(0.1))
 }
 
-pub fn ocr_e_cooldown_from_crop(cv: &CvOcrServices, crop: &Mat) -> Option<f64> {
-    if crop.empty() || crop.cols() <= 0 || crop.rows() <= 0 {
+pub fn ocr_e_cooldown_from_crop(cv: &CvOcrServices, crop: ImageView<'_>) -> Option<f64> {
+    if crop.is_empty() || crop.format != ImageFormat::Bgr24 {
         return None;
     }
     // 优先使用 HSV 白字阈值（H: 0..180 全部色相，低饱和度、高亮度），过滤技能底色干扰
-    let mut hsv = Mat::default();
-    if imgproc::cvt_color(
-        crop,
-        &mut hsv,
-        imgproc::COLOR_BGR2HSV,
-        0,
-        opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
-    )
-    .is_ok()
+    if let Ok(hsv_mask_bgr) = cooldown_hsv_white_mask_bgr(crop)
+        && let Some(val) = ocr_masked_cooldown(cv, &hsv_mask_bgr)
     {
-        let mut hsv_mask = Mat::default();
-        if in_range(
-            &hsv,
-            &Scalar::new(0.0, 0.0, 230.0, 0.0),
-            &Scalar::new(180.0, 35.0, 255.0, 0.0),
-            &mut hsv_mask,
-        )
-        .is_ok()
-            && let Some(val) = ocr_masked_cooldown(cv, &hsv_mask)
-        {
-            return Some(val);
-        }
+        return Some(val);
     }
 
     // 回退 BGR 纯白字阈值（对应 C# `SkillCdTrigger` 的 `InRange(230..255)`）
-    let mut bgr_mask = Mat::default();
-    in_range(
-        crop,
-        &Scalar::all(225.0),
-        &Scalar::all(255.0),
-        &mut bgr_mask,
-    )
-    .ok()?;
-    ocr_masked_cooldown(cv, &bgr_mask)
+    let bgr_mask_bgr = cooldown_bgr_white_mask_bgr(crop).ok()?;
+    ocr_masked_cooldown(cv, &bgr_mask_bgr)
 }
 
 fn clear_overlay(board: &MaskDrawingBoard) {
@@ -703,27 +633,11 @@ mod tests {
         let (_, _, core) = create_control_bus(bgi_control::UiSnapshot::default());
         let mut cv = CvOcrServices::new(assets, core.log_publisher());
         // 模拟带青绿色底纹、41x18 的白色冷却数字 "12.5"
-        let mut crop = Mat::new_rows_cols_with_default(
-            18,
-            41,
-            CV_8UC3,
-            Scalar::new(90.0, 120.0, 40.0, 0.0),
-        )
-        .unwrap();
-        imgproc::put_text(
-            &mut crop,
-            "12.5",
-            opencv::core::Point::new(2, 14),
-            imgproc::FONT_HERSHEY_SIMPLEX,
-            0.48,
-            Scalar::all(255.0),
-            1,
-            imgproc::LINE_AA,
-            false,
-        )
-        .unwrap();
+        let mut crop = CvImage::new_with_scalar(18, 41, 3, [90.0, 120.0, 40.0, 0.0]).unwrap();
+        crop.draw_text_simplex("12.5", [2, 14], 0.48, [255.0, 255.0, 255.0], 1)
+            .unwrap();
 
-        let parsed = ocr_e_cooldown_from_crop(&mut cv, &crop);
+        let parsed = ocr_e_cooldown_from_crop(&mut cv, crop.as_image_view().unwrap());
         assert!(
             parsed.is_some_and(|v| (v - 12.35).abs() < 0.6),
             "expected ~12.35 from rec-only e_cooldown crop, got {parsed:?}"

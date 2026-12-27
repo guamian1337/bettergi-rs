@@ -97,34 +97,23 @@ impl CoreHostKernel {
                 // 读字节再 Mat.FromStream 绕开，这里同样自己读字节后 imdecode。
                 let bytes = std::fs::read(&path)
                     .map_err(|e| HostError::Io(format!("无法读取图片 {}: {e}", path.display())))?;
-                let mut mat = imgcodecs::imdecode(
-                    &opencv::core::Vector::<u8>::from_slice(&bytes),
-                    imgcodecs::IMREAD_COLOR,
-                )
-                .map_err(|e| HostError::Runtime("Mat".into(), e.to_string()))?;
-                if mat.empty() {
+                let mut mat = CvImage::imdecode_color(&bytes)
+                    .map_err(|e| HostError::Runtime("Mat".into(), e.to_string()))?;
+                if mat.is_empty() {
                     return Err(HostError::Io(format!("无法读取图片: {}", path.display())));
                 }
                 if name != "file.readImageMatSync" {
-                    let width = Self::arg_i64(args, 1)?.clamp(1, 16384) as i32;
-                    let height = Self::arg_i64(args, 2)?.clamp(1, 16384) as i32;
-                    let mut resized = Mat::default();
-                    imgproc::resize(
-                        &mat,
-                        &mut resized,
-                        Size::new(width, height),
-                        0.0,
-                        0.0,
-                        imgproc::INTER_AREA,
-                    )
-                    .map_err(|e| HostError::Runtime("Mat".into(), e.to_string()))?;
-                    mat = resized;
+                    let width = Self::arg_i64(args, 1)?.clamp(1, 16384) as u32;
+                    let height = Self::arg_i64(args, 2)?.clamp(1, 16384) as u32;
+                    mat = mat
+                        .resize_area(width, height)
+                        .map_err(|e| HostError::Runtime("Mat".into(), e.to_string()))?;
                 }
                 Ok(self.alloc_mat("Mat", mat))
             }
             "file.writeImageSync" => {
                 let path = self.resolve_path(&Self::arg_str(args, 0)?)?;
-                let mat = self.clone_mat(Self::arg(args, 1)?)?;
+                let src_arg = Self::arg(args, 1)?;
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| HostError::Io(e.to_string()))?;
                 }
@@ -134,16 +123,14 @@ impl CoreHostKernel {
                     .extension()
                     .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
                     .unwrap_or_else(|| ".png".to_string());
-                let mut buf = opencv::core::Vector::<u8>::new();
-                if !imgcodecs::imencode_def(&ext, &mat, &mut buf)
-                    .map_err(|e| HostError::Runtime("Mat".into(), e.to_string()))?
-                {
-                    return Err(HostError::Runtime(
-                        "Mat".into(),
-                        format!("图片编码失败: {}", path.display()),
-                    ));
-                }
-                std::fs::write(&path, buf.as_slice())
+                let bytes = {
+                    let guard = self.handles.lock().unwrap();
+                    Self::with_mat_or_roi_locked(&guard, src_arg, |mat| {
+                        mat.imencode(&ext)
+                            .map_err(|e| HostError::Runtime("Mat".into(), e.to_string()))
+                    })?
+                };
+                std::fs::write(&path, &bytes)
                     .map_err(|e| HostError::Io(format!("无法写入图片 {}: {e}", path.display())))?;
                 Ok(Value::Bool(true))
             }

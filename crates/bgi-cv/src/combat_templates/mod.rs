@@ -69,7 +69,8 @@ pub(super) fn valid_scale(scale: f64) -> Result<(), CvError> {
     }
 }
 
-pub fn scaled_rect(x: f64, y: f64, width: f64, height: f64, scale: f64) -> Result<Rect, CvError> {
+#[cfg(test)]
+pub(crate) fn scaled_rect(x: f64, y: f64, width: f64, height: f64, scale: f64) -> Result<Rect, CvError> {
     valid_scale(scale)?;
     let rect = Rect::new(
         csharp_scale(x, scale),

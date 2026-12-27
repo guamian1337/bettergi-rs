@@ -6,9 +6,81 @@ use crate::CvError;
 use super::matcher::{clipped_roi, to_gray};
 use super::{asset_scale, right_anchored_rect, valid_scale};
 
+/// 冷却数字 OCR 预处理（HSV 白字阈值，`H=0..180, S=0..35, V=230..255`），返回三通道 BGR 二值图。
+pub fn cooldown_hsv_white_mask_bgr(
+    crop: crate::ImageView<'_>,
+) -> Result<crate::CvImage, CvError> {
+    crate::with_mat_view(crop, |m| {
+        let mut hsv = Mat::default();
+        cvt_color(
+            m,
+            &mut hsv,
+            imgproc::COLOR_BGR2HSV,
+            0,
+            core::AlgorithmHint::ALGO_HINT_DEFAULT,
+        )?;
+        let mut mask = Mat::default();
+        core::in_range(
+            &hsv,
+            &Scalar::new(0.0, 0.0, 230.0, 0.0),
+            &Scalar::new(180.0, 35.0, 255.0, 0.0),
+            &mut mask,
+        )?;
+        let mut mask_bgr = Mat::default();
+        cvt_color(
+            &mask,
+            &mut mask_bgr,
+            imgproc::COLOR_GRAY2BGR,
+            0,
+            core::AlgorithmHint::ALGO_HINT_DEFAULT,
+        )?;
+        Ok(crate::CvImage::from_mat(mask_bgr))
+    })
+}
+
+/// 冷却数字 OCR 回退预处理（BGR 白字阈值 `225..255`），返回三通道 BGR 二值图。
+pub fn cooldown_bgr_white_mask_bgr(
+    crop: crate::ImageView<'_>,
+) -> Result<crate::CvImage, CvError> {
+    crate::with_mat_view(crop, |m| {
+        let mut mask = Mat::default();
+        core::in_range(m, &Scalar::all(225.0), &Scalar::all(255.0), &mut mask)?;
+        let mut mask_bgr = Mat::default();
+        cvt_color(
+            &mask,
+            &mut mask_bgr,
+            imgproc::COLOR_GRAY2BGR,
+            0,
+            core::AlgorithmHint::ALGO_HINT_DEFAULT,
+        )?;
+        Ok(crate::CvImage::from_mat(mask_bgr))
+    })
+}
+
+/// 零拷贝视图入口：后台角色 Q 爆发就绪检测（`slot` 为 1..=4）。
+pub fn is_background_burst_ready_by_hough_view(
+    bgr: crate::ImageView<'_>,
+    slot: usize,
+) -> Result<bool, CvError> {
+    crate::with_mat_view(bgr, |m| is_background_burst_ready_by_hough(m, slot))
+}
+
+/// 零拷贝视图入口：技能图标白色冷却数字连通域检测。
+pub fn is_skill_icon_on_cd_by_white_pixels_view(
+    bgr: crate::ImageView<'_>,
+    is_burst: bool,
+) -> Result<bool, CvError> {
+    crate::with_mat_view(bgr, |m| is_skill_icon_on_cd_by_white_pixels(m, is_burst))
+}
+
+/// 零拷贝视图入口：桑多涅（木偶）红温状态特征评分。
+pub fn is_sandrone_overheated_view(bgr: crate::ImageView<'_>) -> Result<bool, CvError> {
+    crate::with_mat_view(bgr, |m| Ok(is_sandrone_overheated(m)))
+}
+
 /// 后台角色 Q 爆发就绪检测（`AutoFightSeek.cs:519-542`：`AvatarQRectListMap` + Canny + HoughCircles）。
 /// `slot` 为 1..=4。
-pub fn is_background_burst_ready_by_hough(bgr: &Mat, slot: usize) -> Result<bool, CvError> {
+pub(crate) fn is_background_burst_ready_by_hough(bgr: &Mat, slot: usize) -> Result<bool, CvError> {
     if !(1..=4).contains(&slot) || bgr.empty() {
         return Ok(false);
     }
@@ -44,7 +116,7 @@ pub fn is_background_burst_ready_by_hough(bgr: &Mat, slot: usize) -> Result<bool
 
 /// 技能图标白色冷却数字连通域检测（`AutoFightSeek.cs:592-647` `AvatarSkillAsync`）。
 /// `is_burst = false` 检测 E 技能，`true` 检测 Q 技能；连通域数量 `> 2` 表示冷却中。
-pub fn is_skill_icon_on_cd_by_white_pixels(bgr: &Mat, is_burst: bool) -> Result<bool, CvError> {
+pub(crate) fn is_skill_icon_on_cd_by_white_pixels(bgr: &Mat, is_burst: bool) -> Result<bool, CvError> {
     if bgr.empty() {
         return Ok(false);
     }
@@ -100,7 +172,7 @@ pub fn is_skill_icon_on_cd_by_white_pixels(bgr: &Mat, is_burst: bool) -> Result<
 
 /// 桑多涅（木偶）红温状态特征评分（忠实移植 C# `ImageFeatureScorer.cs` + `AvatarSpecialActions._overheatModel`）。
 /// 评分 ≥ 0.5 返回 true；异常或图像不足时返回 false。
-pub fn is_sandrone_overheated(bgr: &Mat) -> bool {
+pub(crate) fn is_sandrone_overheated(bgr: &Mat) -> bool {
     if bgr.empty() || bgr.channels() != 3 {
         return false;
     }

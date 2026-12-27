@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use bgi_image::{ImageFormat, ImageView};
 use opencv::core::{
     BORDER_CONSTANT, CV_8UC3, Mat, MatTraitConst, MatTraitConstManual, Scalar, Size, ToInputArray,
 };
@@ -126,12 +127,21 @@ impl CombatClassifier {
     }
 
     /// Classifies a BGR Avatar ROI, returning the top three candidates.
-    pub fn classify_avatar(&mut self, bgr: &Mat) -> Result<CombatClassification, InferError> {
+    #[cfg(test)]
+    fn classify_avatar(&mut self, bgr: &Mat) -> Result<CombatClassification, InferError> {
         self.classify_avatar_top_n(bgr, DEFAULT_TOP_N)
     }
 
+    /// Classifies a BGR24 Avatar ROI view, returning the top three candidates.
+    pub fn classify_avatar_view(
+        &mut self,
+        view: ImageView<'_>,
+    ) -> Result<CombatClassification, InferError> {
+        self.classify_avatar_top_n_view(view, DEFAULT_TOP_N)
+    }
+
     /// Classifies a BGR Avatar ROI without applying any confidence threshold.
-    pub fn classify_avatar_top_n(
+    fn classify_avatar_top_n(
         &mut self,
         bgr: &Mat,
         top_n: usize,
@@ -152,13 +162,31 @@ impl CombatClassifier {
         res
     }
 
+    /// Classifies a BGR24 Avatar ROI view without applying any confidence threshold.
+    pub fn classify_avatar_top_n_view(
+        &mut self,
+        view: ImageView<'_>,
+        top_n: usize,
+    ) -> Result<CombatClassification, InferError> {
+        with_bgr_view(view, |mat| self.classify_avatar_top_n(mat, top_n))
+    }
+
     /// Classifies a BGR E-skill ROI. Returns an error when E was not loaded.
-    pub fn classify_e(&mut self, bgr: &Mat) -> Result<CombatClassification, InferError> {
+    #[cfg(test)]
+    fn classify_e(&mut self, bgr: &Mat) -> Result<CombatClassification, InferError> {
         self.classify_e_top_n(bgr, DEFAULT_TOP_N)
     }
 
+    /// Classifies a BGR24 E-skill ROI view. Returns an error when E was not loaded.
+    pub fn classify_e_view(
+        &mut self,
+        view: ImageView<'_>,
+    ) -> Result<CombatClassification, InferError> {
+        self.classify_e_top_n_view(view, DEFAULT_TOP_N)
+    }
+
     /// Classifies a BGR E-skill ROI without applying any confidence threshold.
-    pub fn classify_e_top_n(
+    fn classify_e_top_n(
         &mut self,
         bgr: &Mat,
         top_n: usize,
@@ -185,13 +213,31 @@ impl CombatClassifier {
         res
     }
 
+    /// Classifies a BGR24 E-skill ROI view without applying any confidence threshold.
+    pub fn classify_e_top_n_view(
+        &mut self,
+        view: ImageView<'_>,
+        top_n: usize,
+    ) -> Result<CombatClassification, InferError> {
+        with_bgr_view(view, |mat| self.classify_e_top_n(mat, top_n))
+    }
+
     /// Classifies a BGR Q-skill ROI, returning the top three candidates.
-    pub fn classify_q(&mut self, bgr: &Mat) -> Result<CombatClassification, InferError> {
+    #[cfg(test)]
+    fn classify_q(&mut self, bgr: &Mat) -> Result<CombatClassification, InferError> {
         self.classify_q_top_n(bgr, DEFAULT_TOP_N)
     }
 
+    /// Classifies a BGR24 Q-skill ROI view, returning the top three candidates.
+    pub fn classify_q_view(
+        &mut self,
+        view: ImageView<'_>,
+    ) -> Result<CombatClassification, InferError> {
+        self.classify_q_top_n_view(view, DEFAULT_TOP_N)
+    }
+
     /// Classifies a BGR Q-skill ROI without applying any confidence threshold.
-    pub fn classify_q_top_n(
+    fn classify_q_top_n(
         &mut self,
         bgr: &Mat,
         top_n: usize,
@@ -212,6 +258,15 @@ impl CombatClassifier {
         res
     }
 
+    /// Classifies a BGR24 Q-skill ROI view without applying any confidence threshold.
+    pub fn classify_q_top_n_view(
+        &mut self,
+        view: ImageView<'_>,
+        top_n: usize,
+    ) -> Result<CombatClassification, InferError> {
+        with_bgr_view(view, |mat| self.classify_q_top_n(mat, top_n))
+    }
+
     pub fn model_info(&self, kind: CombatModelKind) -> Option<&CombatModelInfo> {
         match kind {
             CombatModelKind::Avatar => Some(&self.avatar.info),
@@ -228,6 +283,24 @@ impl CombatClassifier {
             CombatModelKind::Q => Some(&self.q.labels),
         }
     }
+}
+
+fn with_bgr_view<R>(
+    view: ImageView<'_>,
+    f: impl FnOnce(&Mat) -> Result<R, InferError>,
+) -> Result<R, InferError> {
+    if view.format != ImageFormat::Bgr24 {
+        return Err(InferError::Runtime(format!(
+            "战斗分类输入必须为 Bgr24 图像，实际为 {:?}",
+            view.format
+        )));
+    }
+    let mut res = None;
+    bgi_cv::with_mat_view(view, |mat| {
+        res = Some(f(mat));
+        Ok(())
+    })?;
+    res.expect("with_mat_view must invoke closure on Ok")
 }
 
 fn load_model(
