@@ -200,9 +200,9 @@ export component AppWindow inherits Window {
     private property <bool> sidebar-compact: root.width < Theme.bp-wide;
     private property <length> sidebar-width: root.sidebar-compact ? 58px : 196px;
     private property <length> main-width: Math.max(0px, root.width - root.sidebar-width - 1px);
-    private property <bool> compact-topbar: root.main-width < 940px;
+    private property <bool> compact-topbar: root.main-width < Theme.bp-medium;
     private property <bool> ultra-compact-topbar: root.main-width < 740px;
-    private property <bool> show-autosave-badge: ShellStore.auto-saved-visible && root.main-width >= 820px;
+    private property <bool> show-autosave-badge: ShellStore.auto-saved-visible && root.main-width >= Theme.bp-compact;
     private property <bool> logs-auto-scroll: true;
     private property <int> logs-selected-seq: -1;
     private property <string> logs-selected-detail: "";
@@ -567,7 +567,7 @@ export component AppWindow inherits Window {
                                 overflow: elide;
                             }
 
-                            Rectangle {
+                            if !ShellStore.task-busy : Rectangle {
                                 height: 24px;
                                 border-radius: 12px;
                                 min-width: 0px;
@@ -587,7 +587,7 @@ export component AppWindow inherits Window {
                                     }
                                     Text {
                                         min-width: 0px;
-                                        text: ShellStore.task-busy ? @tr("运行中") : ShellStore.status-summary;
+                                        text: ShellStore.status-summary;
                                         font-size: Theme.font-body;
                                         color: Theme.text-secondary;
                                         vertical-alignment: center;
@@ -618,6 +618,8 @@ export component AppWindow inherits Window {
                                 selected(_) => { ShellStore.select-window(ShellStore.selected-window-idx); }
                             }
                             BgiButton {
+                                width: 30px;
+                                height: 30px;
                                 variant: ButtonVariant.ghost;
                                 has-icon: true;
                                 icon-name: IconName.refresh;
@@ -702,6 +704,7 @@ export component AppWindow inherits Window {
                             }
 
                             BgiButton {
+                                height: 30px;
                                 label: ShellStore.capturer-active ? @tr("停止辅助") : (ShellStore.capturer-starting ? @tr("正在开启") : @tr("开启辅助"));
                                 variant: ShellStore.capturer-active ? ButtonVariant.subtle : ButtonVariant.success;
                                 loading: !ShellStore.capturer-active && ShellStore.capturer-starting;
@@ -720,6 +723,7 @@ export component AppWindow inherits Window {
                             }
 
                             BgiButton {
+                                height: 30px;
                                 label: root.ultra-compact-topbar ? @tr("小窗") : @tr("悬浮小窗");
                                 tooltip: @tr("切换至置顶悬浮小窗");
                                 variant: ButtonVariant.subtle;
@@ -1027,7 +1031,7 @@ export component AppWindow inherits Window {
         // Z-Order 2: Floating bottom-right Toast (compact pill, never full-height)
         if ShellStore.toast-text != "" : Rectangle {
             width: Math.min(parent.width - 32px, (!ShellStore.toast-is-error && ShellStore.toast-secondary-label != "") ? 480px : 420px);
-            height: Math.min(Math.max(40px, toast-row.preferred-height), Math.max(40px, parent.height - 32px));
+            height: Math.min(140px, Math.min(Math.max(40px, toast-row.preferred-height), Math.max(40px, parent.height - 32px)));
             x: parent.width - self.width - 16px;
             y: Math.max(16px, parent.height - self.height - 16px);
             border-radius: Theme.radius-block;
@@ -1049,10 +1053,11 @@ export component AppWindow inherits Window {
                 TouchArea {}
 
                 Rectangle {
-                    x: 0px;
-                    y: 0px;
+                    x: 1px;
+                    y: 1px;
                     width: 3px;
-                    height: parent.height;
+                    height: Math.max(0px, parent.height - 2px);
+                    border-radius: 1.5px;
                     background: ShellStore.toast-is-error ? Theme.accent-red : Theme.accent-sky;
                 }
 

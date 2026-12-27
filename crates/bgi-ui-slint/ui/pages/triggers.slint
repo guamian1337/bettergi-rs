@@ -173,7 +173,7 @@ component AutoPickCard inherits BgiCard {
             for label[idx] in [@tr("白名单"), @tr("黑名单")] : BgiSubTab {
                 label: label;
                 active: root.auto-pick-mode-idx == idx;
-                clicked => { root.auto-pick-mode-idx = idx; root.save-auto-pick-options(); }
+                clicked => { if root.auto-pick-enabled { root.auto-pick-mode-idx = idx; root.save-auto-pick-options(); } }
             }
         }
         BgiInputRow {
@@ -222,6 +222,7 @@ component AutoPickCard inherits BgiCard {
     BgiTextAreaRow {
         max-width: 560px;
         label: @tr("自定义词条");
+        enabled: root.auto-pick-enabled;
         text <=> root.auto-pick-custom-words;
         placeholder: @tr("多个词条请用英文逗号或换行分隔");
         area-height: 64px;
@@ -293,50 +294,55 @@ component AutoSkipCard inherits BgiCard {
             for label[idx] in [@tr("不自动选择"), @tr("优先首项"), @tr("优先末项")] : BgiSubTab {
                 label: label;
                 active: root.auto-skip-option-mode-idx == idx;
-                clicked => { root.auto-skip-option-mode-idx = idx; root.save-auto-skip-options(); }
+                clicked => { if root.auto-skip-enabled { root.auto-skip-option-mode-idx = idx; root.save-auto-skip-options(); } }
             }
         }
         Rectangle { horizontal-stretch: 1; }
     }
 
-    HorizontalLayout {
-        max-width: 560px;
-        spacing: 16px;
-        UnitInputRow {
-            horizontal-stretch: 1;
-            preferred-width: 0px;
-            min-width: 0px;
-            label: @tr("点击间隔");
-            label-width: 58px;
-            unit: @tr("毫秒");
-            enabled: root.auto-skip-enabled;
-            text <=> root.auto-skip-interval-ms;
-            placeholder: "200";
-            edited(_) => { root.save-auto-skip-options(); }
-            accepted(_) => { root.save-auto-skip-options(); }
-        }
-        UnitInputRow {
-            horizontal-stretch: 1;
-            preferred-width: 0px;
-            min-width: 0px;
-            label: @tr("选项延迟");
-            label-width: 58px;
-            unit: @tr("毫秒");
-            enabled: root.auto-skip-enabled;
-            text <=> root.auto-skip-option-delay-ms;
-            placeholder: "300";
-            edited(_) => { root.save-auto-skip-options(); }
-            accepted(_) => { root.save-auto-skip-options(); }
-        }
-    }
-
     BgiTextAreaRow {
         max-width: 560px;
         label: @tr("自定义优先选项");
+        enabled: root.auto-skip-enabled;
         text <=> root.auto-skip-custom-options;
         placeholder: @tr("命中关键字的对话选项将被优先点击，多个词条用英文逗号或换行分隔");
         area-height: 64px;
         edited(_) => { root.save-auto-skip-options(); }
+    }
+
+    BgiCollapsibleCard {
+        max-width: 560px;
+        title: @tr("高级：点击与延迟微调（毫秒）");
+        expanded: false;
+        HorizontalLayout {
+            spacing: 16px;
+            UnitInputRow {
+                horizontal-stretch: 1;
+                preferred-width: 0px;
+                min-width: 0px;
+                label: @tr("点击间隔");
+                label-width: 58px;
+                unit: @tr("毫秒");
+                enabled: root.auto-skip-enabled;
+                text <=> root.auto-skip-interval-ms;
+                placeholder: "200";
+                edited(_) => { root.save-auto-skip-options(); }
+                accepted(_) => { root.save-auto-skip-options(); }
+            }
+            UnitInputRow {
+                horizontal-stretch: 1;
+                preferred-width: 0px;
+                min-width: 0px;
+                label: @tr("选项延迟");
+                label-width: 58px;
+                unit: @tr("毫秒");
+                enabled: root.auto-skip-enabled;
+                text <=> root.auto-skip-option-delay-ms;
+                placeholder: "300";
+                edited(_) => { root.save-auto-skip-options(); }
+                accepted(_) => { root.save-auto-skip-options(); }
+            }
+        }
     }
 }
 
@@ -366,32 +372,36 @@ component AutoEatCard inherits BgiCard {
         toggled(v) => { root.toggle-auto-eat(v); }
     }
 
-    HorizontalLayout {
+    BgiCollapsibleCard {
         max-width: 560px;
-        spacing: 16px;
-        UnitInputRow {
-            horizontal-stretch: 1;
-            preferred-width: 0px;
-            min-width: 0px;
-            label: @tr("回血冷却");
-            label-width: 58px;
-            unit: @tr("毫秒");
-            enabled: root.auto-eat-enabled;
-            text <=> root.auto-eat-recover-ms;
-            placeholder: "1000";
-            edited(_) => { root.save-auto-eat-options(); }
-        }
-        UnitInputRow {
-            horizontal-stretch: 1;
-            preferred-width: 0px;
-            min-width: 0px;
-            label: @tr("复活冷却");
-            label-width: 58px;
-            unit: @tr("毫秒");
-            enabled: root.auto-eat-enabled;
-            text <=> root.auto-eat-revive-ms;
-            placeholder: "2000";
-            edited(_) => { root.save-auto-eat-options(); }
+        title: @tr("高级：冷却时间微调（毫秒）");
+        expanded: false;
+        HorizontalLayout {
+            spacing: 16px;
+            UnitInputRow {
+                horizontal-stretch: 1;
+                preferred-width: 0px;
+                min-width: 0px;
+                label: @tr("回血冷却");
+                label-width: 58px;
+                unit: @tr("毫秒");
+                enabled: root.auto-eat-enabled;
+                text <=> root.auto-eat-recover-ms;
+                placeholder: "1000";
+                edited(_) => { root.save-auto-eat-options(); }
+            }
+            UnitInputRow {
+                horizontal-stretch: 1;
+                preferred-width: 0px;
+                min-width: 0px;
+                label: @tr("复活冷却");
+                label-width: 58px;
+                unit: @tr("毫秒");
+                enabled: root.auto-eat-enabled;
+                text <=> root.auto-eat-revive-ms;
+                placeholder: "2000";
+                edited(_) => { root.save-auto-eat-options(); }
+            }
         }
     }
 }
@@ -432,32 +442,36 @@ component QuickTpCard inherits BgiCard {
         toggled(_) => { root.save-quick-tp-options(); }
     }
 
-    HorizontalLayout {
+    BgiCollapsibleCard {
         max-width: 560px;
-        spacing: 16px;
-        UnitInputRow {
-            horizontal-stretch: 1;
-            preferred-width: 0px;
-            min-width: 0px;
-            label: @tr("列表延迟");
-            label-width: 58px;
-            unit: @tr("毫秒");
-            enabled: root.quick-tp-enabled;
-            text <=> root.quick-tp-list-delay-ms;
-            placeholder: "150";
-            edited(_) => { root.save-quick-tp-options(); }
-        }
-        UnitInputRow {
-            horizontal-stretch: 1;
-            preferred-width: 0px;
-            min-width: 0px;
-            label: @tr("面板等待");
-            label-width: 58px;
-            unit: @tr("毫秒");
-            enabled: root.quick-tp-enabled;
-            text <=> root.quick-tp-panel-delay-ms;
-            placeholder: "120";
-            edited(_) => { root.save-quick-tp-options(); }
+        title: @tr("高级：传送延迟微调（毫秒）");
+        expanded: false;
+        HorizontalLayout {
+            spacing: 16px;
+            UnitInputRow {
+                horizontal-stretch: 1;
+                preferred-width: 0px;
+                min-width: 0px;
+                label: @tr("列表延迟");
+                label-width: 58px;
+                unit: @tr("毫秒");
+                enabled: root.quick-tp-enabled;
+                text <=> root.quick-tp-list-delay-ms;
+                placeholder: "150";
+                edited(_) => { root.save-quick-tp-options(); }
+            }
+            UnitInputRow {
+                horizontal-stretch: 1;
+                preferred-width: 0px;
+                min-width: 0px;
+                label: @tr("面板等待");
+                label-width: 58px;
+                unit: @tr("毫秒");
+                enabled: root.quick-tp-enabled;
+                text <=> root.quick-tp-panel-delay-ms;
+                placeholder: "120";
+                edited(_) => { root.save-quick-tp-options(); }
+            }
         }
     }
 }
@@ -641,6 +655,11 @@ export component TriggersPage inherits VerticalLayout {
                 spacing: 10px;
                 alignment: start;
 
+                if !root.capturer-active : CapturerInactiveBanner {
+                    starting: root.capturer-starting;
+                    start-clicked => { root.start-capturer(); }
+                }
+
                 if TriggersStore.mask-overlay-status != "" : Rectangle {
                     accessible-role: groupbox;
                     accessible-label: @tr("屏幕提示状态");
@@ -711,94 +730,14 @@ export component TriggersPage inherits VerticalLayout {
 
                     Rectangle { height: 1px; background: Theme.border-divider; }
 
-                    VerticalLayout {
+                    BgiInputRow {
                         max-width: 560px;
-                        spacing: 8px;
-                        HorizontalLayout {
-                            spacing: 16px;
-                            UnitInputRow {
-                                horizontal-stretch: 1;
-                                preferred-width: 0px;
-                                min-width: 0px;
-                                label: @tr("X 坐标");
-                                label-width: 58px;
-                                unit: @tr("像素");
-                                enabled: TriggersStore.skill-cd-enabled;
-                                text <=> TriggersStore.skill-cd-px;
-                                placeholder: "1520";
-                                edited(_) => { TriggersStore.save-skill-cd-config(); }
-                            }
-                            UnitInputRow {
-                                horizontal-stretch: 1;
-                                preferred-width: 0px;
-                                min-width: 0px;
-                                label: @tr("Y 坐标");
-                                label-width: 58px;
-                                unit: @tr("像素");
-                                enabled: TriggersStore.skill-cd-enabled;
-                                text <=> TriggersStore.skill-cd-py;
-                                placeholder: "245";
-                                edited(_) => { TriggersStore.save-skill-cd-config(); }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 16px;
-                            UnitInputRow {
-                                horizontal-stretch: 1;
-                                preferred-width: 0px;
-                                min-width: 0px;
-                                label: @tr("纵向间距");
-                                label-width: 58px;
-                                unit: @tr("像素");
-                                enabled: TriggersStore.skill-cd-enabled;
-                                text <=> TriggersStore.skill-cd-gap;
-                                placeholder: "91.2";
-                                edited(_) => { TriggersStore.save-skill-cd-config(); }
-                            }
-                            UnitInputRow {
-                                horizontal-stretch: 1;
-                                preferred-width: 0px;
-                                min-width: 0px;
-                                label: @tr("缩放倍率");
-                                label-width: 58px;
-                                unit: "×";
-                                enabled: TriggersStore.skill-cd-enabled;
-                                text <=> TriggersStore.skill-cd-scale;
-                                placeholder: "1.0";
-                                edited(_) => { TriggersStore.save-skill-cd-config(); }
-                            }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        max-width: 560px;
-                        spacing: 8px;
-                        UnitInputRow {
-                            horizontal-stretch: 1;
-                            preferred-width: 0px;
-                            min-width: 0px;
-                            label: @tr("自定义规则");
-                            label-width: 72px;
-                            unit: @tr("秒");
-                            enabled: TriggersStore.skill-cd-enabled;
-                            text <=> TriggersStore.skill-cd-rules;
-                            placeholder: @tr("如：钟离:12,纳西妲:5");
-                            edited(_) => { TriggersStore.save-skill-cd-config(); }
-                        }
-                        BgiButton {
-                            label: @tr("恢复默认位置");
-                            variant: ButtonVariant.subtle;
-                            compact: true;
-                            enabled: TriggersStore.skill-cd-enabled;
-                            y: (parent.height - self.height) / 2;
-                            clicked => {
-                                TriggersStore.skill-cd-px = "1520";
-                                TriggersStore.skill-cd-py = "245";
-                                TriggersStore.skill-cd-gap = "91.2";
-                                TriggersStore.skill-cd-scale = "1.0";
-                                TriggersStore.save-skill-cd-config();
-                            }
-                        }
+                        label: @tr("自定义规则");
+                        label-width: 72px;
+                        enabled: TriggersStore.skill-cd-enabled;
+                        text <=> TriggersStore.skill-cd-rules;
+                        placeholder: @tr("如：钟离:12,纳西妲:5");
+                        edited(_) => { TriggersStore.save-skill-cd-config(); }
                     }
                     Text {
                         max-width: 560px;
@@ -806,6 +745,85 @@ export component TriggersPage inherits VerticalLayout {
                         font-size: Theme.font-caption;
                         color: Theme.text-muted;
                         wrap: word-wrap;
+                    }
+
+                    BgiCollapsibleCard {
+                        max-width: 560px;
+                        title: @tr("高级：位置与缩放微调（1920×1080 基准）");
+                        expanded: false;
+                        VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 16px;
+                                UnitInputRow {
+                                    horizontal-stretch: 1;
+                                    preferred-width: 0px;
+                                    min-width: 0px;
+                                    label: @tr("X 坐标");
+                                    label-width: 58px;
+                                    unit: @tr("像素");
+                                    enabled: TriggersStore.skill-cd-enabled;
+                                    text <=> TriggersStore.skill-cd-px;
+                                    placeholder: "1520";
+                                    edited(_) => { TriggersStore.save-skill-cd-config(); }
+                                }
+                                UnitInputRow {
+                                    horizontal-stretch: 1;
+                                    preferred-width: 0px;
+                                    min-width: 0px;
+                                    label: @tr("Y 坐标");
+                                    label-width: 58px;
+                                    unit: @tr("像素");
+                                    enabled: TriggersStore.skill-cd-enabled;
+                                    text <=> TriggersStore.skill-cd-py;
+                                    placeholder: "245";
+                                    edited(_) => { TriggersStore.save-skill-cd-config(); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 16px;
+                                UnitInputRow {
+                                    horizontal-stretch: 1;
+                                    preferred-width: 0px;
+                                    min-width: 0px;
+                                    label: @tr("纵向间距");
+                                    label-width: 58px;
+                                    unit: @tr("像素");
+                                    enabled: TriggersStore.skill-cd-enabled;
+                                    text <=> TriggersStore.skill-cd-gap;
+                                    placeholder: "91.2";
+                                    edited(_) => { TriggersStore.save-skill-cd-config(); }
+                                }
+                                UnitInputRow {
+                                    horizontal-stretch: 1;
+                                    preferred-width: 0px;
+                                    min-width: 0px;
+                                    label: @tr("缩放倍率");
+                                    label-width: 58px;
+                                    unit: "×";
+                                    enabled: TriggersStore.skill-cd-enabled;
+                                    text <=> TriggersStore.skill-cd-scale;
+                                    placeholder: "1.0";
+                                    edited(_) => { TriggersStore.save-skill-cd-config(); }
+                                }
+                            }
+                            HorizontalLayout {
+                                alignment: end;
+                                BgiButton {
+                                    label: @tr("恢复默认位置");
+                                    variant: ButtonVariant.subtle;
+                                    compact: true;
+                                    enabled: TriggersStore.skill-cd-enabled;
+                                    clicked => {
+                                        TriggersStore.skill-cd-px = "1520";
+                                        TriggersStore.skill-cd-py = "245";
+                                        TriggersStore.skill-cd-gap = "91.2";
+                                        TriggersStore.skill-cd-scale = "1.0";
+                                        TriggersStore.save-skill-cd-config();
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 

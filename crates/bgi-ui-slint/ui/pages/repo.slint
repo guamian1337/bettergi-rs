@@ -307,7 +307,8 @@ export component RepoPage inherits VerticalLayout {
                     border-radius: Theme.radius-block;
                     background: dir-touch.has-hover ? Theme.bg-hover : Theme.bg-card-alt;
                     border-width: 1px;
-                    border-color: Theme.border-hairline;
+                    border-color: Theme.border-subtle;
+                    clip: true;
 
                     dir-touch := TouchArea {
                         mouse-cursor: pointer;
@@ -377,7 +378,8 @@ export component RepoPage inherits VerticalLayout {
                 // Leaf entry row
                 if !item.is-dir : leaf-rect := Rectangle {
                     property <bool> unsub-hovered: false;
-                    property <bool> row-active: repo-row-touch.has-hover || check-box.hovered || primary-btn.hovered || ((item.subscribed && !item.pending) && leaf-rect.unsub-hovered);
+                    property <bool> group-btn-hovered: false;
+                    property <bool> row-active: repo-row-touch.has-hover || check-box.hovered || primary-btn.hovered || ((item.subscribed && !item.pending) && leaf-rect.unsub-hovered) || ((!item.subscribed && !item.pending && root.target-group-name != "") && leaf-rect.group-btn-hovered);
 
                     accessible-role: groupbox;
                     accessible-label: item.name + (item.category != "" ? ("，" + item.category) : "") + (item.subscribed ? "，已订阅" : "，未订阅") + (item.has-update ? "，有更新" : "");
@@ -458,9 +460,10 @@ export component RepoPage inherits VerticalLayout {
                                 Rectangle { horizontal-stretch: 1; }
                             }
                             Text {
-                                text: (item.parent-folder != "" && item.author != "") ? (item.author + " · " + item.parent-folder) :
+                                text: (item.author != "" && item.description != "") ? (item.author + " · " + item.description) :
+                                      ((item.parent-folder != "" && item.author != "") ? (item.author + " · " + item.parent-folder) :
                                       (item.author != "" ? ("作者：" + item.author) :
-                                      (item.parent-folder != "" ? item.parent-folder : item.description));
+                                      (item.description != "" ? item.description : item.parent-folder)));
                                 font-size: Theme.font-caption;
                                 color: Theme.text-muted;
                                 overflow: elide;
@@ -470,6 +473,19 @@ export component RepoPage inherits VerticalLayout {
                         HorizontalLayout {
                             alignment: center;
                             spacing: 6px;
+                            if !item.subscribed && !item.pending && root.target-group-name != "" : BgiButton {
+                                label: "+ 清单";
+                                tooltip: "订阅并直接加入「" + root.target-group-name + "」";
+                                variant: ButtonVariant.subtle;
+                                compact: true;
+                                muted: !(leaf-rect.row-active || self.hovered);
+                                y: (parent.height - self.height) / 2;
+                                changed hovered => { leaf-rect.group-btn-hovered = self.hovered; }
+                                clicked => {
+                                    leaf-rect.group-btn-hovered = false;
+                                    RepoStore.subscribe-entry-to-group(item.rel-path, root.target-group-name);
+                                }
+                            }
                             if item.subscribed && !item.pending : BgiButton {
                                 label: "取消订阅";
                                 variant: ButtonVariant.ghost-danger;

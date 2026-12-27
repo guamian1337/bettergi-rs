@@ -159,7 +159,8 @@ export component PathingPage inherits VerticalLayout {
                     border-radius: Theme.radius-block;
                     background: pdir-touch.has-hover ? Theme.bg-hover : Theme.bg-card-alt;
                     border-width: 1px;
-                    border-color: Theme.border-hairline;
+                    border-color: Theme.border-subtle;
+                    clip: true;
 
                     pdir-touch := TouchArea {
                         mouse-cursor: pointer;

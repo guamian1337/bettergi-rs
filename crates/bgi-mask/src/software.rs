@@ -144,11 +144,31 @@ impl SoftwareMaskRenderer {
                             py(bounds.h),
                             0.0,
                         ) {
+                            let base_w = (st.thickness_dip * ppp).max(0.5);
+                            // Dark contrast halo underneath recognition/feature box strokes for bright-scene legibility
+                            if st.color.a >= 160 {
+                                let mut halo_paint = Paint::default();
+                                halo_paint.set_color(Color::from_rgba8(8, 12, 20, 155));
+                                halo_paint.anti_alias = true;
+                                let halo_stroke = SkiaStroke {
+                                    width: base_w + (2.0 * ppp).max(1.5),
+                                    line_cap: LineCap::Square,
+                                    line_join: LineJoin::Miter,
+                                    ..Default::default()
+                                };
+                                pixmap.stroke_path(
+                                    &path,
+                                    &halo_paint,
+                                    &halo_stroke,
+                                    Transform::identity(),
+                                    None,
+                                );
+                            }
                             let mut paint = Paint::default();
                             paint.set_color(skia_color(st.color));
                             paint.anti_alias = true;
                             let sk_stroke = SkiaStroke {
-                                width: (st.thickness_dip * ppp).max(0.5),
+                                width: base_w,
                                 line_cap: LineCap::Square,
                                 line_join: LineJoin::Miter,
                                 ..Default::default()
@@ -392,11 +412,12 @@ impl SoftwareMaskRenderer {
                 + (line_count.saturating_sub(1) as f32) * scaled.line_gap().max(2.0)
         };
 
-        // Optional rounded badge background (C# 6/26, 2/26, 5/26 ratios)
+        // Optional rounded badge background (C# 6/26, 2/26, 5/26 ratios + subtle crisp hairline)
+        let has_bg = ts.and_then(|t| t.bg).is_some();
         if let Some(bg) = ts.and_then(|t| t.bg) {
-            let pad_x = font_size_px * crate::csharp::BADGE_PADDING_X_RATIO;
-            let pad_y = font_size_px * crate::csharp::BADGE_PADDING_Y_RATIO;
-            let radius = font_size_px * crate::csharp::BADGE_RADIUS_RATIO;
+            let pad_x = (font_size_px * crate::csharp::BADGE_PADDING_X_RATIO).max(5.0);
+            let pad_y = (font_size_px * crate::csharp::BADGE_PADDING_Y_RATIO).max(2.5);
+            let radius = (font_size_px * crate::csharp::BADGE_RADIUS_RATIO).max(4.0);
             if let Some(path) = build_rounded_rect_path(
                 origin_x - pad_x,
                 origin_y - pad_y,
@@ -408,10 +429,20 @@ impl SoftwareMaskRenderer {
                 paint.set_color(skia_color(bg));
                 paint.anti_alias = true;
                 pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+
+                let mut border_paint = Paint::default();
+                border_paint.set_color(Color::from_rgba8(255, 255, 255, 42));
+                border_paint.anti_alias = true;
+                let border_stroke = SkiaStroke {
+                    width: 1.0,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &border_paint, &border_stroke, Transform::identity(), None);
             }
         }
 
-        // Rasterize and alpha-blend glyphs onto premultiplied RGBA8 pixmap
+        // Rasterize and alpha-blend glyphs onto premultiplied RGBA8 pixmap.
+        // When no badge background is present, add a crisp 1px dark drop shadow so text stays legible on bright snow/sky.
         let pw = pixmap.width() as i32;
         let ph = pixmap.height() as i32;
         let data = pixmap.data_mut();
@@ -419,6 +450,27 @@ impl SoftwareMaskRenderer {
         let fg_r = fg.r as f32;
         let fg_g = fg.g as f32;
         let fg_b = fg.b as f32;
+        let draw_shadow = !has_bg && (fg.r as u16 + fg.g as u16 + fg.b as u16) > 180;
+        let shadow_a = 0.72 * fg_a;
+
+        let blend_px = |data: &mut [u8], px_x: i32, px_y: i32, sr_base: f32, sg_base: f32, sb_base: f32, sa: f32| {
+            if sa <= 0.001 || px_x < 0 || px_y < 0 || px_x >= pw || px_y >= ph {
+                return;
+            }
+            let idx = ((px_y * pw + px_x) * 4) as usize;
+            let inv_sa = 1.0 - sa;
+            let sr = sr_base * sa;
+            let sg = sg_base * sa;
+            let sb = sb_base * sa;
+            let out_r = (sr + data[idx] as f32 * inv_sa).clamp(0.0, 255.0);
+            let out_g = (sg + data[idx + 1] as f32 * inv_sa).clamp(0.0, 255.0);
+            let out_b = (sb + data[idx + 2] as f32 * inv_sa).clamp(0.0, 255.0);
+            let out_a = (sa * 255.0 + data[idx + 3] as f32 * inv_sa).clamp(0.0, 255.0);
+            data[idx] = out_r.min(out_a) as u8;
+            data[idx + 1] = out_g.min(out_a) as u8;
+            data[idx + 2] = out_b.min(out_a) as u8;
+            data[idx + 3] = out_a as u8;
+        };
 
         for g in glyphs {
             let Some(outlined) = self.font.outline_glyph(g) else {
@@ -427,30 +479,15 @@ impl SoftwareMaskRenderer {
             let bb = outlined.px_bounds();
             let min_x = bb.min.x.floor() as i32;
             let min_y = bb.min.y.floor() as i32;
+            if draw_shadow {
+                outlined.draw(|gx, gy, cov| {
+                    let sa = (cov.clamp(0.0, 1.0) * shadow_a).clamp(0.0, 1.0);
+                    blend_px(data, min_x + gx as i32 + 1, min_y + gy as i32 + 1, 6.0, 10.0, 18.0, sa);
+                });
+            }
             outlined.draw(|gx, gy, cov| {
                 let sa = (cov.clamp(0.0, 1.0) * fg_a).clamp(0.0, 1.0);
-                if sa <= 0.001 {
-                    return;
-                }
-                let px_x = min_x + gx as i32;
-                let px_y = min_y + gy as i32;
-                if px_x < 0 || px_y < 0 || px_x >= pw || px_y >= ph {
-                    return;
-                }
-                let idx = ((px_y * pw + px_x) * 4) as usize;
-                let inv_sa = 1.0 - sa;
-                // Porter-Duff source-over on premultiplied RGBA8
-                let sr = fg_r * sa;
-                let sg = fg_g * sa;
-                let sb = fg_b * sa;
-                let out_r = (sr + data[idx] as f32 * inv_sa).clamp(0.0, 255.0);
-                let out_g = (sg + data[idx + 1] as f32 * inv_sa).clamp(0.0, 255.0);
-                let out_b = (sb + data[idx + 2] as f32 * inv_sa).clamp(0.0, 255.0);
-                let out_a = (sa * 255.0 + data[idx + 3] as f32 * inv_sa).clamp(0.0, 255.0);
-                data[idx] = out_r.min(out_a) as u8;
-                data[idx + 1] = out_g.min(out_a) as u8;
-                data[idx + 2] = out_b.min(out_a) as u8;
-                data[idx + 3] = out_a as u8;
+                blend_px(data, min_x + gx as i32, min_y + gy as i32, fg_r, fg_g, fg_b, sa);
             });
         }
     }

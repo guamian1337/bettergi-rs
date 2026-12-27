@@ -10,6 +10,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
     private property <bool> sidebar-collapsed: false;
     private property <bool> effective-collapsed: root.narrow-mode && root.sidebar-collapsed;
     private property <bool> show-more-menu: false;
+    private property <length> row-stride: 58px;
     private property <int> drag-from-idx: -1;
     private property <int> drag-from-proj-index: -1;
     private property <int> drag-target-idx: -1;
@@ -190,6 +191,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                     }
                     BgiButton {
                         label: "···";
+                        width: 30px;
                         variant: root.show-more-menu ? ButtonVariant.soft-blue : ButtonVariant.subtle;
                         compact: true;
                         tooltip: "更多清单操作";
@@ -382,7 +384,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
             if ScriptGroupStore.selected-group-projects.length > 0 : ListView {
                 vertical-stretch: 1;
                 for proj[idx] in ScriptGroupStore.selected-group-projects : Rectangle {
-                    height: 54px;
+                    height: root.row-stride;
                     background: transparent;
 
                     row-rect := Rectangle {
@@ -398,7 +400,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                         x: 0px;
                         y: 0px;
                         width: parent.width - 6px;
-                        height: 48px;
+                        height: 52px;
                         border-radius: Theme.radius-block;
                         background: root.drag-from-idx == idx ? Theme.soft-blue :
                                     proj.running ? Theme.soft-green :
@@ -470,7 +472,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                                         if root.drag-from-idx == idx {
                                             root.drag-target-idx = max(0, min(
                                                 ScriptGroupStore.selected-group-projects.length - 1,
-                                                idx + round((self.mouse-y - self.pressed-y) / 54px)
+                                                idx + round((self.mouse-y - self.pressed-y) / root.row-stride)
                                             ));
                                         }
                                     }
@@ -496,6 +498,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                                         font-weight: 600;
                                         color: (proj.enabled || proj.running || proj.failed) ? Theme.text-primary : Theme.text-disabled;
                                         overflow: elide;
+                                        horizontal-stretch: 1;
                                         min-width: 0px;
                                         vertical-alignment: center;
                                     }
@@ -566,7 +569,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                                     clicked => { ScriptGroupStore.edit-project(ScriptGroupStore.selected-group-name, proj.index); }
                                 }
                                 del-btn := BgiButton {
-                                    variant: ButtonVariant.ghost-danger;
+                                    variant: proj.enabled ? ButtonVariant.ghost-danger : ButtonVariant.ghost;
                                     compact: true;
                                     has-icon: true;
                                     icon-name: IconName.trash;

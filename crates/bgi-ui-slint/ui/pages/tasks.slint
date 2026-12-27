@@ -1253,18 +1253,9 @@ component SalvageCard inherits BgiCard {
                 y: (parent.height - self.height) / 2;
                 clicked => { root.start-salvage-preview(); }
             }
-            BgiButton {
-                label: "执行分解";
-                variant: ButtonVariant.danger;
-                compact: true;
-                enabled: !root.task-busy && root.salvage-can-execute;
-                tooltip: root.salvage-can-execute ? "" : "请先点击「分解预览（安全）」确认结果";
-                y: (parent.height - self.height) / 2;
-                clicked => { root.start-salvage-execute(); }
-            }
         }
         Text {
-            text: "请先停在背包圣遗物分解界面；必须先点击「分解预览（安全）」确认结果后再执行分解。";
+            text: "请先停在背包圣遗物分解界面；先点击「分解预览（安全）」，确认预览结果后再于下方执行分解。";
             font-size: Theme.font-caption;
             color: Theme.text-muted;
             wrap: word-wrap;
@@ -1273,7 +1264,7 @@ component SalvageCard inherits BgiCard {
 
     HorizontalLayout {
         spacing: 12px;
-        BgiInputRow { label: "分解最高星级"; label-width: 118px; input-width: 80px; text <=> root.macro-salvage-max-star; placeholder: "1～4"; edited(_) => { TasksStore.save-macro-config(); } }
+        BgiInputRow { label: "分解最高星级"; label-width: 118px; input-width: 80px; enabled: !root.task-busy; text <=> root.macro-salvage-max-star; placeholder: "1～4"; edited(_) => { TasksStore.save-macro-config(); } }
         Rectangle { horizontal-stretch: 1; }
     }
 
@@ -1284,25 +1275,45 @@ component SalvageCard inherits BgiCard {
         wrap: word-wrap;
     }
 
-    if root.last-salvage-summary != "" : Rectangle {
+    if root.last-salvage-summary != "" || root.salvage-can-execute : Rectangle {
         border-radius: Theme.radius-block;
         background: Theme.bg-card-alt;
         border-width: 1px;
-        border-color: Theme.border-subtle;
+        border-color: root.salvage-can-execute ? Theme.accent-amber : Theme.border-subtle;
         VerticalLayout {
             padding: 10px;
-            spacing: 4px;
-            Text {
+            spacing: 6px;
+            if root.last-salvage-summary != "" : Text {
                 text: "最近预览结果";
                 font-size: Theme.font-caption;
                 font-weight: 600;
                 color: Theme.text-muted;
             }
-            Text {
+            if root.last-salvage-summary != "" : Text {
                 text: root.last-salvage-summary;
                 font-size: Theme.font-body;
                 color: Theme.text-primary;
                 wrap: word-wrap;
+            }
+            if root.salvage-can-execute : HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "确认以上预览无误后再执行不可逆分解";
+                    font-size: Theme.font-caption;
+                    color: Theme.text-amber;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    wrap: word-wrap;
+                }
+                BgiButton {
+                    label: "执行分解";
+                    variant: ButtonVariant.danger;
+                    compact: true;
+                    enabled: !root.task-busy && root.salvage-can-execute;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.start-salvage-execute(); }
+                }
             }
         }
     }

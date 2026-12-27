@@ -29,23 +29,23 @@ export global Theme {
 
     // 4-layer surface hierarchy (dark & light grayscale separation)
     // Layer 0: app canvas
-    out property <color> bg-canvas: dark ? #0c1017 : #e8eef5;
-    // Layer 1: chrome / navigation bars (clear separation from Layer 2 cards)
-    out property <color> bg-sidebar: dark ? #111620 : #f8fafc;
-    out property <color> bg-topbar: dark ? #111620 : #f8fafc;
+    out property <color> bg-canvas: dark ? #0b0f16 : #e5ecf4;
+    // Layer 1: chrome / navigation bars (clear separation from Layer 0 canvas & Layer 2 cards)
+    out property <color> bg-sidebar: dark ? #121824 : #f8fafc;
+    out property <color> bg-topbar: dark ? #121824 : #f8fafc;
     // Layer 2: elevated cards
-    out property <color> bg-card: dark ? #161d2b : #ffffff;
+    out property <color> bg-card: dark ? #171f2e : #ffffff;
     // Layer 3: nested panels / subtle wells / inputs
-    out property <color> bg-card-alt: dark ? #1c2536 : #f1f5f9;
+    out property <color> bg-card-alt: dark ? #1e283b : #f1f5f9;
     out property <color> bg-input: dark ? #111620 : #f8fafc;
     out property <color> bg-hover: dark ? #253044 : #e2e8f0;
     out property <color> bg-row-hover: dark ? rgba(148, 163, 184, 0.08) : rgba(15, 23, 42, 0.04);
     out property <color> bg-subtle-btn: dark ? #263044 : #eef2f7;
     out property <color> bg-subtle-btn-hover: dark ? #33415c : #dde5ef;
 
-    out property <color> border-subtle: dark ? rgba(255, 255, 255, 0.11) : #cbd5e1;
-    out property <color> border-hairline: dark ? rgba(255, 255, 255, 0.06) : rgba(15, 23, 42, 0.08);
-    out property <color> border-divider: dark ? rgba(255, 255, 255, 0.06) : #e2e8f0;
+    out property <color> border-subtle: dark ? rgba(255, 255, 255, 0.12) : #cbd5e1;
+    out property <color> border-hairline: dark ? rgba(255, 255, 255, 0.08) : rgba(15, 23, 42, 0.13);
+    out property <color> border-divider: dark ? rgba(255, 255, 255, 0.07) : #dde4ee;
     out property <color> border-strong: dark ? #647999 : #7b8ba1;
     out property <color> card-shadow: dark ? transparent : rgba(15, 23, 42, 0.06);
     out property <color> toast-shadow: dark ? rgba(0, 0, 0, 0.45) : rgba(15, 23, 42, 0.14);
@@ -68,9 +68,9 @@ export global Theme {
     out property <color> bg-nav-badge: dark ? rgba(255, 255, 255, 0.06) : rgba(15, 23, 42, 0.10);
     out property <color> bg-nav-badge-active: dark ? rgba(59, 130, 246, 0.18) : rgba(37, 99, 235, 0.14);
 
-    // Semantic disabled input tokens (WCAG AA readable in both dark & light modes)
-    out property <color> bg-input-disabled: dark ? #0e1420 : #f1f5f9;
-    out property <color> border-disabled: dark ? rgba(255, 255, 255, 0.08) : #cbd5e1;
+    // Semantic disabled input tokens (clearly distinct from bg-card-alt in both dark & light modes)
+    out property <color> bg-input-disabled: dark ? #0e1420 : #e6ecf2;
+    out property <color> border-disabled: dark ? rgba(255, 255, 255, 0.08) : #d5dee8;
     out property <color> text-disabled: dark ? #8193ab : #526074;
 
     // WCAG AA contrast text tokens
@@ -102,12 +102,12 @@ export global Theme {
     out property <color> soft-amber: dark ? rgba(245, 158, 11, 0.16) : rgba(180, 83, 9, 0.11);
     out property <color> soft-red: dark ? rgba(220, 38, 38, 0.18) : rgba(220, 38, 38, 0.10);
 
-    out property <length> font-micro: 10px;
+    out property <length> font-micro: 11px;
     out property <length> font-caption: 11px;
     out property <length> font-body: 12px;
     out property <length> font-ui: 13px;
-    out property <length> font-heading: 15px;
-    out property <length> font-title: 16px;
+    out property <length> font-title: 15px;
+    out property <length> font-heading: 16px;
 
     out property <length> radius-sm: 4px;
     out property <length> radius-card: 10px;

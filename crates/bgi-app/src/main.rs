@@ -841,15 +841,28 @@ pub(crate) fn build_mask_hud_shapes(
 
     let mut shapes = Vec::with_capacity(6 + recent_logs.len());
 
-    // 1. 磨砂深色圆角卡片（取代全屏绿框）
+    // 1. 磨砂深色圆角卡片（高对比底板，兼顾雪地亮背景与夜晚暗背景）
     shapes.push(bgi_mask::MaskShape::FilledRect {
         bounds: bgi_mask::RectPx::new(x, card_y, card_w, card_h),
-        fill: Some(bgi_mask::Rgba::new(15, 19, 28, 178)),
+        fill: Some(bgi_mask::Rgba::new(13, 19, 31, 216)),
         stroke: Some(bgi_mask::Stroke::new(
-            bgi_mask::Rgba::new(255, 255, 255, 34),
+            bgi_mask::Rgba::new(255, 255, 255, 54),
             1.0,
         )),
         corner_radius_dip: 10.0,
+    });
+
+    // 1.5 左侧状态色条
+    shapes.push(bgi_mask::MaskShape::FilledRect {
+        bounds: bgi_mask::RectPx::new(
+            x + 2.0 * scale,
+            card_y + 8.0 * scale,
+            3.0 * scale,
+            (card_h - 16.0 * scale).max(12.0),
+        ),
+        fill: Some(dot_color),
+        stroke: None,
+        corner_radius_dip: 1.5,
     });
 
     // 2. 左上状态呼吸点（外晕 + 核心圆点）
@@ -884,7 +897,7 @@ pub(crate) fn build_mask_hud_shapes(
             text: sub,
             origin: bgi_mask::Pt::new(text_x, card_y + pad_y + 22.5 * scale),
             style: Some(bgi_mask::TextStyle {
-                fg: Some(bgi_mask::Rgba::new(125, 211, 252, 240)),
+                fg: Some(bgi_mask::Rgba::new(125, 211, 252, 245)),
                 font_size_px: Some(13.0 * scale),
                 bg: None,
                 numeric: false,
@@ -899,7 +912,7 @@ pub(crate) fn build_mask_hud_shapes(
             from: bgi_mask::Pt::new(x + pad_x, div_y),
             to: bgi_mask::Pt::new(x + card_w - pad_x, div_y),
             stroke: Some(bgi_mask::Stroke::new(
-                bgi_mask::Rgba::new(255, 255, 255, 22),
+                bgi_mask::Rgba::new(255, 255, 255, 34),
                 1.0,
             )),
         });
@@ -909,9 +922,9 @@ pub(crate) fn build_mask_hud_shapes(
         for (i, entry) in recent_logs.iter().enumerate() {
             let color = match entry.level {
                 bgi_control::LogLevel::Error => bgi_mask::Rgba::new(248, 113, 113, 250),
-                bgi_control::LogLevel::Warn => bgi_mask::Rgba::new(251, 191, 36, 245),
+                bgi_control::LogLevel::Warn => bgi_mask::Rgba::new(251, 191, 36, 250),
                 bgi_control::LogLevel::Info | bgi_control::LogLevel::Debug => {
-                    bgi_mask::Rgba::new(210, 220, 232, 235)
+                    bgi_mask::Rgba::new(226, 232, 240, 245)
                 }
             };
             let line = truncate_display_width(
