@@ -65,6 +65,7 @@ pub(super) fn start_basic_pathing_task(
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
         combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
+        minimap_filter: Default::default(),
     };
 
     let worker_name = task_name.clone();
@@ -328,6 +329,7 @@ pub(super) fn start_auto_cook_task(
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
         combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
+        minimap_filter: Default::default(),
     };
     trigger_runtime.set_auto_pick_config(None);
     cv_ocr.reset_cooking_ui_cache();
@@ -571,6 +573,7 @@ pub(super) fn start_reward_claim_task(
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
         combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
+        minimap_filter: Default::default(),
     };
     trigger_runtime.set_auto_pick_config(None);
     let join = std::thread::Builder::new()

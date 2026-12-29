@@ -2,6 +2,7 @@ pub mod auto_pick;
 pub mod executor;
 pub mod fault_host;
 pub mod merger;
+pub mod minimap_filter;
 pub mod planner;
 pub mod recorder;
 pub mod runner;

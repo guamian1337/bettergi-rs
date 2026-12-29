@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use opencv::core::{self, Mat, MatTraitConst, Rect, Size};
 use opencv::imgcodecs::{IMREAD_COLOR, IMREAD_GRAYSCALE, imread};
-use opencv::imgproc::{self, INTER_AREA, INTER_NEAREST, TM_SQDIFF};
+use opencv::imgproc::{self, INTER_AREA, THRESH_BINARY, TM_SQDIFF};
 #[cfg(test)]
 use opencv::imgproc::INTER_CUBIC;
 use serde::Deserialize;
@@ -199,6 +199,8 @@ pub struct MiniMapMatchOutput {
     pub floor: i32,
     pub camera_angle: f32,
     pub camera_confidence: f32,
+    /// `true` 表示本次 `process2` 反混合使用了外部先验角而非 `camera_angle`（仍保留原始观测）。
+    pub used_camera_prior: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +222,8 @@ pub struct TeyvatMiniMapLocalizer {
     /// 预分区层级列表（0=MapBack_*, 1=其他地表, 2=LayeredMap_*），避免全局扫描时重复过滤。
     tier_layers: [Vec<usize>; 3],
     prev_layer_idx: Option<usize>,
+    /// 待外层运动学滤波确认提交的图层索引，避免错配帧提前污染下次局部追踪。
+    pending_layer_idx: Option<usize>,
     /// 16 瓦片 LRU 解压缓存。
     tile_cache: TileCache,
     /// 精匹配复用的 ≤ 150×150 ROI 缓冲区。
@@ -239,9 +243,23 @@ impl TeyvatMiniMapLocalizer {
             spatial_grid: HashMap::new(),
             tier_layers: [Vec::new(), Vec::new(), Vec::new()],
             prev_layer_idx: None,
+            pending_layer_idx: None,
             tile_cache: TileCache::default(),
             exact_roi_buf: Mat::default(),
         })
+    }
+
+    /// 外层运动学滤波接受本帧观测后显式提交图层索引。
+    pub fn commit_last_layer(&mut self) {
+        if let Some(idx) = self.pending_layer_idx.take() {
+            self.prev_layer_idx = Some(idx);
+        }
+    }
+
+    /// 重置局部图层追踪记忆（例如传送后或连续拒收后）。
+    pub fn reset_last_layer(&mut self) {
+        self.pending_layer_idx = None;
+        self.prev_layer_idx = None;
     }
 
     pub fn loaded_layer_count(&self) -> usize {
@@ -573,14 +591,38 @@ impl TeyvatMiniMapLocalizer {
         prev_game_pos: Option<(f32, f32)>,
         rank: usize,
     ) -> Result<Option<MiniMapMatchOutput>, CvError> {
-        crate::with_mat_view(minimap, |m| self.locate(m, prev_game_pos, rank))
+        self.locate_view_with_angle_prior(minimap, prev_game_pos, rank, None)
     }
 
+    /// 零拷贝视图入口：附带可选视角角先验（度），在 `process2` 反混合前兜底低置信度错角。
+    pub fn locate_view_with_angle_prior(
+        &mut self,
+        minimap: crate::ImageView<'_>,
+        prev_game_pos: Option<(f32, f32)>,
+        rank: usize,
+        angle_prior: Option<f32>,
+    ) -> Result<Option<MiniMapMatchOutput>, CvError> {
+        crate::with_mat_view(minimap, |m| {
+            self.locate_with_angle_prior(m, prev_game_pos, rank, angle_prior)
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn locate(
         &mut self,
         minimap_bgr: &Mat,
         prev_game_pos: Option<(f32, f32)>,
         rank: usize,
+    ) -> Result<Option<MiniMapMatchOutput>, CvError> {
+        self.locate_with_angle_prior(minimap_bgr, prev_game_pos, rank, None)
+    }
+
+    pub(crate) fn locate_with_angle_prior(
+        &mut self,
+        minimap_bgr: &Mat,
+        prev_game_pos: Option<(f32, f32)>,
+        rank: usize,
+        angle_prior: Option<f32>,
     ) -> Result<Option<MiniMapMatchOutput>, CvError> {
         self.ensure_loaded()?;
         // Fast reject completely flat frames (black/white loading screens) before mask extraction.
@@ -590,8 +632,9 @@ impl TeyvatMiniMapLocalizer {
         if raw_stddev[0].max(raw_stddev[1]).max(raw_stddev[2]) < 1.0 {
             return Ok(None);
         }
-        let (mini_bgr, mask, cam_angle, cam_conf) =
-            self.preprocessor.get_minimap_and_mask(minimap_bgr)?;
+        let (mini_bgr, mask, cam_angle, cam_conf, used_camera_prior) = self
+            .preprocessor
+            .get_minimap_and_mask_with_prior(minimap_bgr, angle_prior)?;
 
         // Reject solid black/white/loading frames whose minimap circle lacks terrain contrast;
         // otherwise TM_SQDIFF can falsely match uniform ocean/cloud patches at high confidence.
@@ -604,6 +647,7 @@ impl TeyvatMiniMapLocalizer {
         }
 
         let mut mini_rough = Mat::default();
+        let mut mask_rough_avg = Mat::default();
         let mut mask_rough = Mat::default();
         imgproc::resize(
             &mini_bgr,
@@ -613,14 +657,16 @@ impl TeyvatMiniMapLocalizer {
             0.0,
             INTER_AREA,
         )?;
+        // 等价 min-pooling：仅当目标块内源掩膜像素全为 255 时保留，避免被遮罩的接缝残差混入粗匹配。
         imgproc::resize(
             &mask,
-            &mut mask_rough,
+            &mut mask_rough_avg,
             Size::new(ROUGH_SIZE, ROUGH_SIZE),
             0.0,
             0.0,
-            INTER_NEAREST,
+            INTER_AREA,
         )?;
+        imgproc::threshold(&mask_rough_avg, &mut mask_rough, 254.0, 255.0, THRESH_BINARY)?;
         let (masked_roughs, mask_rough_f) =
             FastSqDiffMatcher::pre_process(&mini_rough, &mask_rough)?;
         let tpl_sum_sq = FastSqDiffMatcher::get_tpl_sum_sq(&masked_roughs, None)?;
@@ -657,6 +703,7 @@ impl TeyvatMiniMapLocalizer {
                 core::AlgorithmHint::ALGO_HINT_DEFAULT,
             )?;
             let mut me = Mat::default();
+            let mut mk_avg = Mat::default();
             let mut mk = Mat::default();
             imgproc::resize(
                 &mini_gray,
@@ -668,12 +715,13 @@ impl TeyvatMiniMapLocalizer {
             )?;
             imgproc::resize(
                 &mask,
-                &mut mk,
+                &mut mk_avg,
                 Size::new(EXACT_SIZE, EXACT_SIZE),
                 0.0,
                 0.0,
-                INTER_NEAREST,
+                INTER_AREA,
             )?;
+            imgproc::threshold(&mk_avg, &mut mk, 254.0, 255.0, THRESH_BINARY)?;
             let ne = TemplateMatchNormalizer::from_template(&me, Some(&mk), TM_SQDIFF)?;
             Ok((me, mk, ne))
         };
@@ -843,7 +891,7 @@ impl TeyvatMiniMapLocalizer {
         };
         let layer = &self.layers[layer_idx];
 
-        self.prev_layer_idx = Some(layer_idx);
+        self.pending_layer_idx = Some(layer_idx);
         Ok(Some(MiniMapMatchOutput {
             game_x: exact_pos.0,
             game_y: exact_pos.1,
@@ -851,6 +899,7 @@ impl TeyvatMiniMapLocalizer {
             floor: layer.floor,
             camera_angle: cam_angle,
             camera_confidence: cam_conf,
+            used_camera_prior,
         }))
     }
 }

@@ -15,6 +15,7 @@ mod leyline;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use domain_entry::wait_for_loading_to_clear;
 pub(crate) use domain_runner::{run_auto_domain, run_auto_domain_with_fight_cfg};
 pub(crate) use leyline::run_auto_ley_line;
 
@@ -199,7 +200,7 @@ pub(crate) fn effective_resin_priority(cfg: &AutoDomainConfig) -> Vec<String> {
 }
 
 /// 毫秒级检测 `[F]` 交互键图标：可选按住某个方向键移动，一旦检测到 `[F]` 立即松键返回 `Ok(true)`。
-pub(super) fn wait_for_f_prompt_while_moving(
+pub(crate) fn wait_for_f_prompt_while_moving(
     host: &mut CorePathingHost,
     move_vk: Option<u16>,
     timeout_secs: u64,

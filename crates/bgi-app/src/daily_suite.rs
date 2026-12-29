@@ -512,87 +512,73 @@ pub(crate) fn run_auto_boss(
     Ok(completed)
 }
 
-/// 幽境危战循环（对齐 C# `AutoStygianOnslaughtTask` 战斗与领奖流）。
+/// 归一化 ROI 内分辨率自适应模板匹配（基于 `assets/index.json` 的模板键）。
+pub(crate) fn find_template_roi(
+    host: &mut CorePathingHost,
+    template_id: &str,
+    roi: [f32; 4],
+    threshold: f64,
+) -> Result<Option<(i32, i32, u32, u32, f64)>, String> {
+    let Some(frame) = host.capture_raw_frame()? else {
+        return Ok(None);
+    };
+    host.cv_ocr.find_template_scaled_in_roi(
+        frame.data.as_slice(),
+        frame.width,
+        frame.height,
+        frame.format.is_bgr24(),
+        template_id,
+        roi,
+        threshold,
+    )
+}
+
+/// 判断当前是否处于大世界主界面（左上角派蒙图标可见）。
+pub(crate) fn is_in_main_ui(host: &mut CorePathingHost) -> Result<bool, String> {
+    let Some(frame) = host.capture_raw_frame()? else {
+        return Ok(false);
+    };
+    host.cv_ocr.detect_paimon_menu_step(
+        frame.data.as_slice(),
+        frame.width,
+        frame.height,
+        frame.format.is_bgr24(),
+    )
+}
+
+/// 尝试按 ESC 返回主界面（对齐 C# `ReturnMainUiTask`），必要时点击秘境 ESC 菜单退出按钮。
+pub(crate) fn return_main_ui(host: &mut CorePathingHost, max_esc: usize) -> Result<(), String> {
+    if is_in_main_ui(host)? {
+        return Ok(());
+    }
+    for _ in 0..max_esc {
+        if host.is_cancelled() {
+            return Err("已取消".to_string());
+        }
+        host.key_tap(VK_ESCAPE, 40);
+        host.sleep_ms(800);
+        if is_in_main_ui(host)? {
+            return Ok(());
+        }
+        if let Some((x, y, _, _, _)) =
+            find_template_roi(host, "ui.exit_door", [0.0, 0.0, 0.25, 1.0], 0.8)?
+        {
+            host.mouse_left_click_client(x, y);
+            host.sleep_ms(4000);
+            if is_in_main_ui(host)? {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 幽境危战循环（委托给 `stygian::run_auto_stygian` 完整状态机）。
 pub(crate) fn run_auto_stygian(
     host: &mut CorePathingHost,
     cfg: &AutoStygianConfig,
 ) -> Result<u32, String> {
-    let target = cfg.rounds.max(1);
-    let strategy = if cfg.strategy.trim().is_empty() {
-        None
-    } else {
-        Some(cfg.strategy.as_str())
-    };
-    host.ensure_focus()?;
-    host.on_log(
-        LogLevel::Info,
-        format!("AutoStygian: 启动幽境危战循环（目标 {target} 轮）"),
-    );
-
-    let mut completed = 0u32;
-    for round in 0..target {
-        if host.is_cancelled() {
-            return Err("幽境危战已取消".to_string());
-        }
-        host.on_log(
-            LogLevel::Info,
-            format!("AutoStygian: 第 {}/{} 轮挑战", round + 1, target),
-        );
-
-        // 若在大厅提示“开启挑战”或界面中有“单人挑战”/“继续挑战”按钮，自动触发。
-        if let Some((_, x, y)) =
-            ocr_find_text(host, [0.55, 0.72, 0.96, 0.96], &["继续挑战", "单人挑战", "开始挑战"])?
-        {
-            host.mouse_left_click_client(x, y);
-            host.sleep_ms(1500);
-        } else if ocr_find_text(host, [0.54, 0.35, 0.86, 0.72], &["开启", "挑战"])?.is_some() {
-            host.key_tap(VK_F, 50);
-            host.sleep_ms(1200);
-        }
-
-        crate::fight_host::run_fight_action(host, strategy)?;
-        host.sleep_ms(1200);
-
-        if walk_until_interact_prompt(host, 10, &["地脉", "之花", "接触"])? {
-            host.key_tap(VK_F, 50);
-            host.sleep_ms(900);
-            if ocr_find_text(host, [0.25, 0.25, 0.75, 0.75], &["补充", "不足"])?.is_some() {
-                host.on_log(LogLevel::Info, "AutoStygian: 树脂不足，退出循环".into());
-                break;
-            }
-            let kws = if cfg.prefer_condensed {
-                &["浓缩", "原粹", "使用"][..]
-            } else {
-                &["原粹", "浓缩", "使用"][..]
-            };
-            let hits = host.capture_ocr_roi(0.20, 0.25, 0.82, 0.80).unwrap_or_default();
-            for kw in kws {
-                if let Some(rh) = hits.iter().find(|h| h.text.contains(kw))
-                    && let Some(use_btn) = hits
-                        .iter()
-                        .find(|h| h.text.contains("使用") && (h.center_y - rh.center_y).abs() < 80)
-                {
-                    host.mouse_left_click_client(use_btn.center_x, use_btn.center_y);
-                    break;
-                }
-            }
-        }
-
-        completed += 1;
-        host.sleep_ms(1000);
-        if round + 1 < target
-            && let Some((_, cx, cy)) =
-                ocr_find_text(host, [0.45, 0.68, 0.85, 0.94], &["继续", "再次"])?
-        {
-            host.mouse_left_click_client(cx, cy);
-            host.sleep_ms(1500);
-        }
-    }
-
-    if let Some((_, ex, ey)) = ocr_find_text(host, [0.20, 0.68, 0.65, 0.94], &["退出"])? {
-        host.mouse_left_click_client(ex, ey);
-    }
-    Ok(completed)
+    crate::stygian::run_auto_stygian(host, cfg)
 }
 
 /// 领取邮件（Esc -> 邮件入口 (45, 580) -> 全部领取 -> Esc）。
@@ -617,31 +603,13 @@ fn step_claim_mail(host: &mut CorePathingHost) -> Result<(), String> {
     Ok(())
 }
 
-/// 合成浓缩树脂（当前合成台交互 F 或主界面检测 -> 浓缩树脂 -> 合成）。
-fn step_craft_condensed_resin(host: &mut CorePathingHost) -> Result<(), String> {
-    host.ensure_focus()?;
-    if ocr_find_text(host, [0.54, 0.35, 0.84, 0.72], &["合成"])?.is_some() {
-        host.key_tap(VK_F, 50);
-        host.sleep_ms(900);
-    }
-    if let Some((_, rx, ry)) = ocr_find_text(host, [0.05, 0.12, 0.55, 0.88], &["浓缩树脂"])? {
-        host.mouse_left_click_client(rx, ry);
-        host.sleep_ms(400);
-        if let Some((_, cx, cy)) =
-            ocr_find_text(host, [0.58, 0.82, 0.96, 0.96], &["合成"])?
-        {
-            host.mouse_left_click_client(cx, cy);
-            host.sleep_ms(800);
-            if let Some((_, kx, ky)) =
-                ocr_find_text(host, [0.35, 0.50, 0.75, 0.85], &["确认"])?
-            {
-                host.mouse_left_click_client(kx, ky);
-                host.sleep_ms(500);
-            }
-        }
-        host.key_tap(VK_ESCAPE, 50);
-    }
-    Ok(())
+/// 合成浓缩树脂（委托给 `crafting_bench::run_craft_condensed_resin` 完整导航与合成流程）。
+fn step_craft_condensed_resin(
+    host: &mut CorePathingHost,
+    assets_dir: &Path,
+    country: &str,
+) -> Result<(), String> {
+    crate::crafting_bench::run_craft_condensed_resin(host, assets_dir, country)
 }
 
 /// 传送并走到冒险家协会（凯瑟琳）旁；若当前视野内已可直接与凯瑟琳交互则跳过传送。
@@ -824,7 +792,9 @@ pub(crate) fn run_builtin_step(
 ) -> Result<(), String> {
     match kind {
         OneDragonStepKind::ClaimMail => step_claim_mail(host),
-        OneDragonStepKind::CraftCondensedResin => step_craft_condensed_resin(host),
+        OneDragonStepKind::CraftCondensedResin => {
+            step_craft_condensed_resin(host, assets_dir, guild_country)
+        }
         OneDragonStepKind::Expedition => step_expedition(host, assets_dir, guild_country),
         OneDragonStepKind::AutoDomain => run_auto_domain(host, assets_dir, domain_cfg).map(|_| ()),
         OneDragonStepKind::AutoBoss => run_auto_boss(host, assets_dir, boss_cfg).map(|_| ()),

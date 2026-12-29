@@ -204,6 +204,7 @@ pub(super) async fn try_handle(
                 combat_vision: crate::combat_vision::CombatVisionState::new(
                     snapshot.config.enable_e_skill_classify,
                 ),
+                minimap_filter: Default::default(),
             };
             let assets_dir = PathBuf::from(&snapshot.config.assets_dir);
             let tx = pathing_tx.clone();
@@ -296,6 +297,7 @@ pub(super) async fn try_handle(
                 combat_vision: crate::combat_vision::CombatVisionState::new(
                     snapshot.config.enable_e_skill_classify,
                 ),
+                minimap_filter: Default::default(),
             };
             let assets_dir = PathBuf::from(&snapshot.config.assets_dir);
             let tx = pathing_tx.clone();

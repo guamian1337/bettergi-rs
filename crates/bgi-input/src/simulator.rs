@@ -493,10 +493,9 @@ pub fn mouse_drag_client(hwnd: isize, x1: i32, y1: i32, x2: i32, y2: i32) {
     std::thread::sleep(std::time::Duration::from_millis(50));
 }
 
-/// Half-sine ease-in-out client drag (`w[i] = sin((i + 0.5) * PI / steps)`).
-/// 相比原 `cos`（首步 `i=0` 即为最大跳变 153~172px，实测 p19256+p31904 正好被原神首帧吞掉
-/// 约 `1.45 * step_0`），半正弦起手仅 ~16px、末步 ~16px、中段峰值低于原 `cos`，
-/// 零额外耗时同时兼顾减少首步丢步与防末尾惯性甩飞。
+/// Constant-velocity trapezoid client drag (`w = [0.20, 1.0, ..., 1.0, 0.35, 0.12]`).
+/// 中段严格匀速（固定像素/步），首步仅微移避免撞入原神首帧拖拽死区丢步，
+/// 末两步直接降速停稳到终点，避免 `sin` 高速末尾触发 60fps 惯性甩飞。
 pub fn mouse_drag_client_raw(
     hwnd: isize,
     x1: i32,
@@ -519,7 +518,15 @@ pub fn mouse_drag_client_raw(
     let mut weights = Vec::with_capacity(clamped_steps);
     let mut weight_sum = 0.0f64;
     for i in 0..clamped_steps {
-        let w = (((i as f64) + 0.5) * std::f64::consts::PI / (clamped_steps as f64)).sin();
+        let w = if i == 0 {
+            0.20
+        } else if i + 1 == clamped_steps {
+            0.12
+        } else if i + 2 == clamped_steps && clamped_steps >= 4 {
+            0.35
+        } else {
+            1.0
+        };
         weights.push(w);
         weight_sum += w;
     }

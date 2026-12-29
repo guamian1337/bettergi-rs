@@ -345,6 +345,7 @@ pub(super) fn start_auto_wood_task(
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
         combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
+        minimap_filter: Default::default(),
     };
     trigger_runtime.set_auto_pick_config(None);
     let join = std::thread::Builder::new()
@@ -654,6 +655,7 @@ pub(super) fn start_auto_fight_task(
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
         combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
+        minimap_filter: Default::default(),
     };
     trigger_runtime.set_auto_pick_config(None);
 

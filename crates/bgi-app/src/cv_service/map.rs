@@ -5,6 +5,13 @@ impl CvOcrServices {
     pub(crate) fn set_last_minimap_pos(&self, pos: Option<(f32, f32)>) {
         let mut map = self.map.lock().unwrap();
         map.last_minimap_pos = pos;
+        if let Some(localizer) = map.minimap.as_mut() {
+            if pos.is_some() {
+                localizer.commit_last_layer();
+            } else {
+                localizer.reset_last_layer();
+            }
+        }
         if pos.is_none() {
             map.consecutive_minimap_template_misses = 0;
         }
@@ -217,7 +224,7 @@ impl CvOcrServices {
         is_bgr24: bool,
         prev_override: Option<(f32, f32)>,
     ) -> Result<Option<MinimapObservation>, String> {
-        self.locate_minimap_step_ex(bytes, width, height, is_bgr24, prev_override, true)
+        self.locate_minimap_step_ex(bytes, width, height, is_bgr24, prev_override, true, None)
     }
 
     pub(crate) fn locate_minimap_step_ex(
@@ -228,6 +235,7 @@ impl CvOcrServices {
         is_bgr24: bool,
         prev_override: Option<(f32, f32)>,
         allow_global_fallback: bool,
+        angle_prior: Option<f32>,
     ) -> Result<Option<MinimapObservation>, String> {
         let rect = minimap_roi_rect(width, height);
         let bpp = if is_bgr24 { 3usize } else { 4usize };
@@ -253,7 +261,12 @@ impl CvOcrServices {
             is_bgr24,
             |roi_bgr| {
                 if rect.width == 212 && rect.height == 212 {
-                    self.locate_minimap_from_bgr_ex(roi_bgr, prev_override, allow_global_fallback)
+                    self.locate_minimap_from_bgr_ex(
+                        roi_bgr,
+                        prev_override,
+                        allow_global_fallback,
+                        angle_prior,
+                    )
                 } else {
                     let owned = bgi_cv::CvImage::from_view(roi_bgr).map_err(|e| e.to_string())?;
                     let resized = if rect.width > 212 {
@@ -267,6 +280,7 @@ impl CvOcrServices {
                         resized_view,
                         prev_override,
                         allow_global_fallback,
+                        angle_prior,
                     )
                 }
             },
@@ -287,21 +301,13 @@ impl CvOcrServices {
         }))
     }
 
-    pub(crate) fn locate_minimap_step_view(
-        &self,
-        view: &bgi_capture::FrameView,
-        prev_override: Option<(f32, f32)>,
-        include_motion: bool,
-    ) -> Result<Option<MinimapObservation>, String> {
-        self.locate_minimap_step_view_ex(view, prev_override, include_motion, true)
-    }
-
     pub(crate) fn locate_minimap_step_view_ex(
         &self,
         view: &bgi_capture::FrameView,
         prev_override: Option<(f32, f32)>,
         include_motion: bool,
         allow_global_fallback: bool,
+        angle_prior: Option<f32>,
     ) -> Result<Option<MinimapObservation>, String> {
         let rect = minimap_roi_rect(view.full_width, view.full_height);
         if !view.covers(rect) {
@@ -318,7 +324,12 @@ impl CvOcrServices {
             view.format.is_bgr24(),
             |roi_bgr| {
                 if rect.width == 212 && rect.height == 212 {
-                    self.locate_minimap_from_bgr_ex(roi_bgr, prev_override, allow_global_fallback)
+                    self.locate_minimap_from_bgr_ex(
+                        roi_bgr,
+                        prev_override,
+                        allow_global_fallback,
+                        angle_prior,
+                    )
                 } else {
                     let owned = bgi_cv::CvImage::from_view(roi_bgr).map_err(|e| e.to_string())?;
                     let resized = if rect.width > 212 {
@@ -332,6 +343,7 @@ impl CvOcrServices {
                         resized_view,
                         prev_override,
                         allow_global_fallback,
+                        angle_prior,
                     )
                 }
             },
@@ -384,6 +396,7 @@ impl CvOcrServices {
         minimap_bgr: bgi_cv::ImageView<'_>,
         prev_override: Option<(f32, f32)>,
         allow_global_fallback: bool,
+        angle_prior: Option<f32>,
     ) -> Result<Option<bgi_cv::teyvat_minimap::MiniMapMatchOutput>, String> {
         if !TeyvatMiniMapLocalizer::has_terrain_contrast_view(minimap_bgr).unwrap_or(false) {
             return Ok(None);
@@ -411,7 +424,7 @@ impl CvOcrServices {
                 .map_err(|e| e.to_string())?
         } else {
             self.ensure_minimap_locked(&mut map)?
-                .locate_view(minimap_bgr, hint, 2)
+                .locate_view_with_angle_prior(minimap_bgr, hint, 2, angle_prior)
                 .map_err(|e| e.to_string())?
         };
         let mut used_global_fallback = false;
@@ -433,7 +446,7 @@ impl CvOcrServices {
                     .map_err(|e| e.to_string())?
             } else {
                 self.ensure_minimap_locked(&mut map)?
-                    .locate_view(minimap_bgr, None, 2)
+                    .locate_view_with_angle_prior(minimap_bgr, None, 2, angle_prior)
                     .map_err(|e| e.to_string())?
             };
             Some(t0)
@@ -524,7 +537,7 @@ impl CvOcrServices {
                 );
             }
             map.consecutive_minimap_template_misses = 0;
-            map.last_minimap_pos = Some((m.game_x, m.game_y));
+            // 纯视觉层不介入运动学判定；调用方过滤后通过 set_last_minimap_pos 显式提交。
             Ok(Some(m))
         } else {
             Ok(None)

@@ -106,6 +106,10 @@ impl<H: PathingHost> PathingHost for FaultHost<H> {
         }
     }
 
+    fn camera_deg_per_px(&self) -> Option<f32> {
+        self.inner.camera_deg_per_px()
+    }
+
     fn mouse_move_client(&mut self, x: i32, y: i32) {
         if self.injector.check(FaultBoundary::Input).is_ok() {
             self.inner.mouse_move_client(x, y);
@@ -116,6 +120,30 @@ impl<H: PathingHost> PathingHost for FaultHost<H> {
         if self.injector.check(FaultBoundary::Input).is_ok() {
             self.inner.mouse_left_click();
         }
+    }
+
+    fn mouse_left_down(&mut self) {
+        if self.injector.check(FaultBoundary::Input).is_ok() {
+            self.inner.mouse_left_down();
+        }
+    }
+
+    fn mouse_left_up(&mut self) {
+        self.inner.mouse_left_up();
+    }
+
+    fn supports_held_drag(&self) -> bool {
+        self.inner.supports_held_drag()
+    }
+
+    fn sample_bigmap_canvas(&mut self) -> Result<Option<Vec<[u8; 3]>>, String> {
+        self.injector.check(FaultBoundary::Capture)?;
+        self.inner.sample_bigmap_canvas()
+    }
+
+    fn read_bigmap_slider_zoom(&mut self) -> Result<Option<f32>, String> {
+        self.injector.check(FaultBoundary::Capture)?;
+        self.inner.read_bigmap_slider_zoom()
     }
 
     fn mouse_right_click(&mut self) {

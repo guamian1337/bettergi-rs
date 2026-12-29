@@ -107,6 +107,7 @@ pub(crate) struct CorePathingHost {
     pub(crate) right_mouse_held: bool,
     pub(crate) mining_limits: MiningActionLimits,
     pub(crate) combat_vision: CombatVisionState,
+    pub(crate) minimap_filter: bgi_pathing::minimap_filter::MinimapStateFilter,
 }
 
 impl CorePathingHost {
@@ -115,11 +116,61 @@ impl CorePathingHost {
         self.capturer.capture_full(target, &self.pool, true)
     }
 
+    /// 将纯运动学滤波器应用到 CV 原始观测上（零锁、热路径可内联）。
+    #[inline]
+    fn apply_minimap_filter(
+        &mut self,
+        obs_opt: Option<MinimapObservation>,
+        allow_pos_update: bool,
+        obs_at: Instant,
+    ) -> Option<MinimapObservation> {
+        let mut obs = obs_opt?;
+        let is_moving = self.held_keys.iter().any(|&vk| {
+            matches!(
+                vk,
+                bgi_pathing::executor::VK_W
+                    | bgi_pathing::executor::VK_A
+                    | bgi_pathing::executor::VK_S
+                    | bgi_pathing::executor::VK_D
+            )
+        });
+        let dx_ready = self.last_camera_move_at.is_none_or(|t| {
+            obs_at >= t + crate::capture_service::ActionSettle::CameraTurn.duration()
+        });
+        let (angle, accepted) = self.minimap_filter.filter_observation(
+            obs.game_x,
+            obs.game_y,
+            obs.confidence,
+            obs.camera_angle,
+            obs.camera_confidence,
+            is_moving,
+            allow_pos_update,
+            dx_ready,
+            obs_at,
+        );
+        if allow_pos_update {
+            if accepted {
+                self.cv_ocr
+                    .set_last_minimap_pos(Some((obs.game_x, obs.game_y)));
+            } else {
+                // 若连续拒收触发了滤波器自愈重置，同步清空视觉层锚点；本帧绝不把毒化坐标返回给下游。
+                if self.minimap_filter.last_pos().is_none() {
+                    self.cv_ocr.set_last_minimap_pos(None);
+                }
+                return None;
+            }
+        }
+        obs.camera_angle = angle;
+        Some(obs)
+    }
+
     fn capture_minimap_inner(
         &mut self,
         prev_pos: Option<(f32, f32)>,
         allow_global_fallback: bool,
     ) -> Result<Option<MinimapObservation>, String> {
+        let hint = prev_pos.or_else(|| self.minimap_filter.last_pos());
+        let allow_pos_update = prev_pos.is_none();
         if let Some(hub) = self.latest_frame_hub.as_ref() {
             if let Some(view) = hub.load_passive(self.last_minimap_hub_seq) {
                 let paimon_rect =
@@ -133,17 +184,21 @@ impl CorePathingHost {
                     && motion_rect.is_none_or(|m| view.covers(m));
                 if covers_all {
                     self.last_minimap_hub_seq = view.seq;
+                    let obs_at = view.captured_at;
+                    let angle_prior = self.minimap_filter.peek_predicted_angle(obs_at);
                     let guard = &self.cv_ocr;
                     // 先检查左上角派蒙菜单按钮，过滤白屏/黑屏/传送加载与非大世界界面
                     if paimon_rect.is_some() && !guard.detect_paimon_menu_view(&view)? {
                         return Ok(None);
                     }
-                    return guard.locate_minimap_step_view_ex(
+                    let obs = guard.locate_minimap_step_view_ex(
                         &view,
-                        prev_pos,
+                        hint,
                         true,
                         allow_global_fallback,
-                    );
+                        angle_prior,
+                    )?;
+                    return Ok(self.apply_minimap_filter(obs, allow_pos_update, obs_at));
                 }
             }
         }
@@ -169,21 +224,27 @@ impl CorePathingHost {
                 && view.covers(minimap_rect)
                 && motion_rect.is_none_or(|m| view.covers(m));
             if covers_all {
+                let obs_at = view.captured_at;
+                let angle_prior = self.minimap_filter.peek_predicted_angle(obs_at);
                 let guard = &self.cv_ocr;
                 if paimon_rect.is_some() && !guard.detect_paimon_menu_view(&view)? {
                     return Ok(None);
                 }
-                return guard.locate_minimap_step_view_ex(
+                let obs = guard.locate_minimap_step_view_ex(
                     &view,
-                    prev_pos,
+                    hint,
                     true,
                     allow_global_fallback,
-                );
+                    angle_prior,
+                )?;
+                return Ok(self.apply_minimap_filter(obs, allow_pos_update, obs_at));
             }
         }
         let Some(frame) = self.capture_raw_frame()? else {
             return Ok(None);
         };
+        let obs_at = frame.captured_at;
+        let angle_prior = self.minimap_filter.peek_predicted_angle(obs_at);
         let guard = &self.cv_ocr;
         if !guard.detect_paimon_menu_step(
             frame.data.as_slice(),
@@ -193,14 +254,16 @@ impl CorePathingHost {
         )? {
             return Ok(None);
         }
-        guard.locate_minimap_step_ex(
+        let obs = guard.locate_minimap_step_ex(
             frame.data.as_slice(),
             frame.width,
             frame.height,
             frame.format.is_bgr24(),
-            prev_pos,
+            hint,
             allow_global_fallback,
-        )
+            angle_prior,
+        )?;
+        Ok(self.apply_minimap_filter(obs, allow_pos_update, obs_at))
     }
 
     pub(crate) fn capture_raw_roi(
@@ -545,6 +608,10 @@ impl PathingHost for CorePathingHost {
         bgi_input::window_dpi_scale(self.hwnd)
     }
 
+    fn camera_deg_per_px(&self) -> Option<f32> {
+        self.minimap_filter.calibrated_deg_per_px()
+    }
+
     fn focus_game_window(&mut self) {
         bgi_input::focus_window(self.hwnd);
         std::thread::sleep(Duration::from_millis(120));
@@ -589,8 +656,14 @@ impl PathingHost for CorePathingHost {
         let motion_rect =
             crate::cv_service::motion_status_roi_rect(view.full_width, view.full_height);
         let include_motion = motion_rect.is_some_and(|m| view.covers(m));
+        let hint = self.minimap_filter.last_pos();
         let guard = &self.cv_ocr;
-        guard.locate_minimap_step_view(&view, None, include_motion)
+        // 兼容边跑图边转头：纯视觉层只做局部匹配并禁用 761ms 全图回退，运动学过滤留在 MinimapStateFilter。
+        let obs_at = view.captured_at;
+        let angle_prior = self.minimap_filter.peek_predicted_angle(obs_at);
+        let obs =
+            guard.locate_minimap_step_view_ex(&view, hint, include_motion, false, angle_prior)?;
+        Ok(self.apply_minimap_filter(obs, true, obs_at))
     }
 
     fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
@@ -715,11 +788,12 @@ impl PathingHost for CorePathingHost {
     }
 
     fn set_minimap_prev_pos(&mut self, x: f32, y: f32) {
-        self.cv_ocr
-            .set_last_minimap_pos(Some((x, y)));
+        self.minimap_filter.set_pos((x, y), Instant::now());
+        self.cv_ocr.set_last_minimap_pos(Some((x, y)));
     }
 
     fn reset_minimap_prev_pos(&mut self) {
+        self.minimap_filter.reset();
         self.cv_ocr.set_last_minimap_pos(None);
     }
 
@@ -856,10 +930,15 @@ impl PathingHost for CorePathingHost {
     }
 
     fn mouse_move_rel(&mut self, dx: i32, dy: i32) {
-        if dx != 0 || dy != 0 {
-            self.last_camera_move_at = Some(Instant::now());
+        if bgi_input::mouse_move_rel_checked(self.hwnd, dx, dy).is_ok()
+            && (dx != 0 || dy != 0)
+        {
+            let sent_at = Instant::now();
+            self.last_camera_move_at = Some(sent_at);
+            if dx != 0 {
+                self.minimap_filter.record_camera_dx(dx, sent_at);
+            }
         }
-        bgi_input::mouse_move_rel(dx, dy);
     }
 
     fn mouse_move_client(&mut self, x: i32, y: i32) {
@@ -869,6 +948,141 @@ impl PathingHost for CorePathingHost {
     fn mouse_left_click(&mut self) {
         let _pause = self.pauses.pause().expect("pause owner overflow");
         bgi_input::mouse_left_click();
+    }
+
+    fn mouse_left_down(&mut self) {
+        bgi_input::mouse_left_down();
+    }
+
+    fn mouse_left_up(&mut self) {
+        bgi_input::mouse_left_up();
+    }
+
+    fn supports_held_drag(&self) -> bool {
+        true
+    }
+
+    fn sample_bigmap_canvas(&mut self) -> Result<Option<Vec<[u8; 3]>>, String> {
+        let Some(frame) = self.capture_raw_frame()? else {
+            return Ok(None);
+        };
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        if w < 200 || h < 200 || frame.data.is_empty() {
+            return Ok(None);
+        }
+        let channels = if frame.format.is_bgr24() { 3usize } else { 4usize };
+        let row_bytes = w.saturating_mul(channels);
+        if frame.data.len() < row_bytes.saturating_mul(h) {
+            return Ok(None);
+        }
+        const COLS: usize = 8;
+        const ROWS: usize = 6;
+        let mut samples = Vec::with_capacity(COLS * ROWS);
+        let data = frame.data.as_slice();
+        for row in 0..ROWS {
+            let y = ((h as f64) * (0.22 + (row as f64) * (0.56 / ((ROWS - 1) as f64)))) as usize;
+            let y = y.min(h - 1);
+            for col in 0..COLS {
+                let x =
+                    ((w as f64) * (0.20 + (col as f64) * (0.60 / ((COLS - 1) as f64)))) as usize;
+                let x = x.min(w - 1);
+                let idx = y * row_bytes + x * channels;
+                samples.push([data[idx], data[idx + 1], data[idx + 2]]);
+            }
+        }
+        Ok(Some(samples))
+    }
+
+    fn read_bigmap_slider_zoom(&mut self) -> Result<Option<f32>, String> {
+        let Some(frame) = self.capture_raw_frame()? else {
+            return Ok(None);
+        };
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        if w < 320 || h < 240 || frame.data.is_empty() {
+            return Ok(None);
+        }
+        let channels = if frame.format.is_bgr24() { 3usize } else { 4usize };
+        let row_bytes = w.saturating_mul(channels);
+        if frame.data.len() < row_bytes.saturating_mul(h) {
+            return Ok(None);
+        }
+        let scale = ((w as f32) / 1920.0).min((h as f32) / 1080.0);
+        if scale < 0.25 {
+            return Ok(None);
+        }
+        let xc = 47.5 * scale;
+        let x0 = ((xc - 9.0 * scale).round() as isize).max(0) as usize;
+        let x1 = ((xc + 9.0 * scale).round() as isize).min(w as isize) as usize;
+        let y0 = (((h as f32) * 0.5 + (458.0 - 540.0) * scale).round() as isize).max(0) as usize;
+        let y1 = (((h as f32) * 0.5 + (622.0 - 540.0) * scale).round() as isize).min(h as isize)
+            as usize;
+        if x1 <= x0 + 4 || y1 <= y0 + 4 {
+            return Ok(None);
+        }
+        let data = frame.data.as_slice();
+        let min_span = 6.0 * scale;
+        let mut rows: Vec<(usize, f32, f32)> = Vec::new();
+        for y in y0..y1 {
+            let mut first: Option<usize> = None;
+            let mut last = 0usize;
+            let mut count = 0usize;
+            for x in x0..x1 {
+                let idx = y * row_bytes + x * channels;
+                let luma = (data[idx] as u32 + data[idx + 1] as u32 + data[idx + 2] as u32) / 3;
+                if luma >= 185 {
+                    if first.is_none() {
+                        first = Some(x);
+                    }
+                    last = x;
+                    count += 1;
+                }
+            }
+            if count >= 3
+                && let Some(fx) = first
+            {
+                let span = (last - fx + 1) as f32;
+                if span >= min_span {
+                    rows.push((y, span, count as f32));
+                }
+            }
+        }
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let Some(&(peak_y, max_span, peak_count)) = rows
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+        else {
+            return Ok(None);
+        };
+        // 防白屏误检：空心菱形中心行高亮像素数远小于外框跨度（全白画面 peak_count ≈ max_span）。
+        if peak_count >= max_span * 0.9 {
+            return Ok(None);
+        }
+        let half_cluster = 14.0 * scale;
+        let mut wsum = 0.0f32;
+        let mut ysum = 0.0f32;
+        let mut cluster_len = 0usize;
+        for &(y, span, cnt) in &rows {
+            if (y as f32 - peak_y as f32).abs() <= half_cluster {
+                let wt = span * cnt;
+                wsum += wt;
+                ysum += (y as f32) * wt;
+                cluster_len += 1;
+            }
+        }
+        if wsum <= 1e-6
+            || cluster_len < (8.0 * scale) as usize
+            || cluster_len > (30.0 * scale).ceil() as usize
+        {
+            return Ok(None);
+        }
+        let cy = ysum / wsum;
+        let y1080 = 540.0 + (cy - (h as f32) * 0.5) / scale;
+        let zoom = (1.0 + 5.0 * (y1080 - 468.0) / (612.0 - 468.0)).clamp(1.0, 6.0);
+        Ok(Some(zoom))
     }
 
     fn mouse_right_click(&mut self) {

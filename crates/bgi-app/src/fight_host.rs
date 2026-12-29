@@ -641,6 +641,89 @@ impl FightIo for CorePathingHost {
             );
             return true;
         }
+        // 幽境危战胜利/失败结算页（对齐 C# AutoStygianOnslaughtTask.DomainEndDetectionTask）：
+        // 先用轻量模板守卫（btn_white_cancel / btn_white_confirm）避免战斗中每帧空跑 OCR。
+        let bytes = frame.data.as_slice();
+        let fw = frame.width;
+        let fh = frame.height;
+        let bgr24 = frame.format.is_bgr24();
+        let has_white_cancel = self
+            .cv_ocr
+            .find_template_scaled_in_roi(
+                bytes,
+                fw,
+                fh,
+                bgr24,
+                "ui.white_cancel",
+                [0.33, 0.72, 0.67, 0.98],
+                0.8,
+            )
+            .ok()
+            .flatten()
+            .is_some();
+        if has_white_cancel {
+            let hits = self
+                .cv_ocr
+                .ocr_roi_step_with_level(
+                    bytes,
+                    fw,
+                    fh,
+                    bgr24,
+                    0.35,
+                    0.70,
+                    0.65,
+                    0.92,
+                    bgi_control::LogLevel::Debug,
+                )
+                .unwrap_or_default();
+            if hits.iter().any(|h| h.text.contains("返回")) {
+                self.log(
+                    FightLogLevel::Info,
+                    "检测到挑战胜利返回按钮，结束战斗".to_string(),
+                );
+                return true;
+            }
+        }
+        let has_white_confirm = self
+            .cv_ocr
+            .find_template_scaled_in_roi(
+                bytes,
+                fw,
+                fh,
+                bgr24,
+                "ui.white_confirm",
+                [0.25, 0.55, 0.75, 0.95],
+                0.8,
+            )
+            .ok()
+            .flatten()
+            .is_some();
+        if has_white_confirm {
+            let hits = self
+                .cv_ocr
+                .ocr_roi_step_with_level(
+                    bytes,
+                    fw,
+                    fh,
+                    bgr24,
+                    0.20,
+                    0.30,
+                    0.80,
+                    0.62,
+                    bgi_control::LogLevel::Debug,
+                )
+                .unwrap_or_default();
+            if hits
+                .iter()
+                .any(|h| h.text.contains("挑战失败") || h.text.contains("重新挑战"))
+            {
+                self.log(
+                    FightLogLevel::Info,
+                    "检测到挑战失败提示，结束战斗".to_string(),
+                );
+                return true;
+            }
+        }
         false
     }
 
@@ -994,6 +1077,19 @@ pub(crate) fn run_domain_fight_with_config(
         FightOutcome::Timeout => Err("自动战斗超时结束".to_string()),
         FightOutcome::Cancelled => Err("自动战斗已取消".to_string()),
     }
+}
+
+/// 幽境危战专属战斗入口（对齐 C# `AutoStygianOnslaughtTask.StartFight`）：
+/// 禁用大世界 `L` 编队结束检测与战后地面拾取，超时放宽到至少 600s，
+/// 改由 `is_domain_end` 的结算页「返回」/「挑战失败」检测结束战斗。
+pub(crate) fn run_stygian_fight_with_config(
+    host: &mut CorePathingHost,
+    cfg: &AutoFightConfig,
+    strategy_override: Option<&str>,
+) -> Result<(), String> {
+    let mut stygian_cfg = cfg.clone();
+    stygian_cfg.timeout_secs = stygian_cfg.timeout_secs.max(600);
+    run_domain_fight_with_config(host, &stygian_cfg, strategy_override)
 }
 
 /// 独立任务入口（JS 脚本调用）：禁止策略路径逃逸 `User/AutoFight`。

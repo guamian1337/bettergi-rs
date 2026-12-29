@@ -199,7 +199,7 @@ pub(super) fn walk_until_interact_prompt_mode(
     Ok(ocr_find_text(host, [0.54, 0.35, 0.84, 0.72], keywords)?.is_some())
 }
 
-pub(super) fn wait_for_loading_to_clear(host: &mut CorePathingHost, max_wait_secs: u64) -> Result<(), String> {
+pub(crate) fn wait_for_loading_to_clear(host: &mut CorePathingHost, max_wait_secs: u64) -> Result<(), String> {
     let started = Instant::now();
     let deadline = Duration::from_secs(max_wait_secs);
     // 先给一点时间让黑屏/白屏加载开始出现

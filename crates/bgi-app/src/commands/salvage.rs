@@ -252,6 +252,7 @@ pub(super) fn start_artifact_salvage_preview_task(
         right_mouse_held: false,
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
         combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
+        minimap_filter: Default::default(),
     };
     snapshot.last_salvage_preview_report = None;
     trigger_runtime.set_auto_pick_config(None);

@@ -194,7 +194,8 @@ impl MaskCalculator {
 
     pub(crate) fn process2(&mut self, angle: f32) -> Result<(Mat, Mat), CvError> {
         let mut sector_mask = self.alpha_mask2.try_clone()?;
-        let a = angle.round() as f64;
+        // 保留浮点精度，避免 angle.round() 平白吃掉 ±0.5°（约 1/3 接缝预算）。
+        let a = angle as f64;
         imgproc::ellipse(
             &mut sector_mask,
             Point::new(MINIMAP_SIZE / 2, MINIMAP_SIZE / 2),
@@ -239,6 +240,48 @@ impl MaskCalculator {
             &mut final_mask,
             &core::no_array(),
         )?;
+        // 闵可夫斯基和接缝遮罩 w(r) = r·σ_θ + w_AA：
+        // 1) 半角 ±1.5° 三角楔形覆盖外缘角度抖动；
+        // 2) thickness=3 恒定像素宽覆盖抗锯齿与内圈（α2≈0.643，错分 TM_SQDIFF 能量是外圈的 75×~166×）。
+        let center_px = MINIMAP_SIZE / 2;
+        let center_f = center_px as f64;
+        let outer_r = (MINIMAP_SIZE / 2 + 1) as f64;
+        const EDGE_FEATHER_HALF_DEG: f64 = 1.5;
+        for edge_deg in [a + 45.5, a - 45.5] {
+            let rad_mid = edge_deg.to_radians();
+            let rad1 = (edge_deg - EDGE_FEATHER_HALF_DEG).to_radians();
+            let rad2 = (edge_deg + EDGE_FEATHER_HALF_DEG).to_radians();
+            let wedge = Vector::<Point>::from_iter([
+                Point::new(center_px, center_px),
+                Point::new(
+                    (center_f + rad1.cos() * outer_r).round() as i32,
+                    (center_f + rad1.sin() * outer_r).round() as i32,
+                ),
+                Point::new(
+                    (center_f + rad2.cos() * outer_r).round() as i32,
+                    (center_f + rad2.sin() * outer_r).round() as i32,
+                ),
+            ]);
+            imgproc::fill_convex_poly(
+                &mut final_mask,
+                &wedge,
+                Scalar::all(0.0),
+                imgproc::LINE_8,
+                0,
+            )?;
+            imgproc::line(
+                &mut final_mask,
+                Point::new(center_px, center_px),
+                Point::new(
+                    (center_f + rad_mid.cos() * outer_r).round() as i32,
+                    (center_f + rad_mid.sin() * outer_r).round() as i32,
+                ),
+                Scalar::all(0.0),
+                3,
+                imgproc::LINE_8,
+                0,
+            )?;
+        }
         self.out_mask = final_mask.try_clone()?;
         Ok((out_mat, final_mask))
     }
@@ -1165,10 +1208,35 @@ impl MiniMapPreprocessor {
         &mut self,
         minimap_bgr: &Mat,
     ) -> Result<(Mat, Mat, f32, f32), CvError> {
+        let (out_mat, out_mask, raw_angle, conf, _) =
+            self.get_minimap_and_mask_with_prior(minimap_bgr, None)?;
+        Ok((out_mat, out_mask, raw_angle, conf))
+    }
+
+    /// 带可选视角先验的小地图预处理：返回 `(out_mat, out_mask, raw_angle, conf, used_prior)`。
+    /// 严格分离 `raw_angle`（保留原始视觉观测创新量）与 `process2` 实际使用的反混合角，
+    /// 防止调用方用先验角覆盖 `last_angle` 时间戳导致无限续命自激锁死。
+    pub(crate) fn get_minimap_and_mask_with_prior(
+        &mut self,
+        minimap_bgr: &Mat,
+        angle_prior: Option<f32>,
+    ) -> Result<(Mat, Mat, f32, f32, bool), CvError> {
         let (src, mask) = self.mask_calc.process1(minimap_bgr)?;
         let (raw_angle, conf) = self.co_calc.predict_rotation(&src, &mask)?;
-        let (out_mat, out_mask) = self.mask_calc.process2(raw_angle)?;
-        Ok((out_mat, out_mask, raw_angle, conf))
+        let (effective_angle, used_prior) = if let Some(prior) = angle_prior
+            && conf < 0.25
+        {
+            let err = ((raw_angle - prior + 540.0).rem_euclid(360.0) - 180.0).abs();
+            if err > 35.0 {
+                (prior.rem_euclid(360.0), true)
+            } else {
+                (raw_angle, false)
+            }
+        } else {
+            (raw_angle, false)
+        };
+        let (out_mat, out_mask) = self.mask_calc.process2(effective_angle)?;
+        Ok((out_mat, out_mask, raw_angle, conf, used_prior))
     }
 }
 

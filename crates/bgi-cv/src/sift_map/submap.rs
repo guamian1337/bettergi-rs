@@ -563,6 +563,7 @@ impl SubMapSiftMatcher {
                     floor: self.layers[layer_idx].floor,
                     camera_angle: cam_angle,
                     camera_confidence: cam_conf,
+                    used_camera_prior: false,
                 }));
             }
         }

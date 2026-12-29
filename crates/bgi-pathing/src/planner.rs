@@ -167,6 +167,124 @@ pub fn compute_bigmap_drag_with_gain(
     height: u32,
     eff_gain: Option<f64>,
 ) -> (i32, i32, i32, i32) {
+    let comp = match eff_gain {
+        Some(g) if g > 0.5 && g < 0.999 => DragCompensation::Gain(g),
+        _ => DragCompensation::None,
+    };
+    compute_bigmap_drag_inner(click_x, click_y, width, height, comp)
+}
+
+/// 仿射死区阻尼模型的拖拽规划（对齐 GeminiTeleport：`actualPx = slope * (intentPx - deadzone)`）：
+/// 按 `intentPx = needPx / slope + deadzone` 精确补偿起手静摩擦死区与滑动斜率，短拖与长拖同样准确。
+pub fn compute_bigmap_drag_affine(
+    click_x: f32,
+    click_y: f32,
+    width: u32,
+    height: u32,
+    slope: f64,
+    deadzone_px: f64,
+) -> (i32, i32, i32, i32) {
+    let s = slope.clamp(0.65, 1.15);
+    let dz = deadzone_px.clamp(0.0, 120.0);
+    compute_bigmap_drag_inner(
+        click_x,
+        click_y,
+        width,
+        height,
+        DragCompensation::Affine {
+            slope: s,
+            deadzone_px: dz,
+        },
+    )
+}
+
+/// 计算将 `(click_x, click_y)` 拖入「目标缩放安全区矩形」内的最近停靠点（含 80px 余量防欠拖多一步）。
+/// - 当 `cur_zoom <= target_click_zoom`（无需再放大）时，直接停在当前安全区最近边缘；
+/// - 当 `cur_zoom > target_click_zoom`（待放大）时，将目标缩放的安全区按 `target/cur` 缩回屏幕中心附近，
+///   确保一步到位落进安全区，同时比拖到正中心减少 200~760px 无效位移。
+pub fn safe_zone_drag_target(
+    click_x: f32,
+    click_y: f32,
+    width: u32,
+    height: u32,
+    cur_zoom: f32,
+    target_click_zoom: f32,
+) -> (f32, f32) {
+    let w = (width.max(320)) as f32;
+    let h = (height.max(240)) as f32;
+    let scale = (w / 1920.0).min(h / 1080.0).max(0.25);
+    let half_w = w * 0.5;
+    let half_h = h * 0.5;
+    let zoom_out_ratio = if cur_zoom.is_finite()
+        && target_click_zoom.is_finite()
+        && cur_zoom > target_click_zoom
+        && cur_zoom > 0.1
+    {
+        (target_click_zoom / cur_zoom).clamp(0.15, 1.0)
+    } else {
+        1.0
+    };
+    let margin = 80.0 * scale;
+    let z_left = (135.0 * scale + margin).min(half_w);
+    let z_right = (w - 120.0 * scale - margin).max(half_w);
+    let z_top = (115.0 * scale + margin).min(half_h);
+    let z_bottom = (h - 100.0 * scale - margin).max(half_h);
+
+    let min_tx = half_w + (z_left - half_w) * zoom_out_ratio;
+    let max_tx = half_w + (z_right - half_w) * zoom_out_ratio;
+    let min_ty = half_h + (z_top - half_h) * zoom_out_ratio;
+    let max_ty = half_h + (z_bottom - half_h) * zoom_out_ratio;
+
+    let mut tx = click_x.clamp(min_tx, max_tx);
+    let mut ty = click_y.clamp(min_ty, max_ty);
+
+    // 若目标点已落在内缩框内（通常因贴近四角 HUD 危险区），回退至屏幕中心确保脱出。
+    if (tx - click_x).hypot(ty - click_y) < 1.0 {
+        return (half_w, half_h);
+    }
+
+    // 校验放大后预测落点不踩 HUD 危险矩形（如左上标题/底部居中按钮）；若命中则向中心微收。
+    let check_zoom = if zoom_out_ratio < 1.0 {
+        target_click_zoom
+    } else {
+        cur_zoom
+    };
+    for _ in 0..8 {
+        let (px, py) = predict_post_zoom_click(tx, ty, width, height, cur_zoom, check_zoom);
+        if is_bigmap_click_in_safe_zone(px, py, width, height) {
+            break;
+        }
+        tx = tx + (half_w - tx) * 0.25;
+        ty = ty + (half_h - ty) * 0.25;
+    }
+    (tx, ty)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DragCompensation {
+    None,
+    Gain(f64),
+    Affine { slope: f64, deadzone_px: f64 },
+}
+
+fn compute_bigmap_drag_inner(
+    click_x: f32,
+    click_y: f32,
+    width: u32,
+    height: u32,
+    comp: DragCompensation,
+) -> (i32, i32, i32, i32) {
+    compute_bigmap_drag_inner_to_target(click_x, click_y, width, height, None, comp)
+}
+
+fn compute_bigmap_drag_inner_to_target(
+    click_x: f32,
+    click_y: f32,
+    width: u32,
+    height: u32,
+    target_opt: Option<(f32, f32)>,
+    comp: DragCompensation,
+) -> (i32, i32, i32, i32) {
     let w = (width.max(320)) as f32;
     let h = (height.max(240)) as f32;
     let scale = (w / 1920.0).min(h / 1080.0);
@@ -178,16 +296,22 @@ pub fn compute_bigmap_drag_with_gain(
 
     let cx = (min_x + max_x) * 0.5;
     let cy = (min_y + max_y) * 0.5;
-    let raw_dx = cx - click_x;
-    let raw_dy = cy - click_y;
+    let (goal_x, goal_y) = target_opt.unwrap_or((cx, cy));
+    let raw_dx = goal_x - click_x;
+    let raw_dy = goal_y - click_y;
     let raw_len = raw_dx.hypot(raw_dy);
-    let (dx, dy) = match eff_gain {
-        Some(g) if g > 0.5 && g < 0.999 && raw_len > 1e-3 => {
-            let target_len = (raw_len / g as f32).min(raw_len + 160.0 * scale);
-            let k = target_len / raw_len;
-            (raw_dx * k, raw_dy * k)
-        }
-        _ => (raw_dx, raw_dy),
+    let (dx, dy) = if raw_len > 1e-3 {
+        let target_len = match comp {
+            DragCompensation::None => raw_len,
+            DragCompensation::Gain(g) => (raw_len / g as f32).min(raw_len + 160.0 * scale),
+            DragCompensation::Affine { slope, deadzone_px } => {
+                (raw_len / slope as f32) + (deadzone_px as f32) * scale
+            }
+        };
+        let k = target_len / raw_len;
+        (raw_dx * k, raw_dy * k)
+    } else {
+        (raw_dx, raw_dy)
     };
     // 终点允许贴近屏幕边缘（松手不触发点击），由 24px 收紧至 8px，1080p 下满跨度达 ~1787x957。
     let end_margin = (8.0 * scale).clamp(4.0, 16.0);
@@ -466,8 +590,96 @@ pub fn compute_bigmap_drag_avoiding_icons_with_gain(
     extra_avoid_starts: &[(f32, f32)],
     eff_gain: Option<f64>,
 ) -> BigMapDragPlan {
-    let (bx1, by1, bx2, by2) =
-        compute_bigmap_drag_with_gain(click_x, click_y, proj.frame_width, proj.frame_height, eff_gain);
+    let comp = match eff_gain {
+        Some(g) if g > 0.5 && g < 0.999 => DragCompensation::Gain(g),
+        _ => DragCompensation::None,
+    };
+    compute_bigmap_drag_avoiding_icons_inner(
+        click_x,
+        click_y,
+        proj,
+        is_teyvat,
+        base_offset_1080,
+        extra_avoid_starts,
+        None,
+        comp,
+    )
+}
+
+/// 同 `compute_bigmap_drag_avoiding_icons`，使用仿射死区模型 `actualPx = slope * (intentPx - deadzone)`。
+pub fn compute_bigmap_drag_avoiding_icons_affine(
+    click_x: f32,
+    click_y: f32,
+    proj: &BigMapProjection,
+    is_teyvat: bool,
+    base_offset_1080: (f32, f32),
+    extra_avoid_starts: &[(f32, f32)],
+    slope: f64,
+    deadzone_px: f64,
+) -> BigMapDragPlan {
+    compute_bigmap_drag_avoiding_icons_inner(
+        click_x,
+        click_y,
+        proj,
+        is_teyvat,
+        base_offset_1080,
+        extra_avoid_starts,
+        None,
+        DragCompensation::Affine {
+            slope: slope.clamp(0.65, 1.15),
+            deadzone_px: deadzone_px.clamp(0.0, 120.0),
+        },
+    )
+}
+
+/// 仿射死区模型 + 安全区最近点停靠（不强行拉到屏幕正中心，仅拖进目标缩放安全区内）。
+#[allow(clippy::too_many_arguments)]
+pub fn compute_bigmap_drag_to_target_avoiding_icons_affine(
+    click_x: f32,
+    click_y: f32,
+    target_x: f32,
+    target_y: f32,
+    proj: &BigMapProjection,
+    is_teyvat: bool,
+    base_offset_1080: (f32, f32),
+    extra_avoid_starts: &[(f32, f32)],
+    slope: f64,
+    deadzone_px: f64,
+) -> BigMapDragPlan {
+    compute_bigmap_drag_avoiding_icons_inner(
+        click_x,
+        click_y,
+        proj,
+        is_teyvat,
+        base_offset_1080,
+        extra_avoid_starts,
+        Some((target_x, target_y)),
+        DragCompensation::Affine {
+            slope: slope.clamp(0.65, 1.15),
+            deadzone_px: deadzone_px.clamp(0.0, 120.0),
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_bigmap_drag_avoiding_icons_inner(
+    click_x: f32,
+    click_y: f32,
+    proj: &BigMapProjection,
+    is_teyvat: bool,
+    base_offset_1080: (f32, f32),
+    extra_avoid_starts: &[(f32, f32)],
+    target_opt: Option<(f32, f32)>,
+    comp: DragCompensation,
+) -> BigMapDragPlan {
+    let (bx1, by1, bx2, by2) = compute_bigmap_drag_inner_to_target(
+        click_x,
+        click_y,
+        proj.frame_width,
+        proj.frame_height,
+        target_opt,
+        comp,
+    );
     let w = (proj.frame_width.max(320)) as f32;
     let h = (proj.frame_height.max(240)) as f32;
     let scale = (w / 1920.0).min(h / 1080.0).max(0.5);
@@ -750,11 +962,24 @@ pub fn estimate_drag_time_ms(drag_px_1080: f64) -> f64 {
     405.0 + 0.08 * drag_px_1080.clamp(0.0, 2000.0)
 }
 
-/// 轻量闭环增益估计器（分高/低倍两档 EMA），用于自适应不同分辨率/帧率/机器环境。
+/// 轻量闭环拖拽物理估计器（分高/低倍两档 EMA）。
+/// 同时支持旧比例增益接口与 GeminiTeleport 的仿射死区阻尼模型：
+/// `actualPx = slope * (intentPx - deadzone)`，默认 `deadzone = 63px`、`high slope = 1.00`、`low slope = 0.94`。
 #[derive(Debug, Clone, Copy)]
 pub struct DragGainTracker {
     high_zoom_gain: f64,
     low_zoom_gain: f64,
+    high_zoom_slope: f64,
+    low_zoom_slope: f64,
+    high_slope_init: bool,
+    low_slope_init: bool,
+}
+
+impl DragGainTracker {
+    /// 与 GeminiTeleport 标定一致的起手静摩擦死区（1080p 基准 px）。
+    pub const DEADZONE_PX: f64 = 63.0;
+    /// 与 GeminiTeleport 一致的高缩放分档阈值。
+    pub const HIGH_ZOOM_THRESHOLD: f32 = 5.2;
 }
 
 impl Default for DragGainTracker {
@@ -762,6 +987,10 @@ impl Default for DragGainTracker {
         Self {
             high_zoom_gain: 0.96,
             low_zoom_gain: 0.82,
+            high_zoom_slope: 1.00,
+            low_zoom_slope: 0.94,
+            high_slope_init: false,
+            low_slope_init: false,
         }
     }
 }
@@ -779,6 +1008,43 @@ impl DragGainTracker {
     /// 获取带非对称损失保护（×0.94）的补偿增益，避免欠拖多出整整一步。
     pub fn compensated_gain_for_zoom(&self, zoom: f32) -> f64 {
         (self.gain_for_zoom(zoom) * 0.94).clamp(0.65, 1.0)
+    }
+
+    /// 获取当前缩放档位的仿射斜率（`actualPx = slope * (intentPx - deadzone)`）。
+    pub fn slope_for_zoom(&self, zoom: f32) -> f64 {
+        if zoom >= Self::HIGH_ZOOM_THRESHOLD {
+            self.high_zoom_slope
+        } else {
+            self.low_zoom_slope
+        }
+    }
+
+    /// 按当前缩放档位的仿射死区模型更新斜率 EMA（首次长拖 alpha=0.50，其后 0.25）。
+    /// 返回更新后的斜率；若样本异常则忽略并返回 `None`。
+    pub fn observe_affine(&mut self, zoom: f32, drag_px: f64, moved_px: f64) -> Option<f64> {
+        if drag_px < Self::DEADZONE_PX + 120.0 || moved_px < 50.0 {
+            return None;
+        }
+        let eff_span = (drag_px - Self::DEADZONE_PX).max(80.0);
+        let measured = moved_px / eff_span;
+        let is_high = zoom >= Self::HIGH_ZOOM_THRESHOLD;
+        let (min_c, max_c) = if is_high { (0.86, 1.12) } else { (0.78, 1.08) };
+        if !(min_c..=max_c).contains(&measured) {
+            return None;
+        }
+        let (slot, initialized) = if is_high {
+            (&mut self.high_zoom_slope, &mut self.high_slope_init)
+        } else {
+            (&mut self.low_zoom_slope, &mut self.low_slope_init)
+        };
+        let alpha = if !*initialized && drag_px > 350.0 {
+            0.50
+        } else {
+            0.25
+        };
+        *slot = (*slot * (1.0 - alpha) + measured * alpha).clamp(min_c, max_c);
+        *initialized = true;
+        Some(*slot)
     }
 
     /// 使用单次拖拽的真实屏幕位移与请求像素跨度更新对应档位的 EMA（`alpha=0.30`）。
@@ -905,6 +1171,30 @@ pub struct CountrySwitchEstimate {
     pub should_switch: bool,
 }
 
+/// 检测直拖连线是否穿过缺乏地图特征的空海/空白带（通用几何判定，不硬编码国家名）：
+/// 每 300 世界单位采样一次，若某采样点距最近提瓦特官方锚点超过 `1250` 单位，
+/// 说明该路段大概率进入无特征黑海导致 SIFT 掉点，应直接切地区锚点。
+/// 实测分离度：枫丹->至冬 `1898`、璃月->稻妻 `1579`、帕哈岛->须弥 `1296` 均被拦截；
+/// 枫丹->纳塔 `988`、稻妻海边->海祇岛 `760`、蒙德->枫丹 `648`、至冬内部 `454` 均放行。
+pub fn path_crosses_map_void(ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    const SAMPLE_STEP: f64 = 300.0;
+    const VOID_RADIUS: f64 = 1250.0;
+    let dist = distance_2d(ax, ay, bx, by);
+    let segments = (dist / SAMPLE_STEP).floor() as usize;
+    if segments <= 1 {
+        return false;
+    }
+    for i in 1..segments {
+        let t = i as f64 / segments as f64;
+        let sx = ax + (bx - ax) * t;
+        let sy = ay + (by - ay) * t;
+        if crate::tp_db::nearest_teyvat_tp_point(sx, sy, VOID_RADIUS).is_none() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Evaluates staying and panning from `(cur_x, cur_y)` at `cur_zoom` versus
 /// switching to ANY of the 8 Teyvat country anchors (even a neighboring country
 /// when closer than the target's own inferred country anchor) and panning from there.
@@ -918,50 +1208,35 @@ pub fn evaluate_country_switch(
     // 实测 p25276.log：命中地区坐标缓存切区->SIFT 为 1302ms（4/4 稳定），OCR 首次为 1524ms。
     const SWITCH_FIXED_MS: f64 = 1300.0;
     const SWITCH_LAND_ZOOM: f32 = 2.5;
-    const OCEAN_CROSSING_PENALTY_MS: f64 = 1800.0;
+    const VOID_CROSSING_PENALTY_MS: f64 = 1800.0;
     const HYSTERESIS_MS: f64 = 80.0;
 
-    let target_country = crate::tp_db::infer_teyvat_country(target_x as f32, target_y as f32)
-        .filter(|&(_, dist)| dist <= 2500.0)
-        .map(|(name, _)| name);
-    let cur_country =
-        crate::tp_db::infer_teyvat_country(cur_x as f32, cur_y as f32).map(|(name, _)| name);
     let click_zoom = recommended_bigmap_click_zoom(target_x, target_y, true);
 
-    let cur_dist = distance_2d(cur_x, cur_y, target_x, target_y);
-    let (mut stay_cost_ms, stay_steps) =
+    let (mut stay_cost_ms, _) =
         estimate_pan_cost_ms_linf(target_x - cur_x, target_y - cur_y, cur_zoom, click_zoom);
-    // Only add the ocean-crossing penalty when dragging across Inazuma sea takes multiple steps
-    // or spans a very long open-ocean distance (>3200 world units, e.g. Liyue -> Inazuma at 99% drag span).
-    let stay_crosses_inazuma = (target_country == Some("稻妻")) != (cur_country == Some("稻妻"))
-        && cur_dist > 1400.0
-        && (stay_steps > 1 || cur_dist > 3200.0);
-    if stay_crosses_inazuma {
-        stay_cost_ms += OCEAN_CROSSING_PENALTY_MS;
+    if path_crosses_map_void(cur_x, cur_y, target_x, target_y) {
+        stay_cost_ms += VOID_CROSSING_PENALTY_MS;
     }
 
     let (best_anchor, best_switch_cost, _) = TEYVAT_COUNTRY_ANCHORS
         .iter()
         .map(|anchor| {
             let anchor_dist = distance_2d(anchor.x, anchor.y, target_x, target_y);
-            let (pan_cost, pan_steps) = estimate_pan_cost_ms_linf(
+            let (pan_cost, _) = estimate_pan_cost_ms_linf(
                 target_x - anchor.x,
                 target_y - anchor.y,
                 SWITCH_LAND_ZOOM,
                 click_zoom,
             );
-            let anchor_crosses_inazuma =
-                (target_country == Some("稻妻")) != (anchor.name == "稻妻")
-                    && anchor_dist > 1400.0
-                    && (pan_steps > 1 || anchor_dist > 3200.0);
-            let ocean_penalty = if anchor_crosses_inazuma {
-                OCEAN_CROSSING_PENALTY_MS
+            let void_penalty = if path_crosses_map_void(anchor.x, anchor.y, target_x, target_y) {
+                VOID_CROSSING_PENALTY_MS
             } else {
                 0.0
             };
             (
                 anchor,
-                SWITCH_FIXED_MS + pan_cost + ocean_penalty,
+                SWITCH_FIXED_MS + pan_cost + void_penalty,
                 anchor_dist,
             )
         })
@@ -1452,5 +1727,45 @@ mod tests {
             assert!((x2 - x1) as f32 * (960.0 - tx) >= 0.0, "x inverted for ({tx},{ty})");
             assert!((y2 - y1) as f32 * (540.0 - ty) >= 0.0, "y inverted for ({tx},{ty})");
         }
+    }
+
+    #[test]
+    fn affine_drag_model_adds_deadzone_and_calibrates_slope() {
+        // 短拖 200px：高缩放默认 slope=1.00, deadzone=63px => 目标跨度 263px
+        let (cx1, _, cx2, _) = compute_bigmap_drag_affine(747.5, 540.0, 1920, 1080, 1.00, 63.0);
+        assert!(
+            ((cx2 - cx1).abs() - 263).abs() <= 2,
+            "expected ~263px span with 63px deadzone, got {}",
+            (cx2 - cx1).abs()
+        );
+
+        let mut tracker = DragGainTracker::default();
+        assert!((tracker.slope_for_zoom(6.0) - 1.00).abs() < 1e-6);
+        assert!((tracker.slope_for_zoom(3.2) - 0.94).abs() < 1e-6);
+        // 首次长拖（drag_px=1063, moved_px=950 => measured=0.95）使用 alpha=0.50 快速收敛
+        let s1 = tracker.observe_affine(6.0, 1063.0, 950.0).unwrap();
+        assert!((s1 - 0.975).abs() < 1e-3, "got {s1}");
+        // 异常过冲样本（measured=1.5）必须被忽略
+        assert!(tracker.observe_affine(6.0, 1063.0, 1563.0).is_none());
+    }
+
+    #[test]
+    fn safe_zone_drag_target_stops_inside_zoomed_safe_zone_instead_of_center() {
+        // zoom=3.25（无需放大）时，左侧 50px 的点只需停到左边安全区内 (~215px)，不拉到 960px
+        let (tx, ty) = safe_zone_drag_target(50.0, 540.0, 1920, 1080, 3.25, 3.2);
+        assert!(tx < 300.0 && tx >= 200.0, "expected near left safe edge, got ({tx},{ty})");
+        assert!((ty - 540.0).abs() < 1.0);
+        assert!(is_bigmap_click_in_safe_zone(tx, ty, 1920, 1080));
+
+        // zoom=6.0 -> 3.2 时，左侧远点只需停到缩放前对应的安全区左边缘 (~563px)，显著短于 960px
+        let (tx6, ty6) = safe_zone_drag_target(-200.0, 540.0, 1920, 1080, 6.0, 3.2);
+        assert!(tx6 < 620.0 && tx6 >= 520.0, "expected zoomed left edge ~563, got ({tx6},{ty6})");
+        let (px, py) = predict_post_zoom_click(tx6, ty6, 1920, 1080, 6.0, 3.2);
+        assert!(is_bigmap_click_in_safe_zone(px, py, 1920, 1080));
+
+        // 右上角越界点同样应保证放大后避开顶部 HUD 危险矩形
+        let (txc, tyc) = safe_zone_drag_target(2200.0, -300.0, 1920, 1080, 6.0, 2.4);
+        let (pxc, pyc) = predict_post_zoom_click(txc, tyc, 1920, 1080, 6.0, 2.4);
+        assert!(is_bigmap_click_in_safe_zone(pxc, pyc, 1920, 1080));
     }
 }

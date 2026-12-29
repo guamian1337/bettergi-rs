@@ -43,6 +43,7 @@ impl PathExecutor {
         let mut tries = 0usize;
         let mut misses = 0usize;
         let max_misses = max_tries.saturating_mul(4).max(16);
+        let mut recent_steps: Vec<String> = Vec::new();
         while tries < max_tries {
             if host.is_cancelled() {
                 return Err("已取消".to_string());
@@ -63,14 +64,22 @@ impl PathExecutor {
                 host.on_log(
                     LogLevel::Debug,
                     format!(
-                        "[转头完成] tries={tries}/{max_tries} cam={:.1}° target={target_angle:.1}° diff={diff:+.1}° total_dx={total_dx} dpi={dpi:.2} 耗时={}ms",
+                        "[转头完成] tries={tries}/{max_tries} cam={:.1}° target={target_angle:.1}° diff={diff:+.1}° total_dx={total_dx} k={:?} dpi={dpi:.2} 耗时={}ms",
                         obs.camera_angle,
+                        host.camera_deg_per_px(),
                         started.elapsed().as_millis()
                     ),
                 );
                 return Ok(());
             }
             let dx = turn_mouse_dx(diff, dpi);
+            if recent_steps.len() >= 12 {
+                recent_steps.remove(0);
+            }
+            recent_steps.push(format!(
+                "({:.1}°,{diff:+.1}°,{dx:+})",
+                obs.camera_angle
+            ));
             if dx != 0 {
                 total_dx = total_dx.saturating_add(dx);
                 host.mouse_move_rel(dx, 0);
@@ -80,8 +89,10 @@ impl PathExecutor {
         host.on_log(
             LogLevel::Debug,
             format!(
-                "[转头超时] tries={tries}/{max_tries} target={target_angle:.1}° last_diff={last_diff:?} total_dx={total_dx} dpi={dpi:.2} 耗时={}ms",
-                started.elapsed().as_millis()
+                "[转头超时] tries={tries}/{max_tries} target={target_angle:.1}° last_diff={last_diff:?} total_dx={total_dx} k={:?} dpi={dpi:.2} 耗时={}ms steps={}",
+                host.camera_deg_per_px(),
+                started.elapsed().as_millis(),
+                recent_steps.join(" ")
             ),
         );
         Err(match last_diff {

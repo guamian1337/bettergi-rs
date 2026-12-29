@@ -162,6 +162,10 @@ pub trait PathingHost {
         Err("加载检测未实现".into())
     }
     fn dpi_scale(&self) -> f32;
+    /// 在线标定后的水平视角灵敏度（度/像素）；未校准时返回 `None`，转头回退到分段增益 `turn_mouse_dx`。
+    fn camera_deg_per_px(&self) -> Option<f32> {
+        None
+    }
     fn focus_game_window(&mut self);
     fn capture_minimap(
         &mut self,
@@ -218,6 +222,21 @@ pub trait PathingHost {
     fn mouse_move_rel(&mut self, dx: i32, dy: i32);
     fn mouse_move_client(&mut self, _x: i32, _y: i32) {}
     fn mouse_left_click(&mut self);
+    fn mouse_left_down(&mut self) {}
+    fn mouse_left_up(&mut self) {}
+    /// 是否支持按住左键拖拽期间抓帧判停稳（真实宿主返回 true，mock 测试默认 false）。
+    fn supports_held_drag(&self) -> bool {
+        false
+    }
+    /// 采样大地图中央区域 8×6=48 点像素（用于零开销判断画布是否开始运动与停稳）。
+    fn sample_bigmap_canvas(&mut self) -> Result<Option<Vec<[u8; 3]>>, String> {
+        Ok(None)
+    }
+    /// 直接读取左侧缩放滑块 `◇` 手柄的像素质心（~0.05ms，免疫黑海/孤岛/多语言），
+    /// 返回 `[1.0, 6.0]` 缩放倍率；未检测到有效菱形手柄时返回 `Ok(None)`。
+    fn read_bigmap_slider_zoom(&mut self) -> Result<Option<f32>, String> {
+        Ok(None)
+    }
     fn mouse_right_click(&mut self) {}
     fn mouse_right_down(&mut self) {}
     fn mouse_right_up(&mut self) {}

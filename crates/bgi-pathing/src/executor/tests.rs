@@ -1907,9 +1907,10 @@ fn mock_far_resort_falls_back_to_wheel_when_slider_ignored() {
     assert!(host.saw_slider);
     assert!(host.saw_drag);
     assert!(host.max_zoom_before_drag >= 5.0);
+    let zoom_out_sum: i32 = host.wheel_calls.iter().copied().filter(|&n| n < 0).sum();
     assert!(
-        host.wheel_calls.iter().any(|&n| n <= -20),
-        "expected wheel fallback batch, got {:?}",
+        zoom_out_sum <= -20 && host.wheel_calls.iter().all(|&n| n.abs() <= 10),
+        "expected capped wheel fallback batches (zoom-out sum <= -20), got {:?}",
         host.wheel_calls
     );
 }

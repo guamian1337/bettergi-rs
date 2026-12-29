@@ -427,6 +427,81 @@ impl CvOcrServices {
         Ok(Some((x, y, loc.max_val)))
     }
 
+    /// 归一化 ROI 内的分辨率自适应模板匹配（1920x1080 基准模板按当前画面比例缩放）。
+    /// 命中返回完整客户区坐标 `(center_x, center_y, width, height, score)`。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn find_template_scaled_in_roi(
+        &self,
+        frame_bytes: &[u8],
+        frame_w: u32,
+        frame_h: u32,
+        is_bgr24: bool,
+        template_id: &str,
+        roi: [f32; 4],
+        threshold: f64,
+    ) -> Result<Option<(i32, i32, u32, u32, f64)>, String> {
+        if frame_w == 0 || frame_h == 0 {
+            return Ok(None);
+        }
+        let x1 = (roi[0].clamp(0.0, 1.0) * frame_w as f32).floor() as u32;
+        let y1 = (roi[1].clamp(0.0, 1.0) * frame_h as f32).floor() as u32;
+        let x2 = (roi[2].clamp(0.0, 1.0) * frame_w as f32).ceil() as u32;
+        let y2 = (roi[3].clamp(0.0, 1.0) * frame_h as f32).ceil() as u32;
+        if x2 <= x1 || y2 <= y1 {
+            return Ok(None);
+        }
+        let roi_rect = bgi_cv::PixelRect::new(x1, y1, x2 - x1, y2 - y1);
+        let path = self.load_asset_template(template_id)?;
+        let raw_tpl = bgi_cv::CvImage::imread_gray(&path)
+            .map_err(|e| format!("读取模板 {template_id} 失败: {e}"))?;
+        if raw_tpl.is_empty() {
+            return Err(format!("模板 {template_id} 为空"));
+        }
+        let scale = (frame_w as f64 / 1920.0).min(frame_h as f64 / 1080.0);
+        let template = if (scale - 1.0).abs() > 0.01 {
+            let tw = (raw_tpl.cols() as f64 * scale).round().max(1.0) as u32;
+            let th = (raw_tpl.rows() as f64 * scale).round().max(1.0) as u32;
+            if scale < 1.0 {
+                raw_tpl.resize_area(tw, th).map_err(|e| e.to_string())?
+            } else {
+                raw_tpl.resize_cubic(tw, th).map_err(|e| e.to_string())?
+            }
+        } else {
+            raw_tpl
+        };
+        if roi_rect.width < template.cols().max(0) as u32
+            || roi_rect.height < template.rows().max(0) as u32
+        {
+            return Ok(None);
+        }
+        let matched = crate::cv_service::with_frame_image_view(
+            frame_bytes,
+            frame_w,
+            frame_h,
+            is_bgr24,
+            |full_bgr| {
+                let crop_bgr = bgi_cv::crop_roi_to_bgr_owned(full_bgr, roi_rect)
+                    .map_err(|e| e.to_string())?;
+                let grey = bgi_cv::CvImage::from_owned(&crop_bgr)
+                    .and_then(|img| img.cvt_color(bgi_cv::color_code::BGR2GRAY))
+                    .map_err(|e| e.to_string())?;
+                let scores = grey
+                    .match_template_ccoeff_normed(&template)
+                    .map_err(|e| e.to_string())?;
+                let loc = scores.min_max_loc().map_err(|e| e.to_string())?;
+                if loc.max_val < threshold {
+                    return Ok(None);
+                }
+                let tw = template.cols().max(0) as u32;
+                let th = template.rows().max(0) as u32;
+                let cx = x1 as i32 + loc.max_loc[0] + (tw / 2) as i32;
+                let cy = y1 as i32 + loc.max_loc[1] + (th / 2) as i32;
+                Ok(Some((cx, cy, tw, th, loc.max_val)))
+            },
+        )?;
+        Ok(matched)
+    }
+
     pub(crate) fn detect_chest_step(
         &self,
         bytes: &[u8],
