@@ -8,7 +8,6 @@ pub enum CaptureMode {
     BitBlt,
     #[default]
     Wgc,
-    DwmSharedSurface,
 }
 
 impl CaptureMode {
@@ -16,7 +15,6 @@ impl CaptureMode {
         match self {
             Self::BitBlt => "BitBlt",
             Self::Wgc => "WGC (自研双缓冲)",
-            Self::DwmSharedSurface => "DwmSharedSurface (无WGC)",
         }
     }
 }

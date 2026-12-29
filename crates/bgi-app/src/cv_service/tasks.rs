@@ -233,97 +233,6 @@ impl CvOcrServices {
         Ok(details)
     }
 
-    pub(crate) fn detect_reward_result_step(
-        &self,
-        bytes: &[u8],
-        width: u32,
-        height: u32,
-        is_bgr24: bool,
-    ) -> Result<RewardPageObservation, String> {
-        if width != 1920 || height != 1080 {
-            return Err("奖励结果页识别仅支持 1920×1080 抓图分辨率".into());
-        }
-        with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
-            let (band_x, band_y, band_width, band_height) = REWARD_BAND_ROI_1080P;
-            let band = full_bgr
-                .subview(bgi_cv::PixelRect::new(
-                    band_x as u32,
-                    band_y as u32,
-                    band_width as u32,
-                    band_height as u32,
-                ))
-                .map_err(|error| error.to_string())?;
-            let rects = detect_reward_card_rects_view(band).map_err(|error| error.to_string())?;
-            let mut cards = Vec::with_capacity(rects.len());
-            for (index, rect) in rects.into_iter().enumerate() {
-                if rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 {
-                    return Err(format!("奖励卡片 {} 矩形无效: {rect:?}", index + 1));
-                }
-                let card = band
-                    .subview(bgi_cv::PixelRect::new(
-                        rect.x as u32,
-                        rect.y as u32,
-                        rect.width as u32,
-                        rect.height as u32,
-                    ))
-                    .map_err(|error| error.to_string())?;
-                let prepared =
-                    prepare_reward_card_view(card).map_err(|error| error.to_string())?;
-                let icon_view = prepared
-                    .icon
-                    .as_image_view()
-                    .map_err(|error| error.to_string())?;
-                let icon_match = {
-                    let mut infer = self.infer.lock().unwrap();
-                    self.ensure_item_icon_recognizer_locked(&mut infer)?
-                        .recognize_item_bgr_125_view(icon_view)
-                        .map_err(|error| {
-                            format!("奖励卡片 {} 的 ItemV2 识别失败: {error}", index + 1)
-                        })?
-                };
-                let identity = icon_match.map(|matched| RewardIdentity {
-                    name: matched.name,
-                    quality_level: (matched.quality_level > 0).then_some(matched.quality_level),
-                });
-                let count = if let Some(count_image) = &prepared.count {
-                    let count_view = count_image
-                        .normalized
-                        .as_image_view()
-                        .map_err(|error| error.to_string())?;
-                    let result = self.with_ocr(|ocr| {
-                        ocr.recognize_cropped_bgr_view(count_view).map_err(|error| {
-                            format!("奖励卡片 {} 的数量 OCR 失败: {error}", index + 1)
-                        })
-                    })?;
-                    reward_count_from_ocr(&result, count_image)
-                } else {
-                    None
-                };
-                self.log_pub.emit(
-                    LogLevel::Info,
-                    "CV",
-                    format!(
-                        "[奖励卡片] #{} 名称={} 数量={}",
-                        index + 1,
-                        identity.as_ref().map_or("未知", |item| item.name.as_str()),
-                        count.map_or_else(|| "未知".into(), |value| value.to_string())
-                    ),
-                );
-                cards.push(RewardCardObservation {
-                    rect: RewardCardRect {
-                        x: rect.x + band_x,
-                        y: rect.y + band_y,
-                        width: rect.width,
-                        height: rect.height,
-                    },
-                    identity,
-                    count,
-                });
-            }
-            Ok(RewardPageObservation(cards))
-        })
-    }
-
     pub(crate) fn detect_artifact_salvage_step(
         &self,
         bytes: &[u8],
@@ -518,54 +427,6 @@ impl CvOcrServices {
         })
     }
 
-    pub(crate) fn detect_expedition_step(
-        &self,
-        bytes: &[u8],
-        width: u32,
-        height: u32,
-        is_bgr24: bool,
-    ) -> Result<Option<ExpeditionPageState>, String> {
-        let observation = self.detect_expedition_observation(bytes, width, height, is_bgr24)?;
-        let state = observation.state();
-        self.log_pub.emit(
-            LogLevel::Info,
-            "CV",
-            format!(
-                "[派遣页面只读识别] {}",
-                state.map_or_else(
-                    || "未检测到唯一明确图标；不能推断为无奖励或零完成".to_string(),
-                    |state| state.label().to_string(),
-                )
-            ),
-        );
-        Ok(state)
-    }
-
-    pub(crate) fn detect_mining_step(
-        &self,
-        bytes: &[u8],
-        width: u32,
-        height: u32,
-        is_bgr24: bool,
-    ) -> Result<MiningObservation, String> {
-        let started = Instant::now();
-        let observation = self.detect_mining_observation(bytes, width, height, is_bgr24, false)?;
-        self.log_pub.emit(
-            LogLevel::Info,
-            "CV",
-            format!(
-                "[自动采矿只读识别] 聚类={} 目标={} ({:.1}ms)",
-                observation.cluster_count,
-                observation.target.map_or_else(
-                    || "无".into(),
-                    |target| format!("({}, {})", target.center_x, target.center_y)
-                ),
-                started.elapsed().as_secs_f32() * 1000.0
-            ),
-        );
-        Ok(observation)
-    }
-
     /// 采矿识别但不写日志：瞄准闭环每 150ms 采样一次，逐帧日志会淹没有效信息。
     pub(crate) fn detect_mining_observation(
         &self,
@@ -609,7 +470,6 @@ const TALENT_MIN_OCR_CONFIDENCE: f32 = 0.9;
 /// the floor above 0.9 rejected perfectly usable `90/90` reads whose single-glyph score
 /// dipped to ~0.88, which made the 10-sample window fail.
 const CHARACTER_ATTRIBUTE_MIN_OCR_CONFIDENCE: f32 = 0.5;
-const REWARD_COUNT_MIN_OCR_CONFIDENCE: f32 = 0.9;
 
 pub(super) fn weapon_roi_to_normalized(roi: WeaponPixelRoi, width: u32, height: u32) -> NormalizedRoi {
     let x0 = roi.x as f32 / width as f32;
@@ -769,26 +629,6 @@ pub(super) fn character_attribute_details_from_hits(hits: &[OcrHit]) -> Option<C
         return None;
     }
     parse_character_level_pair(&join_ocr_hits(hits))
-}
-
-pub(super) fn reward_count_from_ocr(result: &OcrResult, prepared: &RewardCountPreparationView) -> Option<u32> {
-    if result.regions.len() != 1
-        || result.regions.iter().any(|region| {
-            !region.score.is_finite() || region.score < REWARD_COUNT_MIN_OCR_CONFIDENCE
-        })
-    {
-        return None;
-    }
-    let bounds = prepared.foreground_bounds?;
-    let aspect = f64::from(bounds.width) / f64::from(bounds.height.max(1));
-    let parsed = parse_reward_count(&result.text);
-    if prepared.component_count == 1 && aspect <= 0.45 && parsed != Some(1) {
-        return Some(1);
-    }
-    if prepared.component_count == 1 && parsed == Some(1) && aspect >= 0.65 {
-        return Some(7);
-    }
-    parsed
 }
 
 pub(super) fn fishing_bite_roi(width: u32, height: u32) -> NormalizedRoi {

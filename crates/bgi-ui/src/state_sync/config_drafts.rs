@@ -424,7 +424,6 @@ pub(super) fn hydrate_config_drafts(w: &AppWindow, cfg: &CoreConfig, prev: Optio
         w.global::<CaptureStore>().set_capture_mode_idx(match cfg.capture_mode {
             CaptureMode::BitBlt => 0,
             CaptureMode::Wgc => 1,
-            CaptureMode::DwmSharedSurface => 2,
         });
     });
     sync_field!(
@@ -498,30 +497,6 @@ pub(super) fn hydrate_config_drafts(w: &AppWindow, cfg: &CoreConfig, prev: Optio
                 .set_debug_save_waypoint_screenshots(cfg.debug_save_waypoint_screenshots);
         }
     );
-
-    sync_field!(prev, |p: &CoreConfig| p.task_limits != cfg.task_limits, {
-        w.global::<SettingsStore>().set_limit_reward_clicks(SharedString::from(
-            cfg.task_limits.reward_claim_max_clicks.to_string(),
-        ));
-        w.global::<SettingsStore>().set_limit_reward_timeout(SharedString::from(
-            cfg.task_limits.reward_claim_timeout_ms.to_string(),
-        ));
-        w.global::<SettingsStore>().set_limit_chest_timeout(SharedString::from(
-            cfg.task_limits.auto_open_chest_timeout_ms.to_string(),
-        ));
-        w.global::<SettingsStore>().set_limit_wood_timeout(SharedString::from(
-            cfg.task_limits.auto_wood_total_timeout_ms.to_string(),
-        ));
-        w.set_limit_fishing_timeout(SharedString::from(
-            cfg.task_limits.fishing_total_timeout_ms.to_string(),
-        ));
-        w.global::<SettingsStore>().set_limit_mining_timeout(SharedString::from(
-            cfg.task_limits.mining_total_timeout_ms.to_string(),
-        ));
-        w.global::<SettingsStore>().set_limit_mining_shots(SharedString::from(
-            cfg.task_limits.mining_max_shots.to_string(),
-        ));
-    });
 
     sync_field!(prev, |p: &CoreConfig| p.notification != cfg.notification, {
         let n = &cfg.notification;

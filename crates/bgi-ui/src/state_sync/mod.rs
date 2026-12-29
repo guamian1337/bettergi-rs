@@ -33,7 +33,7 @@ pub(crate) use lists::{
     sync_paths_to_window, sync_script_groups_to_window, JsFilterKey, PathsFilterKey,
     ScriptGroupsKey,
 };
-pub(crate) use logs::{sync_logs_to_window, sync_raw_keys_to_window, LogFilterKey, LogsFilterKey};
+pub(crate) use logs::{sync_logs_to_window, LogFilterKey, LogsFilterKey};
 pub(crate) use repo_model::{
     repo_entry_matches_dir_key, sync_repo_entries_to_window, RepoEntriesMeta, RepoFilterKey,
     RepoFilteredModel, RepoSubMeta,
@@ -502,14 +502,6 @@ pub(crate) fn parse_hotkey_action(id: &str) -> Option<HotkeyAction> {
         "TogglePreview" => Some(HotkeyAction::TogglePreview),
         "TestPing" => Some(HotkeyAction::TestPing),
         _ => None,
-    }
-}
-
-pub(super) fn avg_ms(total: f32, samples: u64) -> f32 {
-    if samples == 0 {
-        0.0
-    } else {
-        total / samples as f32
     }
 }
 

@@ -4,12 +4,8 @@ use std::rc::Rc;
 use bgi_control::{LogEntry, LogLevel};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::{AppWindow, HomeStore, LogItem, LogsStore, UiState, CaptureStore};
+use crate::{AppWindow, HomeStore, LogItem, LogsStore, UiState};
 use super::{matches_all_tokens, to_log_item};
-
-pub(super) fn should_sync_raw_keys(force: bool, last_ver: u64, current_ver: u64) -> bool {
-    force || last_ver != current_ver
-}
 
 pub(super) fn can_append_logs(
     force: bool,
@@ -186,20 +182,6 @@ pub(crate) fn sync_logs_to_window(w: &AppWindow, st: &mut UiState, force: bool) 
     );
 }
 
-pub(crate) fn sync_raw_keys_to_window(w: &AppWindow, st: &mut UiState, force: bool) {
-    if !should_sync_raw_keys(force, st.last_raw_keys_ver, st.raw_keys_ver) {
-        return;
-    }
-    st.last_raw_keys_ver = st.raw_keys_ver;
-    let keys: Vec<SharedString> = st
-        .raw_keys
-        .iter()
-        .rev()
-        .map(|s| SharedString::from(s.as_str()))
-        .collect();
-    w.global::<CaptureStore>().set_raw_key_history(ModelRc::from(Rc::new(VecModel::from(keys))));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,14 +198,6 @@ mod tests {
             task_id: None,
             trace_id: None,
         }
-    }
-
-    #[test]
-    fn raw_keys_dirty_check_skips_unchanged_and_triggers_on_bump_or_force() {
-        assert!(!should_sync_raw_keys(false, 5, 5));
-        assert!(should_sync_raw_keys(false, 5, 6));
-        assert!(should_sync_raw_keys(false, 6, 5));
-        assert!(should_sync_raw_keys(true, 5, 5));
     }
 
     #[test]

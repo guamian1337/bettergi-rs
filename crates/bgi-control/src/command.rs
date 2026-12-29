@@ -4,7 +4,7 @@ use tokio::sync::oneshot;
 use crate::config::*;
 use crate::hotkey::{HotkeyAction, HotkeyBinding};
 use crate::snapshot::BatchScriptGroupProject;
-use crate::task::{CaptureMode, TaskLimitsConfig};
+use crate::task::CaptureMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogLevel {
@@ -136,7 +136,6 @@ pub enum CoreCommand {
     SetAutoCookIntervalMs(u64),
     SetAutoCookStopOnRecover(bool),
     SetAutoCookTimeoutMs(u64),
-    SetTaskLimits(TaskLimitsConfig),
     SetAssetsDir(String),
     SetPreferredProcess(String),
     SetRestoreFocusOnLost(bool),
@@ -149,21 +148,12 @@ pub enum CoreCommand {
     SelectPath {
         file_path: String,
     },
-    ProbeMiniMapCv,
-    ProbeBigMapSift,
-    ProbeOcrScreen,
     ProbeWeaponDetails,
     ProbeTalentDetails,
     ProbeCharacterAttributes,
-    ProbeRewardResultCards,
-    ProbeExpeditionStatus,
-    ProbeMining,
     StartMining,
     BeginHotkeyCapture(Option<HotkeyAction>),
     UpdateHotkey(HotkeyBinding),
-    TestInputKey {
-        vk: u16,
-    },
     StartBasicPathing,
     StartAutoCook,
     ClaimCurrentPageRewards,

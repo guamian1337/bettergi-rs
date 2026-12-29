@@ -20,7 +20,6 @@ use tokio::sync::oneshot;
 
 const MAX_LOGS: usize = MAX_LOG_HISTORY;
 const MAX_EVENTS_PER_TICK: usize = 64;
-const MAX_RAW_KEY_HISTORY: usize = 32;
 const TOAST_TTL_NORMAL: Duration = Duration::from_secs(3);
 const TOAST_TTL_ACTION: Duration = Duration::from_secs(6);
 const TOAST_TTL_ERROR: Duration = Duration::from_secs(7);
@@ -254,9 +253,6 @@ pub(crate) struct UiState {
     pub logs: VecDeque<LogEntry>,
     pub logs_hydrated: bool,
     pub last_log_seq: u64,
-    pub raw_keys: VecDeque<String>,
-    pub raw_keys_ver: u64,
-    pub last_raw_keys_ver: u64,
     pub pending_replies: Vec<PendingReply>,
     pub status_toast: Option<StatusToast>,
     pub capturer_starting: bool,
@@ -315,9 +311,6 @@ impl UiState {
             logs: VecDeque::with_capacity(MAX_LOGS),
             logs_hydrated: false,
             last_log_seq: 0,
-            raw_keys: VecDeque::with_capacity(MAX_RAW_KEY_HISTORY),
-            raw_keys_ver: 0,
-            last_raw_keys_ver: u64::MAX,
             pending_replies: Vec::new(),
             status_toast: None,
             capturer_starting: false,
@@ -618,20 +611,7 @@ impl UiState {
                 CoreEvent::HotkeyTriggered { action, combo } => {
                     self.set_toast(format!("已触发快捷键「{combo}」：{}", action.label()), false);
                 }
-                CoreEvent::RawKeyObserved {
-                    vk,
-                    pressed,
-                    combo,
-                    ..
-                } => {
-                    let state_str = if pressed { "按下" } else { "松开" };
-                    let line = format!("{combo}（VK 0x{vk:02X}）{state_str}");
-                    if self.raw_keys.len() >= MAX_RAW_KEY_HISTORY {
-                        self.raw_keys.pop_front();
-                    }
-                    self.raw_keys.push_back(line);
-                    self.raw_keys_ver = self.raw_keys_ver.wrapping_add(1);
-                }
+                CoreEvent::RawKeyObserved { .. } => {}
             }
         }
         let dropped = self.client.dropped_event_count();
@@ -758,7 +738,6 @@ impl BgiSlintController {
 
         if events_changed || force {
             state_sync::sync_logs_to_window(window, &mut st, force);
-            state_sync::sync_raw_keys_to_window(window, &mut st, force);
         }
 
         let repo_debounce_due = st
@@ -808,8 +787,7 @@ impl BgiSlintController {
         }
 
         let preview_visible = window.global::<ShellStore>().get_pip_active()
-            || (window.get_active_tab() == NavTab::Capture.index()
-                && window.get_capture_sub_tab() == 0);
+            || window.get_active_tab() == NavTab::Capture.index();
         st.client.set_preview_consumer_active(preview_visible);
 
         if preview_visible
@@ -869,7 +847,6 @@ impl BgiSlintController {
         match tab {
             NavTab::Triggers => window.set_triggers_sub_tab(sub_tab as i32),
             NavTab::Tasks => window.set_tasks_sub_tab(sub_tab as i32),
-            NavTab::Capture => window.set_capture_sub_tab(sub_tab as i32),
             NavTab::Settings => window.set_settings_sub_tab(sub_tab as i32),
             _ => {}
         }

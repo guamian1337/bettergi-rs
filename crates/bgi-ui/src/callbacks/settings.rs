@@ -1,11 +1,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use bgi_control::{CoreCommand, NotificationConfig, TaskLimitsConfig};
+use bgi_control::{CoreCommand, NotificationConfig};
 use slint::ComponentHandle;
 
 use crate::{AppWindow, UiState, SettingsStore};
-use super::{parse_i32, parse_u64, parse_u8, parse_usize};
+use super::parse_i32;
 
 
 pub(super) fn wire_settings(
@@ -99,24 +99,6 @@ pub(super) fn wire_settings(
             let mut st = super::try_borrow_state!(st, "settings.open_traces_dir");
             st
                 .send_cmd("打开诊断目录", CoreCommand::OpenTracesDir);
-        });
-    }
-    {
-        let st = state.clone();
-        let w_weak = window.as_weak();
-        window.global::<SettingsStore>().on_save_task_limits(move || {
-            if let Some(w) = w_weak.upgrade() {
-                let mut st = super::try_borrow_state!(st, "settings.save_task_limits");
-                let mut lim: TaskLimitsConfig = st.last_snapshot.config.task_limits.clone();
-                lim.reward_claim_max_clicks = parse_usize(&w.global::<SettingsStore>().get_limit_reward_clicks(), 30);
-                lim.reward_claim_timeout_ms = parse_u64(&w.global::<SettingsStore>().get_limit_reward_timeout(), 30_000);
-                lim.auto_open_chest_timeout_ms = parse_u64(&w.global::<SettingsStore>().get_limit_chest_timeout(), 60_000);
-                lim.auto_wood_total_timeout_ms = parse_u64(&w.global::<SettingsStore>().get_limit_wood_timeout(), 120_000);
-                lim.fishing_total_timeout_ms = parse_u64(&w.get_limit_fishing_timeout(), 300_000);
-                lim.mining_total_timeout_ms = parse_u64(&w.global::<SettingsStore>().get_limit_mining_timeout(), 180_000);
-                lim.mining_max_shots = parse_u8(&w.global::<SettingsStore>().get_limit_mining_shots(), 3);
-                st.send_cmd_silent("保存任务超时与上限", CoreCommand::SetTaskLimits(lim));
-            }
         });
     }
     {

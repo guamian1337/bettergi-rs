@@ -1,7 +1,7 @@
 //! 单一所有权抓图服务（Single-Owner Capture Service）。
 //!
 //! 设计目标：
-//! 1. 由唯一的后台 OS 线程 `bgi-capture-owner` 独占 `CapturerBackend`（WGC / BitBlt / DwmShared），
+//! 1. 由唯一的后台 OS 线程 `bgi-capture-owner` 独占 `CapturerBackend`（WGC / BitBlt），
 //!    彻底消除跨线程 `Mutex<ActiveCapturer>`、`try_lock()` 丢帧与多方掏空 WGC `mailbox`。
 //! 2. 所有帧均携带真实抵达时间（WGC `FrameArrived` 时间戳）与 `frame_ts`（`SystemRelativeTime`）
 //!    以及严格单调的 `seq`。

@@ -17,7 +17,6 @@ pub mod lease;
 pub mod mining;
 pub mod one_key_expedition;
 pub mod reward_claim;
-pub mod reward_result_recognition;
 pub mod scheduler;
 pub mod talent_recognition;
 pub mod trigger;
@@ -88,12 +87,6 @@ pub use one_key_expedition::{
 pub use reward_claim::{
     MAX_CLICKS_PER_RUN, MAX_EMPTY_SCANS, RewardCandidate, RewardClaimAction, RewardClaimConfig,
     RewardClaimController, RewardClaimFinish, RewardClaimMode, RewardKind,
-};
-pub use reward_result_recognition::{
-    REWARD_RESULT_MAX_ATTEMPTS, REWARD_RESULT_REQUIRED_STABLE_SAMPLES, RewardCardObservation,
-    RewardCardRect, RewardIdentity, RewardPageMerge, RewardPageMergeError, RewardPageObservation,
-    RewardResultRecognitionStability, RewardResultRecognitionState, merge_reward_pages,
-    parse_reward_count, summarize_reward_cards,
 };
 pub use scheduler::{
     FrameScheduler, FrameTicket, PipelineMetrics, PipelineStage, SchedulerStats, SubmitError,

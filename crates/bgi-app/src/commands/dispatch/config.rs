@@ -229,12 +229,6 @@ pub(super) async fn try_handle(
             snapshot.config.auto_cook_timeout_ms = timeout_ms;
             Ok(())
         }
-        CoreCommand::SetTaskLimits(limits) => {
-            ensure_task_inactive(snapshot)?;
-            limits.validate()?;
-            snapshot.config.task_limits = limits;
-            Ok(())
-        }
         CoreCommand::SetFishingDryRun(enabled) => {
             ensure_task_inactive(snapshot)?;
             snapshot.config.fishing_dry_run = enabled;
@@ -496,18 +490,6 @@ pub(super) async fn try_handle(
                 hub.set_bindings(snapshot.config.hotkeys.clone());
             }
             core.emit_log(LogLevel::Info, "Hotkey", "已恢复全部热键默认绑定");
-            Ok(())
-        }
-        CoreCommand::TestInputKey { vk } => {
-            ensure_task_inactive(snapshot)?;
-            tokio::task::spawn_blocking(move || bgi_input::key_tap(vk, 25))
-                .await
-                .map_err(|e| e.to_string())?;
-            core.emit_log(
-                LogLevel::Info,
-                "Input",
-                format!("已通过 SendInput 发送测试按键 {}", bgi_control::vk_name(vk)),
-            );
             Ok(())
         }
         CoreCommand::SetMacroConfig(cfg) => {

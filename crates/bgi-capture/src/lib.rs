@@ -1,5 +1,4 @@
 pub mod bitblt;
-pub mod dwm_shared;
 pub mod frame_view;
 pub mod gpu_bgr;
 pub mod pool;
@@ -17,7 +16,6 @@ use thiserror::Error;
 use tokio::sync::watch;
 
 pub use bitblt::BitBltCapturer;
-pub use dwm_shared::DwmSharedCapturer;
 pub use frame_view::{FrameView, RoiPatch, RoiRect};
 pub use pool::{FrameBufferPool, PooledBuffer};
 pub use replay::{
@@ -229,7 +227,6 @@ pub enum CaptureError {
 pub enum CapturerBackend {
     BitBlt(BitBltCapturer),
     Wgc(WgcCapturer),
-    DwmShared(DwmSharedCapturer),
 }
 
 impl CapturerBackend {
@@ -241,7 +238,6 @@ impl CapturerBackend {
         match mode {
             CaptureMode::BitBlt => Ok(Self::BitBlt(BitBltCapturer::new(hwnd)?)),
             CaptureMode::Wgc => Ok(Self::Wgc(WgcCapturer::new(hwnd, min_update_interval_ms)?)),
-            CaptureMode::DwmSharedSurface => Ok(Self::DwmShared(DwmSharedCapturer::new(hwnd)?)),
         }
     }
 
@@ -258,11 +254,11 @@ impl CapturerBackend {
     }
 
     /// Returns a `tokio::sync::watch` receiver notified on every WGC `FrameArrived`.
-    /// Returns `None` for polling-only backends (`BitBlt` / `DwmShared`).
+    /// Returns `None` for polling-only backends (`BitBlt`).
     pub fn subscribe_frame_arrived(&self) -> Option<watch::Receiver<u64>> {
         match self {
             Self::Wgc(wgc) => Some(wgc.subscribe_frame_arrived()),
-            Self::BitBlt(_) | Self::DwmShared(_) => None,
+            Self::BitBlt(_) => None,
         }
     }
 
@@ -274,7 +270,7 @@ impl CapturerBackend {
     ) -> Result<bool, CaptureError> {
         match self {
             Self::Wgc(wgc) => wgc.wait_arrival_after(action_at, settle, timeout),
-            Self::BitBlt(_) | Self::DwmShared(_) => {
+            Self::BitBlt(_) => {
                 let elapsed = action_at.elapsed();
                 if elapsed < settle {
                     std::thread::sleep(settle - elapsed);
@@ -287,7 +283,7 @@ impl CapturerBackend {
     pub fn needs_reopen_for_interval(&self, min_update_interval_ms: u32) -> bool {
         match self {
             Self::Wgc(wgc) => wgc.needs_reopen_for_interval(min_update_interval_ms),
-            Self::BitBlt(_) | Self::DwmShared(_) => false,
+            Self::BitBlt(_) => false,
         }
     }
 
@@ -295,7 +291,6 @@ impl CapturerBackend {
         match self {
             Self::BitBlt(_) => None,
             Self::Wgc(wgc) => Some(wgc.diagnostics_summary()),
-            Self::DwmShared(d) => Some(d.diagnostics_summary()),
         }
     }
 
@@ -334,18 +329,6 @@ impl CapturerBackend {
                     captured_at,
                 })
             }
-            Self::DwmShared(d) => {
-                let (width, height, data) = d.capture_bgr(pool)?;
-                Ok(CapturedFrame {
-                    width,
-                    height,
-                    format: PixelFormat::Bgr24,
-                    data,
-                    reused: false,
-                    frame_ts: 0,
-                    captured_at: Instant::now(),
-                })
-            }
         }
     }
 
@@ -370,21 +353,6 @@ impl CapturerBackend {
                         width,
                         height,
                         PixelFormat::Bgra32,
-                        data,
-                    )),
-                    false,
-                ))
-            }
-            Self::DwmShared(d) => {
-                let (width, height, data) = d.capture_bgr(pool)?;
-                Ok((
-                    Arc::new(FrameView::from_full_frame_at(
-                        next_seq,
-                        0,
-                        Instant::now(),
-                        width,
-                        height,
-                        PixelFormat::Bgr24,
                         data,
                     )),
                     false,
@@ -415,18 +383,6 @@ impl CapturerBackend {
                     captured_at,
                 })
             }
-            Self::DwmShared(d) => {
-                let (rw, rh, data) = d.capture_bgr_roi(pool, x, y, width, height)?;
-                Ok(CapturedFrame {
-                    width: rw,
-                    height: rh,
-                    format: PixelFormat::Bgr24,
-                    data,
-                    reused: false,
-                    frame_ts: 0,
-                    captured_at: Instant::now(),
-                })
-            }
             Self::BitBlt(c) => {
                 let (rw, rh, data) = c.capture_roi(pool, x, y, width, height)?;
                 Ok(CapturedFrame {
@@ -450,17 +406,6 @@ impl CapturerBackend {
         match self {
             Self::Wgc(c) => c.capture_bgr_rois(pool, rois),
             Self::BitBlt(c) => c.capture_rois(pool, rois),
-            Self::DwmShared(d) => {
-                let (width, height, data) = d.capture_bgr(pool)?;
-                Ok(FrameView::from_full_frame(
-                    0,
-                    0,
-                    width,
-                    height,
-                    PixelFormat::Bgr24,
-                    data,
-                ))
-            }
         }
     }
 }

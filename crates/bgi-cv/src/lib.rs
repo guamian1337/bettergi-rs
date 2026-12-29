@@ -11,7 +11,6 @@ pub mod image;
 pub mod matchers;
 pub mod orientation;
 pub mod quick_triggers;
-pub mod reward_cards;
 pub mod reward_templates;
 pub mod sift_map;
 pub mod sparse_tile;

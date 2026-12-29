@@ -790,11 +790,9 @@ fn render_all_screens_with_real_data() {
     controller.set_tab(&app, NavTab::Pathing, 0);
     render_and_save(&app, &sw_win, w, h, &out_dir, "07_pathing_dark.png");
 
-    // 8. Capture (both subtabs)
+    // 8. Capture
     controller.set_tab(&app, NavTab::Capture, 0);
     render_and_save(&app, &sw_win, w, h, &out_dir, "08_capture_0_preview_dark.png");
-    controller.set_tab(&app, NavTab::Capture, 1);
-    render_and_save(&app, &sw_win, w, h, &out_dir, "08_capture_1_cv_dark.png");
 
     // 9. Input
     controller.set_tab(&app, NavTab::Input, 0);
@@ -804,12 +802,11 @@ fn render_all_screens_with_real_data() {
     controller.set_tab(&app, NavTab::Logs, 0);
     render_and_save(&app, &sw_win, w, h, &out_dir, "10_logs_dark.png");
 
-    // 11. Settings (all 4 subtabs + light general)
+    // 11. Settings (all 3 subtabs + light general)
     for (sub, name) in [
         (0, "11_settings_0_general_dark.png"),
-        (1, "11_settings_1_perf_dark.png"),
-        (2, "11_settings_2_notify_dark.png"),
-        (3, "11_settings_3_about_dark.png"),
+        (1, "11_settings_1_notify_dark.png"),
+        (2, "11_settings_2_about_dark.png"),
     ] {
         controller.set_tab(&app, NavTab::Settings, sub);
         render_and_save(&app, &sw_win, w, h, &out_dir, name);

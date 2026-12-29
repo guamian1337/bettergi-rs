@@ -68,9 +68,6 @@ pub(super) fn parse_u8(s: &str, default: u8) -> u8 {
 pub(super) fn parse_i32(s: &str, default: i32) -> i32 {
     s.trim().parse().unwrap_or(default)
 }
-pub(super) fn parse_usize(s: &str, default: usize) -> usize {
-    s.trim().parse().unwrap_or(default)
-}
 pub(super) fn parse_f32(s: &str, default: f32) -> f32 {
     s.trim()
         .parse::<f32>()
@@ -161,8 +158,6 @@ mod tests {
         assert_eq!(super::parse_u8("999", 0), 0);
         assert_eq!(super::parse_i32(" -5 ", 1), -5);
         assert_eq!(super::parse_i32("", 1), 1);
-        assert_eq!(super::parse_usize(" 7 ", 0), 7);
-        assert_eq!(super::parse_usize("x", 9), 9);
         assert!((super::parse_f32(" 1.5 ", 0.0) - 1.5).abs() < f32::EPSILON);
         assert!((super::parse_f32("bad", 2.5) - 2.5).abs() < f32::EPSILON);
         assert!((super::parse_f32("NaN", 2.5) - 2.5).abs() < f32::EPSILON);

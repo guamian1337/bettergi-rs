@@ -142,7 +142,7 @@ impl MineralCluster {
 
         // `sort_by` is stable, so equal-distance boxes retain detection order,
         // matching C# `OrderBy(...).First()`. Multi-round scans choose the
-        // rightmost of the nearest two; ProbeMining always passes `false`.
+        // rightmost of the nearest two; single-round scans pass `false`.
         self.target_index = if self.prefer_right && indices.len() >= 2 {
             if self.rects[indices[1]].center().0 > self.rects[indices[0]].center().0 {
                 indices[1]
@@ -217,7 +217,7 @@ fn cluster_minerals(
 /// remain eligible. The returned observation includes frame dimensions so a
 /// resolution change cannot compare equal during stability gating.
 ///
-/// Pass `prefer_right: false` for ProbeMining's single-round scan.
+/// Pass `prefer_right: false` for a single-round scan.
 pub fn select_nearest_mining_target(
     rects: &[MiningRect],
     frame_width: u32,

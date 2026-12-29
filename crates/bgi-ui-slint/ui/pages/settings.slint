@@ -2,80 +2,6 @@ import { Theme } from "../theme.slint";
 import { SettingsStore } from "../stores.slint";
 import { BgiButton, ButtonVariant, BgiCard, BgiCollapsibleCard, BgiToggleRow, BgiInputRow, BgiSubTab, BgiSubTabBar, BgiBadge } from "../components.slint";
 
-component PresetCard inherits Rectangle {
-    in property <string> title;
-    in property <string> subtitle;
-    in property <bool> active: false;
-    callback clicked();
-
-    horizontal-stretch: 1;
-    min-width: 0px;
-    border-radius: Theme.radius-block;
-    background: root.active ? Theme.soft-blue : (touch.has-hover ? Theme.bg-hover : Theme.bg-card-alt);
-    border-width: card-focus.has-focus ? 1.5px : 1px;
-    border-color: card-focus.has-focus ? Theme.accent-sky :
-                  root.active ? Theme.accent-blue :
-                  (touch.has-hover ? Theme.border-strong : Theme.border-subtle);
-    accessible-role: button;
-    accessible-label: root.title;
-    accessible-checked: root.active;
-
-    card-focus := FocusScope {
-        key-pressed(ev) => {
-            if ev.text == Key.Return || ev.text == Key.Space || ev.text == " " {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
-
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-
-    VerticalLayout {
-        padding-left: 12px;
-        padding-right: 10px;
-        padding-top: 9px;
-        padding-bottom: 9px;
-        spacing: 4px;
-
-        HorizontalLayout {
-            spacing: 6px;
-            Text {
-                horizontal-stretch: 1;
-                min-width: 0px;
-                text: root.title;
-                font-size: Theme.font-ui;
-                font-weight: 600;
-                color: root.active ? Theme.text-sky : Theme.text-primary;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    width: 8px;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: root.active ? Theme.accent-blue : transparent;
-                    border-width: root.active ? 0px : 1px;
-                    border-color: Theme.border-strong;
-                }
-            }
-        }
-
-        Text {
-            text: root.subtitle;
-            font-size: Theme.font-caption;
-            color: root.active ? Theme.text-secondary : Theme.text-muted;
-            wrap: word-wrap;
-        }
-    }
-}
-
 component SettingSegmentRow inherits Rectangle {
     in property <string> title;
     in property <string> description: "";
@@ -241,49 +167,12 @@ component NotifyChannelCard inherits Rectangle {
 }
 
 export component SettingsPage inherits VerticalLayout {
-    in-out property <int> sub-tab: 0; // 0=常规设置, 1=性能与超时, 2=消息通知, 3=关于
+    in-out property <int> sub-tab: 0; // 0=常规设置, 1=消息通知, 2=关于
     in-out property <bool> dark-theme: true;
-    in-out property <string> limit-fishing-timeout;
 
     callback toggle-theme(bool);
 
     private property <length> content-max-width: min(root.width - 28px, 840px);
-    private property <bool> engine-preset-daily:
-        SettingsStore.ui-render-mode-idx == 0
-        && SettingsStore.wgc-readback-mode-idx == 1
-        && SettingsStore.opencv-threads-idx == 2;
-    private property <bool> engine-preset-multibox:
-        SettingsStore.ui-render-mode-idx == 1
-        && SettingsStore.wgc-readback-mode-idx == 0
-        && SettingsStore.opencv-threads-idx == 1;
-    private property <bool> engine-preset-perf:
-        SettingsStore.ui-render-mode-idx == 0
-        && SettingsStore.wgc-readback-mode-idx == 2
-        && SettingsStore.opencv-threads-idx == 0;
-    private property <bool> limit-preset-default:
-        SettingsStore.limit-reward-clicks == "30"
-        && SettingsStore.limit-reward-timeout == "30000"
-        && SettingsStore.limit-chest-timeout == "60000"
-        && SettingsStore.limit-wood-timeout == "120000"
-        && root.limit-fishing-timeout == "300000"
-        && SettingsStore.limit-mining-timeout == "180000"
-        && SettingsStore.limit-mining-shots == "3";
-    private property <bool> limit-preset-relaxed:
-        SettingsStore.limit-reward-clicks == "40"
-        && SettingsStore.limit-reward-timeout == "45000"
-        && SettingsStore.limit-chest-timeout == "90000"
-        && SettingsStore.limit-wood-timeout == "180000"
-        && root.limit-fishing-timeout == "450000"
-        && SettingsStore.limit-mining-timeout == "270000"
-        && SettingsStore.limit-mining-shots == "4";
-    private property <bool> limit-preset-fast:
-        SettingsStore.limit-reward-clicks == "20"
-        && SettingsStore.limit-reward-timeout == "21000"
-        && SettingsStore.limit-chest-timeout == "42000"
-        && SettingsStore.limit-wood-timeout == "84000"
-        && root.limit-fishing-timeout == "210000"
-        && SettingsStore.limit-mining-timeout == "126000"
-        && SettingsStore.limit-mining-shots == "2";
 
     padding: 14px;
     spacing: 10px;
@@ -293,7 +182,7 @@ export component SettingsPage inherits VerticalLayout {
         HorizontalLayout {
             width: root.content-max-width;
             BgiSubTabBar {
-                for label[idx] in ["常规设置", "性能与超时", "消息通知", "关于"] : BgiSubTab {
+                for label[idx] in ["常规设置", "消息通知", "关于"] : BgiSubTab {
                     label: label;
                     active: root.sub-tab == idx;
                     clicked => { root.sub-tab = idx; }
@@ -474,110 +363,7 @@ export component SettingsPage inherits VerticalLayout {
                     BgiCard {
                         accessible-role: groupbox;
                         accessible-label: "渲染、抓屏与识别引擎";
-                        VerticalLayout {
-                            spacing: 2px;
-                            HorizontalLayout {
-                                spacing: 8px;
-                                Text {
-                                    text: "渲染、抓屏与识别引擎";
-                                    font-size: Theme.font-title;
-                                    font-weight: 600;
-                                    color: Theme.text-primary;
-                                    vertical-alignment: center;
-                                    min-width: 0px;
-                                    overflow: elide;
-                                }
-                                if !root.engine-preset-daily && !root.engine-preset-multibox && !root.engine-preset-perf : BgiBadge {
-                                    label: "自定义组合";
-                                    text-color: Theme.text-secondary;
-                                    bg-color: Theme.bg-card-alt;
-                                    bordered: true;
-                                    y: (parent.height - self.height) / 2;
-                                }
-                                Rectangle { horizontal-stretch: 1; }
-                            }
-                            Text {
-                                text: "先选一套场景预设，也可以在下方按需微调单项策略。";
-                                font-size: Theme.font-body;
-                                color: Theme.text-muted;
-                                wrap: word-wrap;
-                            }
-                        }
-
-                        if root.width >= 660px : HorizontalLayout {
-                            spacing: 8px;
-                            PresetCard {
-                                title: "日常推荐";
-                                subtitle: "自动渲染 · 低延迟同步 · 2 线程";
-                                active: root.engine-preset-daily;
-                                clicked => {
-                                    SettingsStore.ui-render-mode-idx = 0;
-                                    SettingsStore.wgc-readback-mode-idx = 1;
-                                    SettingsStore.opencv-threads-idx = 2;
-                                    SettingsStore.save-general-settings();
-                                }
-                            }
-                            PresetCard {
-                                title: "多开 / 远程桌面";
-                                subtitle: "纯 CPU · 自动缓冲 · 1 线程";
-                                active: root.engine-preset-multibox;
-                                clicked => {
-                                    SettingsStore.ui-render-mode-idx = 1;
-                                    SettingsStore.wgc-readback-mode-idx = 0;
-                                    SettingsStore.opencv-threads-idx = 1;
-                                    SettingsStore.save-general-settings();
-                                }
-                            }
-                            PresetCard {
-                                title: "本地高性能";
-                                subtitle: "自动渲染 · 双缓冲高帧 · 自动线程";
-                                active: root.engine-preset-perf;
-                                clicked => {
-                                    SettingsStore.ui-render-mode-idx = 0;
-                                    SettingsStore.wgc-readback-mode-idx = 2;
-                                    SettingsStore.opencv-threads-idx = 0;
-                                    SettingsStore.save-general-settings();
-                                }
-                            }
-                        }
-                        if root.width < 660px : VerticalLayout {
-                            spacing: 8px;
-                            PresetCard {
-                                title: "日常推荐";
-                                subtitle: "自动渲染 · 低延迟同步 · 2 线程";
-                                active: root.engine-preset-daily;
-                                clicked => {
-                                    SettingsStore.ui-render-mode-idx = 0;
-                                    SettingsStore.wgc-readback-mode-idx = 1;
-                                    SettingsStore.opencv-threads-idx = 2;
-                                    SettingsStore.save-general-settings();
-                                }
-                            }
-                            PresetCard {
-                                title: "多开 / 远程桌面";
-                                subtitle: "纯 CPU · 自动缓冲 · 1 线程";
-                                active: root.engine-preset-multibox;
-                                clicked => {
-                                    SettingsStore.ui-render-mode-idx = 1;
-                                    SettingsStore.wgc-readback-mode-idx = 0;
-                                    SettingsStore.opencv-threads-idx = 1;
-                                    SettingsStore.save-general-settings();
-                                }
-                            }
-                            PresetCard {
-                                title: "本地高性能";
-                                subtitle: "自动渲染 · 双缓冲高帧 · 自动线程";
-                                active: root.engine-preset-perf;
-                                clicked => {
-                                    SettingsStore.ui-render-mode-idx = 0;
-                                    SettingsStore.wgc-readback-mode-idx = 2;
-                                    SettingsStore.opencv-threads-idx = 0;
-                                    SettingsStore.save-general-settings();
-                                }
-                            }
-                        }
-
-                        Rectangle { height: 1px; background: Theme.border-divider; }
+                        title: "渲染、抓屏与识别引擎";
 
                         SettingSegmentRow {
                             stacked: root.width < 600px;
@@ -660,203 +446,8 @@ export component SettingsPage inherits VerticalLayout {
                     }
                 }
 
-                // Tab 1: 性能与超时
+                // Tab 1: 消息通知
                 if root.sub-tab == 1 : VerticalLayout {
-                    spacing: 10px;
-                    BgiCard {
-                        accessible-role: groupbox;
-                        accessible-label: "任务超时与安全上限";
-                        VerticalLayout {
-                            spacing: 2px;
-                            HorizontalLayout {
-                                spacing: 8px;
-                                Text {
-                                    text: "任务超时与安全上限";
-                                    font-size: Theme.font-title;
-                                    font-weight: 600;
-                                    color: Theme.text-primary;
-                                    vertical-alignment: center;
-                                    min-width: 0px;
-                                    overflow: elide;
-                                }
-                                if !root.limit-preset-default && !root.limit-preset-relaxed && !root.limit-preset-fast : BgiBadge {
-                                    label: "自定义";
-                                    text-color: Theme.text-secondary;
-                                    bg-color: Theme.bg-card-alt;
-                                    bordered: true;
-                                    y: (parent.height - self.height) / 2;
-                                }
-                                Rectangle { horizontal-stretch: 1; }
-                            }
-                            Text {
-                                text: "输入框单位为毫秒（1000 毫秒 = 1 秒，60000 毫秒 = 60 秒），防止任务异常卡死。";
-                                font-size: Theme.font-body;
-                                color: Theme.text-muted;
-                                wrap: word-wrap;
-                            }
-                        }
-
-                        if root.width >= 640px : HorizontalLayout {
-                            spacing: 8px;
-                            PresetCard {
-                                title: "标准默认（推荐）";
-                                subtitle: "领奖 30 秒 · 开箱 60 秒 · 采矿 180 秒";
-                                active: root.limit-preset-default;
-                                clicked => {
-                                    SettingsStore.limit-reward-clicks = "30";
-                                    SettingsStore.limit-reward-timeout = "30000";
-                                    SettingsStore.limit-chest-timeout = "60000";
-                                    SettingsStore.limit-wood-timeout = "120000";
-                                    root.limit-fishing-timeout = "300000";
-                                    SettingsStore.limit-mining-timeout = "180000";
-                                    SettingsStore.limit-mining-shots = "3";
-                                    SettingsStore.save-task-limits();
-                                }
-                            }
-                            PresetCard {
-                                title: "宽松 / 低配防误停";
-                                subtitle: "领奖 45 秒 · 开箱 90 秒 · 采矿 270 秒";
-                                active: root.limit-preset-relaxed;
-                                clicked => {
-                                    SettingsStore.limit-reward-clicks = "40";
-                                    SettingsStore.limit-reward-timeout = "45000";
-                                    SettingsStore.limit-chest-timeout = "90000";
-                                    SettingsStore.limit-wood-timeout = "180000";
-                                    root.limit-fishing-timeout = "450000";
-                                    SettingsStore.limit-mining-timeout = "270000";
-                                    SettingsStore.limit-mining-shots = "4";
-                                    SettingsStore.save-task-limits();
-                                }
-                            }
-                            PresetCard {
-                                title: "紧凑快速失败";
-                                subtitle: "领奖 21 秒 · 开箱 42 秒 · 采矿 126 秒";
-                                active: root.limit-preset-fast;
-                                clicked => {
-                                    SettingsStore.limit-reward-clicks = "20";
-                                    SettingsStore.limit-reward-timeout = "21000";
-                                    SettingsStore.limit-chest-timeout = "42000";
-                                    SettingsStore.limit-wood-timeout = "84000";
-                                    root.limit-fishing-timeout = "210000";
-                                    SettingsStore.limit-mining-timeout = "126000";
-                                    SettingsStore.limit-mining-shots = "2";
-                                    SettingsStore.save-task-limits();
-                                }
-                            }
-                        }
-                        if root.width < 640px : VerticalLayout {
-                            spacing: 8px;
-                            PresetCard {
-                                title: "标准默认（推荐）";
-                                subtitle: "领奖 30 秒 · 开箱 60 秒 · 采矿 180 秒";
-                                active: root.limit-preset-default;
-                                clicked => {
-                                    SettingsStore.limit-reward-clicks = "30";
-                                    SettingsStore.limit-reward-timeout = "30000";
-                                    SettingsStore.limit-chest-timeout = "60000";
-                                    SettingsStore.limit-wood-timeout = "120000";
-                                    root.limit-fishing-timeout = "300000";
-                                    SettingsStore.limit-mining-timeout = "180000";
-                                    SettingsStore.limit-mining-shots = "3";
-                                    SettingsStore.save-task-limits();
-                                }
-                            }
-                            PresetCard {
-                                title: "宽松 / 低配防误停";
-                                subtitle: "领奖 45 秒 · 开箱 90 秒 · 采矿 270 秒";
-                                active: root.limit-preset-relaxed;
-                                clicked => {
-                                    SettingsStore.limit-reward-clicks = "40";
-                                    SettingsStore.limit-reward-timeout = "45000";
-                                    SettingsStore.limit-chest-timeout = "90000";
-                                    SettingsStore.limit-wood-timeout = "180000";
-                                    root.limit-fishing-timeout = "450000";
-                                    SettingsStore.limit-mining-timeout = "270000";
-                                    SettingsStore.limit-mining-shots = "4";
-                                    SettingsStore.save-task-limits();
-                                }
-                            }
-                            PresetCard {
-                                title: "紧凑快速失败";
-                                subtitle: "领奖 21 秒 · 开箱 42 秒 · 采矿 126 秒";
-                                active: root.limit-preset-fast;
-                                clicked => {
-                                    SettingsStore.limit-reward-clicks = "20";
-                                    SettingsStore.limit-reward-timeout = "21000";
-                                    SettingsStore.limit-chest-timeout = "42000";
-                                    SettingsStore.limit-wood-timeout = "84000";
-                                    root.limit-fishing-timeout = "210000";
-                                    SettingsStore.limit-mining-timeout = "126000";
-                                    SettingsStore.limit-mining-shots = "2";
-                                    SettingsStore.save-task-limits();
-                                }
-                            }
-                        }
-
-                        BgiCollapsibleCard {
-                            title: "高级：自定义各项超时与上限（毫秒）";
-                            subtitle: "上方已提供三档预设，仅在需要微调单个任务超时或上限时展开。";
-                            expanded: false;
-                            if root.width >= 600px : VerticalLayout {
-                                spacing: 10px;
-                                HorizontalLayout {
-                                    spacing: 24px;
-                                    BgiInputRow { horizontal-stretch: 1; label: "领奖最大点击（次）"; label-width: 140px; text <=> SettingsStore.limit-reward-clicks; placeholder: "30"; edited(_) => { SettingsStore.save-task-limits(); } }
-                                    BgiInputRow { horizontal-stretch: 1; label: "领奖超时（毫秒）"; label-width: 140px; text <=> SettingsStore.limit-reward-timeout; placeholder: "30000"; edited(_) => { SettingsStore.save-task-limits(); } }
-                                }
-                                HorizontalLayout {
-                                    spacing: 24px;
-                                    BgiInputRow { horizontal-stretch: 1; label: "开箱超时（毫秒）"; label-width: 140px; text <=> SettingsStore.limit-chest-timeout; placeholder: "60000"; edited(_) => { SettingsStore.save-task-limits(); } }
-                                    BgiInputRow { horizontal-stretch: 1; label: "砍树超时（毫秒）"; label-width: 140px; text <=> SettingsStore.limit-wood-timeout; placeholder: "120000"; edited(_) => { SettingsStore.save-task-limits(); } }
-                                }
-                                HorizontalLayout {
-                                    spacing: 24px;
-                                    BgiInputRow { horizontal-stretch: 1; label: "钓鱼超时（毫秒）"; label-width: 140px; text <=> root.limit-fishing-timeout; placeholder: "300000"; edited(_) => { SettingsStore.save-task-limits(); } }
-                                    BgiInputRow { horizontal-stretch: 1; label: "采矿超时（毫秒）"; label-width: 140px; text <=> SettingsStore.limit-mining-timeout; placeholder: "180000"; edited(_) => { SettingsStore.save-task-limits(); } }
-                                }
-                                HorizontalLayout {
-                                    spacing: 24px;
-                                    BgiInputRow { horizontal-stretch: 1; label: "采矿最大射击（次）"; label-width: 140px; text <=> SettingsStore.limit-mining-shots; placeholder: "3"; edited(_) => { SettingsStore.save-task-limits(); } }
-                                    Rectangle { horizontal-stretch: 1; }
-                                }
-                            }
-                            if root.width < 600px : VerticalLayout {
-                                spacing: 8px;
-                                BgiInputRow { label: "领奖最大点击（次）"; label-width: 140px; text <=> SettingsStore.limit-reward-clicks; placeholder: "30"; edited(_) => { SettingsStore.save-task-limits(); } }
-                                BgiInputRow { label: "领奖超时（毫秒）"; label-width: 140px; text <=> SettingsStore.limit-reward-timeout; placeholder: "30000"; edited(_) => { SettingsStore.save-task-limits(); } }
-                                BgiInputRow { label: "开箱超时（毫秒）"; label-width: 140px; text <=> SettingsStore.limit-chest-timeout; placeholder: "60000"; edited(_) => { SettingsStore.save-task-limits(); } }
-                                BgiInputRow { label: "砍树超时（毫秒）"; label-width: 140px; text <=> SettingsStore.limit-wood-timeout; placeholder: "120000"; edited(_) => { SettingsStore.save-task-limits(); } }
-                                BgiInputRow { label: "钓鱼超时（毫秒）"; label-width: 140px; text <=> root.limit-fishing-timeout; placeholder: "300000"; edited(_) => { SettingsStore.save-task-limits(); } }
-                                BgiInputRow { label: "采矿超时（毫秒）"; label-width: 140px; text <=> SettingsStore.limit-mining-timeout; placeholder: "180000"; edited(_) => { SettingsStore.save-task-limits(); } }
-                                BgiInputRow { label: "采矿最大射击（次）"; label-width: 140px; text <=> SettingsStore.limit-mining-shots; placeholder: "3"; edited(_) => { SettingsStore.save-task-limits(); } }
-                            }
-                        }
-                    }
-
-                    BgiCollapsibleCard {
-                        title: "高级：运行耗时统计";
-                        subtitle: "用于排查帧率与调度延迟，普通玩家无需关注。";
-                        expanded: false;
-                        Rectangle {
-                            border-radius: Theme.radius-block;
-                            background: Theme.bg-card-alt;
-                            border-width: 1px;
-                            border-color: Theme.border-subtle;
-                            HorizontalLayout {
-                                padding: 10px;
-                                Text {
-                                    text: SettingsStore.runtime-metrics-summary != "" ? SettingsStore.runtime-metrics-summary : "暂无运行耗时采样。";
-                                    font-size: Theme.font-body;
-                                    color: Theme.text-secondary;
-                                    wrap: word-wrap;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Tab 2: 消息通知
-                if root.sub-tab == 2 : VerticalLayout {
                     spacing: 10px;
                     BgiCard {
                         accessible-role: groupbox;
@@ -1013,8 +604,8 @@ export component SettingsPage inherits VerticalLayout {
                     }
                 }
 
-                // Tab 3: 关于
-                if root.sub-tab == 3 : VerticalLayout {
+                // Tab 2: 关于
+                if root.sub-tab == 2 : VerticalLayout {
                     spacing: 10px;
                     BgiCard {
                         accessible-role: groupbox;

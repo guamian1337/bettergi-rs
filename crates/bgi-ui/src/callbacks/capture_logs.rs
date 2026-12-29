@@ -87,54 +87,6 @@ pub(super) fn wire_capture_logs(
     }
     {
         let st = state.clone();
-        window.global::<CaptureStore>().on_probe_minimap(move || {
-            let mut st = super::try_borrow_state!(st, "capture_logs.probe_minimap");
-            st
-                .send_cmd("小地图位置识别", CoreCommand::ProbeMiniMapCv);
-        });
-    }
-    {
-        let st = state.clone();
-        window.global::<CaptureStore>().on_probe_bigmap(move || {
-            let mut st = super::try_borrow_state!(st, "capture_logs.probe_bigmap");
-            st
-                .send_cmd("大地图定位识别", CoreCommand::ProbeBigMapSift);
-        });
-    }
-    {
-        let st = state.clone();
-        window.global::<CaptureStore>().on_probe_ocr(move || {
-            let mut st = super::try_borrow_state!(st, "capture_logs.probe_ocr");
-            st
-                .send_cmd("全屏文字识别", CoreCommand::ProbeOcrScreen);
-        });
-    }
-    {
-        let st = state.clone();
-        window.global::<CaptureStore>().on_probe_reward_cards(move || {
-            let mut st = super::try_borrow_state!(st, "capture_logs.probe_reward_cards");
-            st
-                .send_cmd("奖励结算卡片识别", CoreCommand::ProbeRewardResultCards);
-        });
-    }
-    {
-        let st = state.clone();
-        window.global::<CaptureStore>().on_probe_expedition(move || {
-            let mut st = super::try_borrow_state!(st, "capture_logs.probe_expedition");
-            st
-                .send_cmd("探索派遣状态识别", CoreCommand::ProbeExpeditionStatus);
-        });
-    }
-    {
-        let st = state.clone();
-        window.global::<CaptureStore>().on_probe_mining(move || {
-            let mut st = super::try_borrow_state!(st, "capture_logs.probe_mining");
-            st
-                .send_cmd("采矿目标检测", CoreCommand::ProbeMining);
-        });
-    }
-    {
-        let st = state.clone();
         window.global::<CaptureStore>().on_begin_hotkey_capture(move |action_id| {
             if let Some(action) = parse_hotkey_action(&action_id) {
                 let mut st = super::try_borrow_state!(st, "capture_logs.begin_hotkey_capture");
@@ -200,17 +152,6 @@ pub(super) fn wire_capture_logs(
     }
     {
         let st = state.clone();
-        window.global::<CaptureStore>().on_test_input_key(move |vk| {
-            let Some(vk) = parse_input_vk(vk) else {
-                return;
-            };
-            let mut st = super::try_borrow_state!(st, "capture_logs.test_input_key");
-            st
-                .send_cmd("模拟按键测试", CoreCommand::TestInputKey { vk });
-        });
-    }
-    {
-        let st = state.clone();
         let w_weak = window.as_weak();
         window.global::<LogsStore>().on_log_filter_changed(move || {
             if let Some(w) = w_weak.upgrade() {
@@ -266,7 +207,6 @@ pub(super) fn wire_capture_logs(
 fn capture_mode_from_idx(idx: i32) -> CaptureMode {
     match idx {
         0 => CaptureMode::BitBlt,
-        2 => CaptureMode::DwmSharedSurface,
         _ => CaptureMode::Wgc,
     }
 }
@@ -275,13 +215,9 @@ fn clamp_preview_fps(raw: &str) -> u32 {
     parse_u32(raw, 10).clamp(1, 120)
 }
 
-fn parse_input_vk(vk: i32) -> Option<u16> {
-    u16::try_from(vk).ok()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{capture_mode_from_idx, clamp_preview_fps, parse_input_vk};
+    use super::{capture_mode_from_idx, clamp_preview_fps};
     use bgi_control::CaptureMode;
 
     #[test]
@@ -293,21 +229,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_input_vk_accepts_u16_range_and_rejects_overflow() {
-        assert_eq!(parse_input_vk(-1), None);
-        assert_eq!(parse_input_vk(0), Some(0));
-        assert_eq!(parse_input_vk(0x41), Some(0x41));
-        assert_eq!(parse_input_vk(u16::MAX as i32), Some(u16::MAX));
-        assert_eq!(parse_input_vk(u16::MAX as i32 + 1), None);
-    }
-
-    #[test]
     fn capture_mode_from_idx_maps_wgc_and_fallbacks() {
         assert!(matches!(capture_mode_from_idx(1), CaptureMode::Wgc));
-        assert!(matches!(
-            capture_mode_from_idx(2),
-            CaptureMode::DwmSharedSurface
-        ));
         assert!(matches!(capture_mode_from_idx(0), CaptureMode::BitBlt));
         assert!(matches!(capture_mode_from_idx(99), CaptureMode::Wgc));
     }

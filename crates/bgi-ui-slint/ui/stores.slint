@@ -291,28 +291,18 @@ export global CaptureStore {
     in-out property <bool> frame-recording: false;
     in-out property <bool> frame-replaying: false;
     in-out property <string> record-dir-draft: "";
-    in-out property <string> cv-debug-summary: "";
-    in-out property <string> cv-ocr-text: "";
     in-out property <[HotkeyItem]> hotkeys: [];
-    in-out property <[string]> raw-key-history: [];
     callback set-capture-mode(int);
     callback set-preview-enabled(bool);
     callback set-capture-no-render(bool);
     callback set-preview-fps();
     callback toggle-frame-recording();
     callback toggle-frame-replaying();
-    callback probe-minimap();
-    callback probe-bigmap();
-    callback probe-ocr();
-    callback probe-reward-cards();
-    callback probe-expedition();
-    callback probe-mining();
     callback begin-hotkey-capture(string);
     callback cancel-hotkey-capture();
     callback reset-hotkey(string);
     callback clear-hotkey(string);
     callback reset-all-hotkeys();
-    callback test-input-key(int);
 }
 
 export global SettingsStore {
@@ -326,13 +316,6 @@ export global SettingsStore {
     in-out property <bool> enable-e-skill-classify: false;
     in-out property <bool> telemetry-jsonl-enabled: false;
     in-out property <bool> debug-save-waypoint-screenshots: false;
-    in-out property <string> runtime-metrics-summary: "";
-    in-out property <string> limit-reward-clicks: "30";
-    in-out property <string> limit-reward-timeout: "30000";
-    in-out property <string> limit-chest-timeout: "60000";
-    in-out property <string> limit-wood-timeout: "120000";
-    in-out property <string> limit-mining-timeout: "180000";
-    in-out property <string> limit-mining-shots: "3";
     in-out property <bool> notify-allow-js-http: false;
     in-out property <bool> notify-js-enabled: false;
     in-out property <bool> notify-include-task-events: true;
@@ -354,7 +337,6 @@ export global SettingsStore {
     callback toggle-debug-waypoint-screenshots(bool);
     callback open-traces-dir();
     callback export-diagnostic-bundle();
-    callback save-task-limits();
     callback save-notification-config();
     callback test-notification(string);
 }
@@ -431,7 +413,7 @@ export global ModalStore {
     callback confirm-dialog-accept();
     callback confirm-dialog-cancel();
 
-    // CommandPalette (Ctrl+K)
+    // CommandPalette
     in-out property <bool> command-palette-open: false;
     in-out property <string> command-palette-query: "";
     in-out property <int> command-palette-selected: 0;

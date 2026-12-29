@@ -1,5 +1,4 @@
 use super::*;
-use bgi_task::MiningObservation;
 
 fn hit(text: &str, x: i32, y: i32) -> bgi_pathing::OcrHit {
     bgi_pathing::OcrHit {
@@ -113,108 +112,6 @@ fn character_attribute_probe_reports_only_stable_complete_results() {
     assert!(text.contains("连续 3 次"));
     assert!(!text.contains("当前等级：90"));
     assert!(text.contains("不点击、不切换角色、不升级"));
-}
-
-#[test]
-fn reward_result_probe_displays_unknown_counts_without_guessing() {
-    let page = bgi_task::RewardPageObservation(vec![bgi_task::RewardCardObservation {
-        rect: bgi_task::RewardCardRect {
-            x: 220,
-            y: 444,
-            width: 125,
-            height: 153,
-        },
-        identity: Some(bgi_task::RewardIdentity {
-            name: "材料".into(),
-            quality_level: None,
-        }),
-        count: None,
-    }]);
-    let ready =
-        reward_result_probe_result(13, 3, RewardResultRecognitionState::Ready(page), 600.0);
-    assert_eq!(
-        ready.ocr_text.as_deref(),
-        Some("卡片数量：1\n采样次数：3\n#1：材料 × 未知")
-    );
-    let failed =
-        reward_result_probe_result(14, 10, RewardResultRecognitionState::Failed, 2000.0);
-    let text = failed.ocr_text.unwrap();
-    assert!(text.contains("绝不默认按 1 累计"));
-    assert!(text.contains("不点击、不翻页、不领取、不按 ESC"));
-}
-
-#[test]
-fn expedition_probe_reports_only_explicit_stable_icons() {
-    let ready = expedition_probe_result(
-        15,
-        3,
-        ExpeditionRecognitionState::Ready(bgi_task::ExpeditionPageState::CollectAvailable),
-        600.0,
-    );
-    assert_eq!(
-        ready.ocr_text.as_deref(),
-        Some("检测到全部领取图标\n采样次数：3")
-    );
-    let failed = expedition_probe_result(16, 10, ExpeditionRecognitionState::Failed, 2000.0);
-    let text = failed.ocr_text.unwrap();
-    assert!(text.contains("不等于“无奖励”或“零完成”"));
-    assert!(text.contains("不点击、不领取、不翻页、不按 ESC"));
-}
-
-#[test]
-fn mining_probe_distinguishes_stable_target_empty_frame_and_unknown() {
-    let target = bgi_task::MiningTarget {
-        rect: bgi_task::MiningRect {
-            x: 900,
-            y: 400,
-            width: 40,
-            height: 30,
-        },
-        center_x: 920.0,
-        center_y: 415.0,
-    };
-    let ready = mining_probe_result(
-        17,
-        3,
-        MiningRecognitionState::Ready(MiningObservation {
-            frame_width: 1920,
-            frame_height: 1080,
-            cluster_count: 1,
-            target: Some(target),
-        }),
-        750.0,
-    );
-    assert_eq!(ready.source_label, "自动采矿（三次稳定识别）");
-    let text = ready.ocr_text.unwrap();
-    assert!(text.contains("检测到矿石目标（仅识别）"));
-    assert!(text.contains("目标框：x=900, y=400, 40×30"));
-    assert!(text.contains("目标中心：(920.0, 415.0)"));
-
-    let empty = mining_probe_result(
-        18,
-        3,
-        MiningRecognitionState::Ready(MiningObservation {
-            frame_width: 1920,
-            frame_height: 1080,
-            cluster_count: 0,
-            target: None,
-        }),
-        700.0,
-    );
-    let text = empty.ocr_text.unwrap();
-    assert!(text.contains("连续 3 帧未检测到"));
-    assert!(text.contains("不保证镜头外没有矿石"));
-
-    let unknown = mining_probe_result(
-        19,
-        1,
-        MiningRecognitionState::Unknown("模型加载或推理失败，结果未知"),
-        20.0,
-    );
-    let text = unknown.ocr_text.unwrap();
-    assert!(text.contains("未知不等于无矿"));
-    assert!(text.contains("bgi_mine.onnx"));
-    assert!(text.contains("不聚焦、不移动鼠标、不点击、不切换角色、不发送按键"));
 }
 
 #[test]

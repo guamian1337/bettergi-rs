@@ -5,55 +5,6 @@ use bgi_control::{UiSnapshot, create_control_bus};
 use bgi_cv::ui_templates::UiScreens;
 
 #[test]
-fn reward_count_ocr_rejects_low_confidence_and_preserves_structural_corrections() {
-    let preparation = |width: i32, components: usize| RewardCountPreparationView {
-        normalized: bgi_cv::CvImage::empty(),
-        component_count: components,
-        foreground_bounds: Some(bgi_task::RewardCardRect {
-            x: 0,
-            y: 0,
-            width,
-            height: 20,
-        }),
-    };
-    let ocr = |text: &str, confidence: f32| OcrResult {
-        text: text.into(),
-        regions: vec![bgi_infer::OcrRegion {
-            text: text.into(),
-            score: confidence,
-            x: 0.0,
-            y: 0.0,
-            width: 20.0,
-            height: 20.0,
-        }],
-    };
-    assert_eq!(
-        reward_count_from_ocr(&ocr("１２", 0.9), &preparation(20, 2)),
-        Some(12)
-    );
-    assert_eq!(
-        reward_count_from_ocr(&ocr("12", 0.89), &preparation(20, 2)),
-        None
-    );
-    assert_eq!(
-        reward_count_from_ocr(&ocr("x1", 0.99), &preparation(8, 1)),
-        Some(1)
-    );
-    assert_eq!(
-        reward_count_from_ocr(&ocr("1", 0.99), &preparation(14, 1)),
-        Some(7)
-    );
-    assert_eq!(
-        reward_count_from_ocr(&ocr("1个", 0.99), &preparation(20, 2)),
-        None
-    );
-    assert_eq!(
-        reward_count_from_ocr(&ocr("", 0.99), &preparation(20, 2)),
-        None
-    );
-}
-
-#[test]
 fn weapon_name_catalog_resets_with_assets() {
     let (_, _, core) = create_control_bus(UiSnapshot::default());
     let services = CvOcrServices::new(PathBuf::from("."), core.log_publisher());
@@ -78,23 +29,6 @@ fn fishing_matcher_is_lazy_builtin_and_resets_with_assets() {
 
     services.set_assets_dir(PathBuf::from("."));
     assert!(services.templates.lock().unwrap().fishing_matcher.is_none());
-}
-
-#[test]
-fn expedition_matcher_is_lazy_builtin_and_never_invents_completion() {
-    let (_, _, core) = create_control_bus(UiSnapshot::default());
-    let services = CvOcrServices::new(PathBuf::from("."), core.log_publisher());
-    assert!(services.templates.lock().unwrap().expedition_matcher.is_none());
-
-    let blank = vec![0_u8; 1920 * 1080 * 3].into_boxed_slice();
-    assert!(
-        services
-            .detect_expedition_step(&blank, 1920, 1080, true)
-            .unwrap()
-            .is_none()
-    );
-    services.set_assets_dir(PathBuf::from("."));
-    assert!(services.templates.lock().unwrap().expedition_matcher.is_none());
 }
 
 #[test]

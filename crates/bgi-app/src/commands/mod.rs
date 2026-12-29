@@ -19,9 +19,8 @@ use bgi_task::{
     EXPEDITION_MAX_ATTEMPTS, ExpeditionRecognitionStability, ExpeditionRecognitionState,
     FishingConfig, MINING_MAX_ATTEMPTS, MiningRecognitionStability, MiningRecognitionState,
     ONE_KEY_EXPEDITION_TICK, OneKeyExpeditionAction, OneKeyExpeditionConfig,
-    OneKeyExpeditionController, OneKeyExpeditionTarget, REWARD_RESULT_MAX_ATTEMPTS,
-    RewardClaimAction, RewardClaimConfig, RewardClaimController, RewardClaimFinish,
-    RewardClaimMode, RewardKind, RewardResultRecognitionStability, RewardResultRecognitionState,
+    OneKeyExpeditionController, OneKeyExpeditionTarget, RewardClaimAction, RewardClaimConfig,
+    RewardClaimController, RewardClaimFinish, RewardClaimMode, RewardKind,
     TALENT_MAX_OCR_ATTEMPTS, TalentRecognitionStability, TalentRecognitionState,
     WEAPON_MAX_OCR_ATTEMPTS, WeaponRecognitionStability, WeaponRecognitionState, parse_wood_gain,
 };

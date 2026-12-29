@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use bgi_control::{CvDebugResult, LogLevel, LogPublisher};
+use bgi_control::{LogLevel, LogPublisher};
 use bgi_cv::artifact_salvage::{
     ArtifactSalvageMatcher, ArtifactSalvageObservation, resize_card_for_icon_view,
 };
@@ -17,12 +17,8 @@ use bgi_cv::combat_templates::{
 use bgi_cv::expedition::{ExpeditionMatcher, ExpeditionObservation};
 use bgi_cv::fishing_templates::FishingMatcher;
 use bgi_cv::matchers::extract_minimap_bgr_view;
-use bgi_cv::orientation::{MiniMapPreprocessor, compute_character_orientation_view};
+use bgi_cv::orientation::MiniMapPreprocessor;
 use bgi_cv::quick_triggers::{AutoSkipTemplateMatcher, QuickTeleportMatcher, QuickTeleportProbe};
-use bgi_cv::reward_cards::{
-    REWARD_BAND_ROI_1080P, RewardCountPreparationView, detect_reward_card_rects_view,
-    prepare_reward_card_view,
-};
 use bgi_cv::reward_templates::RewardTemplateMatcher;
 use bgi_cv::sift_map::{BigMapSiftMatcher, MiniMapSiftLocalizer, SceneMapKind, SubMapSiftMatcher};
 use bgi_cv::teyvat_minimap::{LayerLoadScope, TeyvatMiniMapLocalizer};
@@ -37,11 +33,10 @@ use bgi_infer::{
 };
 use bgi_pathing::{BigMapLayerButtons, MinimapObservation, MotionStatus, OcrHit};
 use bgi_task::{
-    CharacterAttributeDetails, CharacterAttributePixelRoi, ExpeditionPageState, FishingObservation,
-    MAX_SALVAGE_CELLS_PER_PAGE, MiningDetection, MiningObservation, RewardCardObservation,
-    RewardCardRect, RewardIdentity, RewardPageObservation, TalentDetails, TalentPixelRoi,
+    CharacterAttributeDetails, CharacterAttributePixelRoi, FishingObservation,
+    MAX_SALVAGE_CELLS_PER_PAGE, MiningDetection, MiningObservation, TalentDetails, TalentPixelRoi,
     UiCategory, WeaponDetails, WeaponPixelRoi, character_attribute_roi, filter_ore_detections,
-    is_talent_detail_text, parse_character_level_pair, parse_reward_count, parse_talent_bonus,
+    is_talent_detail_text, parse_character_level_pair, parse_talent_bonus,
     parse_talent_level, parse_talent_type, parse_weapon_level_pair, select_nearest_mining_target,
     talent_rois, weapon_rois,
 };

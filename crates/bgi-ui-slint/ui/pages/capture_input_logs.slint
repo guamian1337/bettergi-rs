@@ -7,74 +7,7 @@ import {
 } from "../components.slint";
 import { ListView, TextEdit } from "std-widgets.slint";
 
-component ProbeTile inherits Rectangle {
-    in property <string> title;
-    in property <string> description;
-    callback clicked();
-
-    min-height: 62px;
-    border-radius: Theme.radius-block;
-    border-width: tile-focus.has-focus ? 1.5px : 1px;
-    border-color: tile-focus.has-focus ? Theme.accent-sky : (tile-touch.has-hover ? Theme.accent-sky : Theme.border-subtle);
-    background: tile-touch.pressed ? Theme.soft-blue : (tile-touch.has-hover ? Theme.bg-hover : Theme.bg-card-alt);
-
-    accessible-role: button;
-    accessible-label: root.title + "：" + root.description;
-
-    tile-focus := FocusScope {
-        key-pressed(ev) => {
-            if ev.text == Key.Return || ev.text == Key.Space || ev.text == " " {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
-
-    tile-touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-
-    VerticalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        padding-top: 9px;
-        padding-bottom: 9px;
-        spacing: 3px;
-        alignment: center;
-
-        HorizontalLayout {
-            spacing: 6px;
-            Text {
-                text: root.title;
-                font-size: Theme.font-ui;
-                font-weight: 600;
-                color: tile-touch.has-hover ? Theme.text-sky : Theme.text-primary;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-                min-width: 0px;
-                overflow: elide;
-            }
-            BgiIcon {
-                name: IconName.chevron-right;
-                size: 13px;
-                tint: tile-touch.has-hover ? Theme.text-sky : Theme.text-muted;
-                y: (parent.height - self.height) / 2;
-            }
-        }
-
-        Text {
-            text: root.description;
-            font-size: Theme.font-caption;
-            color: Theme.text-secondary;
-            overflow: elide;
-        }
-    }
-}
-
 export component CapturePage inherits VerticalLayout {
-    in-out property <int> sub-tab: 0; // 0=实时抓图与预览, 1=画面识别测试
     in property <bool> has-preview;
 
     callback capture-single-frame();
@@ -82,49 +15,30 @@ export component CapturePage inherits VerticalLayout {
     padding: 14px;
     spacing: 10px;
 
-    HorizontalLayout {
-        spacing: 8px;
-        BgiSubTabBar {
-            y: (parent.height - self.height) / 2;
-            for label[idx] in [@tr("实时抓图与预览"), @tr("画面识别测试")] : BgiSubTab {
-                label: label;
-                active: root.sub-tab == idx;
-                clicked => { root.sub-tab = idx; }
-            }
-        }
-        if CaptureStore.capture-stats-text != "" && root.width >= 560px : Rectangle {
-            horizontal-stretch: 1;
-            min-width: 0px;
+    if CaptureStore.capture-stats-text != "" && root.width >= 560px : HorizontalLayout {
+        alignment: end;
+        Rectangle {
+            height: 24px;
+            border-radius: Theme.radius-sm;
+            background: Theme.bg-card-alt;
+            border-width: 1px;
+            border-color: Theme.border-hairline;
             HorizontalLayout {
-                alignment: end;
-                Rectangle {
-                    height: 24px;
-                    border-radius: Theme.radius-sm;
-                    background: Theme.bg-card-alt;
-                    border-width: 1px;
-                    border-color: Theme.border-hairline;
-                    y: (parent.height - self.height) / 2;
-                    HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        Text {
-                            text: CaptureStore.capture-stats-text;
-                            font-family: "Consolas";
-                            font-size: Theme.font-caption;
-                            color: Theme.text-secondary;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                    }
+                padding-left: 8px;
+                padding-right: 8px;
+                Text {
+                    text: CaptureStore.capture-stats-text;
+                    font-family: "Consolas";
+                    font-size: Theme.font-caption;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
             }
         }
-        if CaptureStore.capture-stats-text == "" || root.width < 560px : Rectangle {
-            horizontal-stretch: 1;
-        }
     }
 
-    if root.sub-tab == 0 : VerticalLayout {
+    VerticalLayout {
         spacing: 10px;
         vertical-stretch: 1;
 
@@ -143,7 +57,7 @@ export component CapturePage inherits VerticalLayout {
                 }
                 BgiSubTabBar {
                     y: (parent.height - self.height) / 2;
-                    for label[idx] in [@tr("兼容模式"), @tr("系统抓帧（推荐）"), @tr("备用合成")] : BgiSubTab {
+                    for label[idx] in [@tr("兼容模式"), @tr("系统抓帧（推荐）")] : BgiSubTab {
                         label: label;
                         active: CaptureStore.capture-mode-idx == idx;
                         clicked => { CaptureStore.capture-mode-idx = idx; CaptureStore.set-capture-mode(idx); }
@@ -169,9 +83,7 @@ export component CapturePage inherits VerticalLayout {
             Text {
                 text: CaptureStore.capture-mode-idx == 0
                     ? @tr("兼容性强，适合旧版窗口或远程桌面；部分硬件加速画面可能发黑。")
-                    : CaptureStore.capture-mode-idx == 1
-                        ? @tr("延迟低、画质稳定，适合绝大多数日常游玩场景。")
-                        : @tr("当以上两种模式出现黑屏或画面异常时，可切换至此模式尝试。");
+                    : @tr("延迟低、画质稳定，适合绝大多数日常游玩场景。");
                 font-size: Theme.font-caption;
                 color: Theme.text-muted;
                 wrap: word-wrap;
@@ -343,125 +255,6 @@ export component CapturePage inherits VerticalLayout {
                         }
                     } else {
                         CaptureStore.set-preview-enabled(true);
-                    }
-                }
-            }
-        }
-    }
-
-    if root.sub-tab == 1 : Flickable {
-        vertical-stretch: 1;
-        content-width: self.width;
-        content-height: cv-debug-col.preferred-height;
-
-        cv-debug-col := VerticalLayout {
-            width: parent.width;
-            spacing: 12px;
-            alignment: start;
-
-            BgiCard {
-                accessible-role: groupbox;
-                accessible-label: @tr("画面识别单步测试");
-                title: @tr("画面识别单步测试");
-                subtitle: @tr("针对当前游戏画面即时执行单步识别，点击任意卡片即可查看定位坐标、置信度与文字提取结果。");
-
-                if root.width >= 600px : VerticalLayout {
-                    spacing: 8px;
-                    HorizontalLayout {
-                        spacing: 8px;
-                        ProbeTile { horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; title: @tr("小地图定位"); description: @tr("识别坐标与视角朝向"); clicked => { CaptureStore.probe-minimap(); } }
-                        ProbeTile { horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; title: @tr("大地图识别"); description: @tr("识别缩放与当前位置"); clicked => { CaptureStore.probe-bigmap(); } }
-                        ProbeTile { horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; title: @tr("全屏文字识别"); description: @tr("提取画面内全部文字"); clicked => { CaptureStore.probe-ocr(); } }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        ProbeTile { horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; title: @tr("奖励结算卡片"); description: @tr("检测秘境或地脉领取页"); clicked => { CaptureStore.probe-reward-cards(); } }
-                        ProbeTile { horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; title: @tr("探索派遣状态"); description: @tr("识别派遣完成与可领取项"); clicked => { CaptureStore.probe-expedition(); } }
-                        ProbeTile { horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; title: @tr("采矿目标检测"); description: @tr("检测画面中可采集矿点"); clicked => { CaptureStore.probe-mining(); } }
-                    }
-                }
-
-                if root.width < 600px : VerticalLayout {
-                    spacing: 8px;
-                    HorizontalLayout {
-                        spacing: 8px;
-                        ProbeTile { horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; title: @tr("小地图定位"); description: @tr("识别坐标与视角朝向"); clicked => { CaptureStore.probe-minimap(); } }
-                        ProbeTile { horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; title: @tr("大地图识别"); description: @tr("识别缩放与当前位置"); clicked => { CaptureStore.probe-bigmap(); } }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        ProbeTile { horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; title: @tr("全屏文字识别"); description: @tr("提取画面内全部文字"); clicked => { CaptureStore.probe-ocr(); } }
-                        ProbeTile { horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; title: @tr("奖励结算卡片"); description: @tr("检测秘境或地脉领取页"); clicked => { CaptureStore.probe-reward-cards(); } }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        ProbeTile { horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; title: @tr("探索派遣状态"); description: @tr("识别派遣完成与可领取项"); clicked => { CaptureStore.probe-expedition(); } }
-                        ProbeTile { horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; title: @tr("采矿目标检测"); description: @tr("检测画面中可采集矿点"); clicked => { CaptureStore.probe-mining(); } }
-                    }
-                }
-            }
-
-            BgiCard {
-                accessible-role: groupbox;
-                accessible-label: @tr("最近一次画面识别结果");
-                title: @tr("最近一次画面识别结果");
-
-                if CaptureStore.cv-debug-summary == "" : BgiEmptyState {
-                    icon-name: IconName.search;
-                    title: @tr("尚未执行画面识别");
-                    description: @tr("请先确认已选好游戏窗口，再点击上方任一测试卡片查看结果。");
-                }
-
-                if CaptureStore.cv-debug-summary != "" : Rectangle {
-                    border-radius: Theme.radius-block;
-                    background: Theme.bg-card-alt;
-                    border-width: 1px;
-                    border-color: Theme.border-subtle;
-                    HorizontalLayout {
-                        padding: 10px;
-                        Text {
-                            text: CaptureStore.cv-debug-summary;
-                            font-family: "Consolas";
-                            font-size: Theme.font-body;
-                            color: Theme.text-primary;
-                            wrap: word-wrap;
-                            horizontal-stretch: 1;
-                        }
-                    }
-                }
-
-                if CaptureStore.cv-ocr-text != "" : VerticalLayout {
-                    spacing: 4px;
-                    Text {
-                        text: @tr("识别到的文字内容");
-                        font-size: Theme.font-caption;
-                        font-weight: 600;
-                        color: Theme.text-secondary;
-                    }
-                    Rectangle {
-                        height: Math.min(200px, Math.max(56px, ocr-content.preferred-height));
-                        border-radius: Theme.radius-block;
-                        background: Theme.bg-input;
-                        border-width: 1px;
-                        border-color: Theme.border-subtle;
-                        clip: true;
-                        Flickable {
-                            width: 100%;
-                            height: 100%;
-                            content-width: self.width;
-                            content-height: ocr-content.preferred-height;
-                            ocr-content := VerticalLayout {
-                                width: parent.width;
-                                padding: 10px;
-                                alignment: start;
-                                Text {
-                                    text: CaptureStore.cv-ocr-text;
-                                    font-size: Theme.font-body;
-                                    color: Theme.text-primary;
-                                    wrap: word-wrap;
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -731,57 +524,6 @@ export component InputPage inherits Flickable {
             }
         }
 
-        BgiCollapsibleCard {
-            title: @tr("高级调试：模拟按键测试与按键记录");
-            subtitle: @tr("排查快捷键冲突或模拟按键无响应时展开使用。");
-            expanded: false;
-            Text {
-                text: @tr("点击下方按钮会向当前激活窗口发送一次模拟按键，请确认不会误触其他软件。");
-                font-size: Theme.font-caption;
-                color: Theme.text-muted;
-                wrap: word-wrap;
-            }
-            HorizontalLayout {
-                spacing: 8px;
-                BgiButton { label: @tr("发送 F 键"); variant: ButtonVariant.subtle; compact: true; clicked => { CaptureStore.test-input-key(70); } }
-                BgiButton { label: @tr("发送空格键"); variant: ButtonVariant.subtle; compact: true; clicked => { CaptureStore.test-input-key(32); } }
-                BgiButton { label: @tr("发送 Esc 键"); variant: ButtonVariant.subtle; compact: true; clicked => { CaptureStore.test-input-key(27); } }
-                Rectangle { horizontal-stretch: 1; }
-            }
-            if CaptureStore.raw-key-history.length == 0 : Text {
-                text: @tr("暂无按键记录；开启辅助并按下任意键后，最近的按键事件会显示在这里。");
-                font-size: Theme.font-caption;
-                color: Theme.text-muted;
-                wrap: word-wrap;
-            }
-            if CaptureStore.raw-key-history.length > 0 : Rectangle {
-                height: Math.min(160px, Math.max(36px, key-hist-col.preferred-height));
-                border-radius: Theme.radius-block;
-                background: Theme.bg-card-alt;
-                border-width: 1px;
-                border-color: Theme.border-subtle;
-                clip: true;
-                Flickable {
-                    width: 100%;
-                    height: 100%;
-                    content-width: self.width;
-                    content-height: key-hist-col.preferred-height;
-                    key-hist-col := VerticalLayout {
-                        width: parent.width;
-                        padding: 8px;
-                        spacing: 2px;
-                        alignment: start;
-                        for k in CaptureStore.raw-key-history : Text {
-                            text: "• " + k;
-                            font-family: "Consolas";
-                            font-size: Theme.font-body;
-                            color: Theme.text-secondary;
-                            overflow: elide;
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 

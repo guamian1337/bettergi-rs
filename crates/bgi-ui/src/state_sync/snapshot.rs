@@ -4,18 +4,18 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bgi_control::{
-    CvDebugResult, HotkeyAction, HotkeyBinding, SalvagePreviewStopReason, ScriptGroupSummary,
+    HotkeyAction, HotkeyBinding, SalvagePreviewStopReason, ScriptGroupSummary,
     TaskState, UiSnapshot, WindowCandidate,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{
     AddProjectCandidateItem, AddProjectSelection, AppWindow, CaptureStore, HomeStore, HotkeyItem,
-    LeaseItem, ModalStore, OneDragonStepRow, PathingStore, RepoStore, ScriptsStore, SettingsStore,
+    LeaseItem, ModalStore, OneDragonStepRow, PathingStore, RepoStore, ScriptsStore,
     TasksStore, TriggersStore, UiState,
 };
 use super::{
-    avg_ms, compute_task_progress, format_compact_timestamp, format_js_display_and_desc,
+    compute_task_progress, format_compact_timestamp, format_js_display_and_desc,
     format_mask_overlay_status, format_repo_display_name, format_repo_version,
     format_status_summary, format_task_label, hotkey_action_id, hydrate_config_drafts,
     lists::{format_skipped_actions, split_relative_pathing_folder_and_name, strip_pathing_root},
@@ -160,37 +160,9 @@ fn apply_shell_and_window_snapshot(
     }
 }
 
-fn format_cv_debug_summary(cv: &CvDebugResult) -> String {
-    let fmt_f = |v: Option<f64>, digits: usize| -> String {
-        match v {
-            Some(x) => format!("{:.*}", digits, x),
-            None => "-".to_string(),
-        }
-    };
-    let coord = match (cv.game_x, cv.game_y) {
-        (Some(x), Some(y)) => format!("({:.1}, {:.1})", x, y),
-        _ => "-".to_string(),
-    };
-    let elapsed = match cv.elapsed_ms {
-        Some(ms) => format!("{ms} ms"),
-        None => "-".to_string(),
-    };
-    format!(
-        "来源：{} · 坐标：{} · 置信度：{} · 视角：{} · 朝向：{} · 耗时：{}",
-        cv.source_label,
-        coord,
-        fmt_f(cv.match_confidence, 2),
-        fmt_f(cv.camera_angle.map(f64::from), 1),
-        cv.character_angle
-            .map_or_else(|| "-".to_string(), |a| format!("{a}")),
-        elapsed
-    )
-}
-
-fn apply_capture_and_cv_snapshot(
+fn apply_capture_snapshot(
     w: &AppWindow,
     snap: &UiSnapshot,
-    prev: Option<&UiSnapshot>,
 ) {
     set_if_changed!(&w.global::<CaptureStore>(), get_preview_enabled, set_preview_enabled, snap.preview_enabled);
     set_if_changed!(&w.global::<CaptureStore>(), get_frame_recording, set_frame_recording, snap.frame_recording);
@@ -200,25 +172,6 @@ fn apply_capture_and_cv_snapshot(
     set_str_if_changed!(w.global::<ShellStore>(), get_capture_fps_text, set_capture_fps_text, fps_text);
     let stats_text = format_capture_stats_text(snap);
     set_str_if_changed!(&w.global::<CaptureStore>(), get_capture_stats_text, set_capture_stats_text, stats_text);
-
-    // CV Debug (diff-guarded by updated_seq)
-    let cv = &snap.cv_debug;
-    if prev.is_none_or(|p| p.cv_debug.updated_seq != cv.updated_seq) {
-        if cv.updated_seq > 0 {
-            set_str_if_changed!(
-                &w.global::<CaptureStore>(),
-                get_cv_debug_summary,
-                set_cv_debug_summary,
-                format_cv_debug_summary(cv)
-            );
-            set_str_if_changed!(&w.global::<CaptureStore>(), get_cv_ocr_text, set_cv_ocr_text,
-                cv.ocr_text.as_deref().unwrap_or("")
-            );
-        } else {
-            set_str_if_changed!(&w.global::<CaptureStore>(), get_cv_debug_summary, set_cv_debug_summary, "");
-            set_str_if_changed!(&w.global::<CaptureStore>(), get_cv_ocr_text, set_cv_ocr_text, "");
-        }
-    }
 }
 
 fn apply_triggers_and_tasks_badges(
@@ -1126,33 +1079,6 @@ fn apply_hotkeys_snapshot(
     }
 }
 
-fn format_runtime_metrics_summary(rm: &bgi_control::RuntimeMetricsSnapshot) -> String {
-    format!(
-        "提交：{} · 完成：{} · 丢弃：{} · 按时完成率：{:.1}% · 排队平均延迟：{} μs\n抓屏耗时：{:.2}ms · 识别耗时：{:.2}ms · 决策耗时：{:.2}ms · 输入耗时：{:.2}ms",
-        rm.submitted,
-        rm.completed,
-        rm.dropped,
-        rm.deadline_hit_rate * 100.0,
-        rm.average_queue_delay_us,
-        avg_ms(rm.capture.total_ms, rm.capture.samples),
-        avg_ms(rm.recognition.total_ms, rm.recognition.samples),
-        avg_ms(rm.decision.total_ms, rm.decision.samples),
-        avg_ms(rm.input.total_ms, rm.input.samples),
-    )
-}
-
-fn apply_runtime_metrics_snapshot(w: &AppWindow, snap: &UiSnapshot, prev: Option<&UiSnapshot>) {
-    if prev.is_none_or(|p| p.runtime_metrics != snap.runtime_metrics) {
-        let rm_text = format_runtime_metrics_summary(&snap.runtime_metrics);
-        set_str_if_changed!(
-            w.global::<SettingsStore>(),
-            get_runtime_metrics_summary,
-            set_runtime_metrics_summary,
-            rm_text
-        );
-    }
-}
-
 fn apply_execution_gating(
     w: &AppWindow,
     snap: &UiSnapshot,
@@ -1197,14 +1123,13 @@ pub(crate) fn apply_snapshot(
     prev: Option<&UiSnapshot>,
 ) {
     apply_shell_and_window_snapshot(w, st, snap, prev);
-    apply_capture_and_cv_snapshot(w, snap, prev);
+    apply_capture_snapshot(w, snap);
     apply_triggers_and_tasks_badges(w, snap, prev);
     apply_task_options_snapshot(w, snap, prev);
     apply_task_state_and_report_snapshot(w, snap, prev);
     apply_repo_snapshot(w, st, snap, prev);
     apply_groups_paths_and_scripts_snapshot(w, st, snap, prev);
     apply_hotkeys_snapshot(w, snap, prev);
-    apply_runtime_metrics_snapshot(w, snap, prev);
 
     // Diff-based hydration of editable draft fields:
     // Only overwrite a UI field when backend config actually changed relative to `prev`,
@@ -1555,46 +1480,6 @@ mod tests {
     }
 
     #[test]
-    fn format_cv_debug_summary_covers_none_partial_coord_and_precision() {
-        let mut cv = CvDebugResult {
-            updated_seq: 1,
-            source_label: "小地图".to_string(),
-            game_x: None,
-            game_y: None,
-            match_confidence: None,
-            floor: None,
-            camera_angle: None,
-            camera_confidence: None,
-            character_angle: None,
-            ocr_text: None,
-            elapsed_ms: None,
-        };
-        assert_eq!(
-            format_cv_debug_summary(&cv),
-            "来源：小地图 · 坐标：- · 置信度：- · 视角：- · 朝向：- · 耗时：-"
-        );
-
-        // game_x Some + game_y None must still format coordinate as "-"
-        cv.game_x = Some(123.45);
-        cv.game_y = None;
-        cv.match_confidence = Some(0.9876);
-        cv.camera_angle = Some(45.67);
-        assert_eq!(
-            format_cv_debug_summary(&cv),
-            "来源：小地图 · 坐标：- · 置信度：0.99 · 视角：45.7 · 朝向：- · 耗时：-"
-        );
-
-        // Complete fields
-        cv.game_y = Some(678.94);
-        cv.character_angle = Some(180);
-        cv.elapsed_ms = Some(12.5);
-        assert_eq!(
-            format_cv_debug_summary(&cv),
-            "来源：小地图 · 坐标：(123.4, 678.9) · 置信度：0.99 · 视角：45.7 · 朝向：180 · 耗时：12.5 ms"
-        );
-    }
-
-    #[test]
     fn resolve_selected_group_name_covers_all_four_transitions() {
         let g = |name: &str| ScriptGroupSummary {
             name: name.to_string(),
@@ -1611,32 +1496,6 @@ mod tests {
         assert_eq!(resolve_selected_group_name("", &[]), "");
         // 4. valid -> preserved
         assert_eq!(resolve_selected_group_name("B", &groups), "B");
-    }
-
-    #[test]
-    fn format_runtime_metrics_summary_handles_zero_and_active_samples() {
-        let idle = bgi_control::RuntimeMetricsSnapshot::default();
-        let idle_text = super::format_runtime_metrics_summary(&idle);
-        assert!(idle_text.contains("提交：0 · 完成：0 · 丢弃：0 · 按时完成率：0.0% · 排队平均延迟：0 μs"));
-        assert!(idle_text.contains("抓屏耗时：0.00ms · 识别耗时：0.00ms · 决策耗时：0.00ms · 输入耗时：0.00ms"));
-
-        let mut active = bgi_control::RuntimeMetricsSnapshot::default();
-        active.submitted = 120;
-        active.completed = 118;
-        active.dropped = 2;
-        active.deadline_hit_rate = 0.985;
-        active.average_queue_delay_us = 450;
-        active.capture.total_ms = 25.0;
-        active.capture.samples = 10;
-        active.recognition.total_ms = 120.0;
-        active.recognition.samples = 8;
-        active.decision.total_ms = 3.0;
-        active.decision.samples = 4;
-        active.input.total_ms = 5.0;
-        active.input.samples = 2;
-        let active_text = super::format_runtime_metrics_summary(&active);
-        assert!(active_text.contains("提交：120 · 完成：118 · 丢弃：2 · 按时完成率：98.5% · 排队平均延迟：450 μs"));
-        assert!(active_text.contains("抓屏耗时：2.50ms · 识别耗时：15.00ms · 决策耗时：0.75ms · 输入耗时：2.50ms"));
     }
 
     #[test]

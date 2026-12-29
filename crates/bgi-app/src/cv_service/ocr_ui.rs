@@ -552,34 +552,6 @@ impl CvOcrServices {
         );
         hits
     }
-
-    pub(crate) fn probe_ocr(
-        &self,
-        bytes: &[u8],
-        width: u32,
-        height: u32,
-        is_bgr24: bool,
-        seq: u64,
-    ) -> Result<CvDebugResult, String> {
-        let started = Instant::now();
-        let res = with_frame_image_view(bytes, width, height, is_bgr24, |bgr| {
-            self.with_ocr(|ocr| ocr.recognize_bgr_view(bgr).map_err(|e| e.to_string()))
-        })?;
-
-        Ok(CvDebugResult {
-            updated_seq: seq,
-            source_label: format!("PaddleOCR ({} 区域)", res.regions.len()),
-            game_x: None,
-            game_y: None,
-            match_confidence: None,
-            floor: None,
-            camera_angle: None,
-            camera_confidence: None,
-            character_angle: None,
-            ocr_text: Some(res.text),
-            elapsed_ms: Some(started.elapsed().as_secs_f32() * 1000.0),
-        })
-    }
 }
 
 pub(super) fn classify_screens(screens: &bgi_cv::ui_templates::UiScreens) -> UiCategory {

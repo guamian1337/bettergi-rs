@@ -228,7 +228,6 @@ export component AppWindow inherits Window {
     in-out property <int> active-tab: 0;
     in-out property <int> triggers-sub-tab: 0;
     in-out property <int> tasks-sub-tab: 0;
-    in-out property <int> capture-sub-tab: 0;
     in-out property <int> settings-sub-tab: 0;
 
     // Triggers
@@ -246,7 +245,6 @@ export component AppWindow inherits Window {
 
     // Settings
     in-out property <bool> dark-theme: true;
-    in-out property <string> limit-fishing-timeout: "300000";
 
     // Callbacks (Triggers)
     callback toggle-auto-fishing-trigger(bool);
@@ -260,26 +258,12 @@ export component AppWindow inherits Window {
 
     private property <bool> any-modal-open: ModalStore.command-palette-open || ModalStore.confirm-dialog-open || ModalStore.settings-modal-open || ModalStore.repo-uri-modal-open || ModalStore.group-name-modal-open || ModalStore.unsub-modal-open || ModalStore.add-project-modal-open;
 
-    // Top-level FocusScope intercepts Ctrl+K globally (guarded when capturing hotkeys)
+    // Top-level FocusScope handles Command Palette navigation and Escape
     FocusScope {
         width: 100%;
         height: 100%;
 
         capture-key-pressed(event) => {
-            if !ShellStore.any-hotkey-capturing && event.modifiers.control && (event.text == "k" || event.text == "K") {
-                if ModalStore.command-palette-open {
-                    ModalStore.command-palette-open = false;
-                    return accept;
-                }
-                if !root.any-modal-open {
-                    ModalStore.command-palette-query = "";
-                    ModalStore.command-palette-selected = 0;
-                    ModalStore.command-palette-open = true;
-                    ModalStore.command-palette-filter-changed("");
-                    return accept;
-                }
-                return reject;
-            }
             if ModalStore.command-palette-open && ModalStore.command-palette-items.length > 0 {
                 if event.text == Key.DownArrow {
                     ModalStore.command-palette-selected = Math.mod(ModalStore.command-palette-selected + 1, ModalStore.command-palette-items.length);
@@ -637,7 +621,7 @@ export component AppWindow inherits Window {
                                 border-color: search-focus.has-focus ? Theme.accent-sky : (search-touch.has-hover ? Theme.border-subtle : Theme.border-hairline);
                                 y: (parent.height - self.height) / 2;
                                 accessible-role: button;
-                                accessible-label: @tr("命令面板（Ctrl+K）");
+                                accessible-label: @tr("搜索");
                                 animate background { duration: Theme.anim-fast; }
 
                                 search-focus := FocusScope {
@@ -671,22 +655,6 @@ export component AppWindow inherits Window {
                                         font-size: Theme.font-body;
                                         color: Theme.text-muted;
                                         vertical-alignment: center;
-                                    }
-                                    if !root.compact-topbar : Rectangle {
-                                        height: 18px;
-                                        border-radius: Theme.radius-sm;
-                                        background: Theme.bg-keycap;
-                                        y: (parent.height - self.height) / 2;
-                                        HorizontalLayout {
-                                            padding-left: 5px;
-                                            padding-right: 5px;
-                                            Text {
-                                                text: "Ctrl+K";
-                                                font-size: Theme.font-micro;
-                                                color: Theme.text-secondary;
-                                                vertical-alignment: center;
-                                            }
-                                        }
                                     }
                                 }
 
@@ -822,8 +790,6 @@ export component AppWindow inherits Window {
                 width: 100%; height: 100%;
                 sub-tab <=> root.triggers-sub-tab;
                 capturer-active: ShellStore.capturer-active;
-                capturer-starting: ShellStore.capturer-starting;
-                start-capturer => { ShellStore.toggle-capturer(); }
                 auto-fishing-trigger-enabled <=> root.auto-fishing-trigger-enabled;
                 toggle-auto-fishing-trigger(v) => { root.toggle-auto-fishing-trigger(v); }
             }
@@ -989,7 +955,6 @@ export component AppWindow inherits Window {
 
                     if root.active-tab == 7 : CapturePage {
                         width: 100%; height: 100%;
-                        sub-tab <=> root.capture-sub-tab;
                         has-preview: ShellStore.has-preview;
                         capture-single-frame => { ShellStore.capture-single-frame(); }
                     }
@@ -1013,7 +978,6 @@ export component AppWindow inherits Window {
                         width: 100%; height: 100%;
                         sub-tab <=> root.settings-sub-tab;
                         dark-theme <=> root.dark-theme;
-                        limit-fishing-timeout <=> root.limit-fishing-timeout;
                         toggle-theme(v) => {
                             root.dark-theme = v;
                             Theme.dark = v;

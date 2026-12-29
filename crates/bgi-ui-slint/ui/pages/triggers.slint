@@ -82,52 +82,6 @@ component UnitInputRow inherits HorizontalLayout {
     }
 }
 
-component CapturerInactiveBanner inherits Rectangle {
-    in property <bool> starting: false;
-    callback start-clicked();
-
-    accessible-role: groupbox;
-    accessible-label: @tr("辅助尚未开启");
-    border-radius: Theme.radius-block;
-    background: Theme.soft-amber;
-    border-width: 1px;
-    border-color: Theme.accent-amber;
-
-    HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        padding-top: 8px;
-        padding-bottom: 8px;
-        spacing: 8px;
-        BgiBadge {
-            label: root.starting ? @tr("正在开启") : @tr("辅助尚未开启");
-            text-color: Theme.text-amber;
-            bg-color: Theme.bg-card;
-            y: (parent.height - self.height) / 2;
-        }
-        Text {
-            text: root.starting
-                ? @tr("正在连接游戏窗口并启动辅助，请稍候…")
-                : @tr("以下设置会实时保存；开启辅助并检测到原神窗口后才会在游戏内生效。");
-            font-size: Theme.font-body;
-            color: Theme.text-primary;
-            vertical-alignment: center;
-            wrap: word-wrap;
-            horizontal-stretch: 1;
-            min-width: 0px;
-        }
-        BgiButton {
-            label: root.starting ? @tr("正在开启") : @tr("开启辅助");
-            variant: ButtonVariant.success;
-            loading: root.starting;
-            enabled: !root.starting;
-            compact: true;
-            y: (parent.height - self.height) / 2;
-            clicked => { root.start-clicked(); }
-        }
-    }
-}
-
 component AutoPickCard inherits BgiCard {
     in property <bool> capturer-active: false;
     in-out property <bool> auto-pick-enabled;
@@ -479,8 +433,6 @@ component QuickTpCard inherits BgiCard {
 export component TriggersPage inherits VerticalLayout {
     in-out property <int> sub-tab: 0; // 0=常用辅助, 1=屏幕悬浮提示, 2=临时接管
     in property <bool> capturer-active: false;
-    in property <bool> capturer-starting: false;
-    callback start-capturer();
 
     // AutoFishing Trigger
     in-out property <bool> auto-fishing-trigger-enabled;
@@ -518,11 +470,6 @@ export component TriggersPage inherits VerticalLayout {
             if root.sub-tab == 0 : VerticalLayout {
                 spacing: 10px;
                 alignment: start;
-
-                if !root.capturer-active : CapturerInactiveBanner {
-                    starting: root.capturer-starting;
-                    start-clicked => { root.start-capturer(); }
-                }
 
                 if root.width >= 960px : HorizontalLayout {
                     spacing: 10px;
@@ -654,11 +601,6 @@ export component TriggersPage inherits VerticalLayout {
             if root.sub-tab == 1 : VerticalLayout {
                 spacing: 10px;
                 alignment: start;
-
-                if !root.capturer-active : CapturerInactiveBanner {
-                    starting: root.capturer-starting;
-                    start-clicked => { root.start-capturer(); }
-                }
 
                 if TriggersStore.mask-overlay-status != "" : Rectangle {
                     accessible-role: groupbox;

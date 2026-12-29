@@ -1047,7 +1047,7 @@ export component AppModals inherits Rectangle {
         cancel => { ModalStore.confirm-dialog-cancel(); }
     }
 
-    // Z-Order 6: Command Palette (Ctrl+K)
+    // Z-Order 6: Command Palette
     if ModalStore.command-palette-open : BgiModal {
         dialog-max-width: 560px;
         a11y-label: @tr("命令面板");
