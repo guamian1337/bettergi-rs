@@ -52,12 +52,12 @@ fn resolve_data_root(
         let safe = sanitize_profile_name(name);
         (base_app_root.join("profiles").join(&safe), true)
     } else {
-        (base_app_root.to_path_buf(), false)
+        (base_app_root.join("profiles").join("default"), false)
     }
 }
 
-/// Initializes per-instance data root for `User/` and `log/`.
-/// Precedence: `--data-dir` > `BGI_DATA_DIR` > `--profile <name>` > `app_root()`.
+/// Initializes per-instance data root for `User/` (including `User/log/`).
+/// Precedence: `--data-dir` > `BGI_DATA_DIR` > `--profile <name>` > `app_root()/profiles/default`.
 pub fn init_data_dir(profile: Option<&str>, data_dir: Option<&str>) {
     let env_dir = std::env::var("BGI_DATA_DIR").ok();
     let (root, is_custom) =
@@ -121,10 +121,13 @@ fn copy_dir_if_missing(src: &Path, dst: &Path) {
     }
 }
 
-/// 将旧版 `<user_dir>/log/ExecutionRecords/` 无损复制至 `<log_dir>/execution_records/`（不覆盖已存在文件）。
-pub(crate) fn migrate_legacy_execution_records(user_dir: &Path, log_dir: &Path) {
-    let legacy_dir = user_dir.join("log").join("ExecutionRecords");
-    let unified_dir = log_dir.join("execution_records");
+/// 将旧版根目录 `<legacy_root>/log/execution_records/` 无损复制至 `<user_dir>/log/execution_records/`（不覆盖已存在文件）。
+pub(crate) fn migrate_legacy_execution_records(legacy_root: &Path, user_dir: &Path) {
+    let legacy_dir = legacy_root.join("log").join("execution_records");
+    let unified_dir = user_dir.join("log").join("execution_records");
+    if legacy_dir == unified_dir {
+        return;
+    }
     copy_dir_if_missing(&legacy_dir, &unified_dir);
 }
 
@@ -185,7 +188,7 @@ pub fn ensure_app_directories_and_migrate() {
         let _ = fs::create_dir_all(udir.join(sub));
     }
     let _ = fs::create_dir_all(&rdir);
-    migrate_legacy_execution_records(&udir, &data_root().join("log"));
+    migrate_legacy_execution_records(&root, &udir);
 
     // 首次从旧的 <exe_dir>/User（如 target/debug/User）无损迁移用户配置组与脚本
     if !has_custom_data_dir()
@@ -428,9 +431,8 @@ mod tests {
     fn migrate_legacy_execution_records_preserves_existing_and_unblocks_recent() {
         let root = test_dir("exec_records_migrate");
         let udir = root.join("User");
-        let legacy_dir = udir.join("log").join("ExecutionRecords");
-        let log_dir = root.join("log");
-        let unified_dir = log_dir.join("execution_records");
+        let legacy_dir = root.join("log").join("execution_records");
+        let unified_dir = udir.join("log").join("execution_records");
         fs::create_dir_all(&legacy_dir).unwrap();
         let sample = r#"[
   {
@@ -469,7 +471,7 @@ mod tests {
         assert_eq!(store.recent_records(7).len(), 1);
         assert_eq!(store.recent_records(7)[0].guid, "new-today");
 
-        migrate_legacy_execution_records(&udir, &log_dir);
+        migrate_legacy_execution_records(&root, &udir);
 
         let records = store.recent_records(7);
         assert_eq!(records.len(), 2);
@@ -500,7 +502,7 @@ mod tests {
 
         let (default_out, default_custom) = resolve_data_root(&base, None, None, None);
         assert!(!default_custom);
-        assert_eq!(default_out, base);
+        assert_eq!(default_out, base.join("profiles").join("default"));
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -3,11 +3,31 @@ use serde::{Deserialize, Serialize};
 use crate::config::{default_fishing_timeout, default_mining_max_shots, default_mining_timeout};
 
 /// Capture backend mode exposed cleanly in settings and UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 pub enum CaptureMode {
     BitBlt,
     #[default]
     Wgc,
+}
+
+impl<'de> Deserialize<'de> for CaptureMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        enum CaptureModeCompat {
+            BitBlt,
+            Wgc,
+            #[serde(other)]
+            Unknown,
+        }
+
+        match CaptureModeCompat::deserialize(deserializer)? {
+            CaptureModeCompat::BitBlt => Ok(Self::BitBlt),
+            CaptureModeCompat::Wgc | CaptureModeCompat::Unknown => Ok(Self::Wgc),
+        }
+    }
 }
 
 impl CaptureMode {

@@ -69,6 +69,31 @@ mod tests {
     }
 
     #[test]
+    fn legacy_capture_mode_dwm_shared_surface_falls_back_to_wgc() {
+        assert_eq!(
+            serde_json::from_str::<CaptureMode>("\"DwmSharedSurface\"").unwrap(),
+            CaptureMode::Wgc
+        );
+        assert_eq!(
+            serde_json::from_str::<CaptureMode>("\"LegacyUnknownMode\"").unwrap(),
+            CaptureMode::Wgc
+        );
+        assert_eq!(
+            serde_json::from_str::<CaptureMode>("\"Wgc\"").unwrap(),
+            CaptureMode::Wgc
+        );
+        assert_eq!(
+            serde_json::from_str::<CaptureMode>("\"BitBlt\"").unwrap(),
+            CaptureMode::BitBlt
+        );
+        assert_eq!(serde_json::to_string(&CaptureMode::Wgc).unwrap(), "\"Wgc\"");
+        assert_eq!(
+            serde_json::to_string(&CaptureMode::BitBlt).unwrap(),
+            "\"BitBlt\""
+        );
+    }
+
+    #[test]
     fn legacy_config_defaults_auto_cook_bounds() {
         let mut value = serde_json::to_value(CoreConfig::default()).unwrap();
         for key in [

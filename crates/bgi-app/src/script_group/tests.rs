@@ -502,9 +502,9 @@ fn json_execution_record_store_uses_unified_log_dir_and_recovers_corrupt_file() 
         is_successful: true,
     };
     store.append_record(&rec).unwrap();
-    let unified_dir = root.join("log").join("execution_records");
-    assert!(unified_dir.is_dir(), "expected unified log/execution_records dir");
-    assert!(!user_dir.join("log").exists(), "should not write under User/log");
+    let unified_dir = user_dir.join("log").join("execution_records");
+    assert!(unified_dir.is_dir(), "expected unified User/log/execution_records dir");
+    assert!(!root.join("log").exists(), "should not write under root/log");
     assert_eq!(store.recent_records(7).len(), 1);
 
     // Corrupt today's JSON file and ensure append recovers while backing up corrupt copy.

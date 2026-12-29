@@ -225,7 +225,6 @@ export component SettingsPage inherits VerticalLayout {
                         }
 
                         BgiToggleRow {
-                            max-width: 560px;
                             title: "失焦时自动激活游戏窗口";
                             description: "关闭后切出游戏窗口时会自动暂停，切回窗口后继续";
                             checked <=> SettingsStore.restore-focus-on-lost;
@@ -454,21 +453,18 @@ export component SettingsPage inherits VerticalLayout {
                         accessible-label: "全局推送与权限设置";
                         title: "全局推送与权限设置";
                         BgiToggleRow {
-                            max-width: 560px;
                             title: "允许自动化脚本联网访问（HTTP）";
                             description: "关闭后自动化脚本无法发起外部网络请求，可提升运行安全性";
                             checked <=> SettingsStore.notify-allow-js-http;
                             toggled(_) => { SettingsStore.save-notification-config(); }
                         }
                         BgiToggleRow {
-                            max-width: 560px;
                             title: "允许自动化脚本发送外部通知";
                             description: "允许自动化脚本调用下方已启用的推送通道发送提醒";
                             checked <=> SettingsStore.notify-js-enabled;
                             toggled(_) => { SettingsStore.save-notification-config(); }
                         }
                         BgiToggleRow {
-                            max-width: 560px;
                             title: "包含任务事件通知";
                             description: "任务完成、异常中断或急停时自动推送汇总消息";
                             checked <=> SettingsStore.notify-include-task-events;

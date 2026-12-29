@@ -33,7 +33,7 @@ static FAILED_IMG_SEQ: AtomicU64 = AtomicU64::new(0);
 static LOCAL_OFFSET_SECS: OnceLock<i64> = OnceLock::new();
 
 pub fn log_dir_path() -> PathBuf {
-    crate::config_store::data_root().join("log")
+    crate::config_store::user_dir().join("log")
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {

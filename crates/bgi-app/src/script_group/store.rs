@@ -168,13 +168,6 @@ impl ExecutionRecordStore for JsonExecutionRecordStore {
 }
 
 fn unified_execution_records_dir(user_dir: &Path) -> PathBuf {
-    if user_dir
-        .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case("User"))
-        && let Some(root) = user_dir.parent()
-    {
-        return root.join("log").join("execution_records");
-    }
     user_dir.join("log").join("execution_records")
 }
 
@@ -232,7 +225,7 @@ pub fn validate_group_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 配置组存储：每组一个 JSON，位于 `User/ScriptGroup/`；执行记录统一落在 `<root>/log/execution_records/`。
+/// 配置组存储：每组一个 JSON，位于 `User/ScriptGroup/`；执行记录统一落在 `User/log/execution_records/`。
 #[derive(Debug)]
 pub struct GroupStore {
     dir: PathBuf,

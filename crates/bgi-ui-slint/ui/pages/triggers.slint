@@ -114,7 +114,7 @@ component AutoPickCard inherits BgiCard {
     Rectangle { height: 1px; background: Theme.border-divider; }
 
     HorizontalLayout {
-        spacing: 12px;
+        spacing: 10px;
         Text {
             text: @tr("过滤模式");
             width: 58px;
@@ -130,15 +130,18 @@ component AutoPickCard inherits BgiCard {
                 clicked => { if root.auto-pick-enabled { root.auto-pick-mode-idx = idx; root.save-auto-pick-options(); } }
             }
         }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    HorizontalLayout {
         BgiInputRow {
-            width: 112px;
+            width: 132px;
             label: @tr("拾取键");
-            label-width: 48px;
-            input-width: 56px;
+            label-width: 58px;
+            input-width: 64px;
             enabled: root.auto-pick-enabled;
             text <=> root.auto-pick-key;
             placeholder: "F";
-            y: (parent.height - self.height) / 2;
             edited(_) => { root.save-auto-pick-options(); }
             accepted(_) => { root.save-auto-pick-options(); }
         }
@@ -182,6 +185,8 @@ component AutoPickCard inherits BgiCard {
         area-height: 64px;
         edited(_) => { root.save-auto-pick-options(); }
     }
+
+    Rectangle { vertical-stretch: 1; }
 }
 
 component AutoSkipCard inherits BgiCard {
@@ -234,24 +239,23 @@ component AutoSkipCard inherits BgiCard {
         toggled(_) => { root.save-auto-skip-options(); }
     }
 
-    HorizontalLayout {
-        spacing: 8px;
+    VerticalLayout {
+        spacing: 4px;
         Text {
             text: @tr("选项策略");
-            width: 58px;
             font-size: Theme.font-ui;
             color: Theme.text-secondary;
-            vertical-alignment: center;
         }
-        BgiSubTabBar {
-            y: (parent.height - self.height) / 2;
-            for label[idx] in [@tr("不自动选择"), @tr("优先首项"), @tr("优先末项")] : BgiSubTab {
-                label: label;
-                active: root.auto-skip-option-mode-idx == idx;
-                clicked => { if root.auto-skip-enabled { root.auto-skip-option-mode-idx = idx; root.save-auto-skip-options(); } }
+        HorizontalLayout {
+            BgiSubTabBar {
+                for label[idx] in [@tr("不自动选择"), @tr("优先首项"), @tr("优先末项")] : BgiSubTab {
+                    label: label;
+                    active: root.auto-skip-option-mode-idx == idx;
+                    clicked => { if root.auto-skip-enabled { root.auto-skip-option-mode-idx = idx; root.save-auto-skip-options(); } }
+                }
             }
+            Rectangle { horizontal-stretch: 1; }
         }
-        Rectangle { horizontal-stretch: 1; }
     }
 
     BgiTextAreaRow {

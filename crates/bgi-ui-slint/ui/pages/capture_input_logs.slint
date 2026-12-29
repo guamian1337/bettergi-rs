@@ -15,29 +15,6 @@ export component CapturePage inherits VerticalLayout {
     padding: 14px;
     spacing: 10px;
 
-    if CaptureStore.capture-stats-text != "" && root.width >= 560px : HorizontalLayout {
-        alignment: end;
-        Rectangle {
-            height: 24px;
-            border-radius: Theme.radius-sm;
-            background: Theme.bg-card-alt;
-            border-width: 1px;
-            border-color: Theme.border-hairline;
-            HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                Text {
-                    text: CaptureStore.capture-stats-text;
-                    font-family: "Consolas";
-                    font-size: Theme.font-caption;
-                    color: Theme.text-secondary;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-            }
-        }
-    }
-
     VerticalLayout {
         spacing: 10px;
         vertical-stretch: 1;
@@ -64,6 +41,26 @@ export component CapturePage inherits VerticalLayout {
                     }
                 }
                 Rectangle { horizontal-stretch: 1; }
+                if CaptureStore.capture-stats-text != "" && root.width >= 760px : Rectangle {
+                    height: 24px;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-card-alt;
+                    border-width: 1px;
+                    border-color: Theme.border-hairline;
+                    y: (parent.height - self.height) / 2;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text {
+                            text: CaptureStore.capture-stats-text;
+                            font-family: "Consolas";
+                            font-size: Theme.font-caption;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
                 if root.width >= 600px : BgiBadge {
                     label: root.has-preview ? @tr("画面正常") :
                            ShellStore.capturer-starting ? @tr("正在启动") :
