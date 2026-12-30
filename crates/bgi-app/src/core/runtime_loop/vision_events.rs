@@ -81,7 +81,7 @@ pub(super) fn handle_auto_pick_result(result: AutoPickJoinResult, ctx: &mut Loop
                 let cancelled = active_pathing.as_ref().is_some_and(|task| {
                     task.cancel.load(std::sync::atomic::Ordering::Acquire)
                 });
-                let picked = if job.force {
+                let _picked = if job.force {
                     trigger_runtime.apply_auto_pick_force(
                         &context,
                         active_pathing.as_ref().map(|task| task.id),
@@ -99,9 +99,6 @@ pub(super) fn handle_auto_pick_result(result: AutoPickJoinResult, ctx: &mut Loop
                         &core,
                     )
                 };
-                if picked > 0 {
-                    *force_trigger_eval = true;
-                }
             }
         }
         Ok(Ok(_)) => core.emit_log(

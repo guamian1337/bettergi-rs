@@ -16,6 +16,9 @@ global BgiIcons {
         if name == IconName.close         { return @image-url("icons/close.svg"); }
         if name == IconName.zap           { return @image-url("icons/zap.svg"); }
         if name == IconName.check         { return @image-url("icons/check.svg"); }
+        if name == IconName.sun           { return @image-url("icons/sun.svg"); }
+        if name == IconName.moon          { return @image-url("icons/moon.svg"); }
+        if name == IconName.power         { return @image-url("icons/power.svg"); }
         return @image-url("icons/alert.svg");
     }
 }
@@ -65,7 +68,7 @@ export component BgiButton inherits Rectangle {
     private property <bool> is-ghost-like: root.variant == ButtonVariant.ghost || root.variant == ButtonVariant.ghost-danger;
     private property <bool> is-neutral: root.variant == ButtonVariant.subtle || root.is-ghost-like;
     private property <color> base-fg-color: !root.enabled ? Theme.text-disabled :
-                                            root.variant == ButtonVariant.soft-blue ? Theme.text-sky :
+                                            root.variant == ButtonVariant.soft-blue ? Theme.accent-primary-text :
                                             root.variant == ButtonVariant.ghost-danger ? Theme.text-red :
                                             (root.is-neutral ? Theme.text-primary : Theme.text-on-accent);
     private property <color> fg-color: (!root.enabled) ? Theme.text-disabled :
@@ -98,11 +101,11 @@ export component BgiButton inherits Rectangle {
         height: 100%;
         border-radius: Theme.radius-block;
         border-width: focus-scope.has-focus ? 1.5px : ((root.variant == ButtonVariant.subtle || root.variant == ButtonVariant.soft-blue || (root.variant == ButtonVariant.ghost-danger && touch.has-hover && root.interactive) || (!root.enabled && !root.is-ghost-like)) ? 1px : 0px);
-        border-color: focus-scope.has-focus ? Theme.accent-sky :
+        border-color: focus-scope.has-focus ? Theme.border-focus :
                       !root.enabled ? Theme.border-disabled :
-                      root.variant == ButtonVariant.soft-blue ? (touch.has-hover && root.interactive ? Theme.accent-sky : Theme.border-soft-blue) :
+                      root.variant == ButtonVariant.soft-blue ? (touch.has-hover && root.interactive ? Theme.accent-blue : Theme.border-soft-blue) :
                       root.variant == ButtonVariant.ghost-danger ? Theme.toast-border-error :
-                      (touch.has-hover && root.interactive ? Theme.accent-sky : Theme.border-strong);
+                      (touch.has-hover && root.interactive ? Theme.border-strong : Theme.border-subtle);
         background: root.loading ? root.loading-bg-color :
                     (touch.pressed && root.interactive) ? root.pressed-bg-color :
                     root.base-bg-color;
@@ -188,7 +191,7 @@ export component BgiCard inherits Rectangle {
     in property <string> subtitle: "";
     in property <bool> alt: false;
     in property <bool> flat: false;
-    in property <length> card-padding: 12px;
+    in property <length> card-padding: 14px;
 
     background: transparent;
 
@@ -199,7 +202,7 @@ export component BgiCard inherits Rectangle {
         border-width: 1px;
         border-color: Theme.border-subtle;
         background: root.alt ? Theme.bg-card-alt : Theme.bg-card;
-        drop-shadow-blur: (Theme.dark || root.flat || root.alt) ? 0px : 8px;
+        drop-shadow-blur: (Theme.dark || root.flat || root.alt) ? 0px : 10px;
         drop-shadow-offset-y: (Theme.dark || root.flat || root.alt) ? 0px : 2px;
         drop-shadow-color: Theme.card-shadow;
     }
@@ -240,12 +243,12 @@ export component BgiCollapsibleCard inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border-subtle;
     background: root.alt ? Theme.bg-card-alt : Theme.bg-card;
-    drop-shadow-blur: (Theme.dark || root.flat || root.alt) ? 0px : 8px;
+    drop-shadow-blur: (Theme.dark || root.flat || root.alt) ? 0px : 10px;
     drop-shadow-offset-y: (Theme.dark || root.flat || root.alt) ? 0px : 2px;
     drop-shadow-color: Theme.card-shadow;
 
     VerticalLayout {
-        padding: 12px;
+        padding: 14px;
         spacing: root.expanded ? 10px : 0px;
         alignment: start;
 
@@ -253,7 +256,7 @@ export component BgiCollapsibleCard inherits Rectangle {
             border-radius: Theme.radius-block;
             background: header-touch.has-hover ? Theme.bg-row-hover : transparent;
             border-width: header-focus.has-focus ? 1.5px : 0px;
-            border-color: Theme.accent-sky;
+            border-color: Theme.border-focus;
             height: Math.max(28px, header-layout.preferred-height);
             animate background { duration: Theme.anim-fast; }
             accessible-role: button;
@@ -330,9 +333,9 @@ component BgiSwitchTrack inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> hovered: false;
 
-    width: 34px;
-    height: 18px;
-    border-radius: 9px;
+    width: 36px;
+    height: 20px;
+    border-radius: 10px;
     border-width: root.enabled ? 0px : 1px;
     border-color: Theme.border-disabled;
     background: !root.enabled ? Theme.bg-input-disabled :
@@ -341,9 +344,9 @@ component BgiSwitchTrack inherits Rectangle {
     animate background { duration: Theme.anim-fast; }
 
     Rectangle {
-        width: 12px;
-        height: 12px;
-        border-radius: 6px;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
         background: root.enabled ? Theme.text-on-accent : Theme.text-disabled;
         border-width: root.enabled ? (Theme.dark ? 0px : 1px) : 0px;
         border-color: Theme.border-switch-thumb;
@@ -366,11 +369,11 @@ export component BgiSwitch inherits Rectangle {
     out property <bool> hovered: sw-touch.has-hover;
     callback toggled(bool);
 
-    width: 34px;
-    height: 18px;
-    border-radius: 9px;
+    width: 36px;
+    height: 20px;
+    border-radius: 10px;
     border-width: sw-focus.has-focus ? 1.5px : 0px;
-    border-color: Theme.accent-sky;
+    border-color: Theme.border-focus;
     background: transparent;
 
     BgiSwitchTrack {
@@ -423,7 +426,7 @@ export component BgiToggleRow inherits Rectangle {
         border-radius: Theme.radius-block;
         background: !root.enabled ? Theme.bg-input-disabled : (touch.has-hover ? Theme.bg-row-hover : transparent);
         border-width: row-focus.has-focus ? 1.5px : (!root.enabled ? 1px : 0px);
-        border-color: row-focus.has-focus ? Theme.accent-sky : Theme.border-disabled;
+        border-color: row-focus.has-focus ? Theme.border-focus : Theme.border-disabled;
         animate background { duration: Theme.anim-fast; }
     }
 
@@ -523,7 +526,7 @@ export component BgiInputRow inherits Rectangle {
                 height: 30px;
                 border-radius: Theme.radius-block;
                 border-width: input-edit.has-focus ? 1.5px : 1px;
-                border-color: input-edit.has-focus ? Theme.accent-sky : Theme.border-strong;
+                border-color: input-edit.has-focus ? Theme.border-focus : Theme.border-subtle;
                 background: Theme.bg-input;
                 clip: true;
 
@@ -578,7 +581,7 @@ export component BgiComboBox inherits Rectangle {
     accessible-label: root.a11y-label;
     border-radius: Theme.radius-block;
     border-width: cb.has-focus ? 1.5px : 1px;
-    border-color: !root.enabled ? Theme.border-disabled : (cb.has-focus ? Theme.accent-sky : Theme.border-strong);
+    border-color: !root.enabled ? Theme.border-disabled : (cb.has-focus ? Theme.border-focus : Theme.border-subtle);
     background: root.enabled ? Theme.bg-input : Theme.bg-input-disabled;
     min-height: 30px;
     preferred-height: 30px;
@@ -619,7 +622,7 @@ export component BgiTextAreaRow inherits VerticalLayout {
         border-width: area-edit.has-focus ? 1.5px : 1px;
         border-color: !root.enabled ? Theme.border-disabled :
                       root.error-text != "" ? Theme.accent-red :
-                      area-edit.has-focus ? Theme.accent-sky : Theme.border-strong;
+                      area-edit.has-focus ? Theme.border-focus : Theme.border-subtle;
         background: root.enabled ? Theme.bg-input : Theme.bg-input-disabled;
         clip: true;
 
@@ -929,11 +932,11 @@ export component BgiSubTab inherits Rectangle {
     Rectangle {
         width: 100%;
         height: 100%;
-        border-radius: Theme.radius-sm;
+        border-radius: 7px;
         background: root.active ? Theme.bg-seg-thumb : (touch.has-hover ? Theme.bg-chrome-pill-hover : transparent);
         border-width: tab-focus.has-focus ? 1.5px : (root.active ? 1px : 0px);
-        border-color: tab-focus.has-focus ? Theme.accent-sky : Theme.border-seg-thumb;
-        drop-shadow-blur: root.active ? 4px : 0px;
+        border-color: tab-focus.has-focus ? Theme.border-focus : Theme.border-seg-thumb;
+        drop-shadow-blur: root.active ? 5px : 0px;
         drop-shadow-offset-y: root.active ? 1px : 0px;
         drop-shadow-color: Theme.shadow-seg-thumb;
         animate background { duration: Theme.anim-fast; }
@@ -958,7 +961,7 @@ export component BgiSubTab inherits Rectangle {
             text: root.label;
             font-size: Theme.font-body;
             font-weight: root.active ? 600 : 500;
-            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            color: root.active ? Theme.accent-primary-text : Theme.text-secondary;
             vertical-alignment: center;
         }
     }
@@ -978,14 +981,14 @@ export component BgiStatBox inherits Rectangle {
     border-radius: Theme.radius-block;
     background: Theme.bg-card-alt;
     border-width: 1px;
-    border-color: Theme.border-subtle;
+    border-color: Theme.border-hairline;
     clip: true;
 
     if root.accent-color != transparent : Rectangle {
-        x: 4px;
-        y: 8px;
+        x: 5px;
+        y: 9px;
         width: 3px;
-        height: max(8px, parent.height - 16px);
+        height: max(8px, parent.height - 18px);
         border-radius: 1.5px;
         background: root.accent-color;
     }
@@ -1024,7 +1027,7 @@ export component BgiDragHandle inherits Rectangle {
     height: 28px;
     border-radius: Theme.radius-sm;
     border-width: drag-focus.has-focus ? 1.5px : 0px;
-    border-color: Theme.accent-sky;
+    border-color: Theme.border-focus;
     private property <color> dot-color: (root.row-active || drag-focus.has-focus) ? Theme.text-secondary : Theme.text-muted.with-alpha(0.70);
 
     drag-focus := FocusScope {
@@ -1077,7 +1080,7 @@ export component BgiSearchInput inherits Rectangle {
             height: 30px;
             border-radius: Theme.radius-block;
             border-width: search-input.has-focus ? 1.5px : 1px;
-            border-color: !root.enabled ? Theme.border-disabled : (search-input.has-focus ? Theme.accent-sky : Theme.border-strong);
+            border-color: !root.enabled ? Theme.border-disabled : (search-input.has-focus ? Theme.border-focus : Theme.border-subtle);
             background: root.enabled ? Theme.bg-input : Theme.bg-input-disabled;
             clip: true;
 
@@ -1141,7 +1144,7 @@ export component BgiCheckbox inherits Rectangle {
                 root.checked ? Theme.accent-blue :
                 (touch.has-hover ? Theme.bg-hover : Theme.bg-input);
     border-width: cb-focus.has-focus ? 1.5px : 1px;
-    border-color: cb-focus.has-focus ? Theme.accent-sky :
+    border-color: cb-focus.has-focus ? Theme.border-focus :
                   !root.enabled ? Theme.border-disabled :
                   root.checked ? Theme.accent-blue :
                   (touch.has-hover ? Theme.border-strong : Theme.border-subtle);

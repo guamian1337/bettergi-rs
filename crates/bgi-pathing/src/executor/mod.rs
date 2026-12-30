@@ -327,6 +327,11 @@ pub trait PathingHost {
         Err("wonderland_cycle 需要模板识别运行时，当前 host 未接入".into())
     }
 
+    /// 暂停实时触发器（如 AutoPick）并返回 RAII 守卫；守卫 Drop 时自动恢复。
+    /// 供传送开图与选点阶段防止满仓状态下 AutoPick 连续按 F 触发提示横幅吞掉 M 键。
+    fn pause_realtime_triggers(&mut self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
     fn release_all_keys(&mut self);
     fn on_progress(&mut self, current_index: usize, total_points: usize);
     fn on_checkpoint(&mut self, _checkpoint: &PathingCheckpoint) {}
@@ -639,15 +644,26 @@ impl PathExecutor {
 
         let is_orientation = wp.waypoint_type == "orientation";
         if is_orientation {
-            // 方位点：只转向不移动（C# PathExecutor.cs:214-221 FaceTo）。
-            // 其后的 action（combat_script / log_output 等）照常执行——
-            // C# 221-240 行对 orientation 点同样走 AfterMoveToTarget，
-            // 注释原话"方位点大概率是作为执行action的最后一个点"。
-            let obs = Self::locate_minimap_retry(host, None, 5)?
-                .ok_or_else(|| format!("[{idx1}/{total}] 方向点初始定位失败"))?;
-            let target_angle =
-                target_orientation_deg(obs.game_x as f64, obs.game_y as f64, wp.x, wp.y);
-            Self::wait_until_rotated_to(host, target_angle, 3.0, 25)?;
+            // 方位点：能定位就转向，定位不到（如刚退出大炮/机关无 HUD 过场）直接跳过转向，
+            // 照常执行该点位后续动作（log_output / combat_script 等），不中止路线。
+            if let Some(obs) = Self::locate_minimap_retry(host, None, 5)? {
+                let target_angle =
+                    target_orientation_deg(obs.game_x as f64, obs.game_y as f64, wp.x, wp.y);
+                if let Err(err) = Self::wait_until_rotated_to(host, target_angle, 3.0, 50) {
+                    if host.is_cancelled() || err == "已取消" {
+                        return Err(err);
+                    }
+                    host.on_log(
+                        LogLevel::Warn,
+                        format!("[{idx1}/{total}] 方位点{err}，继续执行"),
+                    );
+                }
+            } else {
+                host.on_log(
+                    LogLevel::Warn,
+                    format!("[{idx1}/{total}] 方位点未定位到小地图，跳过转向继续执行"),
+                );
+            }
             if wp.action.as_deref() == Some("log_output")
                 && let Some(msg) = wp.action_params.as_deref()
             {
@@ -679,9 +695,20 @@ impl PathExecutor {
                 if let Some(obs) = Self::locate_minimap_retry(host, None, 5)? {
                     let target_angle =
                         target_orientation_deg(obs.game_x as f64, obs.game_y as f64, wp.x, wp.y);
-                    Self::wait_until_rotated_to(host, target_angle, 10.0, 25)?;
+                    // 对齐 C# WaitUntilRotatedTo：超时不阻断四叶印搜索（取消仍立即返回）。
+                    if let Err(err) = Self::wait_until_rotated_to(host, target_angle, 10.0, 50) {
+                        if host.is_cancelled() || err == "已取消" {
+                            return Err(err);
+                        }
+                        host.on_log(
+                            LogLevel::Warn,
+                            format!("[{idx1}/{total}] 四叶印{err}，继续搜索"),
+                        );
+                    }
                 }
                 host.run_up_down_grab_leaf(wp.action_params.as_deref())?;
+                // 四叶印交互可能跨越大幅距离，清空旧坐标提示避免后续先在起点做无效局部搜索。
+                host.reset_minimap_prev_pos();
             }
 
             Self::move_to(host, item, total, in_trap)?;
@@ -737,12 +764,22 @@ impl PathExecutor {
                     LogLevel::Info,
                     format!("[{idx1}/{total}] 执行战斗脚本 (combat_script)"),
                 );
+                let combat_started = Instant::now();
                 host.run_combat_script(wp.action_params.as_deref().unwrap_or(""))?;
-                host.sleep_ms(1000);
+                // 脚本内可能包含四叶印/角色位移技能，清空旧坐标提示。
+                host.reset_minimap_prev_pos();
+                // 若为 target 点（前一步 MoveCloseTo 刚停顿 1s）且脚本几乎零耗时（如全部角色不匹配跳过），
+                // 不再叠加第二个 1000ms 无效发呆；其余情况保留 1s 窗口。
+                let skip_redundant_wait =
+                    is_target_point(wp) && combat_started.elapsed().as_millis() < 80;
+                if !skip_redundant_wait {
+                    host.sleep_ms(1000);
+                }
             }
             Some("fight") => {
                 host.on_log(LogLevel::Info, format!("[{idx1}/{total}] 自动战斗 (fight)"));
                 host.run_fight(wp.action_params.as_deref())?;
+                host.reset_minimap_prev_pos();
                 host.sleep_ms(1000);
             }
             Some("mining") => {

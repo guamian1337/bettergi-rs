@@ -456,8 +456,9 @@ impl CvOcrServices {
         if active_map.is_teyvat() && located.is_none() && !use_sift {
             map.consecutive_minimap_template_misses =
                 map.consecutive_minimap_template_misses.saturating_add(1);
+            // 即使 hint 为 None（如执行完 combat_script 重置坐标提示后，在纳塔鸡屁股等 0.5x 稀疏模板
+            // 无法命中的区域），连续 3 次未命中也允许回退 2048 SIFT 定位，避免整条路线因初始定位失败中止。
             if map.consecutive_minimap_template_misses >= 3
-                && hint.is_some()
                 && self
                     .teyvat_map_dir()
                     .join("Teyvat_0_2048_SIFT.kp.bin")

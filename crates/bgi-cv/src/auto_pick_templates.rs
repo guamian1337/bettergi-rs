@@ -755,7 +755,9 @@ fn is_picking_fade(text_gray: &Mat) -> Result<bool, CvError> {
     Ok(avg_grad.is_finite() && avg_grad < -3.0)
 }
 
-/// 对齐 C# `TextRectExtractor.GetTextBoundingRect` 提取纯白文字紧凑区域供 `rec-only` OCR。
+    /// 对齐 C# `TextRectExtractor.GetTextBoundingRect` 提取纯白文字紧凑区域供 `rec-only` OCR。
+    /// 先以温和去噪提取高亮主体；若淡入初期亮度偏低（120..155）导致前景为空，回退无腐蚀列投影，
+    /// 避免 3x3 腐蚀抹掉细笔画而退回慢速 det+rec 并连续多帧返回 0 条。
 fn extract_text_crop_bgr(
     frame: &Mat,
     origin_x: i32,
@@ -764,14 +766,37 @@ fn extract_text_crop_bgr(
     text_gray: &Mat,
     is_bgr24: bool,
 ) -> Result<AutoPickFastOcrCrop, CvError> {
+    let find_last_non_empty = |mask: &Mat| -> Result<i32, CvError> {
+        let mut projection = Mat::default();
+        core::reduce(mask, &mut projection, 0, REDUCE_SUM, CV_32S)?;
+        let col_sums = projection.at_row::<i32>(0)?;
+        let mut gap_count = 0usize;
+        let mut last = -1i32;
+        for (x, &sum) in col_sums.iter().enumerate() {
+            if sum > 0 {
+                last = x as i32;
+                gap_count = 0;
+            } else {
+                gap_count += 1;
+                if gap_count > 30 {
+                    break;
+                }
+            }
+        }
+        Ok(last)
+    };
+
     let mut bin = Mat::default();
-    imgproc::threshold(text_gray, &mut bin, 160.0, 255.0, THRESH_BINARY)?;
-    let kernel = imgproc::get_structuring_element(MORPH_RECT, Size::new(3, 3), Point::new(-1, -1))?;
+    imgproc::threshold(text_gray, &mut bin, 150.0, 255.0, THRESH_BINARY)?;
+    let erode_kernel =
+        imgproc::get_structuring_element(MORPH_RECT, Size::new(2, 2), Point::new(-1, -1))?;
+    let dilate_kernel =
+        imgproc::get_structuring_element(MORPH_RECT, Size::new(3, 3), Point::new(-1, -1))?;
     let mut eroded = Mat::default();
     imgproc::erode(
         &bin,
         &mut eroded,
-        &kernel,
+        &erode_kernel,
         Point::new(-1, -1),
         1,
         BORDER_CONSTANT,
@@ -781,33 +806,46 @@ fn extract_text_crop_bgr(
     imgproc::dilate(
         &eroded,
         &mut dilated,
-        &kernel,
+        &dilate_kernel,
         Point::new(-1, -1),
         2,
         BORDER_CONSTANT,
         Scalar::default(),
     )?;
 
-    let mut projection = Mat::default();
-    core::reduce(&dilated, &mut projection, 0, REDUCE_SUM, CV_32S)?;
-    let col_sums = projection.at_row::<i32>(0)?;
-    let mut gap_count = 0usize;
-    let mut last_non_empty = -1i32;
-    for (x, &sum) in col_sums.iter().enumerate() {
-        if sum > 0 {
-            last_non_empty = x as i32;
-            gap_count = 0;
-        } else {
-            gap_count += 1;
-            if gap_count > 30 {
-                break;
-            }
-        }
+    let mut last_non_empty = find_last_non_empty(&dilated)?;
+    if last_non_empty <= 5 {
+        // 淡入首帧或细笔画白字：跳过腐蚀，改用 125 阈值 + 垂直 2px 连通要求过滤孤立噪点。
+        let mut soft_bin = Mat::default();
+        imgproc::threshold(text_gray, &mut soft_bin, 125.0, 255.0, THRESH_BINARY)?;
+        let v_kernel =
+            imgproc::get_structuring_element(MORPH_RECT, Size::new(1, 2), Point::new(-1, -1))?;
+        let mut v_eroded = Mat::default();
+        imgproc::erode(
+            &soft_bin,
+            &mut v_eroded,
+            &v_kernel,
+            Point::new(-1, -1),
+            1,
+            BORDER_CONSTANT,
+            Scalar::default(),
+        )?;
+        let mut v_dilated = Mat::default();
+        imgproc::dilate(
+            &v_eroded,
+            &mut v_dilated,
+            &dilate_kernel,
+            Point::new(-1, -1),
+            1,
+            BORDER_CONSTANT,
+            Scalar::default(),
+        )?;
+        last_non_empty = find_last_non_empty(&v_dilated)?;
     }
 
     let center_y = text_rect.y + text_rect.height / 2;
     if last_non_empty > 5 && text_rect.height > 5 {
-        let crop_w = (last_non_empty + 5).min(text_rect.width);
+        let crop_w = (last_non_empty + 6).min(text_rect.width);
         let crop_rect = Rect::new(
             text_rect.x - origin_x,
             text_rect.y - origin_y,

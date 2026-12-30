@@ -125,14 +125,17 @@ fn schedule_marker_round_trips() {
 
 #[test]
 fn group_store_loads_all_real_csharp_groups() {
-    let dir_buf = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("User");
-    let dir = dir_buf.as_path();
-    if !dir.exists() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let candidates = [
+        repo_root.join("profiles").join("default").join("User"),
+        repo_root.join("User"),
+    ];
+    let Some(dir) = candidates
+        .iter()
+        .find(|p| p.join("ScriptGroup").is_dir())
+    else {
         return;
-    }
+    };
     let store = GroupStore::new(dir);
     let groups = store.load_all().unwrap();
     assert!(!groups.is_empty(), "应能加载真实配置组");
@@ -447,6 +450,7 @@ fn parent_child_groups_expand_builtin_and_independent_js_settings() {
             name: "领取邮件".into(),
             kind: bgi_control::OneDragonStepKind::ClaimMail,
             settings: None,
+            group_overrides: None,
         }
     );
 
@@ -481,6 +485,93 @@ fn child_group_cycle_detection_and_one_dragon_migration() {
     runner.add_project("B", "ScriptGroup", "", "A").unwrap();
     let err = runner.start("A", None).unwrap_err();
     assert!(err.contains("循环引用"), "unexpected err: {err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn template_creation_and_group_task_overrides_inherit_and_persist() {
+    let dir = temp_dir("tpl-and-overrides");
+    let mut runner = GroupRunner::new(&dir);
+    runner
+        .create_group_with_template("大号一条龙", "one_dragon")
+        .unwrap();
+    runner.create_group("子日常组").unwrap();
+    runner
+        .add_project("子日常组", "Builtin", "AutoDomain", "自动秘境")
+        .unwrap();
+    runner
+        .add_project("大号一条龙", "ScriptGroup", "", "子日常组")
+        .unwrap();
+
+    // 默认不启用独立配置，摘要中应有 9 步 + 1 子组
+    let summary = runner
+        .summaries()
+        .into_iter()
+        .find(|g| g.name == "大号一条龙")
+        .unwrap();
+    assert!(!summary.task_overrides.use_custom_tasks);
+    assert_eq!(summary.project_count, 10);
+
+    // 为父组启用独立任务配置并持久化
+    let mut custom = bgi_control::GroupTaskOverrides {
+        use_custom_tasks: true,
+        guild_country: "枫丹".into(),
+        ..Default::default()
+    };
+    let mut domain_cfg = bgi_control::AutoDomainConfig::default();
+    domain_cfg.domain_name = "罪祸的终末".into();
+    domain_cfg.rounds = 5;
+    custom.auto_domain = Some(domain_cfg);
+    runner
+        .update_group_task_overrides("大号一条龙", custom.clone())
+        .unwrap();
+
+    // 复制配置组应完整保留独立任务设置
+    runner.duplicate_group("大号一条龙", "小号一条龙").unwrap();
+
+    // 重新加载磁盘验证持久化
+    let mut reloaded = GroupRunner::new(&dir);
+    let cloned = reloaded
+        .summaries()
+        .into_iter()
+        .find(|g| g.name == "小号一条龙")
+        .unwrap();
+    assert!(cloned.task_overrides.use_custom_tasks);
+    assert_eq!(cloned.task_overrides.guild_country, "枫丹");
+    assert_eq!(
+        cloned
+            .task_overrides
+            .auto_domain
+            .as_ref()
+            .map(|d| d.domain_name.as_str()),
+        Some("罪祸的终末")
+    );
+
+    // 启动父组：子组未开启独立配置时，应自然继承父组的独立任务设置
+    let mut step = reloaded.start("大号一条龙", None).unwrap();
+    let mut saw_child_domain = false;
+    loop {
+        match step {
+            Step::RunBuiltin {
+                kind: bgi_control::OneDragonStepKind::AutoDomain,
+                group_overrides,
+                ..
+            } => {
+                let ov = group_overrides.expect("expected effective parent overrides");
+                assert!(ov.use_custom_tasks);
+                assert_eq!(ov.guild_country, "枫丹");
+                assert_eq!(
+                    ov.auto_domain.as_ref().map(|d| d.domain_name.as_str()),
+                    Some("罪祸的终末")
+                );
+                saw_child_domain = true;
+            }
+            Step::Done => break,
+            _ => {}
+        }
+        step = reloaded.on_finished(true).unwrap();
+    }
+    assert!(saw_child_domain);
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -26,6 +26,10 @@ use crate::pathing_host::CorePathingHost;
 
 const CLASSIFY_CONFIDENCE: f32 = 0.7;
 const QIN_OR_COSTUME_CONFIDENCE: f32 = 0.51;
+/// 分类器 + OCR 交叉验证所需的分类器最低置信度。
+const CROSS_VERIFY_CLASSIFY_CONFIDENCE: f32 = 0.25;
+/// OCR 唯一子串容错所需的 OCR 最低置信度。
+const OCR_SUBSTRING_MIN_CONFIDENCE: f64 = 0.5;
 const FAILURE_DUMP_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default)]
@@ -127,21 +131,8 @@ fn mask_rect(r: PixelRect, stroke: Option<bgi_mask::Stroke>) -> bgi_mask::MaskSh
 const MASK_RED: bgi_mask::Stroke = bgi_mask::Stroke::new(bgi_mask::Rgba::RED, 2.0);
 const MASK_GREEN: bgi_mask::Stroke = bgi_mask::Stroke::new(bgi_mask::Rgba::LIME_GREEN, 2.0);
 
-pub(crate) fn avatar_identity_from_label(
-    classification: &CombatClassification,
-) -> Result<(String, f32), String> {
-    let label = classification.label.as_str();
-    let threshold = if label.starts_with("Qin") || label.contains("Costume") {
-        QIN_OR_COSTUME_CONFIDENCE
-    } else {
-        CLASSIFY_CONFIDENCE
-    };
-    if !classification.confidence.is_finite() || classification.confidence < threshold {
-        return Err(format!(
-            "confidence={:.4} threshold={threshold:.2}",
-            classification.confidence
-        ));
-    }
+/// 将头像分类器英文标签（自动剥离 `Costume` 后缀）映射为已知标准中文名。
+fn map_classifier_label_to_name(label: &str) -> Result<String, String> {
     // C# strips the first Costume suffix before looking up nameEn.
     let name_en = label.split_once("Costume").map_or(label, |(base, _)| base);
     if name_en.is_empty() || name_en.eq_ignore_ascii_case("Unknown") {
@@ -158,7 +149,83 @@ pub(crate) fn avatar_identity_from_label(
             "mapped name is not known to CombatAvatarTable: {name}"
         ));
     }
+    Ok(name)
+}
+
+pub(crate) fn avatar_identity_from_label(
+    classification: &CombatClassification,
+) -> Result<(String, f32), String> {
+    let label = classification.label.as_str();
+    let threshold = if label.starts_with("Qin") || label.contains("Costume") {
+        QIN_OR_COSTUME_CONFIDENCE
+    } else {
+        CLASSIFY_CONFIDENCE
+    };
+    if !classification.confidence.is_finite() || classification.confidence < threshold {
+        return Err(format!(
+            "confidence={:.4} threshold={threshold:.2}",
+            classification.confidence
+        ));
+    }
+    let name = map_classifier_label_to_name(label)?;
     Ok((name, threshold))
+}
+
+/// 分类器高置信度未通过时的多级兜底解析：
+/// 1. OCR 中文精确匹配（含别名）；
+/// 2. 分类器 Top1 + OCR 子串交叉验证（任一方存在背景干扰/缺字但双方互相印证时采信）；
+/// 3. OCR 唯一子串容错（缺字或多余噪点字，仅当全表唯一命中时采信）。
+pub(crate) fn resolve_fallback_slot_identity(
+    classification: Option<&CombatClassification>,
+    ocr_text: Option<&str>,
+    ocr_confidence: f64,
+) -> Option<(String, f64, &'static str)> {
+    let text = ocr_text?;
+    let chinese = extract_chinese(text);
+    if chinese.is_empty() {
+        return None;
+    }
+    let table = CombatAvatarTable::global();
+    let clamped_ocr_conf = if ocr_confidence.is_finite() {
+        ocr_confidence.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // 1. 精确匹配标准角色名（对齐 C# IsGenshinAvatarName；不走玩家脚本别名，避免如“神里绫人”缺字成“神里”时误判为“神里绫华”）
+    if let Some(cfg) = table
+        .get(&chinese)
+        .filter(|cfg| cfg.name != "未知角色")
+    {
+        return Some((cfg.name.clone(), clamped_ocr_conf, "ocr_exact"));
+    }
+
+    if chinese.chars().count() < 2 {
+        return None;
+    }
+
+    // 2. 分类器 Top1 + OCR 交叉验证（如分类器 Top1=Ineffa#0.43 + OCR="涅芙"）
+    if let Some(cls) = classification
+        && cls.confidence.is_finite()
+        && cls.confidence >= CROSS_VERIFY_CLASSIFY_CONFIDENCE
+        && let Ok(cls_name) = map_classifier_label_to_name(&cls.label)
+        && (cls_name.contains(&chinese)
+            || (cls_name.chars().count() >= 2 && chinese.contains(&cls_name)))
+    {
+        let merged_conf = f64::from(cls.confidence)
+            .max(clamped_ocr_conf)
+            .clamp(0.0, 1.0);
+        return Some((cls_name, merged_conf, "cross_verified"));
+    }
+
+    // 3. OCR 唯一子串容错（仅全局唯一命中且 OCR 置信度达标时采信）
+    if clamped_ocr_conf >= OCR_SUBSTRING_MIN_CONFIDENCE
+        && let Some(name) = table.unique_substring_match(&chinese)
+    {
+        return Some((name.to_string(), clamped_ocr_conf, "ocr_unique_substring"));
+    }
+
+    None
 }
 
 fn e_state_from_label(label: &str, name_en: &str) -> (SkillCdState, &'static str) {
@@ -193,6 +260,12 @@ fn q_state_from_label(label: &str) -> (SkillCdState, &'static str) {
         (SkillCdState::Cooldown, "classifier_cd_1")
     } else if lower.contains("energy 1") && lower.contains("cd 0") {
         (SkillCdState::Ready, "classifier_energy_1_cd_0")
+    } else if lower.contains("energy 0") && lower.contains("cd 0") {
+        // 能量为空（含刚释放大招消耗能量、动画切入前）：明确未就绪，不能判成 Unknown
+        (SkillCdState::Cooldown, "classifier_energy_0_cd_0")
+    } else if lower.contains("energy h") && lower.contains("cd 0") {
+        // 能量半满、无 CD：明确未就绪，不能判成 Unknown
+        (SkillCdState::Cooldown, "classifier_energy_h_cd_0")
     } else {
         (SkillCdState::Unknown, "unknown_label")
     }
@@ -284,7 +357,7 @@ pub(crate) fn prepare_combat_vision(host: &mut CorePathingHost) -> Result<(), St
         host.combat_vision.matcher = Some(matcher);
         FightIo::log(
             host,
-            FightLogLevel::Info,
+            FightLogLevel::Debug,
             "[战斗视觉] 模板就绪 source=embedded count=7".to_string(),
         );
     }
@@ -360,7 +433,7 @@ fn recognize_team_once(
     let status = multiplayer.status;
     FightIo::log(
         host,
-        FightLogLevel::Info,
+        FightLogLevel::Debug,
         format!(
             "[联机检测] multiplayer={} host={} players={} max_control={} source={:?} p_matches={} attempt={attempt}",
             status.is_in_multi_game,
@@ -472,7 +545,6 @@ fn recognize_team_once(
         }
     }
 
-    let table = CombatAvatarTable::global();
     let mut slots = Vec::with_capacity(observations.len());
     for (index, observation) in observations.into_iter().enumerate() {
         let position = index + 1;
@@ -527,39 +599,25 @@ fn recognize_team_once(
         );
 
         let mut slot = slot;
+        let mut fallback_detail: Option<&'static str> = None;
         if let Some(reason) = fallback_reason {
             FightIo::log(
                 host,
-                FightLogLevel::Warn,
+                FightLogLevel::Debug,
                 format!("[队伍槽位] position={position} 分类不可用，回退 OCR reason={reason}"),
             );
-            if let Some(text) = observation.ocr_text.as_deref() {
-                let chinese = extract_chinese(text);
-                if let Some(name) = table
-                    .standardize_name(&chinese)
-                    .filter(|name| table.is_known_avatar_name(name) && *name != "未知角色")
-                {
-                    slot = TeamSlot {
-                        position,
-                        name: Some(name.to_string()),
-                        confidence: observation.ocr_confidence.clamp(0.0, 1.0),
-                        method: RecognitionMethod::Ocr,
-                    };
-                }
-            }
-            if let Some(classification) = &observation.classification
-                && classification.confidence.is_finite()
-                && classification.confidence < CLASSIFY_CONFIDENCE
-            {
-                let crop_view = frame_view.subview(observation.avatar_roi).ok();
-                save_combat_failure(
-                    host,
-                    &format!("team_slot_{position}_low_confidence"),
-                    &classification.label,
-                    &format!("team_slot_{position}_low_confidence"),
-                    frame_view,
-                    crop_view,
-                );
+            if let Some((name, conf, detail)) = resolve_fallback_slot_identity(
+                observation.classification.as_ref(),
+                observation.ocr_text.as_deref(),
+                observation.ocr_confidence,
+            ) {
+                slot = TeamSlot {
+                    position,
+                    name: Some(name),
+                    confidence: conf,
+                    method: RecognitionMethod::Ocr,
+                };
+                fallback_detail = Some(detail);
             }
         }
         if slot.name.is_none() {
@@ -569,20 +627,27 @@ fn recognize_team_once(
                 format!("[队伍槽位] position={position} 身份未知 final=Unknown"),
             );
             let crop_view = frame_view.subview(observation.avatar_roi).ok();
+            let failure_state = observation
+                .classification
+                .as_ref()
+                .map_or("unknown", |cls| cls.label.as_str());
             save_combat_failure(
                 host,
                 &format!("team_slot_{position}_unknown"),
-                "unknown",
+                failure_state,
                 &format!("team_slot_{position}"),
                 frame_view,
                 crop_view,
             );
         } else {
+            let detail_suffix = fallback_detail
+                .map(|detail| format!(" detail={detail}"))
+                .unwrap_or_default();
             FightIo::log(
                 host,
-                FightLogLevel::Info,
+                FightLogLevel::Debug,
                 format!(
-                    "[队伍槽位] position={position} name={} confidence={:.4} source={:?} final=Known",
+                    "[队伍槽位] position={position} name={} confidence={:.4} source={:?}{detail_suffix} final=Known",
                     slot.name.as_deref().unwrap_or("未知"),
                     slot.confidence,
                     slot.method
@@ -663,7 +728,7 @@ fn recognize_team_once(
     }
     FightIo::log(
         host,
-        FightLogLevel::Info,
+        FightLogLevel::Debug,
         format!(
             "[队伍识别] final players={} host={} max_control={max_controllable} identities_complete={identities_complete} slots=[{}]",
             team.player_count,
@@ -809,7 +874,7 @@ pub(crate) fn active_avatar_index(host: &mut CorePathingHost) -> i32 {
     if result.code > 0 {
         FightIo::log(
             host,
-            FightLogLevel::Info,
+            FightLogLevel::Debug,
             format!(
                 "[当前角色] final index={} method={:?}",
                 result.code, result.detection.method
@@ -820,7 +885,7 @@ pub(crate) fn active_avatar_index(host: &mut CorePathingHost) -> i32 {
     if result.code == -2 {
         FightIo::log(
             host,
-            FightLogLevel::Info,
+            FightLogLevel::Debug,
             "[当前角色] final code=-2 method=ArrowPending 无输入重试".to_string(),
         );
         return result.code;
@@ -898,7 +963,7 @@ pub(crate) fn active_avatar_index(host: &mut CorePathingHost) -> i32 {
                                 .active_context
                                 .reset_failures_after_success_or_refresh();
                             (
-                                FightLogLevel::Info,
+                                FightLogLevel::Debug,
                                 format!(
                                     "[编号框刷新] accepted=true slots={} source={:?} previous={:?} replacement={:?}",
                                     layout.index_rects.len(),
@@ -1138,7 +1203,7 @@ pub(crate) fn read_e_skill_state(
     }
     FightIo::log(
         host,
-        FightLogLevel::Info,
+        FightLogLevel::Debug,
         format!(
             "[技能就绪] skill=E avatar={} final={state:?} source={source} label={} confidence={:.4} cd={:?}",
             config.name, classification.label, classification.confidence, cd_seconds
@@ -1247,7 +1312,7 @@ pub(crate) fn burst_state(host: &mut CorePathingHost) -> SkillCdState {
     }
     FightIo::log(
         host,
-        FightLogLevel::Info,
+        FightLogLevel::Debug,
         format!(
             "[技能就绪] skill=Q final={state:?} source={source} label={} confidence={:.4}",
             classification.label, classification.confidence
@@ -1291,6 +1356,43 @@ mod tests {
     }
 
     #[test]
+    fn fallback_identity_cross_verifies_and_uses_unique_substring() {
+        // 真实故障场景：分类器 Top1 命中但受背景干扰低于 0.70，OCR 缺首字 "涅芙"
+        let ineffa = classification("Ineffa", 0.4303);
+        let res = resolve_fallback_slot_identity(Some(&ineffa), Some("涅芙"), 0.77);
+        assert_eq!(res, Some(("伊涅芙".to_string(), 0.77, "cross_verified")));
+
+        // 交叉验证可消解单独 OCR 有歧义的片段（"神里" + Ayaka/Ayato -> 各自对应角色）
+        let ayaka = classification("Ayaka", 0.35);
+        let res = resolve_fallback_slot_identity(Some(&ayaka), Some("神里"), 0.80);
+        assert_eq!(res, Some(("神里绫华".to_string(), 0.80, "cross_verified")));
+        let ayato = classification("Ayato", 0.35);
+        let res = resolve_fallback_slot_identity(Some(&ayato), Some("神里"), 0.80);
+        assert_eq!(res, Some(("神里绫人".to_string(), 0.80, "cross_verified")));
+
+        // 分类器猜错时，OCR 唯一子串仍可救回
+        let wrong_cls = classification("Mualani", 0.40);
+        let res = resolve_fallback_slot_identity(Some(&wrong_cls), Some("涅芙"), 0.77);
+        assert_eq!(
+            res,
+            Some(("伊涅芙".to_string(), 0.77, "ocr_unique_substring"))
+        );
+
+        // 分类器猜错且 OCR 片段有歧义时，必须拒绝
+        let res = resolve_fallback_slot_identity(Some(&wrong_cls), Some("神里"), 0.90);
+        assert_eq!(res, None);
+
+        // 单字角色通过精确 OCR 匹配
+        let res = resolve_fallback_slot_identity(Some(&wrong_cls), Some("琴"), 0.80);
+        assert_eq!(res, Some(("琴".to_string(), 0.80, "ocr_exact")));
+
+        // 分类器和 OCR 置信度都过低时拒绝
+        let weak_cls = classification("Ineffa", 0.10);
+        let res = resolve_fallback_slot_identity(Some(&weak_cls), Some("涅芙"), 0.30);
+        assert_eq!(res, None);
+    }
+
+    #[test]
     fn e_label_contract_checks_identity_code_and_nocd_order() {
         assert_eq!(
             e_state_from_label("S Arlecchino 01 nocd", "Arlecchino"),
@@ -1311,15 +1413,31 @@ mod tests {
     }
 
     #[test]
-    fn q_label_contract_accepts_only_two_explicit_states() {
-        assert_eq!(
-            q_state_from_label("cd 1"),
-            (SkillCdState::Cooldown, "classifier_cd_1")
-        );
+    fn q_label_contract_covers_all_six_classifier_labels_and_rejects_unknown() {
         assert_eq!(
             q_state_from_label("energy 1 cd 0"),
             (SkillCdState::Ready, "classifier_energy_1_cd_0")
         );
-        assert_eq!(q_state_from_label("energy 0 cd 0").0, SkillCdState::Unknown);
+        assert_eq!(
+            q_state_from_label("energy 1 cd 1"),
+            (SkillCdState::Cooldown, "classifier_cd_1")
+        );
+        assert_eq!(
+            q_state_from_label("energy h cd 1"),
+            (SkillCdState::Cooldown, "classifier_cd_1")
+        );
+        assert_eq!(
+            q_state_from_label("energy 0 cd 1"),
+            (SkillCdState::Cooldown, "classifier_cd_1")
+        );
+        assert_eq!(
+            q_state_from_label("energy 0 cd 0"),
+            (SkillCdState::Cooldown, "classifier_energy_0_cd_0")
+        );
+        assert_eq!(
+            q_state_from_label("energy h cd 0"),
+            (SkillCdState::Cooldown, "classifier_energy_h_cd_0")
+        );
+        assert_eq!(q_state_from_label("unexpected").0, SkillCdState::Unknown);
     }
 }

@@ -5,18 +5,19 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::time::Instant;
 
-use opencv::core::{self, Mat, MatTraitConst, Rect, Size};
+use opencv::core::{self, CV_32F, Mat, MatTraitConst, MatTraitConstManual, MatTraitManual, Rect, Scalar, Size};
 use opencv::imgcodecs::{IMREAD_COLOR, IMREAD_GRAYSCALE, imread};
-use opencv::imgproc::{self, INTER_AREA, THRESH_BINARY, TM_SQDIFF};
+use opencv::imgproc::{self, INTER_AREA, INTER_LINEAR, THRESH_BINARY};
 #[cfg(test)]
 use opencv::imgproc::INTER_CUBIC;
 use serde::Deserialize;
 
 use crate::CvError;
-use crate::matchers::{FastSqDiffMatcher, TemplateMatchNormalizer, match_template_subpix};
+use crate::matchers::{FastZnccMatcher, PreparedZnccTemplate};
 use crate::orientation::MiniMapPreprocessor;
 use crate::sparse_tile::{SparseTileGrayMap, TileCache};
 
+const PYR_ROUGH_SIZE: i32 = 26;
 const ROUGH_SIZE: i32 = 52;
 const EXACT_SIZE: i32 = 130;
 const ROUGH_ZOOM: f32 = 5.0;
@@ -25,7 +26,13 @@ const ROUGH_SEARCH_RADIUS: f32 = 50.0;
 const EXACT_SEARCH_RADIUS: i32 = 10;
 const EXACT_TRACK_RADIUS: i32 = 5;
 const SPATIAL_CELL_SIZE: f32 = 1024.0;
-const CONFIDENCE_THRESHOLDS: [f64; 3] = [0.99, 0.97, 0.95];
+/// 精匹配（全色锐化逐通道独立掩膜 ZNCC）相关系数门限（`rank = 0 / 1 / 2`）。
+/// 实测分布：正常地形 0.88~0.95，强红雾/单通道饱和 0.80~0.91，全图最高误匹配 <= 0.48。
+const CONFIDENCE_THRESHOLDS: [f64; 3] = [0.76, 0.68, 0.60];
+/// 粗匹配（逐通道独立 ZNCC）触发早停精排的门限。
+const ROUGH_EARLY_EXACT_SCORE: f64 = 0.68;
+/// 粗匹配（逐通道独立 ZNCC）入围精排候选的最低相关系数。
+const ROUGH_MIN_SCORE: f64 = 0.50;
 
 type ScoredWorldPosition = ((f32, f32), f64);
 
@@ -55,7 +62,10 @@ pub struct TemplateMapLayer {
     pub scale: f32,
     pub left: f32,
     pub top: f32,
-    coarse_matcher: FastSqDiffMatcher,
+    coarse_matcher: FastZnccMatcher,
+    /// 仅对 `MapBack_*` 主地表大图构建的 `0.1x`（`26×26`）金字塔粗匹配器（全图仅增 ~6.5 MiB）。
+    /// 全局重定位时先在 1/4 面积上并行初筛，直接进 `0.5x` 精匹配终审，可将全局定位再提速 4~5×。
+    pyramid_matcher: Option<FastZnccMatcher>,
     /// `0.5x` 半分辨率下压缩后的 256×256 稀疏 LZ4 灰度瓦片地图。
     sparse_fine: SparseTileGrayMap,
     /// 原始 `1.0x` 灰度图尺寸（用于 `world_cell_bounds` 空间网格索引，避免缩水一半）。
@@ -113,20 +123,35 @@ impl TemplateMapLayer {
 
     fn rough_match_global(
         &self,
-        masked: &[Mat],
-        mask_f: &Mat,
+        tpl: &PreparedZnccTemplate,
     ) -> Result<((f32, f32), f64), CvError> {
-        let (loc, val) = self.coarse_matcher.match_global(masked, mask_f)?;
+        let (loc, val) = self.coarse_matcher.match_global(tpl)?;
         Ok((
             self.map_to_world(loc.x as f32, loc.y as f32, ROUGH_ZOOM, ROUGH_SIZE),
             val,
         ))
     }
 
+    fn rough_match_global_pyramid(
+        &self,
+        pyr_tpl: &PreparedZnccTemplate,
+        rough_tpl: &PreparedZnccTemplate,
+    ) -> Result<((f32, f32), f64), CvError> {
+        let Some(pm) = &self.pyramid_matcher else {
+            return self.rough_match_global(rough_tpl);
+        };
+        let (loc, val) = pm.match_global(pyr_tpl)?;
+        let sx = (self.coarse_matcher.width() as f32) / (pm.width().max(1) as f32);
+        let sy = (self.coarse_matcher.height() as f32) / (pm.height().max(1) as f32);
+        Ok((
+            self.map_to_world(loc.x as f32 * sx, loc.y as f32 * sy, ROUGH_ZOOM, ROUGH_SIZE),
+            val,
+        ))
+    }
+
     fn rough_match_local(
         &self,
-        masked: &[Mat],
-        mask_f: &Mat,
+        tpl: &PreparedZnccTemplate,
         prev_world: (f32, f32),
     ) -> Result<Option<ScoredWorldPosition>, CvError> {
         let (rx, ry) = self.world_to_map(prev_world.0, prev_world.1, ROUGH_ZOOM);
@@ -146,7 +171,7 @@ impl TemplateMapLayer {
         if roi.width < ROUGH_SIZE || roi.height < ROUGH_SIZE {
             return Ok(None);
         }
-        let (loc, val) = self.coarse_matcher.match_roi(masked, mask_f, roi, None)?;
+        let (loc, val) = self.coarse_matcher.match_roi(tpl, roi)?;
         Ok(Some((
             self.map_to_world(
                 (roi.x + loc.x) as f32,
@@ -158,14 +183,81 @@ impl TemplateMapLayer {
         )))
     }
 
+    /// 利用本层常驻的 `0.2x` 彩色粗图与 `0.5x` 稀疏灰度精图，仅在 `roi`（≤ 150×150）内
+    /// 即时做 Brovey 全色锐化（Pansharpening），零额外常驻内存地重建 `0.5x` 高清彩色 ROI。
+    ///
+    /// 数学原理：
+    /// - 像素中心对齐将 `0.5x` ROI 映射到 `0.2x` 彩色底图（比例 `EXACT_ZOOM / ROUGH_ZOOM = 0.4`），
+    ///   上采样得到低频三通道 $(B_{\text{lo}}, G_{\text{lo}}, R_{\text{lo}})$ 及其 BT.601 亮度 $Y_{\text{lo}}$；
+    /// - 按乘性光照调制注入 `0.5x` 高频亮度细节：
+    ///   $\hat{I}_c^{\text{hi}} = \operatorname{clamp}(I_{c,\text{lo}} \cdot \frac{Y_{\text{hi}} + 8}{Y_{\text{lo}} + 8}, 0, 255)$。
+    /// - 相比直接把实时小地图压成固定权重 BT.601 灰度，精匹配保留完整 3 通道色彩区分力，
+    ///   且在强红雾/绿雾/蓝紫滤镜或单通道过曝饱和时自动屏蔽失效通道，不再被坏通道拖垮灰度。
+    fn build_pansharpened_roi_f32(
+        &self,
+        fine_gray: &Mat,
+        roi: Rect,
+    ) -> Result<Vec<Mat>, CvError> {
+        let scale = f64::from(EXACT_ZOOM / ROUGH_ZOOM);
+        let tx = (f64::from(roi.x) + 0.5) * scale - 0.5;
+        let ty = (f64::from(roi.y) + 0.5) * scale - 0.5;
+        let affine_vals: [f64; 6] = [scale, 0.0, tx, 0.0, scale, ty];
+        let affine = Mat::from_slice(&affine_vals)?.reshape(1, 2)?.try_clone()?;
+
+        let mut lo_chs: Vec<Mat> = Vec::with_capacity(3);
+        for c in 0..3 {
+            let mut warped = Mat::default();
+            imgproc::warp_affine(
+                &self.coarse_matcher.source[c],
+                &mut warped,
+                &affine,
+                Size::new(roi.width, roi.height),
+                INTER_LINEAR | imgproc::WARP_INVERSE_MAP,
+                core::BORDER_REPLICATE,
+                Scalar::default(),
+                core::AlgorithmHint::ALGO_HINT_DEFAULT,
+            )?;
+            lo_chs.push(warped);
+        }
+
+        let n = (roi.width * roi.height) as usize;
+        let y_hi = &fine_gray.data_bytes()?[..n];
+        let lb = &lo_chs[0].data_bytes()?[..n];
+        let lg = &lo_chs[1].data_bytes()?[..n];
+        let lr = &lo_chs[2].data_bytes()?[..n];
+
+        let mut ob_m = Mat::new_rows_cols_with_default(roi.height, roi.width, CV_32F, Scalar::all(0.0))?;
+        let mut og_m = Mat::new_rows_cols_with_default(roi.height, roi.width, CV_32F, Scalar::all(0.0))?;
+        let mut or_m = Mat::new_rows_cols_with_default(roi.height, roi.width, CV_32F, Scalar::all(0.0))?;
+        {
+            let ob = &mut ob_m.data_typed_mut::<f32>()?[..n];
+            let og = &mut og_m.data_typed_mut::<f32>()?[..n];
+            let or_s = &mut or_m.data_typed_mut::<f32>()?[..n];
+            for i in 0..n {
+                let b = lb[i] as f32;
+                let g = lg[i] as f32;
+                let r = lr[i] as f32;
+                let y_lo = 0.114 * b + 0.587 * g + 0.299 * r;
+                let ratio = (y_hi[i] as f32 + 8.0) / (y_lo + 8.0);
+                // 输入均为非负 u8 且分母 >= 8.0，结果恒 >= 0，使用无分支上界裁剪利于生成 vminps。
+                let vb = b * ratio;
+                let vg = g * ratio;
+                let vr = r * ratio;
+                ob[i] = if vb < 255.0 { vb } else { 255.0 };
+                og[i] = if vg < 255.0 { vg } else { 255.0 };
+                or_s[i] = if vr < 255.0 { vr } else { 255.0 };
+            }
+        }
+        Ok(vec![ob_m, og_m, or_m])
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn exact_match(
         &self,
         layer_idx: usize,
         cache: &mut TileCache,
         roi_buf: &mut Mat,
-        mini_exact: &Mat,
-        mask_exact: &Mat,
+        exact_tpl: &PreparedZnccTemplate,
         rough_world: (f32, f32),
         search_radius: i32,
     ) -> Result<Option<ScoredWorldPosition>, CvError> {
@@ -178,7 +270,21 @@ impl TemplateMapLayer {
         }
         self.sparse_fine
             .extract_roi_into(layer_idx, roi, roi_buf, cache)?;
-        let (loc, val) = match_template_subpix(roi_buf, mini_exact, TM_SQDIFF, Some(mask_exact))?;
+
+        // 常规 3 通道彩色小地图模板：使用 Brovey 全色锐化 3 通道 ROI（即使极端双通道饱和仅剩单通道，
+        // 仍需对应底图彩色通道而非 BT.601 灰度）；单通道灰度模板则直接走单通道掩膜 ZNCC。
+        let src_channels = if exact_tpl.source_channels >= 3 && self.coarse_matcher.source.len() == 3 {
+            self.build_pansharpened_roi_f32(roi_buf, roi)?
+        } else {
+            let mut gray_f = Mat::default();
+            roi_buf.convert_to(&mut gray_f, CV_32F, 1.0, 0.0)?;
+            vec![gray_f]
+        };
+
+        let (loc, val) = FastZnccMatcher::match_f32_channels_subpix(&src_channels, exact_tpl)?;
+        if !val.is_finite() {
+            return Ok(None);
+        }
         Ok(Some((
             self.map_to_world(
                 (roi.x as f32) + loc.x,
@@ -186,7 +292,7 @@ impl TemplateMapLayer {
                 EXACT_ZOOM,
                 EXACT_SIZE,
             ),
-            val,
+            val.clamp(-1.0, 1.0),
         )))
     }
 }
@@ -273,6 +379,24 @@ impl TeyvatMiniMapLocalizer {
             .sum()
     }
 
+    /// 返回全部已加载图层粗匹配彩色图（`0.2x` 与主地表 `0.1x` 金字塔）的常驻字节数。
+    pub fn coarse_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|l| {
+                let c_bytes = (l.coarse_matcher.width().max(0) as usize)
+                    * (l.coarse_matcher.height().max(0) as usize)
+                    * l.coarse_matcher.source.len();
+                let p_bytes = l.pyramid_matcher.as_ref().map_or(0, |pm| {
+                    (pm.width().max(0) as usize)
+                        * (pm.height().max(0) as usize)
+                        * pm.source.len()
+                });
+                c_bytes + p_bytes
+            })
+            .sum()
+    }
+
     pub fn has_layer(&self, layer_id: &str) -> bool {
         self.layers.iter().any(|l| l.layer_id == layer_id)
     }
@@ -300,8 +424,7 @@ impl TeyvatMiniMapLocalizer {
     fn run_exact_match_for_layer(
         &mut self,
         layer_idx: usize,
-        mini_exact: &Mat,
-        mask_exact: &Mat,
+        exact_tpl: &PreparedZnccTemplate,
         rough_world: (f32, f32),
         search_radius: i32,
     ) -> Result<Option<ScoredWorldPosition>, CvError> {
@@ -309,8 +432,7 @@ impl TeyvatMiniMapLocalizer {
             layer_idx,
             &mut self.tile_cache,
             &mut self.exact_roi_buf,
-            mini_exact,
-            mask_exact,
+            exact_tpl,
             rough_world,
             search_radius,
         )
@@ -502,7 +624,27 @@ impl TeyvatMiniMapLocalizer {
             )?;
             let sparse_fine = SparseTileGrayMap::from_gray_mat(&half_gray, 0)?;
             let coarse_matcher =
-                FastSqDiffMatcher::new(&color_mat, Size::new(ROUGH_SIZE, ROUGH_SIZE))?;
+                FastZnccMatcher::new(&color_mat, Size::new(ROUGH_SIZE, ROUGH_SIZE))?;
+            let pyramid_matcher = if job.item.layer_id.starts_with("MapBack_")
+                && color_mat.cols() >= PYR_ROUGH_SIZE * 2
+                && color_mat.rows() >= PYR_ROUGH_SIZE * 2
+            {
+                let mut pyr_color = Mat::default();
+                imgproc::resize(
+                    &color_mat,
+                    &mut pyr_color,
+                    Size::new(color_mat.cols() / 2, color_mat.rows() / 2),
+                    0.0,
+                    0.0,
+                    INTER_AREA,
+                )?;
+                Some(FastZnccMatcher::new(
+                    &pyr_color,
+                    Size::new(PYR_ROUGH_SIZE, PYR_ROUGH_SIZE),
+                )?)
+            } else {
+                None
+            };
             Ok(Some(TemplateMapLayer {
                 layer_id: job.item.layer_id.clone(),
                 floor: job.item.floor,
@@ -510,6 +652,7 @@ impl TeyvatMiniMapLocalizer {
                 left: job.item.left,
                 top: job.item.top,
                 coarse_matcher,
+                pyramid_matcher,
                 sparse_fine,
                 gray_size,
             }))
@@ -576,6 +719,16 @@ impl TeyvatMiniMapLocalizer {
                     spatial_grid.entry((cx, cy)).or_default().push(idx);
                 }
             }
+        }
+        // 各层按粗图面积降序排列，层间并行扫描时大图优先启动，消除长尾木桶等待。
+        for tier in &mut tier_layers {
+            tier.sort_by_key(|&idx| {
+                let l = &loaded[idx];
+                std::cmp::Reverse(
+                    (l.coarse_matcher.width().max(0) as u64)
+                        * (l.coarse_matcher.height().max(0) as u64),
+                )
+            });
         }
 
         self.layers = loaded;
@@ -667,47 +820,30 @@ impl TeyvatMiniMapLocalizer {
             INTER_AREA,
         )?;
         imgproc::threshold(&mask_rough_avg, &mut mask_rough, 254.0, 255.0, THRESH_BINARY)?;
-        let (masked_roughs, mask_rough_f) =
-            FastSqDiffMatcher::pre_process(&mini_rough, &mask_rough)?;
-        let tpl_sum_sq = FastSqDiffMatcher::get_tpl_sum_sq(&masked_roughs, None)?;
-        let mut norm_rough = TemplateMatchNormalizer::from_templates(
-            &masked_roughs,
-            Some(&mask_rough),
-            TM_SQDIFF,
-            None,
-        )?;
+        let Some(rough_tpl) = PreparedZnccTemplate::from_bgr(&mini_rough, &mask_rough)? else {
+            return Ok(None);
+        };
 
         let mut best_layer_idx = None;
         let mut best_pos = (0.0f32, 0.0f32);
-        let mut conf = 0.0f64;
+        let mut best_rough_score = f64::NEG_INFINITY;
         // Track top rough candidates so overlapping underground/surface layers don't fail
         // exact_match solely because a coarser 52x52 overlapping layer scored slightly higher.
-        let rough_base = norm_rough.clone();
         let mut candidates: Vec<(usize, (f32, f32), f64)> = Vec::new();
-        let mut record_candidate = |idx: usize, pos: (f32, f32), raw_val: f64| {
-            let mut probe = rough_base.clone();
-            if probe.update(raw_val + tpl_sum_sq) {
-                let c = probe.confidence();
-                candidates.push((idx, pos, c));
+        let mut record_candidate = |idx: usize, pos: (f32, f32), score: f64| {
+            if score.is_finite() {
+                candidates.push((idx, pos, score));
             }
         };
         let threshold = CONFIDENCE_THRESHOLDS[rank.min(CONFIDENCE_THRESHOLDS.len() - 1)];
-        let mut exact_tpl: Option<(Mat, Mat, TemplateMatchNormalizer)> = None;
-        let build_exact_tpl = || -> Result<(Mat, Mat, TemplateMatchNormalizer), CvError> {
-            let mut mini_gray = Mat::default();
-            imgproc::cvt_color(
-                &mini_bgr,
-                &mut mini_gray,
-                imgproc::COLOR_BGR2GRAY,
-                0,
-                core::AlgorithmHint::ALGO_HINT_DEFAULT,
-            )?;
-            let mut me = Mat::default();
+        let mut exact_tpl: Option<Option<PreparedZnccTemplate>> = None;
+        let build_exact_tpl = || -> Result<Option<PreparedZnccTemplate>, CvError> {
+            let mut mini_exact_bgr = Mat::default();
             let mut mk_avg = Mat::default();
             let mut mk = Mat::default();
             imgproc::resize(
-                &mini_gray,
-                &mut me,
+                &mini_bgr,
+                &mut mini_exact_bgr,
                 Size::new(EXACT_SIZE, EXACT_SIZE),
                 0.0,
                 0.0,
@@ -722,64 +858,128 @@ impl TeyvatMiniMapLocalizer {
                 INTER_AREA,
             )?;
             imgproc::threshold(&mk_avg, &mut mk, 254.0, 255.0, THRESH_BINARY)?;
-            let ne = TemplateMatchNormalizer::from_template(&me, Some(&mk), TM_SQDIFF)?;
-            Ok((me, mk, ne))
+            PreparedZnccTemplate::from_bgr(&mini_exact_bgr, &mk)
         };
         let mut best_exact: Option<(usize, (f32, f32), f64)> = None;
+        let mut tier0_used_pyramid = false;
+
+        let scan_layers_parallel = |layers: &[TemplateMapLayer],
+                                    indices: &[usize],
+                                    max_workers: usize,
+                                    pyr_tpl: Option<&PreparedZnccTemplate>,
+                                    rough_tpl: &PreparedZnccTemplate|
+         -> Result<Vec<(usize, (f32, f32), f64)>, CvError> {
+            let len = indices.len();
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+            let cpu_count = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            let workers = cpu_count.clamp(1, max_workers).min(len);
+            if workers <= 1 {
+                let mut out = Vec::with_capacity(len);
+                for &idx in indices {
+                    let (pos, score) = match pyr_tpl {
+                        Some(pt) => layers[idx].rough_match_global_pyramid(pt, rough_tpl)?,
+                        None => layers[idx].rough_match_global(rough_tpl)?,
+                    };
+                    out.push((idx, pos, score));
+                }
+                return Ok(out);
+            }
+            let next = AtomicUsize::new(0);
+            let worker_err = std::sync::Mutex::new(None::<CvError>);
+            let slots: Vec<std::sync::Mutex<Option<(usize, (f32, f32), f64)>>> =
+                (0..len).map(|_| std::sync::Mutex::new(None)).collect();
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| loop {
+                        if worker_err.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let ti = next.fetch_add(1, Ordering::Relaxed);
+                        if ti >= len {
+                            break;
+                        }
+                        let idx = indices[ti];
+                        let res = match pyr_tpl {
+                            Some(pt) => layers[idx].rough_match_global_pyramid(pt, rough_tpl),
+                            None => layers[idx].rough_match_global(rough_tpl),
+                        };
+                        match res {
+                            Ok((pos, score)) => {
+                                *slots[ti].lock().unwrap() = Some((idx, pos, score));
+                            }
+                            Err(e) => {
+                                let mut g = worker_err.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(err) = worker_err.into_inner().unwrap() {
+                return Err(err);
+            }
+            Ok(slots
+                .into_iter()
+                .filter_map(|m| m.into_inner().unwrap())
+                .collect())
+        };
 
         match prev_game_pos {
             Some(prev) => {
                 if let Some(prev_idx) = self.prev_layer_idx
                     && let Some(layer) = self.layers.get(prev_idx)
-                    && let Some((pos, val)) =
-                        layer.rough_match_local(&masked_roughs, &mask_rough_f, prev)?
+                    && let Some((pos, score)) = layer.rough_match_local(&rough_tpl, prev)?
                 {
-                    record_candidate(prev_idx, pos, val);
-                    if norm_rough.update(val + tpl_sum_sq) {
+                    record_candidate(prev_idx, pos, score);
+                    if score > best_rough_score {
                         best_layer_idx = Some(prev_idx);
                         best_pos = pos;
-                        conf = norm_rough.confidence();
+                        best_rough_score = score;
                     }
 
-                    // Tracking-state fast path: if previous layer already clears the rough
-                    // threshold (0.95), immediately try a tighter exact match (radius 10).
-                    if best_layer_idx == Some(prev_idx) && conf >= CONFIDENCE_THRESHOLDS[2] {
-                        let (mini_exact, mask_exact, norm_exact) = match &exact_tpl {
+                    // Tracking-state fast path: if previous layer clears the rough floor,
+                    // immediately run tight exact ZNCC verification (radius 5 @ 0.5x = 10u).
+                    if best_layer_idx == Some(prev_idx) && best_rough_score >= ROUGH_MIN_SCORE {
+                        let tpl_opt = match &exact_tpl {
                             Some(t) => t,
                             None => exact_tpl.insert(build_exact_tpl()?),
                         };
-                        if let Some((exact_pos, exact_val)) = self.run_exact_match_for_layer(
-                            prev_idx,
-                            mini_exact,
-                            mask_exact,
-                            best_pos,
-                            EXACT_TRACK_RADIUS,
-                        )? {
-                            let mut exact_probe = norm_exact.clone();
-                            if exact_probe.update(exact_val) {
-                                let c = exact_probe.confidence();
-                                if c >= CONFIDENCE_THRESHOLDS[0] && c <= 1.0 {
-                                    best_exact = Some((prev_idx, exact_pos, c));
-                                }
-                            }
+                        if let Some(tpl) = tpl_opt
+                            && let Some((exact_pos, exact_conf)) = self.run_exact_match_for_layer(
+                                prev_idx,
+                                tpl,
+                                best_pos,
+                                EXACT_TRACK_RADIUS,
+                            )?
+                            && exact_conf >= CONFIDENCE_THRESHOLDS[0]
+                            && exact_conf <= 1.0
+                        {
+                            best_exact = Some((prev_idx, exact_pos, exact_conf));
                         }
                     }
                 }
 
-                if best_exact.is_none() && conf < CONFIDENCE_THRESHOLDS[0] {
+                if best_exact.is_none() && best_rough_score < ROUGH_EARLY_EXACT_SCORE {
                     let nearby = self.overlapping_layers(prev, ROUGH_SEARCH_RADIUS);
                     for idx in nearby {
                         if Some(idx) == self.prev_layer_idx {
                             continue;
                         }
-                        if let Some((pos, val)) =
-                            self.layers[idx].rough_match_local(&masked_roughs, &mask_rough_f, prev)?
+                        if let Some((pos, score)) =
+                            self.layers[idx].rough_match_local(&rough_tpl, prev)?
                         {
-                            record_candidate(idx, pos, val);
-                            if norm_rough.update(val + tpl_sum_sq) {
+                            record_candidate(idx, pos, score);
+                            if score > best_rough_score {
                                 best_layer_idx = Some(idx);
                                 best_pos = pos;
-                                conf = norm_rough.confidence();
+                                best_rough_score = score;
                             }
                         }
                     }
@@ -787,48 +987,81 @@ impl TeyvatMiniMapLocalizer {
             }
             None => {
                 // Tiered global scan using pre-partitioned tier lists:
-                // MapBack_* (main surface) -> other surface -> LayeredMap_*.
-                // Only stop early after exact_match confirms >= CONFIDENCE_THRESHOLDS[0] so a
-                // false 52x52 rough hit on a surface layer can never drop recall for underground layers.
+                // MapBack_* (0.1x 金字塔极速初筛) -> other surface -> LayeredMap_*.
+                // 仅当 exact_match 确认 >= CONFIDENCE_THRESHOLDS[0] 时才早停，避免地表粗匹配假命中漏掉地下层。
+                let mut pyr_tpl: Option<PreparedZnccTemplate> = None;
+                if self.tier_layers[0]
+                    .iter()
+                    .any(|&idx| self.layers[idx].pyramid_matcher.is_some())
+                {
+                    let mut m26 = Mat::default();
+                    let mut mk26_avg = Mat::default();
+                    let mut mk26 = Mat::default();
+                    imgproc::resize(
+                        &mini_bgr,
+                        &mut m26,
+                        Size::new(PYR_ROUGH_SIZE, PYR_ROUGH_SIZE),
+                        0.0,
+                        0.0,
+                        INTER_AREA,
+                    )?;
+                    imgproc::resize(
+                        &mask,
+                        &mut mk26_avg,
+                        Size::new(PYR_ROUGH_SIZE, PYR_ROUGH_SIZE),
+                        0.0,
+                        0.0,
+                        INTER_AREA,
+                    )?;
+                    imgproc::threshold(&mk26_avg, &mut mk26, 254.0, 255.0, THRESH_BINARY)?;
+                    pyr_tpl = PreparedZnccTemplate::from_bgr(&m26, &mk26)?;
+                }
+
                 let mut tested_exact: Option<(usize, (f32, f32))> = None;
                 for tier in 0usize..3 {
-                    let tier_len = self.tier_layers[tier].len();
-                    for ti in 0..tier_len {
-                        let idx = self.tier_layers[tier][ti];
-                        let (pos, val) =
-                            self.layers[idx].rough_match_global(&masked_roughs, &mask_rough_f)?;
-                        record_candidate(idx, pos, val);
-                        if norm_rough.update(val + tpl_sum_sq) {
+                    let use_pyr = tier == 0 && pyr_tpl.is_some();
+                    if use_pyr {
+                        tier0_used_pyramid = true;
+                    }
+                    let max_workers = if tier == 0 { 4 } else { 6 };
+                    let tier_results = scan_layers_parallel(
+                        &self.layers,
+                        &self.tier_layers[tier],
+                        max_workers,
+                        if use_pyr { pyr_tpl.as_ref() } else { None },
+                        &rough_tpl,
+                    )?;
+
+                    for (idx, pos, score) in tier_results {
+                        record_candidate(idx, pos, score);
+                        if score > best_rough_score {
                             best_layer_idx = Some(idx);
                             best_pos = pos;
+                            best_rough_score = score;
                         }
                     }
-                    conf = norm_rough.confidence();
                     if tier < 2
                         && let Some(top_idx) = best_layer_idx
-                        && conf >= CONFIDENCE_THRESHOLDS[0]
+                        && best_rough_score >= ROUGH_EARLY_EXACT_SCORE
                         && tested_exact != Some((top_idx, best_pos))
                     {
                         tested_exact = Some((top_idx, best_pos));
-                        let (mini_exact, mask_exact, norm_exact) = match &exact_tpl {
+                        let tpl_opt = match &exact_tpl {
                             Some(t) => t,
                             None => exact_tpl.insert(build_exact_tpl()?),
                         };
-                        if let Some((exact_pos, exact_val)) = self.run_exact_match_for_layer(
-                            top_idx,
-                            mini_exact,
-                            mask_exact,
-                            best_pos,
-                            EXACT_SEARCH_RADIUS,
-                        )? {
-                            let mut exact_probe = norm_exact.clone();
-                            if exact_probe.update(exact_val) {
-                                let c = exact_probe.confidence();
-                                if c >= CONFIDENCE_THRESHOLDS[0] && c <= 1.0 {
-                                    best_exact = Some((top_idx, exact_pos, c));
-                                    break;
-                                }
-                            }
+                        if let Some(tpl) = tpl_opt
+                            && let Some((exact_pos, exact_conf)) = self.run_exact_match_for_layer(
+                                top_idx,
+                                tpl,
+                                best_pos,
+                                EXACT_SEARCH_RADIUS,
+                            )?
+                            && exact_conf >= CONFIDENCE_THRESHOLDS[0]
+                            && exact_conf <= 1.0
+                        {
+                            best_exact = Some((top_idx, exact_pos, exact_conf));
+                            break;
                         }
                     }
                 }
@@ -836,53 +1069,91 @@ impl TeyvatMiniMapLocalizer {
         }
 
         if best_exact.is_none() {
-            if best_layer_idx.is_none() || conf < CONFIDENCE_THRESHOLDS[2] {
-                return Ok(None);
-            }
-
-            // Order unique layer candidates by rough confidence descending, keeping up to top 3.
-            candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
-            let mut tried_layers = Vec::with_capacity(3);
-            let mut ordered_candidates = Vec::with_capacity(3);
-            if let Some(idx) = best_layer_idx {
-                tried_layers.push(idx);
-                ordered_candidates.push((idx, best_pos));
-            }
-            for (idx, pos, c) in candidates {
-                if ordered_candidates.len() >= 3 {
-                    break;
+            // 若全局扫描在 0.1x 金字塔 + tier 1/2 均未命中强置信度，按候选尝试精排；
+            // 若仍失败且 tier 0 仅扫了 0.1x 金字塔，再兜底补扫 tier 0 的 0.2x 完整粗图，确保零召回损失。
+            let mut eval_candidates = |localizer: &mut Self,
+                                       cands: &mut Vec<(usize, (f32, f32), f64)>,
+                                       top_idx: Option<usize>,
+                                       top_pos: (f32, f32),
+                                       top_score: f64|
+             -> Result<Option<(usize, (f32, f32), f64)>, CvError> {
+                if top_idx.is_none() || top_score < ROUGH_MIN_SCORE {
+                    return Ok(None);
                 }
-                if c >= CONFIDENCE_THRESHOLDS[2] && !tried_layers.contains(&idx) {
+                cands.sort_by(|a, b| b.2.total_cmp(&a.2));
+                let mut tried_layers = Vec::with_capacity(3);
+                let mut ordered_candidates = Vec::with_capacity(3);
+                if let Some(idx) = top_idx {
                     tried_layers.push(idx);
-                    ordered_candidates.push((idx, pos));
+                    ordered_candidates.push((idx, top_pos));
                 }
-            }
-
-            // Defer exact template construction until rough matching passes threshold.
-            let (mini_exact, mask_exact, norm_exact) = match &exact_tpl {
-                Some(t) => t,
-                None => exact_tpl.insert(build_exact_tpl()?),
-            };
-
-            for (i, &(layer_idx, rough_pos)) in ordered_candidates.iter().enumerate() {
-                if let Some((exact_pos, exact_val)) = self.run_exact_match_for_layer(
-                    layer_idx,
-                    mini_exact,
-                    mask_exact,
-                    rough_pos,
-                    EXACT_SEARCH_RADIUS,
-                )? {
-                    let mut exact_probe = norm_exact.clone();
-                    if exact_probe.update(exact_val) {
-                        let c = exact_probe.confidence();
-                        if c >= threshold && c <= 1.0 && best_exact.is_none_or(|(_, _, bc)| c > bc) {
-                            best_exact = Some((layer_idx, exact_pos, c));
-                            if i == 0 && c >= CONFIDENCE_THRESHOLDS[0] {
-                                break;
-                            }
+                for &(idx, pos, c) in cands.iter() {
+                    if ordered_candidates.len() >= 3 {
+                        break;
+                    }
+                    if c >= ROUGH_MIN_SCORE && !tried_layers.contains(&idx) {
+                        tried_layers.push(idx);
+                        ordered_candidates.push((idx, pos));
+                    }
+                }
+                let tpl_opt = match &exact_tpl {
+                    Some(t) => t,
+                    None => exact_tpl.insert(build_exact_tpl()?),
+                };
+                let Some(tpl) = tpl_opt else {
+                    return Ok(None);
+                };
+                let mut found: Option<(usize, (f32, f32), f64)> = None;
+                for (i, &(layer_idx, rough_pos)) in ordered_candidates.iter().enumerate() {
+                    if let Some((exact_pos, exact_conf)) = localizer.run_exact_match_for_layer(
+                        layer_idx,
+                        tpl,
+                        rough_pos,
+                        EXACT_SEARCH_RADIUS,
+                    )? && exact_conf >= threshold
+                        && exact_conf <= 1.0
+                        && found.is_none_or(|(_, _, bc)| exact_conf > bc)
+                    {
+                        found = Some((layer_idx, exact_pos, exact_conf));
+                        if i == 0 && exact_conf >= CONFIDENCE_THRESHOLDS[0] {
+                            break;
                         }
                     }
                 }
+                Ok(found)
+            };
+
+            best_exact = eval_candidates(
+                self,
+                &mut candidates,
+                best_layer_idx,
+                best_pos,
+                best_rough_score,
+            )?;
+
+            if best_exact.is_none() && tier0_used_pyramid {
+                let fallback_results = scan_layers_parallel(
+                    &self.layers,
+                    &self.tier_layers[0],
+                    4,
+                    None,
+                    &rough_tpl,
+                )?;
+                let mut fb_cands = Vec::with_capacity(fallback_results.len());
+                let mut fb_idx = None;
+                let mut fb_pos = (0.0f32, 0.0f32);
+                let mut fb_score = f64::NEG_INFINITY;
+                for (idx, pos, score) in fallback_results {
+                    if score.is_finite() {
+                        fb_cands.push((idx, pos, score));
+                        if score > fb_score {
+                            fb_idx = Some(idx);
+                            fb_pos = pos;
+                            fb_score = score;
+                        }
+                    }
+                }
+                best_exact = eval_candidates(self, &mut fb_cands, fb_idx, fb_pos, fb_score)?;
             }
         }
 
@@ -1020,6 +1291,7 @@ mod tests {
         let load_ms = t0.elapsed().as_secs_f32() * 1000.0;
         let count = localizer.loaded_layer_count();
         let compressed_mb = localizer.sparse_arena_bytes() as f64 / (1024.0 * 1024.0);
+        let coarse_mb = localizer.coarse_bytes() as f64 / (1024.0 * 1024.0);
         let raw_half_mb: f64 = localizer
             .layers
             .iter()
@@ -1027,7 +1299,8 @@ mod tests {
             .sum::<usize>() as f64
             / (1024.0 * 1024.0);
         println!(
-            "AllLayers loaded {count} layers in {load_ms:.1}ms (0.5x sparse arena={compressed_mb:.2} MiB, raw_half={raw_half_mb:.2} MiB)"
+            "AllLayers loaded {count} layers in {load_ms:.1}ms (coarse={coarse_mb:.2} MiB, 0.5x sparse arena={compressed_mb:.2} MiB, total={:.2} MiB, raw_half={raw_half_mb:.2} MiB)",
+            coarse_mb + compressed_mb
         );
         assert!(
             count > 100,
@@ -1273,8 +1546,11 @@ mod tests {
         );
         let rough_world = (expected_world.0 + 4.0, expected_world.1 - 3.0);
 
+        let exact_tpl = PreparedZnccTemplate::from_bgr(&mini_exact, &mask_exact)
+            .unwrap()
+            .unwrap();
         let out = localizer
-            .run_exact_match_for_layer(0, &mini_exact, &mask_exact, rough_world, EXACT_SEARCH_RADIUS)
+            .run_exact_match_for_layer(0, &exact_tpl, rough_world, EXACT_SEARCH_RADIUS)
             .unwrap()
             .expect("0.5x sparse exact_match should succeed");
 
@@ -1285,6 +1561,177 @@ mod tests {
             half_px_err < 0.5 && dx < 1.0 && dy < 1.0,
             "0.5x subpix error too large: expected={expected_world:?} got={:?} half_px_err={half_px_err:.3}",
             out.0
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pansharpened_exact_zncc_recovers_color_and_survives_channel_saturation() {
+        use opencv::core::{CV_8UC1, CV_8UC3, Point, Scalar};
+        use opencv::imgcodecs::imwrite;
+
+        // 构造含明显色度反差（蓝水/绿草/暖岩）的 600x600 合成彩色地形，按真实资产规范只落盘
+        // 0.2x 彩色粗图与 1.0x BT.601 灰度精图，验证 Brovey 全色锐化 3 通道精匹配。
+        let (gw, gh) = (600i32, 600i32);
+        let mut color_hi =
+            Mat::new_rows_cols_with_default(gh, gw, CV_8UC3, Scalar::all(0.0)).unwrap();
+        {
+            let data = color_hi.data_bytes_mut().unwrap();
+            for y in 0..gh as usize {
+                for x in 0..gw as usize {
+                    let ridge = ((x as f32 * 0.09).sin() * 28.0 + (y as f32 * 0.075).cos() * 24.0)
+                        + ((x * 5 + y * 3) as f32 * 0.13).sin() * 14.0;
+                    // 左上为蓝水（高 B 低 R/G），中右为绿草（高 G），下侧为暖色岩地（高 R/G）
+                    let (base_b, base_g, base_r) = if x < 310 && y < 310 {
+                        (185.0, 110.0, 55.0)
+                    } else if y < 360 {
+                        (70.0, 175.0, 85.0)
+                    } else {
+                        (80.0, 145.0, 190.0)
+                    };
+                    let idx = (y * gw as usize + x) * 3;
+                    data[idx] = (base_b + ridge).clamp(15.0, 240.0) as u8;
+                    data[idx + 1] = (base_g + ridge * 0.85).clamp(15.0, 240.0) as u8;
+                    data[idx + 2] = (base_r + ridge * 0.9).clamp(15.0, 240.0) as u8;
+                }
+            }
+        }
+        let mut gray_hi = Mat::default();
+        imgproc::cvt_color(
+            &color_hi,
+            &mut gray_hi,
+            imgproc::COLOR_BGR2GRAY,
+            0,
+            core::AlgorithmHint::ALGO_HINT_DEFAULT,
+        )
+        .unwrap();
+        let mut color_coarse = Mat::default();
+        imgproc::resize(
+            &color_hi,
+            &mut color_coarse,
+            Size::new(gw / 5, gh / 5),
+            0.0,
+            0.0,
+            INTER_AREA,
+        )
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "bgi_cv_pansharpen_exact_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let manifest = r#"[{"LayerId":"MapBack_PanTest","Floor":0,"Scale":1.0,"Name":"PanTest","Left":300.0,"Top":300.0,"IsOverSize":true}]"#;
+        fs::write(dir.join("mapback_info.json"), manifest).unwrap();
+        let params = opencv::core::Vector::<i32>::new();
+        imwrite(
+            dir.join("MapBack_PanTest_color.webp").as_os_str(),
+            &color_coarse,
+            &params,
+        )
+        .unwrap();
+        imwrite(
+            dir.join("MapBack_PanTest_gray.png").as_os_str(),
+            &gray_hi,
+            &params,
+        )
+        .unwrap();
+
+        let mut localizer =
+            TeyvatMiniMapLocalizer::new(&dir, LayerLoadScope::SurfaceOnly).unwrap();
+        localizer.ensure_loaded().unwrap();
+
+        let (crop_x, crop_y) = (190i32, 180i32);
+        let patch_hi = Mat::roi(&color_hi, Rect::new(crop_x, crop_y, 260, 260))
+            .unwrap()
+            .try_clone()
+            .unwrap();
+        let mut mini_bgr = Mat::default();
+        imgproc::resize(
+            &patch_hi,
+            &mut mini_bgr,
+            Size::new(EXACT_SIZE, EXACT_SIZE),
+            0.0,
+            0.0,
+            INTER_AREA,
+        )
+        .unwrap();
+        let mut mask =
+            Mat::new_rows_cols_with_default(EXACT_SIZE, EXACT_SIZE, CV_8UC1, Scalar::all(255.0))
+                .unwrap();
+        imgproc::circle(
+            &mut mask,
+            Point::new(EXACT_SIZE / 2, EXACT_SIZE / 2),
+            12,
+            Scalar::all(0.0),
+            -1,
+            imgproc::LINE_8,
+            0,
+        )
+        .unwrap();
+
+        let expected_world = (
+            300.0 - (crop_x as f32 + 130.0),
+            300.0 - (crop_y as f32 + 130.0),
+        );
+        let rough_world = (expected_world.0 + 6.0, expected_world.1 - 5.0);
+
+        // 1. 强红雾 + R 通道完全过曝饱和（R=255）
+        let mut red_sat = mini_bgr.try_clone().unwrap();
+        {
+            let src = mini_bgr.data_bytes().unwrap();
+            let dst = red_sat.data_bytes_mut().unwrap();
+            for i in 0..(src.len() / 3) {
+                let p = i * 3;
+                dst[p] = (0.55 * src[p] as f32 + 20.0).clamp(0.0, 255.0) as u8;
+                dst[p + 1] = (0.45 * src[p + 1] as f32 + 40.0).clamp(0.0, 255.0) as u8;
+                dst[p + 2] = 255;
+            }
+        }
+        let tpl_red = PreparedZnccTemplate::from_bgr(&red_sat, &mask)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tpl_red.active_channels.len(), 2);
+        let (pos_red, score_red) = localizer
+            .run_exact_match_for_layer(0, &tpl_red, rough_world, EXACT_SEARCH_RADIUS)
+            .unwrap()
+            .expect("R-saturated pansharpened exact match should succeed");
+        assert!(
+            score_red > 0.90
+                && (pos_red.0 - expected_world.0).abs() < 1.0
+                && (pos_red.1 - expected_world.1).abs() < 1.0,
+            "R-saturated exact match degraded: pos={pos_red:?} expected={expected_world:?} score={score_red:.4}"
+        );
+
+        // 2. 极端双通道打爆（G=255, R=255，仅 B 通道存活）：
+        // 传统 BT.601 灰度精匹配在蓝水/绿草反差下会严重崩坏，而全色锐化仍可精确锁定 B 通道。
+        let mut b_only = mini_bgr.try_clone().unwrap();
+        {
+            let dst = b_only.data_bytes_mut().unwrap();
+            for i in 0..(dst.len() / 3) {
+                let p = i * 3;
+                dst[p + 1] = 255;
+                dst[p + 2] = 255;
+            }
+        }
+        let tpl_b = PreparedZnccTemplate::from_bgr(&b_only, &mask)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tpl_b.active_channels.len(), 1);
+        assert_eq!(tpl_b.active_channels[0].0, 0);
+        assert_eq!(tpl_b.source_channels, 3);
+        let (pos_b, score_b) = localizer
+            .run_exact_match_for_layer(0, &tpl_b, rough_world, EXACT_SEARCH_RADIUS)
+            .unwrap()
+            .expect("B-only pansharpened exact match should succeed");
+        assert!(
+            score_b > 0.85
+                && (pos_b.0 - expected_world.0).abs() < 1.5
+                && (pos_b.1 - expected_world.1).abs() < 1.5,
+            "B-only exact match degraded: pos={pos_b:?} expected={expected_world:?} score={score_b:.4}"
         );
 
         let _ = fs::remove_dir_all(&dir);

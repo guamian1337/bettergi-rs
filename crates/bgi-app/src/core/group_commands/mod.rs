@@ -48,6 +48,9 @@ pub(crate) fn group_command_action(cmd: &CoreCommand) -> Option<String> {
                     }
                     CoreCommand::StopScriptGroup => Some("stop".to_string()),
                     CoreCommand::CreateScriptGroup { name } => Some(format!("create:{name}")),
+                    CoreCommand::CreateScriptGroupWithTemplate { name, template } => {
+                        Some(format!("create_tpl:{name}:{template}"))
+                    }
                     CoreCommand::DeleteScriptGroup { name } => Some(format!("delete:{name}")),
                     CoreCommand::RenameScriptGroup { old_name, new_name } => {
                         Some(format!("rename:{old_name}->{new_name}"))
@@ -78,6 +81,9 @@ pub(crate) fn group_command_action(cmd: &CoreCommand) -> Option<String> {
                     }
                     CoreCommand::UpdateScriptGroupOptions { group, .. } => {
                         Some(format!("update_opts:{group}"))
+                    }
+                    CoreCommand::UpdateScriptGroupTaskOverrides { group, .. } => {
+                        Some(format!("update_task_overrides:{group}"))
                     }
                     CoreCommand::RemoveScriptGroupProject { group, index } => {
                         Some(format!("remove:{group}/{index}"))
@@ -215,6 +221,7 @@ pub(super) async fn handle_group_command(
             execution::handle_execution(cmd, ctx).await
         }
         CoreCommand::CreateScriptGroup { .. }
+        | CoreCommand::CreateScriptGroupWithTemplate { .. }
         | CoreCommand::DeleteScriptGroup { .. }
         | CoreCommand::RenameScriptGroup { .. }
         | CoreCommand::DuplicateScriptGroup { .. }
@@ -225,6 +232,7 @@ pub(super) async fn handle_group_command(
         | CoreCommand::MoveScriptGroupProject { .. }
         | CoreCommand::UpdateScriptGroupProject { .. }
         | CoreCommand::UpdateScriptGroupOptions { .. }
+        | CoreCommand::UpdateScriptGroupTaskOverrides { .. }
         | CoreCommand::RemoveScriptGroupProject { .. } => crud::handle_crud(cmd, ctx),
         CoreCommand::OpenReposDir
         | CoreCommand::SetScriptRepoConfig(_)

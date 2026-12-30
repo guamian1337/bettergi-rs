@@ -77,6 +77,35 @@ pub fn turn_mouse_dx(diff_deg: f32, dpi_scale: f32) -> i32 {
     (-ratio * diff_deg * dpi_scale.max(0.5)).round() as i32
 }
 
+/// 结合在线 Huber-RLS 标定灵敏度 `deg_per_px` 的闭环转向鼠标位移计算。
+/// - 已标定时按 `-diff_deg / k * damping` 一步逼近目标，避免固定小增益导致的 8~20 步原地发呆；
+/// - 未标定时使用适度保守增益（绝不过冲），便于 1~2 次大转头快速完成标定。
+pub fn turn_mouse_dx_calibrated(
+    diff_deg: f32,
+    dpi_scale: f32,
+    deg_per_px: Option<f32>,
+    damping: f32,
+) -> i32 {
+    let abs = diff_deg.abs();
+    if !abs.is_finite() || abs < 0.4 {
+        return 0;
+    }
+    if let Some(k) = deg_per_px
+        && k.is_finite()
+        && (0.012..=0.15).contains(&k)
+    {
+        let gain = damping.clamp(0.30, 0.90);
+        let raw = (-diff_deg / k * gain).clamp(-2600.0, 2600.0).round() as i32;
+        return if raw == 0 {
+            if diff_deg > 0.0 { -2 } else { 2 }
+        } else {
+            raw
+        };
+    }
+    // 未标定时严格沿用保守分段增益，防止高 DPI / 高灵敏度环境下首步过冲震荡。
+    turn_mouse_dx(diff_deg, dpi_scale)
+}
+
 /// Projects a Genshin world `(target_x, target_y)` to client pixel coordinates `(x, y)` inside `proj`.
 pub fn project_bigmap_click(
     proj: &BigMapProjection,
@@ -698,7 +727,8 @@ fn compute_bigmap_drag_avoiding_icons_inner(
         let max_gx = proj.game_tl_x.max(proj.game_br_x) + 60.0;
         let min_gy = proj.game_tl_y.min(proj.game_br_y) - 60.0;
         let max_gy = proj.game_tl_y.max(proj.game_br_y) + 60.0;
-        for &(tx, ty, _) in crate::tp_db::TEYVAT_TP_POINTS {
+        for entry in crate::tp_db::TEYVAT_TP_ENTRIES {
+            let (tx, ty) = (entry.x, entry.y);
             if tx < min_gx || tx > max_gx || ty < min_gy || ty > max_gy {
                 continue;
             }
@@ -1068,15 +1098,19 @@ impl DragGainTracker {
     }
 }
 
-/// 根据目标周围官方锚点拥挤度选择最有利的点击缩放倍率（跨步 Bellman 最优）：
-/// - 密集区 (`< 110`) 选 `2.4`，防误点邻近图标；
-/// - 稀疏区 (`>= 110`) 选 `3.2`（留出 0.2 余量给 `BIGMAP_CLICK_MAX_ZOOM=3.4`，
-///   实测 p31904 目标设为 `3.4` 会停在 `3.46` 导致 27 次二次补缩放，浪费 ~6.3s）。
+/// 根据目标周围官方锚点拥挤度选择最有利的点击缩放倍率（对齐 C# 96px 最近邻安全间距）：
+/// - 稀疏区 (`nn_dist >= 140`，zoom=3.4 时屏距 > 97px) 选 `3.2`（留出 0.2 余量给 `BIGMAP_CLICK_MAX_ZOOM=3.4`）；
+/// - 密集区 (`nn_dist < 140`) 按 `(nn_dist * 2.361 / 96.0).clamp(1.0, 2.4)` 精准拉近，
+///   彻底避免如稻妻借景之馆（73u）与纳塔天蛇船（47u）在 3.2 倍下点击框住多个相邻锚点。
 pub fn recommended_bigmap_click_zoom(tp_x: f64, tp_y: f64, is_teyvat: bool) -> f32 {
-    if is_teyvat && crate::tp_db::nearest_neighbor_teyvat_tp_dist(tp_x, tp_y) >= 110.0 {
+    if !is_teyvat {
+        return 2.4;
+    }
+    let nn_dist = crate::tp_db::nearest_neighbor_teyvat_tp_dist(tp_x, tp_y);
+    if !nn_dist.is_finite() || nn_dist >= 140.0 {
         3.2
     } else {
-        2.4
+        ((nn_dist * 2.361 / 96.0) as f32).clamp(1.0, 2.4)
     }
 }
 
@@ -1370,6 +1404,12 @@ mod tests {
         assert!((signed_angle_diff_deg(350.0, 10.0) + 20.0).abs() < 1e-3);
         assert!(turn_mouse_dx(20.0, 1.0) < 0);
         assert!(turn_mouse_dx(-20.0, 1.0) > 0);
+        // 校准灵敏度 k=0.033 deg/px 时，转 30° 应一步给出 ~727px（阻尼 0.80）而非旧算法的 90px
+        let cal_dx = turn_mouse_dx_calibrated(30.0, 1.5, Some(0.033), 0.80);
+        assert!((-760..=-700).contains(&cal_dx), "expected ~-727px, got {cal_dx}");
+        // 微小偏角在阈值内保持 0，超过阈值给出非零最小步长
+        assert_eq!(turn_mouse_dx_calibrated(0.2, 1.5, Some(0.033), 0.80), 0);
+        assert!(turn_mouse_dx_calibrated(-6.0, 1.5, Some(0.033), 0.80) > 100);
     }
 
     #[test]
@@ -1635,9 +1675,15 @@ mod tests {
         assert!(!should_zoom_out_for_pan_linf(0.0, 1500.0, 2.4, 2.4));
         // 3000px 垂直距离 @ zoom=2.4：需要 3+ 步，缩到 5.9 严格更优
         assert!(should_zoom_out_for_pan_linf(0.0, 3000.0, 2.4, 2.4));
-        // 稀疏野外点选 3.2（避免 3.4 落地 3.46 触发二次补缩），密集主城点选 2.4
+        // 稀疏野外点选 3.2（避免 3.4 落地 3.46 触发二次补缩），密集点按 96px 间距拉近至 <=2.4
         assert_eq!(recommended_bigmap_click_zoom(5746.1, -2664.3, true), 3.2);
-        assert_eq!(recommended_bigmap_click_zoom(118.0, 2651.5, true), 2.4);
+        let dense_city_zoom = recommended_bigmap_click_zoom(118.0, 2651.5, true);
+        assert!(dense_city_zoom <= 2.4 && dense_city_zoom >= 1.0, "got {dense_city_zoom}");
+        // 稻妻借景之馆（最近邻 ~73u）与纳塔天蛇船旁锚点（最近邻 ~47u）必须要求拉近放大
+        let inazuma_zoom = recommended_bigmap_click_zoom(-3229.9, -3872.2, true);
+        assert!(inazuma_zoom < 2.0, "inazuma domain must zoom in below 2.0, got {inazuma_zoom}");
+        let natlan_zoom = recommended_bigmap_click_zoom(10112.8, -140.5, true);
+        assert!(natlan_zoom < 1.3, "natlan dense waypoint must zoom in near 1.0, got {natlan_zoom}");
         // 滑块一次拉远停在 5.50 时（p25276 task=52），禁止再浪费 ~290ms 补拉到 5.90
         assert!(!should_zoom_out_for_pan_linf(9675.0, 4050.0, 5.50, 3.2));
     }

@@ -46,7 +46,25 @@ pub(super) fn handle_crud(
                     core.emit_log(
                         LogLevel::Info,
                         "ScriptGroup",
-                        format!("已新建配置组「{name}」"),
+                        format!("已新建任务清单「{name}」"),
+                    );
+                })
+                .map_err(|e| e.to_string())
+        }
+        CoreCommand::CreateScriptGroupWithTemplate { name, template } => {
+            group_runner
+                .create_group_with_template(name, template)
+                .map(|_| {
+                    snapshot.script_groups = group_runner.summaries();
+                    let label = if template.eq_ignore_ascii_case("one_dragon") {
+                        "每日一条龙模板"
+                    } else {
+                        "空白清单"
+                    };
+                    core.emit_log(
+                        LogLevel::Info,
+                        "ScriptGroup",
+                        format!("已按{label}新建任务清单「{name}」"),
                     );
                 })
                 .map_err(|e| e.to_string())
@@ -174,7 +192,22 @@ pub(super) fn handle_crud(
                 core.emit_log(
                     LogLevel::Info,
                     "ScriptGroup",
-                    format!("已更新配置组「{group}」选项"),
+                    format!("已更新任务清单「{group}」选项"),
+                );
+            }),
+        CoreCommand::UpdateScriptGroupTaskOverrides { group, overrides } => group_runner
+            .update_group_task_overrides(group, overrides.clone())
+            .map(|_| {
+                snapshot.script_groups = group_runner.summaries();
+                let mode = if overrides.use_custom_tasks {
+                    "本组独立设置"
+                } else {
+                    "全局独立任务设置"
+                };
+                core.emit_log(
+                    LogLevel::Info,
+                    "ScriptGroup",
+                    format!("已更新任务清单「{group}」独立任务配置（当前：{mode}）"),
                 );
             }),
         CoreCommand::RemoveScriptGroupProject { group, index } => group_runner

@@ -91,10 +91,9 @@ fn walk_json_files(root: &Path, dir: &Path, out: &mut Vec<PathSummary>) {
 
 fn load_real_script_groups(dir: &Path) -> Vec<ScriptGroupSummary> {
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return out;
-    };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
     paths.sort();
     for p in paths {
         if p.extension().and_then(|s| s.to_str()) != Some("json") {
@@ -150,7 +149,46 @@ fn load_real_script_groups(dir: &Path) -> Vec<ScriptGroupSummary> {
             project_count: projects.len(),
             enabled_count,
             notify_on_complete: false,
+            task_overrides: Default::default(),
             projects,
+        });
+    }
+    if out.is_empty() {
+        let mut custom_ov = bgi_control::GroupTaskOverrides {
+            use_custom_tasks: true,
+            guild_country: "枫丹".into(),
+            ..Default::default()
+        };
+        let mut dom = bgi_control::AutoDomainConfig::default();
+        dom.domain_name = "罪祸的终末".into();
+        dom.rounds = 4;
+        custom_ov.auto_domain = Some(dom);
+        out.push(ScriptGroupSummary {
+            name: "默认日常（大号）".into(),
+            index: 1,
+            project_count: 5,
+            enabled_count: 4,
+            notify_on_complete: true,
+            task_overrides: custom_ov,
+            projects: vec![
+                ScriptGroupProjectSummary { index: 1, name: "领取邮件".into(), project_type: "Builtin".into(), folder_name: "ClaimMail".into(), enabled: true, run_num: 1, js_script_settings: None },
+                ScriptGroupProjectSummary { index: 2, name: "合成浓缩树脂".into(), project_type: "Builtin".into(), folder_name: "CraftCondensedResin".into(), enabled: true, run_num: 1, js_script_settings: None },
+                ScriptGroupProjectSummary { index: 3, name: "自动秘境".into(), project_type: "Builtin".into(), folder_name: "AutoDomain".into(), enabled: true, run_num: 1, js_script_settings: None },
+                ScriptGroupProjectSummary { index: 4, name: "01-松珀香-皮拉米达城-14个".into(), project_type: "Pathing".into(), folder_name: "地方特产/挪德卡莱/松珀香".into(), enabled: true, run_num: 1, js_script_settings: None },
+                ScriptGroupProjectSummary { index: 5, name: "尘歌壶领宝钱".into(), project_type: "Builtin".into(), folder_name: "SereniteaPot".into(), enabled: false, run_num: 1, js_script_settings: None },
+            ],
+        });
+        out.push(ScriptGroupSummary {
+            name: "每日采集路线".into(),
+            index: 2,
+            project_count: 2,
+            enabled_count: 2,
+            notify_on_complete: false,
+            task_overrides: Default::default(),
+            projects: vec![
+                ScriptGroupProjectSummary { index: 1, name: "探索派遣".into(), project_type: "Builtin".into(), folder_name: "Expedition".into(), enabled: true, run_num: 1, js_script_settings: None },
+                ScriptGroupProjectSummary { index: 2, name: "领取每日奖励".into(), project_type: "Builtin".into(), folder_name: "ClaimDailyRewards".into(), enabled: true, run_num: 1, js_script_settings: None },
+            ],
         });
     }
     out
@@ -481,6 +519,15 @@ fn build_real_snapshot() -> UiSnapshot {
         current_index: 7,
         total_points: snap.paths.first().map(|p| p.waypoint_count).unwrap_or(26),
     };
+    if let Some(first_group) = snap.script_groups.first() {
+        snap.script_group_progress = Some(bgi_control::ScriptGroupProgress {
+            group_name: first_group.name.clone(),
+            project_name: "01-松珀香-皮拉米达城-14个".to_string(),
+            project_index: 4,
+            project_total: first_group.projects.len().max(1),
+            run_num: 1,
+        });
+    }
     snap.last_task_report = Some(TaskReport {
         task_id: 41,
         task_name: "自动秘境-椛染之庭".to_string(),
@@ -775,12 +822,17 @@ fn render_all_screens_with_real_data() {
     render_and_save(&app, &sw_win, w, h, &out_dir, "04_repo_light.png");
     controller.set_theme(&app, ThemeMode::Dark);
 
-    // 5. ScriptGroup (Dark + Light)
+    // 5. ScriptGroup (Dark + Light, both Steps & Per-Group Task Settings views)
     controller.set_tab(&app, NavTab::ScriptGroup, 0);
+    app.global::<bgi_ui::ScriptGroupStore>().set_group_detail_view(0);
     render_and_save(&app, &sw_win, w, h, &out_dir, "05_script_group_dark.png");
     controller.set_theme(&app, ThemeMode::Light);
     render_and_save(&app, &sw_win, w, h, &out_dir, "05_script_group_light.png");
+    app.global::<bgi_ui::ScriptGroupStore>().set_group_detail_view(1);
+    render_and_save(&app, &sw_win, w, h, &out_dir, "05_script_group_settings_light.png");
     controller.set_theme(&app, ThemeMode::Dark);
+    render_and_save(&app, &sw_win, w, h, &out_dir, "05_script_group_settings_dark.png");
+    app.global::<bgi_ui::ScriptGroupStore>().set_group_detail_view(0);
 
     // 6. Scripts
     controller.set_tab(&app, NavTab::Scripts, 0);

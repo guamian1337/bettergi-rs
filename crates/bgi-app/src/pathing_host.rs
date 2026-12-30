@@ -108,6 +108,8 @@ pub(crate) struct CorePathingHost {
     pub(crate) mining_limits: MiningActionLimits,
     pub(crate) combat_vision: CombatVisionState,
     pub(crate) minimap_filter: bgi_pathing::minimap_filter::MinimapStateFilter,
+    /// 组级独立自动战斗配置覆写（为 `None` 时回退全局 `CoreConfig.auto_fight`）。
+    pub(crate) fight_config_override: Option<bgi_control::AutoFightConfig>,
 }
 
 impl CorePathingHost {
@@ -116,7 +118,7 @@ impl CorePathingHost {
         self.capturer.capture_full(target, &self.pool, true)
     }
 
-    /// 将纯运动学滤波器应用到 CV 原始观测上（零锁、热路径可内联）。
+    /// 将视角先验滤波器应用到 CV 原始观测，并同步更新视觉层坐标提示（不做运动学位置拒收）。
     #[inline]
     fn apply_minimap_filter(
         &mut self,
@@ -125,40 +127,21 @@ impl CorePathingHost {
         obs_at: Instant,
     ) -> Option<MinimapObservation> {
         let mut obs = obs_opt?;
-        let is_moving = self.held_keys.iter().any(|&vk| {
-            matches!(
-                vk,
-                bgi_pathing::executor::VK_W
-                    | bgi_pathing::executor::VK_A
-                    | bgi_pathing::executor::VK_S
-                    | bgi_pathing::executor::VK_D
-            )
-        });
         let dx_ready = self.last_camera_move_at.is_none_or(|t| {
             obs_at >= t + crate::capture_service::ActionSettle::CameraTurn.duration()
         });
-        let (angle, accepted) = self.minimap_filter.filter_observation(
+        let angle = self.minimap_filter.filter_observation(
             obs.game_x,
             obs.game_y,
-            obs.confidence,
             obs.camera_angle,
             obs.camera_confidence,
-            is_moving,
             allow_pos_update,
             dx_ready,
             obs_at,
         );
         if allow_pos_update {
-            if accepted {
-                self.cv_ocr
-                    .set_last_minimap_pos(Some((obs.game_x, obs.game_y)));
-            } else {
-                // 若连续拒收触发了滤波器自愈重置，同步清空视觉层锚点；本帧绝不把毒化坐标返回给下游。
-                if self.minimap_filter.last_pos().is_none() {
-                    self.cv_ocr.set_last_minimap_pos(None);
-                }
-                return None;
-            }
+            self.cv_ocr
+                .set_last_minimap_pos(Some((obs.game_x, obs.game_y)));
         }
         obs.camera_angle = angle;
         Some(obs)
@@ -658,7 +641,7 @@ impl PathingHost for CorePathingHost {
         let include_motion = motion_rect.is_some_and(|m| view.covers(m));
         let hint = self.minimap_filter.last_pos();
         let guard = &self.cv_ocr;
-        // 兼容边跑图边转头：纯视觉层只做局部匹配并禁用 761ms 全图回退，运动学过滤留在 MinimapStateFilter。
+        // 兼容边跑图边转头：纯视觉层只做局部匹配并禁用 761ms 全图回退。
         let obs_at = view.captured_at;
         let angle_prior = self.minimap_filter.peek_predicted_angle(obs_at);
         let obs =
@@ -788,7 +771,7 @@ impl PathingHost for CorePathingHost {
     }
 
     fn set_minimap_prev_pos(&mut self, x: f32, y: f32) {
-        self.minimap_filter.set_pos((x, y), Instant::now());
+        self.minimap_filter.set_pos((x, y));
         self.cv_ocr.set_last_minimap_pos(Some((x, y)));
     }
 
@@ -911,6 +894,13 @@ impl PathingHost for CorePathingHost {
             std::thread::sleep(Duration::from_millis(chunk));
             rem -= chunk;
         }
+    }
+
+    fn pause_realtime_triggers(&mut self) -> Option<Box<dyn std::any::Any>> {
+        self.pauses
+            .pause()
+            .ok()
+            .map(|guard| Box::new(guard) as Box<dyn std::any::Any>)
     }
 
     fn key_down(&mut self, vk: u16) {

@@ -23,7 +23,9 @@ pub use avatar::{
     Avatar, CdFallback, CombatAvatar, CombatAvatarTable, apply_e_cd_fallback, clear_e_cd,
     e_cd_ready, e_cd_remaining, record_e_cd,
 };
-pub use engine::{FightOutcome, FightParam, FightRunResult, FightStats, execute_once, run};
+pub use engine::{
+    FightOutcome, FightParam, FightRunResult, FightStats, execute_once, run, script_needs_team,
+};
 pub use finish::{FinishDetectConfig, FinishState, check_fight_finish};
 pub use io::{
     ESkillReadiness, FightError, FightIo, RecognitionMethod, SkillCdState, TeamRecognition,

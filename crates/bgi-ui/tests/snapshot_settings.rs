@@ -74,6 +74,7 @@ fn sample_snapshot() -> UiSnapshot {
         project_count: 2,
         enabled_count: 2,
         notify_on_complete: false,
+        task_overrides: Default::default(),
         projects: vec![ScriptGroupProjectSummary {
             index: 0,
             name: "202璃月-渌华池3.json".to_string(),

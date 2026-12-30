@@ -5,6 +5,29 @@ use super::*;
 // 指令执行（CombatCommand.Execute 移植）
 // ---------------------------------------------------------------------------
 
+/// 判断未指定角色名的指令是否需要查询角色元数据（技能 CD / 重击特判）。
+/// 纯键鼠/移动/等待宏在无 HUD 界面（如大炮、机关过场）同样应直接执行，不依赖队伍栏识图。
+fn command_needs_avatar(command: &CombatCommand) -> bool {
+    match command.method {
+        CombatMethod::Skill | CombatMethod::Burst | CombatMethod::Charge => true,
+        CombatMethod::KeyPress | CombatMethod::KeyUp => command
+            .args
+            .first()
+            .and_then(|k| parse_vk_name(k))
+            .is_some_and(|vk| vk == fight_vk::ELEMENTAL_SKILL),
+        _ => false,
+    }
+}
+
+/// 判断整段战斗脚本是否需要队伍识别。
+/// 仅包含未指定角色名的纯键鼠/移动/等待宏（如 `wait(6.5)`、`keypress(f)`）时无需识图。
+pub fn script_needs_team(script: &CombatScript) -> bool {
+    script
+        .commands
+        .iter()
+        .any(|cmd| cmd.name != CURRENT_AVATAR_NAME || command_needs_avatar(cmd))
+}
+
 /// 执行单条命令。`fight_status=true` 时 Switch 失败会触发脱困（战斗态语义）。
 pub fn execute_command(
     io: &mut dyn FightIo,
@@ -13,43 +36,33 @@ pub fn execute_command(
     last_command_name: &str,
     fight_status: bool,
 ) -> Result<(), FightError> {
-    // 角色解析与切人（CombatCommand.Execute(combatScenes, lastCommand)）
-    let target_index = if command.name == CURRENT_AVATAR_NAME {
-        let active = active_avatar_index_with_retry(io);
-        if active >= 1 && (active as usize) <= avatars.len() {
-            Some(active as usize - 1)
-        } else {
-            io.log(
-                L::Error,
-                format!("当前出战角色未知（active={active}），跳过当前角色命令，不回退到一号位"),
-            );
-            io.record_combat_failure("active_unknown", "current_command");
-            None
+    if command.name == CURRENT_AVATAR_NAME {
+        if command_needs_avatar(command) && !avatars.is_empty() {
+            let active = active_avatar_index_with_retry(io);
+            let idx = if active >= 1 && (active as usize) <= avatars.len() {
+                active as usize - 1
+            } else {
+                0
+            };
+            return execute_avatar_method(io, &mut avatars[idx], command, fight_status);
         }
-    } else {
-        match avatars
-            .iter()
-            .position(|avatar| avatar.name == command.name)
-        {
-            Some(index) => Some(index),
-            None => {
-                io.log(
-                    L::Warn,
-                    format!("队伍中不存在角色 {}，跳过该角色的战斗命令", command.name),
-                );
-                None
-            }
-        }
-    };
+        let mut anon = Avatar::new(CURRENT_AVATAR_NAME, 1, -1.0);
+        return execute_avatar_method(io, &mut anon, command, fight_status);
+    }
 
-    let Some(target_index) = target_index else {
+    let Some(target_index) = avatars
+        .iter()
+        .position(|avatar| avatar.name == command.name)
+    else {
+        io.log(
+            L::Warn,
+            format!("队伍中不存在角色 {}，跳过该角色的战斗命令", command.name),
+        );
         return Ok(());
     };
 
     // 与 C# 一致：角色变化时切人；同一角色的宏命令不得再次按 X+数字键。
-    if command.name != CURRENT_AVATAR_NAME
-        && (last_command_name != command.name || !command.method.is_macro())
-    {
+    if last_command_name != command.name || !command.method.is_macro() {
         switch_avatar(io, &mut avatars[target_index], fight_status)?;
     }
 
@@ -212,7 +225,8 @@ pub(super) fn execute_avatar_method(
                 io.sleep_ms(40);
                 io.mouse_right_up();
             } else {
-                io.key_tap(vk, 40);
+                // 对齐 C# Avatar.KeyPress -> InputBuilder.AddKeyPress：0ms 瞬发，避免大炮等高频 keypress 序列累积超时断电。
+                io.key_tap(vk, 0);
             }
             if vk == fight_vk::ELEMENTAL_SKILL {
                 try_trigger_e_cd_check(io, avatar);
@@ -567,7 +581,10 @@ pub fn use_burst(io: &mut dyn FightIo, avatar: &mut Avatar) -> Result<(), FightE
     match io.burst_state() {
         SkillCdState::Ready => {}
         SkillCdState::Cooldown => {
-            io.log(L::Info, format!("{} 元素爆发冷却中，跳过释放", avatar.name));
+            io.log(
+                L::Info,
+                format!("{} 元素爆发未就绪（冷却中或能量不足），跳过释放", avatar.name),
+            );
             return Ok(());
         }
         SkillCdState::Unknown => {

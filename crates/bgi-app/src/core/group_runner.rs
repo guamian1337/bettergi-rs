@@ -346,26 +346,52 @@ pub(super) async fn advance_group_step(
                 name,
                 kind,
                 settings,
+                group_overrides,
             } => {
                 let requested_id = *next_task_id;
                 let assets_dir = PathBuf::from(&snapshot.config.assets_dir);
-                let domain_cfg =
-                    merge_builtin_cfg(snapshot.config.auto_domain.clone(), settings.as_ref());
-                let boss_cfg =
-                    merge_builtin_cfg(snapshot.config.auto_boss.clone(), settings.as_ref());
-                let stygian_cfg =
-                    merge_builtin_cfg(snapshot.config.auto_stygian.clone(), settings.as_ref());
-                let ley_line_cfg =
-                    merge_builtin_cfg(snapshot.config.auto_ley_line.clone(), settings.as_ref());
+                let active_ov = group_overrides.as_ref().filter(|o| o.use_custom_tasks);
+                let base_domain = active_ov
+                    .and_then(|o| o.auto_domain.clone())
+                    .unwrap_or_else(|| snapshot.config.auto_domain.clone());
+                let base_boss = active_ov
+                    .and_then(|o| o.auto_boss.clone())
+                    .unwrap_or_else(|| snapshot.config.auto_boss.clone());
+                let base_stygian = active_ov
+                    .and_then(|o| o.auto_stygian.clone())
+                    .unwrap_or_else(|| snapshot.config.auto_stygian.clone());
+                let base_ley_line = active_ov
+                    .and_then(|o| o.auto_ley_line.clone())
+                    .unwrap_or_else(|| snapshot.config.auto_ley_line.clone());
+                let base_fight_override = active_ov.and_then(|o| o.auto_fight.clone());
+                let base_country = active_ov
+                    .map(|o| o.guild_country.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("蒙德");
+
+                let domain_cfg = merge_builtin_cfg(base_domain, settings.as_ref());
+                let boss_cfg = merge_builtin_cfg(base_boss, settings.as_ref());
+                let stygian_cfg = merge_builtin_cfg(base_stygian, settings.as_ref());
+                let ley_line_cfg = merge_builtin_cfg(base_ley_line, settings.as_ref());
                 let guild_country = settings
                     .as_ref()
                     .and_then(|v| v.get("country"))
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("蒙德")
+                    .unwrap_or(base_country)
                     .to_string();
+                let cfg_source = if active_ov.is_some() {
+                    "本组独立任务设置"
+                } else {
+                    "全局独立任务设置"
+                };
+                core.emit_log(
+                    LogLevel::Info,
+                    "ScriptGroup",
+                    format!("执行内置任务「{name}」（配置来源：{cfg_source}）"),
+                );
                 let log_pub = core.log_publisher();
-                let title = format!("配置组日常：{name}");
+                let title = format!("任务清单：{name}");
                 crate::commands::spawn_host_task(
                     snapshot,
                     capturer,
@@ -380,6 +406,7 @@ pub(super) async fn advance_group_step(
                     "script_group_builtin",
                     1,
                     move |host| {
+                        host.fight_config_override = base_fight_override;
                         crate::daily_suite::run_builtin_step(
                             host,
                             &assets_dir,

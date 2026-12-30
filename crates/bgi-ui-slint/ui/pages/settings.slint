@@ -177,21 +177,6 @@ export component SettingsPage inherits VerticalLayout {
     padding: 14px;
     spacing: 10px;
 
-    HorizontalLayout {
-        alignment: center;
-        HorizontalLayout {
-            width: root.content-max-width;
-            BgiSubTabBar {
-                for label[idx] in ["常规设置", "消息通知", "关于"] : BgiSubTab {
-                    label: label;
-                    active: root.sub-tab == idx;
-                    clicked => { root.sub-tab = idx; }
-                }
-            }
-            Rectangle { horizontal-stretch: 1; }
-        }
-    }
-
     Flickable {
         vertical-stretch: 1;
         content-width: self.width;
@@ -218,7 +203,7 @@ export component SettingsPage inherits VerticalLayout {
                         SettingSegmentRow {
                             title: "界面主题";
                             badge-label: "即时生效";
-                            description: root.dark-theme ? "深色护眼主题，适合长时间挂机与暗光环境" : "浅色明亮主题，高对比度清晰通透";
+                            description: root.dark-theme ? "深色暖夜主题，柔和护眼，适合长时间挂机与暗光环境" : "浅色暖阳奶油主题，简平轻快、清晰通透";
                             options: ["深色", "浅色"];
                             current-index: root.dark-theme ? 0 : 1;
                             selected(idx) => { root.dark-theme = idx == 0; root.toggle-theme(idx == 0); }
@@ -608,17 +593,41 @@ export component SettingsPage inherits VerticalLayout {
                         accessible-label: "关于 BetterGI-RS";
                         title: "关于 BetterGI-RS";
                         HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "BetterGI-RS";
-                                font-size: Theme.font-title;
-                                font-weight: 700;
-                                color: Theme.text-primary;
-                                vertical-alignment: center;
+                            spacing: 10px;
+                            Image {
+                                width: 36px;
+                                height: 36px;
+                                source: @image-url("../icons/logo-36.png");
+                                image-fit: contain;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            HorizontalLayout {
+                                spacing: 0px;
+                                Text {
+                                    text: "Better";
+                                    font-size: Theme.font-heading;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: "GI";
+                                    font-size: Theme.font-heading;
+                                    font-weight: 800;
+                                    color: Theme.accent-blue;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: "-RS";
+                                    font-size: Theme.font-heading;
+                                    font-weight: 700;
+                                    color: Theme.text-secondary;
+                                    vertical-alignment: center;
+                                }
                             }
                             BgiBadge {
                                 label: "v0.67.0";
-                                text-color: Theme.text-sky;
+                                text-color: Theme.accent-primary-text;
                                 bg-color: Theme.soft-blue;
                                 y: (parent.height - self.height) / 2;
                             }

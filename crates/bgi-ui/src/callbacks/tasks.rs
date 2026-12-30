@@ -78,7 +78,7 @@ pub(super) fn wire_tasks(
                 if !can_start_auto_domain(&cfg.domain_name) {
                     w.set_active_tab(NavTab::Tasks.index());
                     w.set_tasks_sub_tab(0);
-                    st.set_toast("请先在「任务清单 → 单项任务 → 战斗与秘境」选择目标秘境", true);
+                    st.set_toast("请先在「独立任务 → 战斗与秘境」选择目标秘境", true);
                     return;
                 }
                 st.send_cmd("启动自动秘境", CoreCommand::StartAutoDomain(cfg));

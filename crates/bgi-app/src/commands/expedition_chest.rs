@@ -184,6 +184,7 @@ pub(super) fn start_one_key_expedition_task(
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
         combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
         minimap_filter: Default::default(),
+        fight_config_override: None,
     };
     trigger_runtime.set_auto_pick_config(None);
     let join = std::thread::Builder::new()
@@ -366,6 +367,7 @@ pub(super) fn start_open_current_chest_task(
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
         combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
         minimap_filter: Default::default(),
+        fight_config_override: None,
     };
     trigger_runtime.set_auto_pick_config(None);
     let join = std::thread::Builder::new()

@@ -1021,22 +1021,23 @@ mod mask_hud_tests {
     fn build_mask_hud_shapes_formats_script_group_pathing_and_logs() {
         let (snap, logs) = sample_hud_snapshot_and_logs();
         let shapes = build_mask_hud_shapes(&snap, &logs, 1920, 1080);
-        // 卡片 + 2 圆点 + 主标题 + 副标题 + 分割线 + 3 非 Debug 日志 = 9 个图元，不含全屏边框
-        assert_eq!(shapes.len(), 9);
+        // 卡片 + 左侧状态色条 + 2 圆点 + 主标题 + 副标题 + 分割线 + 3 非 Debug 日志 = 10 个图元，不含全屏边框
+        assert_eq!(shapes.len(), 10);
         assert!(matches!(shapes[0], bgi_mask::MaskShape::FilledRect { .. }));
-        match &shapes[3] {
+        assert!(matches!(shapes[1], bgi_mask::MaskShape::FilledRect { .. }));
+        match &shapes[4] {
             bgi_mask::MaskShape::Text { text, .. } => {
                 assert!(text.contains("配置组 · 日常采集 [1/3]"));
             }
             other => panic!("expected title text, got {other:?}"),
         }
-        match &shapes[4] {
+        match &shapes[5] {
             bgi_mask::MaskShape::Text { text, .. } => {
                 assert!(text.contains("202璃月-渌华池3 · 寻路「202璃月-渌华池3」[2/6]"));
             }
             other => panic!("expected subtitle text, got {other:?}"),
         }
-        match &shapes[6] {
+        match &shapes[7] {
             bgi_mask::MaskShape::Text { text, .. } => {
                 assert!(!text.contains("ignored debug"));
                 assert!(text.contains("[Pathing] TpTask: 开始传送至"));

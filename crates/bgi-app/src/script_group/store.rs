@@ -552,6 +552,7 @@ pub fn group_summaries(groups: &[ScriptGroup]) -> Vec<bgi_control::ScriptGroupSu
             project_count: g.projects.len(),
             enabled_count: g.projects.iter().filter(|p| p.is_enabled()).count(),
             notify_on_complete: g.notify_on_complete,
+            task_overrides: g.task_overrides.clone(),
             projects: g
                 .projects
                 .iter()

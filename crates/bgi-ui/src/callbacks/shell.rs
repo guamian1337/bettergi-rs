@@ -443,9 +443,9 @@ fn build_command_palette_items(st: &UiState, query: &str) -> Vec<CommandPaletteI
     let mut entries: Vec<PaletteEntrySpec> = vec![
         PaletteEntrySpec { id: "nav:home".into(), title: "前往：开始".into(), subtitle: "窗口绑定、开启辅助与启动原神".into(), category: "导航", keywords: "首页 主页 home start 监听" },
         PaletteEntrySpec { id: "nav:triggers".into(), title: "前往：自动辅助".into(), subtitle: "自动拾取、自动剧情、自动吃药与悬浮提示".into(), category: "导航", keywords: "触发器 实时辅助 技能冷却 cd 遮罩 快速传送 triggers" },
-        PaletteEntrySpec { id: "nav:tasks".into(), title: "前往：任务清单 · 单项任务".into(), subtitle: "自动战斗、秘境、首领、地脉花、钓鱼与宏".into(), category: "导航", keywords: "任务中心 一条龙 圣遗物 音游 伐木 采矿 tasks" },
+        PaletteEntrySpec { id: "nav:tasks".into(), title: "前往：独立任务".into(), subtitle: "自动战斗、秘境、首领、地脉花、钓鱼与全局默认配置".into(), category: "导航", keywords: "单项任务 独立任务 任务中心 圣遗物 音游 伐木 采矿 tasks" },
         PaletteEntrySpec { id: "nav:repo".into(), title: "前往：下载资源 · 在线仓库".into(), subtitle: "检查索引更新与在线订阅资源".into(), category: "导航", keywords: "资源仓库 订阅仓库 分享链接 repo" },
-        PaletteEntrySpec { id: "nav:script_group".into(), title: "前往：任务清单 · 自由清单".into(), subtitle: "批量编排路线、脚本与日常项目".into(), category: "导航", keywords: "任务合集 配置组 调度 group" },
+        PaletteEntrySpec { id: "nav:script_group".into(), title: "前往：任务清单".into(), subtitle: "融合一条龙与自由清单，支持每组独立任务配置".into(), category: "导航", keywords: "任务合集 一条龙 自由清单 配置组 调度 group onedragon" },
         PaletteEntrySpec { id: "nav:scripts".into(), title: "前往：下载资源 · 自动化脚本".into(), subtitle: "本地脚本管理与参数配置".into(), category: "导航", keywords: "脚本管理 js javascript scripts" },
         PaletteEntrySpec { id: "nav:pathing".into(), title: "前往：下载资源 · 采集路线".into(), subtitle: "地图追踪路线筛选与单独运行".into(), category: "导航", keywords: "寻路 地图追踪 pathing" },
         PaletteEntrySpec { id: "nav:capture".into(), title: "前往：设置与工具 · 画面调试".into(), subtitle: "抓屏模式与实时预览".into(), category: "导航", keywords: "抓图 截图 预览 capture" },
@@ -593,15 +593,32 @@ fn execute_command_palette(
                 };
             }
             "act:start_one_dragon" => {
-                let cfg = build_one_dragon_config(w, st);
-                st.send_cmd("启动每日一条龙", CoreCommand::StartOneDragon(cfg));
+                if let Some(daily) = st
+                    .last_snapshot
+                    .script_groups
+                    .iter()
+                    .find(|g| g.name == "默认日常")
+                    .or_else(|| st.last_snapshot.script_groups.first())
+                {
+                    let name = daily.name.clone();
+                    st.send_cmd(
+                        format!("运行任务清单「{name}」"),
+                        CoreCommand::StartScriptGroup {
+                            name,
+                            from_index: None,
+                        },
+                    );
+                } else {
+                    let cfg = build_one_dragon_config(w, st);
+                    st.send_cmd("启动每日一条龙", CoreCommand::StartOneDragon(cfg));
+                }
             }
             "act:start_auto_domain" => {
                 let cfg = build_auto_domain_config(w, st);
                 if cfg.domain_name.trim().is_empty() {
                     w.set_active_tab(NavTab::Tasks.index());
                     w.set_tasks_sub_tab(0);
-                    st.set_toast("请先在「任务清单 → 单项任务 → 战斗与秘境」选择目标秘境", true);
+                    st.set_toast("请先在「独立任务 → 战斗与秘境」选择目标秘境", true);
                 } else {
                     st.send_cmd("启动自动秘境", CoreCommand::StartAutoDomain(cfg));
                 }

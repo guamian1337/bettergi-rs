@@ -608,9 +608,11 @@ pub(crate) fn run_auto_stygian(
 ) -> Result<u32, String> {
     let target = cfg.rounds.max(1);
     let strategy = (!cfg.strategy.trim().is_empty()).then_some(cfg.strategy.as_str());
-    let fight_cfg = crate::config_store::load_config(&crate::config_store::config_path())
-        .map(|c| c.auto_fight)
-        .unwrap_or_default();
+    let fight_cfg = host.fight_config_override.clone().unwrap_or_else(|| {
+        crate::config_store::load_config(&crate::config_store::config_path())
+            .map(|c| c.auto_fight)
+            .unwrap_or_default()
+    });
 
     host.ensure_focus()?;
     host.on_log(

@@ -323,16 +323,27 @@ fn e_skill_cd_recorded_via_ocr() {
 }
 
 #[test]
+fn script_needs_team_skips_pure_macro_and_wait_scripts() {
+    assert!(!script_needs_team(&parse_context("wait(6.5)", false, None).unwrap()));
+    assert!(!script_needs_team(
+        &parse_context("w(0.5),keypress(f),wait(0.1),keypress(ESCAPE)", false, None).unwrap()
+    ));
+    assert!(script_needs_team(&parse_context("e,wait(0.5)", false, None).unwrap()));
+    assert!(script_needs_team(&parse_context("keypress(e)", false, None).unwrap()));
+    assert!(script_needs_team(&parse_context("钟离 wait(1)", false, None).unwrap()));
+}
+
+#[test]
 fn execute_once_runs_current_avatar_commands_without_team() {
     let _guard = E_CD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_e_cd();
     let mut io = MockFightIo::new(&["甲5"]);
     let script = parse_context("attack(0.05),e,w(0.05),scroll(1)", false, None).unwrap();
     execute_once(&mut io, &script, Some(&mut [])).unwrap();
-    // 空队伍时当前角色无法解析：只告警，不输入，也不回退到一号位。
-    assert_eq!(io.count("tap:45"), 0);
-    assert_eq!(io.count("down:57"), 0);
-    assert!(io.actions().iter().any(|a| a.contains("当前出战角色未知")));
+    // 空队伍时未命名指令直接按当前角色执行，不吞输入。
+    assert_eq!(io.count("tap:45"), 1);
+    assert_eq!(io.count("down:57"), 1);
+    assert_eq!(io.count("wheel:1"), 1);
 }
 
 #[test]
@@ -553,40 +564,19 @@ fn missing_kazuha_and_qin_produce_no_combat_input() {
 }
 
 #[test]
-fn current_avatar_unknown_never_falls_back_to_slot_one() {
+fn current_avatar_macro_runs_without_hud_and_skill_falls_back_to_slot_one() {
     let _guard = E_CD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_e_cd();
     let mut io = MockFightIo::new(&["钟离"]);
     io.active = -1;
-    let script = parse_context("attack(0.01),e", false, None).unwrap();
+    let script = parse_context("keypress(f),wait(0.01),keypress(ESCAPE),e", false, None).unwrap();
     let mut team = vec![Avatar::new("钟离", 1, -1.0)];
     execute_once(&mut io, &script, Some(team.as_mut_slice())).unwrap();
-    assert_eq!(io.count("click:L"), 0);
-    assert_eq!(io.count("tap:45"), 0);
-    assert_eq!(io.count("tap:31"), 0);
-    assert!(io.actions().iter().any(|a| a.contains("不回退到一号位")));
-    let failures = io.failure_records.borrow();
-    assert_eq!(failures.len(), 2);
-    assert!(
-        failures
-            .iter()
-            .all(|(tag, state)| tag == "active_unknown" && state == "current_command")
-    );
-}
-
-#[test]
-fn current_avatar_minus_two_retries_without_input_then_skips() {
-    let _guard = E_CD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    clear_e_cd();
-    let mut io = MockFightIo::new(&["钟离"]);
-    io.active_values(&[-2, -2, -2]);
-    let script = parse_context("e", false, None).unwrap();
-    let mut team = vec![Avatar::new("钟离", 1, -1.0)];
-    execute_once(&mut io, &script, Some(team.as_mut_slice())).unwrap();
-    assert_eq!(io.active_seq.borrow().len(), 0);
-    assert_eq!(*io.total_sleep_ms.borrow(), 200);
-    assert_eq!(io.count("tap:45"), 0);
-    assert_eq!(io.count("tap:31"), 0);
+    assert_eq!(io.count("tap:46"), 1); // F
+    assert_eq!(io.count("tap:1B"), 1); // ESCAPE
+    assert_eq!(io.count("tap:45"), 1); // E 回退到 1 号位执行，不吞技能
+    assert_eq!(io.count("tap:31"), 0); // 不切人
+    assert!(io.failure_records.borrow().is_empty());
 }
 
 #[test]

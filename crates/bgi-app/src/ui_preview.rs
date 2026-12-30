@@ -154,6 +154,7 @@ fn sample_snapshot() -> UiSnapshot {
             project_count: 3,
             enabled_count: 2,
             notify_on_complete: false,
+            task_overrides: Default::default(),
             projects: vec![
                 ScriptGroupProjectSummary {
                     index: 0,
@@ -190,6 +191,7 @@ fn sample_snapshot() -> UiSnapshot {
             project_count: 1,
             enabled_count: 1,
             notify_on_complete: false,
+            task_overrides: Default::default(),
             projects: vec![ScriptGroupProjectSummary {
                 index: 0,
                 name: "周本-散兵.json".to_string(),

@@ -1056,6 +1056,7 @@ mod tests {
                 project_count: 2,
                 enabled_count: 2,
                 notify_on_complete: false,
+                task_overrides: Default::default(),
                 projects: vec![
                     ScriptGroupProjectSummary {
                         index: 1,
@@ -1083,6 +1084,7 @@ mod tests {
                 project_count: 5,
                 enabled_count: 5,
                 notify_on_complete: false,
+                task_overrides: Default::default(),
                 projects: vec![],
             },
         ];

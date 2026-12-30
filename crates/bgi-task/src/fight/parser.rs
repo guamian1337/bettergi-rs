@@ -156,15 +156,21 @@ impl CombatCommand {
                 }
             }
             CombatMethod::KeyDown | CombatMethod::KeyUp | CombatMethod::KeyPress => {
+                let method_name = match method {
+                    CombatMethod::KeyDown => "keydown",
+                    CombatMethod::KeyUp => "keyup",
+                    CombatMethod::KeyPress => "keypress",
+                    _ => unreachable!(),
+                };
                 if args.len() != 1 {
                     return Err(format!(
-                        "keydown方法必须有一个入参，代表按键（当前 {} 个参数）",
+                        "{method_name}方法必须有一个入参，代表按键（当前 {} 个参数）",
                         args.len()
                     ));
                 }
                 if parse_vk_name(&args[0]).is_none() {
                     return Err(format!(
-                        "keydown方法的入参必须是VirtualKeyCodes枚举中的值，当前入参 {} 不合法",
+                        "{method_name}方法的入参必须是VirtualKeyCodes枚举中的值，当前入参 {} 不合法",
                         args[0]
                     ));
                 }
@@ -546,8 +552,14 @@ pub fn read_and_parse(path: &Path) -> Result<CombatScriptBag, String> {
         let mut files = Vec::new();
         collect_txt_files(path, &mut files);
         if files.is_empty() {
-            tracing::error!("战斗脚本文件不存在：{}", path.display());
-            return Err("战斗脚本文件不存在".to_string());
+            tracing::error!(
+                "战斗策略目录为空，未找到任何 .txt 策略文件：{}",
+                path.display()
+            );
+            return Err(format!(
+                "战斗策略目录为空（{}），请先在「下载资源」订阅或添加战斗策略文件",
+                path.display()
+            ));
         }
         let mut scripts = Vec::new();
         for file in files {
@@ -557,7 +569,10 @@ pub fn read_and_parse(path: &Path) -> Result<CombatScriptBag, String> {
             }
         }
         if scripts.is_empty() {
-            return Err("战斗脚本文件不存在".to_string());
+            return Err(format!(
+                "战斗策略目录中没有可解析的有效策略文件：{}",
+                path.display()
+            ));
         }
         return Ok(CombatScriptBag { scripts });
     }
@@ -720,7 +735,7 @@ fn vk_by_name(name: &str) -> Option<u16> {
         "MBUTTON" => 0x04,
         "XBOTTOM1" | "XBUTTON1" => 0x05,
         "XBOTTOM2" | "XBUTTON2" => 0x06,
-        "BACK" => 0x08,
+        "BACK" | "BACKSPACE" => 0x08,
         "TAB" => 0x09,
         "CLEAR" => 0x0C,
         "RETURN" | "ENTER" => 0x0D,
@@ -728,8 +743,18 @@ fn vk_by_name(name: &str) -> Option<u16> {
         "CONTROL" | "CTRL" => 0x11,
         "MENU" | "ALT" => 0x12,
         "PAUSE" => 0x13,
-        "CAPITAL" => 0x14,
+        "CAPITAL" | "CAPSLOCK" => 0x14,
+        "KANA" | "HANGEUL" | "HANGUL" => 0x15,
+        "IME_ON" => 0x16,
+        "JUNJA" => 0x17,
+        "FINAL" => 0x18,
+        "HANJA" | "KANJI" => 0x19,
+        "IME_OFF" => 0x1A,
         "ESCAPE" | "ESC" => 0x1B,
+        "CONVERT" => 0x1C,
+        "NONCONVERT" => 0x1D,
+        "ACCEPT" => 0x1E,
+        "MODECHANGE" => 0x1F,
         "SPACE" => 0x20,
         "PRIOR" | "PAGEUP" => 0x21,
         "NEXT" | "PAGEDOWN" => 0x22,
@@ -749,6 +774,7 @@ fn vk_by_name(name: &str) -> Option<u16> {
         "LWIN" => 0x5B,
         "RWIN" => 0x5C,
         "APPS" => 0x5D,
+        "SLEEP" => 0x5F,
         "NUMPAD0" => 0x60,
         "NUMPAD1" => 0x61,
         "NUMPAD2" => 0x62,
@@ -767,6 +793,30 @@ fn vk_by_name(name: &str) -> Option<u16> {
         "DIVIDE" => 0x6F,
         "NUMLOCK" => 0x90,
         "SCROLL" => 0x91,
+        "LSHIFT" => 0xA0,
+        "RSHIFT" => 0xA1,
+        "LCONTROL" | "LCTRL" => 0xA2,
+        "RCONTROL" | "RCTRL" => 0xA3,
+        "LMENU" | "LALT" => 0xA4,
+        "RMENU" | "RALT" => 0xA5,
+        "BROWSER_BACK" => 0xA6,
+        "BROWSER_FORWARD" => 0xA7,
+        "BROWSER_REFRESH" => 0xA8,
+        "BROWSER_STOP" => 0xA9,
+        "BROWSER_SEARCH" => 0xAA,
+        "BROWSER_FAVORITES" => 0xAB,
+        "BROWSER_HOME" => 0xAC,
+        "VOLUME_MUTE" => 0xAD,
+        "VOLUME_DOWN" => 0xAE,
+        "VOLUME_UP" => 0xAF,
+        "MEDIA_NEXT_TRACK" => 0xB0,
+        "MEDIA_PREV_TRACK" => 0xB1,
+        "MEDIA_STOP" => 0xB2,
+        "MEDIA_PLAY_PAUSE" => 0xB3,
+        "LAUNCH_MAIL" => 0xB4,
+        "LAUNCH_MEDIA_SELECT" => 0xB5,
+        "LAUNCH_APP1" => 0xB6,
+        "LAUNCH_APP2" => 0xB7,
         "OEM_1" => 0xBA,
         "OEM_PLUS" => 0xBB,
         "OEM_COMMA" => 0xBC,
@@ -778,6 +828,16 @@ fn vk_by_name(name: &str) -> Option<u16> {
         "OEM_5" => 0xDC,
         "OEM_6" => 0xDD,
         "OEM_7" => 0xDE,
+        "OEM_8" => 0xDF,
+        "OEM_102" => 0xE2,
+        "ATTN" => 0xF6,
+        "CRSEL" => 0xF7,
+        "EXSEL" => 0xF8,
+        "EREOF" => 0xF9,
+        "PLAY" => 0xFA,
+        "ZOOM" => 0xFB,
+        "PA1" => 0xFD,
+        "OEM_CLEAR" => 0xFE,
         _ => {
             // 单字母 A-Z / 数字 0-9 / F1-F24
             let bytes = name.as_bytes();
@@ -1060,6 +1120,19 @@ mod tests {
         assert_eq!(parse_vk_name("VK_LBUTTON"), Some(0x01));
         assert_eq!(parse_vk_name("F5"), Some(0x74));
         assert_eq!(parse_vk_name("VK_ESCAPE"), Some(0x1B));
+        assert_eq!(parse_vk_name("LSHIFT"), Some(0xA0));
+        assert_eq!(parse_vk_name("VK_LSHIFT"), Some(0xA0));
+        assert_eq!(parse_vk_name("rshift"), Some(0xA1));
+        assert_eq!(parse_vk_name("LCONTROL"), Some(0xA2));
+        assert_eq!(parse_vk_name("RCONTROL"), Some(0xA3));
+        assert_eq!(parse_vk_name("LMENU"), Some(0xA4));
+        assert_eq!(parse_vk_name("RMENU"), Some(0xA5));
         assert_eq!(parse_vk_name("不存在"), None);
+
+        let script = parse_context("keydown(LSHIFT),wait(0.2),keyup(LSHIFT)", false, None)
+            .expect("LSHIFT 战斗脚本解析应成功");
+        assert_eq!(script.commands.len(), 3);
+        assert_eq!(script.commands[0].method, CombatMethod::KeyDown);
+        assert_eq!(script.commands[2].method, CombatMethod::KeyUp);
     }
 }

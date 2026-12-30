@@ -422,6 +422,7 @@ where
         mining_limits: crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
         combat_vision: CombatVisionState::new(snapshot.config.enable_e_skill_classify),
         minimap_filter: Default::default(),
+        fight_config_override: None,
     };
     let tx = pathing_tx.clone();
     let task_name_owned = task_name.to_string();

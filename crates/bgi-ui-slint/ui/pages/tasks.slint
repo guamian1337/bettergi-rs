@@ -1,5 +1,5 @@
 import { Theme, OneDragonStepRow, IconName } from "../theme.slint";
-import { TasksStore } from "../stores.slint";
+import { TasksStore, ShellStore } from "../stores.slint";
 import { BgiButton, ButtonVariant, BgiCard, BgiComboBox, BgiToggleRow, BgiSwitch, BgiInputRow, BgiSubTab, BgiSubTabBar, BgiBadge, BgiEmptyState, BgiDragHandle, BgiDropIndicator } from "../components.slint";
 
 component AutoFightCard inherits BgiCard {
@@ -444,429 +444,6 @@ component AutoStygianCard inherits BgiCard {
         description: "领取挑战奖励时优先消耗浓缩树脂";
         checked <=> TasksStore.stygian-prefer-condensed;
         toggled(_) => { TasksStore.save-auto-stygian(); }
-    }
-}
-
-component OneDragonCard inherits BgiCard {
-    in property <bool> task-busy: false;
-    in-out property <string> one-dragon-profile;
-    in property <[string]> one-dragon-profile-names: [];
-    in-out property <int> one-dragon-profile-idx: 0;
-    in-out property <bool> one-dragon-notify;
-    in property <[OneDragonStepRow]> one-dragon-steps;
-    private property <int> drag-from-idx: -1;
-    private property <int> drag-target-idx: -1;
-    private property <bool> show-add-step: false;
-    private property <int> add-step-idx: 0;
-    private property <int> profile-edit-mode: 0; // 0=收起, 1=新建, 2=复制, 3=重命名
-    private property <string> profile-draft: "";
-    callback toggle-one-dragon-step(string, bool);
-    callback move-one-dragon-step(int, int);
-    callback add-one-dragon-step(string);
-    callback remove-one-dragon-step(string);
-    callback save-one-dragon();
-    callback start-one-dragon();
-    callback select-one-dragon-profile(int);
-    callback create-one-dragon-profile(string);
-    callback duplicate-one-dragon-profile(string);
-    callback rename-one-dragon-profile(string);
-    callback delete-one-dragon-profile();
-
-    function submit-profile-draft() {
-        if root.profile-draft == "" {
-            return;
-        }
-        if root.profile-edit-mode == 1 {
-            root.create-one-dragon-profile(root.profile-draft);
-        } else if root.profile-edit-mode == 2 {
-            root.duplicate-one-dragon-profile(root.profile-draft);
-        } else if root.profile-edit-mode == 3 {
-            root.rename-one-dragon-profile(root.profile-draft);
-        }
-        root.profile-edit-mode = 0;
-        root.profile-draft = "";
-    }
-
-    accessible-role: groupbox;
-    accessible-label: @tr("每日一条龙");
-
-    VerticalLayout {
-        spacing: 4px;
-        HorizontalLayout {
-            spacing: 8px;
-            Text {
-                text: @tr("每日一条龙");
-                font-size: Theme.font-title;
-                font-weight: 600;
-                color: Theme.text-primary;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-                min-width: 0px;
-                overflow: elide;
-            }
-            BgiButton {
-                label: @tr("开始每日一条龙");
-                variant: ButtonVariant.primary;
-                has-icon: true;
-                icon-name: IconName.play;
-                compact: true;
-                enabled: !root.task-busy;
-                y: (parent.height - self.height) / 2;
-                clicked => { root.start-one-dragon(); }
-            }
-        }
-        Text {
-            text: @tr("按步骤顺序自动完成日常流程；勾选启用，拖动或点击 ↑↓ 调整顺序。");
-            font-size: Theme.font-caption;
-            color: Theme.text-muted;
-            wrap: word-wrap;
-        }
-    }
-
-    // Profile switcher & management bar
-    VerticalLayout {
-        spacing: 6px;
-        HorizontalLayout {
-            spacing: 8px;
-            Text {
-                text: @tr("当前方案");
-                width: 64px;
-                font-size: Theme.font-ui;
-                color: Theme.text-secondary;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            BgiComboBox {
-                horizontal-stretch: 1;
-                min-width: 120px;
-                height: 30px;
-                y: (parent.height - self.height) / 2;
-                model: root.one-dragon-profile-names;
-                current-index: root.one-dragon-profile-idx;
-                enabled: !root.task-busy && root.one-dragon-profile-names.length > 0;
-                selected(_) => { root.select-one-dragon-profile(self.current-index); }
-            }
-        }
-        HorizontalLayout {
-            spacing: 6px;
-            alignment: start;
-            BgiButton {
-                label: @tr("新建");
-                variant: root.profile-edit-mode == 1 ? ButtonVariant.soft-blue : ButtonVariant.subtle;
-                compact: true;
-                enabled: !root.task-busy;
-                clicked => {
-                    root.profile-edit-mode = 1;
-                    root.profile-draft = "";
-                }
-            }
-            BgiButton {
-                label: @tr("复制");
-                variant: root.profile-edit-mode == 2 ? ButtonVariant.soft-blue : ButtonVariant.subtle;
-                compact: true;
-                enabled: !root.task-busy;
-                clicked => {
-                    root.profile-edit-mode = 2;
-                    root.profile-draft = root.one-dragon-profile + @tr(" 副本");
-                }
-            }
-            BgiButton {
-                label: @tr("重命名");
-                variant: root.profile-edit-mode == 3 ? ButtonVariant.soft-blue : ButtonVariant.subtle;
-                compact: true;
-                enabled: !root.task-busy;
-                clicked => {
-                    root.profile-edit-mode = 3;
-                    root.profile-draft = root.one-dragon-profile;
-                }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            BgiButton {
-                label: @tr("删除");
-                variant: ButtonVariant.ghost-danger;
-                compact: true;
-                enabled: root.one-dragon-profile-names.length > 1 && !root.task-busy;
-                clicked => {
-                    root.profile-edit-mode = 0;
-                    root.profile-draft = "";
-                    root.delete-one-dragon-profile();
-                }
-            }
-        }
-
-        if root.profile-edit-mode > 0 : Rectangle {
-            height: Math.max(46px, profile-edit-row.preferred-height);
-            border-radius: Theme.radius-block;
-            background: Theme.bg-card-alt;
-            border-width: 1px;
-            border-color: Theme.border-subtle;
-
-            FocusScope {
-                width: 100%;
-                height: 100%;
-                capture-key-pressed(ev) => {
-                    if ev.text == Key.Escape {
-                        root.profile-edit-mode = 0;
-                        root.profile-draft = "";
-                        return accept;
-                    }
-                    return reject;
-                }
-
-                profile-edit-row := HorizontalLayout {
-                    width: 100%;
-                    padding: 8px;
-                    spacing: 8px;
-                    BgiInputRow {
-                        horizontal-stretch: 1;
-                        min-width: 0px;
-                        label: root.profile-edit-mode == 1 ? @tr("新建方案") :
-                               (root.profile-edit-mode == 2 ? @tr("复制为") : @tr("新名称"));
-                        label-width: 60px;
-                        text <=> root.profile-draft;
-                        placeholder: @tr("输入方案名称…");
-                        accepted(_) => { root.submit-profile-draft(); }
-                    }
-                    BgiButton {
-                        label: @tr("确定");
-                        variant: ButtonVariant.primary;
-                        compact: true;
-                        enabled: root.profile-draft != "" && !root.task-busy;
-                        y: (parent.height - self.height) / 2;
-                        clicked => { root.submit-profile-draft(); }
-                    }
-                    BgiButton {
-                        label: @tr("取消");
-                        variant: ButtonVariant.subtle;
-                        compact: true;
-                        y: (parent.height - self.height) / 2;
-                        clicked => {
-                            root.profile-edit-mode = 0;
-                            root.profile-draft = "";
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Rectangle { height: 1px; background: Theme.border-divider; }
-
-    BgiToggleRow {
-        max-width: 560px;
-        title: @tr("完成后发送消息通知");
-        description: "需先在「常用设置 → 消息通知」中配置至少一个推送通道";
-        checked <=> root.one-dragon-notify;
-        toggled(_) => { root.save-one-dragon(); }
-    }
-
-    // Header row for steps + "+ 添加步骤" toggle
-    HorizontalLayout {
-        padding-left: 2px;
-        padding-right: 2px;
-        spacing: 8px;
-        Text {
-            text: root.one-dragon-steps.length > 0 ? ("共 " + root.one-dragon-steps.length + " 步 · 拖动左侧手柄或点击 ↑↓ 排序") : "暂无步骤";
-            font-size: Theme.font-caption;
-            color: Theme.text-muted;
-            horizontal-stretch: 1;
-            min-width: 0px;
-            overflow: elide;
-            vertical-alignment: center;
-        }
-        BgiButton {
-            label: root.show-add-step ? "收起" : "+ 添加步骤";
-            variant: root.show-add-step ? ButtonVariant.ghost : ButtonVariant.soft-blue;
-            compact: true;
-            enabled: !root.task-busy;
-            y: (parent.height - self.height) / 2;
-            clicked => { root.show-add-step = !root.show-add-step; }
-        }
-    }
-
-    if root.show-add-step && !root.task-busy : Rectangle {
-        border-radius: Theme.radius-block;
-        background: Theme.bg-card-alt;
-        border-width: 1px;
-        border-color: Theme.border-subtle;
-        HorizontalLayout {
-            padding: 8px;
-            spacing: 8px;
-            BgiComboBox {
-                horizontal-stretch: 1;
-                min-width: 120px;
-                height: 30px;
-                y: (parent.height - self.height) / 2;
-                model: ["领取邮件", "合成浓缩树脂", "探索派遣", "自动秘境", "自动首领讨伐", "幽境危战", "自动地脉花", "领取每日奖励", "尘歌壶领宝钱"];
-                current-index <=> root.add-step-idx;
-            }
-            BgiButton {
-                label: "添加";
-                variant: ButtonVariant.primary;
-                compact: true;
-                y: (parent.height - self.height) / 2;
-                clicked => {
-                    root.add-one-dragon-step(
-                        root.add-step-idx == 0 ? "ClaimMail" :
-                        root.add-step-idx == 1 ? "CraftCondensedResin" :
-                        root.add-step-idx == 2 ? "Expedition" :
-                        root.add-step-idx == 3 ? "AutoDomain" :
-                        root.add-step-idx == 4 ? "AutoBoss" :
-                        root.add-step-idx == 5 ? "AutoStygian" :
-                        root.add-step-idx == 6 ? "AutoLeyLine" :
-                        root.add-step-idx == 7 ? "ClaimDailyRewards" :
-                        "SereniteaPot"
-                    );
-                }
-            }
-        }
-    }
-
-    if root.one-dragon-steps.length == 0 : BgiEmptyState {
-        title: @tr("尚未配置一条龙步骤");
-        description: @tr("点击下方「添加步骤」加入常用日常项；自定义路线与脚本可切到顶部「自由清单」。");
-        icon-name: IconName.play;
-        action-label: root.task-busy ? "" : @tr("添加步骤");
-        action-clicked => { root.show-add-step = true; }
-    }
-
-    VerticalLayout {
-        spacing: 5px;
-        for step[idx] in root.one-dragon-steps : step-rect := Rectangle {
-            property <bool> row-active: step-touch.has-hover || handle-touch.has-hover || step-switch.hovered || up-btn.hovered || down-btn.hovered || del-btn.hovered || root.drag-from-idx == idx;
-
-            border-radius: Theme.radius-block;
-            background: root.drag-from-idx == idx ? Theme.soft-blue : (row-active ? Theme.bg-hover : Theme.bg-card-alt);
-            border-width: 1px;
-            border-color: root.drag-from-idx == idx ? Theme.accent-blue : Theme.border-subtle;
-
-            step-touch := TouchArea {}
-
-            if root.drag-from-idx >= 0 && root.drag-target-idx == idx && root.drag-from-idx > idx : BgiDropIndicator { top-edge: true; }
-            if root.drag-from-idx >= 0 && root.drag-target-idx == idx && root.drag-from-idx < idx : BgiDropIndicator { top-edge: false; }
-
-            HorizontalLayout {
-                padding-right: 8px;
-                padding-top: 6px;
-                padding-bottom: 6px;
-                spacing: 6px;
-
-                BgiDragHandle {
-                    row-active: row-active;
-                    focusable: !root.task-busy;
-                    y: (parent.height - self.height) / 2;
-                    move-up => {
-                        if !root.task-busy && idx > 0 {
-                            root.move-one-dragon-step(idx, idx - 1);
-                        }
-                    }
-                    move-down => {
-                        if !root.task-busy && idx + 1 < root.one-dragon-steps.length {
-                            root.move-one-dragon-step(idx, idx + 1);
-                        }
-                    }
-
-                    handle-touch := TouchArea {
-                        enabled: !root.task-busy;
-                        mouse-cursor: root.task-busy ? default : row-resize;
-                        pointer-event(ev) => {
-                            if ev.kind == PointerEventKind.down {
-                                root.drag-from-idx = idx;
-                                root.drag-target-idx = idx;
-                            } else if ev.kind == PointerEventKind.up {
-                                if root.drag-from-idx >= 0 && root.drag-target-idx >= 0 && root.drag-target-idx != root.drag-from-idx {
-                                    root.move-one-dragon-step(root.drag-from-idx, root.drag-target-idx);
-                                }
-                                root.drag-from-idx = -1;
-                                root.drag-target-idx = -1;
-                            } else if ev.kind == PointerEventKind.cancel {
-                                root.drag-from-idx = -1;
-                                root.drag-target-idx = -1;
-                            }
-                        }
-                        moved => {
-                            if root.drag-from-idx == idx && step-rect.height > 0px {
-                                root.drag-target-idx = max(0, min(
-                                    root.one-dragon-steps.length - 1,
-                                    idx + round((self.mouse-y - self.pressed-y) / (step-rect.height + 5px))
-                                ));
-                            }
-                        }
-                    }
-                }
-
-                step-switch := BgiSwitch {
-                    a11y-label: step.name;
-                    checked: step.enabled;
-                    enabled: !root.task-busy;
-                    y: (parent.height - self.height) / 2;
-                    toggled(v) => { root.toggle-one-dragon-step(step.id, v); }
-                }
-
-                Text {
-                    text: (idx + 1) + ". " + step.name;
-                    font-size: Theme.font-ui;
-                    font-weight: 600;
-                    color: step.enabled ? Theme.text-primary : Theme.text-muted;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    min-width: 0px;
-                    overflow: elide;
-                }
-                if step.kind-label != "" && step.kind-label != step.name : BgiBadge {
-                    max-width: 112px;
-                    label: step.kind-label;
-                    y: (parent.height - self.height) / 2;
-                }
-
-                HorizontalLayout {
-                    spacing: 2px;
-                    alignment: center;
-                    up-btn := BgiButton {
-                        label: "↑";
-                        width: 32px;
-                        variant: ButtonVariant.ghost;
-                        compact: true;
-                        enabled: !root.task-busy && idx > 0;
-                        tooltip: "上移";
-                        muted: !row-active;
-                        y: (parent.height - self.height) / 2;
-                        clicked => {
-                            if idx > 0 {
-                                root.move-one-dragon-step(idx, idx - 1);
-                            }
-                        }
-                    }
-                    down-btn := BgiButton {
-                        label: "↓";
-                        width: 32px;
-                        variant: ButtonVariant.ghost;
-                        compact: true;
-                        enabled: !root.task-busy && idx + 1 < root.one-dragon-steps.length;
-                        tooltip: "下移";
-                        muted: !row-active;
-                        y: (parent.height - self.height) / 2;
-                        clicked => {
-                            if idx + 1 < root.one-dragon-steps.length {
-                                root.move-one-dragon-step(idx, idx + 1);
-                            }
-                        }
-                    }
-                    del-btn := BgiButton {
-                        width: 28px;
-                        variant: ButtonVariant.ghost-danger;
-                        compact: true;
-                        enabled: !root.task-busy;
-                        has-icon: true;
-                        icon-name: IconName.trash;
-                        tooltip: "移除此步骤";
-                        muted: !row-active;
-                        y: (parent.height - self.height) / 2;
-                        clicked => { root.remove-one-dragon-step(step.id); }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1348,24 +925,40 @@ export component TasksPage inherits VerticalLayout {
     padding: 14px;
     spacing: 10px;
 
-    // When outer app.slint tab bar shows "每日一条龙" (sub-tab == 1), skip the redundant inner bar.
-    if root.sub-tab != 1 : HorizontalLayout {
+    // 独立任务分页：0=战斗与秘境, 1=日常与地脉, 2=生活与宏
+    HorizontalLayout {
         alignment: center;
         HorizontalLayout {
             width: root.content-max-width;
+            spacing: 12px;
             BgiSubTabBar {
                 BgiSubTab {
-                    label: "战斗与秘境";
+                    label: @tr("战斗与秘境");
                     active: root.sub-tab == 0;
                     clicked => { root.sub-tab = 0; }
                 }
                 BgiSubTab {
-                    label: "生活与宏";
+                    label: @tr("日常与地脉");
+                    active: root.sub-tab == 1;
+                    clicked => { root.sub-tab = 1; }
+                }
+                BgiSubTab {
+                    label: @tr("生活与宏");
                     active: root.sub-tab == 2;
                     clicked => { root.sub-tab = 2; }
                 }
             }
-            Rectangle { horizontal-stretch: 1; }
+            if root.width >= 760px : Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: @tr("此处的参数可直接单次运行，并作为各「任务清单」组默认继承的全局设置。");
+                font-size: Theme.font-caption;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+            if root.width < 760px : Rectangle { horizontal-stretch: 1; }
         }
     }
 
@@ -1392,12 +985,24 @@ export component TasksPage inherits VerticalLayout {
                     y: (parent.height - self.height) / 2;
                 }
                 Text {
-                    text: "当前已有任务正在运行，为避免冲突已暂时禁用其他启动与修改操作。如需中止，请点击上方进度条的「急停」。";
+                    text: @tr("当前已有任务正在运行，为避免冲突已暂时禁用其他启动与修改操作。");
                     font-size: Theme.font-body;
                     color: Theme.text-primary;
                     vertical-alignment: center;
                     wrap: word-wrap;
                     horizontal-stretch: 1;
+                }
+                BgiButton {
+                    label: ShellStore.emergency-stop-hotkey != ""
+                        ? @tr("停止 ({})", ShellStore.emergency-stop-hotkey)
+                        : @tr("停止");
+                    tooltip: @tr("立即停止当前运行中的任务");
+                    variant: ButtonVariant.danger;
+                    has-icon: true;
+                    icon-name: IconName.stop;
+                    compact: true;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { ShellStore.emergency-stop(); }
                 }
             }
         }
@@ -1514,96 +1119,25 @@ export component TasksPage inherits VerticalLayout {
                     }
                 }
 
-                // Tab 1: 每日一条龙 (strict equal-width two columns >= 960px)
+                // Tab 1: 日常与地脉（原一条龙已彻底融合进「任务清单」，此处专注独立日常任务与全局地脉配置）
                 if root.sub-tab == 1 : VerticalLayout {
                     spacing: 10px;
-
-                    if root.width >= 960px : HorizontalLayout {
-                        spacing: 10px;
-                        VerticalLayout {
-                            width: root.two-col-width;
-                            alignment: start;
-                            OneDragonCard {
-                                task-busy: root.task-busy;
-                                one-dragon-profile <=> TasksStore.one-dragon-profile;
-                                one-dragon-profile-names: TasksStore.one-dragon-profile-names;
-                                one-dragon-profile-idx <=> TasksStore.one-dragon-profile-idx;
-                                one-dragon-notify <=> TasksStore.one-dragon-notify;
-                                one-dragon-steps: TasksStore.one-dragon-steps;
-                                toggle-one-dragon-step(id, en) => { TasksStore.toggle-one-dragon-step(id, en); }
-                                move-one-dragon-step(a, b) => { TasksStore.move-one-dragon-step(a, b); }
-                                add-one-dragon-step(k) => { TasksStore.add-one-dragon-step(k); }
-                                remove-one-dragon-step(id) => { TasksStore.remove-one-dragon-step(id); }
-                                save-one-dragon => { TasksStore.save-one-dragon(); }
-                                start-one-dragon => { TasksStore.start-one-dragon(); }
-                                select-one-dragon-profile(idx) => { TasksStore.select-one-dragon-profile(idx); }
-                                create-one-dragon-profile(name) => { TasksStore.create-one-dragon-profile(name); }
-                                duplicate-one-dragon-profile(name) => { TasksStore.duplicate-one-dragon-profile(name); }
-                                rename-one-dragon-profile(name) => { TasksStore.rename-one-dragon-profile(name); }
-                                delete-one-dragon-profile => { TasksStore.delete-one-dragon-profile(); }
-                            }
-                        }
-                        VerticalLayout {
-                            width: root.two-col-width;
-                            alignment: start;
-                            LeylineDailyCard {
-                                task-busy: root.task-busy;
-                                leyline-country <=> TasksStore.leyline-country;
-                                leyline-type <=> TasksStore.leyline-type;
-                                leyline-count <=> TasksStore.leyline-count;
-                                leyline-prefer-condensed <=> TasksStore.leyline-prefer-condensed;
-                                redeem-codes-text <=> TasksStore.redeem-codes-text;
-                                save-leyline => { TasksStore.save-leyline(); }
-                                start-leyline => { TasksStore.start-leyline(); }
-                                start-one-key-expedition => { TasksStore.start-one-key-expedition(); }
-                                claim-current-rewards => { TasksStore.claim-current-rewards(); }
-                                claim-visible-rewards => { TasksStore.claim-visible-rewards(); }
-                                start-serenitea-pot => { TasksStore.start-serenitea-pot(); }
-                                start-quick-buy => { TasksStore.start-quick-buy(); }
-                                start-quick-forge => { TasksStore.start-quick-forge(); }
-                                start-redeem-codes => { TasksStore.start-redeem-codes(); }
-                            }
-                        }
-                    }
-
-                    if root.width < 960px : VerticalLayout {
-                        spacing: 10px;
-                        OneDragonCard {
-                            task-busy: root.task-busy;
-                            one-dragon-profile <=> TasksStore.one-dragon-profile;
-                            one-dragon-profile-names: TasksStore.one-dragon-profile-names;
-                            one-dragon-profile-idx <=> TasksStore.one-dragon-profile-idx;
-                            one-dragon-notify <=> TasksStore.one-dragon-notify;
-                            one-dragon-steps: TasksStore.one-dragon-steps;
-                            toggle-one-dragon-step(id, en) => { TasksStore.toggle-one-dragon-step(id, en); }
-                            move-one-dragon-step(a, b) => { TasksStore.move-one-dragon-step(a, b); }
-                            add-one-dragon-step(k) => { TasksStore.add-one-dragon-step(k); }
-                            remove-one-dragon-step(id) => { TasksStore.remove-one-dragon-step(id); }
-                            save-one-dragon => { TasksStore.save-one-dragon(); }
-                            start-one-dragon => { TasksStore.start-one-dragon(); }
-                            select-one-dragon-profile(idx) => { TasksStore.select-one-dragon-profile(idx); }
-                            create-one-dragon-profile(name) => { TasksStore.create-one-dragon-profile(name); }
-                            duplicate-one-dragon-profile(name) => { TasksStore.duplicate-one-dragon-profile(name); }
-                            rename-one-dragon-profile(name) => { TasksStore.rename-one-dragon-profile(name); }
-                            delete-one-dragon-profile => { TasksStore.delete-one-dragon-profile(); }
-                        }
-                        LeylineDailyCard {
-                            task-busy: root.task-busy;
-                            leyline-country <=> TasksStore.leyline-country;
-                            leyline-type <=> TasksStore.leyline-type;
-                            leyline-count <=> TasksStore.leyline-count;
-                            leyline-prefer-condensed <=> TasksStore.leyline-prefer-condensed;
-                            redeem-codes-text <=> TasksStore.redeem-codes-text;
-                            save-leyline => { TasksStore.save-leyline(); }
-                            start-leyline => { TasksStore.start-leyline(); }
-                            start-one-key-expedition => { TasksStore.start-one-key-expedition(); }
-                            claim-current-rewards => { TasksStore.claim-current-rewards(); }
-                            claim-visible-rewards => { TasksStore.claim-visible-rewards(); }
-                            start-serenitea-pot => { TasksStore.start-serenitea-pot(); }
-                            start-quick-buy => { TasksStore.start-quick-buy(); }
-                            start-quick-forge => { TasksStore.start-quick-forge(); }
-                            start-redeem-codes => { TasksStore.start-redeem-codes(); }
-                        }
+                    LeylineDailyCard {
+                        task-busy: root.task-busy;
+                        leyline-country <=> TasksStore.leyline-country;
+                        leyline-type <=> TasksStore.leyline-type;
+                        leyline-count <=> TasksStore.leyline-count;
+                        leyline-prefer-condensed <=> TasksStore.leyline-prefer-condensed;
+                        redeem-codes-text <=> TasksStore.redeem-codes-text;
+                        save-leyline => { TasksStore.save-leyline(); }
+                        start-leyline => { TasksStore.start-leyline(); }
+                        start-one-key-expedition => { TasksStore.start-one-key-expedition(); }
+                        claim-current-rewards => { TasksStore.claim-current-rewards(); }
+                        claim-visible-rewards => { TasksStore.claim-visible-rewards(); }
+                        start-serenitea-pot => { TasksStore.start-serenitea-pot(); }
+                        start-quick-buy => { TasksStore.start-quick-buy(); }
+                        start-quick-forge => { TasksStore.start-quick-forge(); }
+                        start-redeem-codes => { TasksStore.start-redeem-codes(); }
                     }
                 }
 

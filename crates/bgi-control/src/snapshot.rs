@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{CharacterProfileSnapshot, CoreConfig, DomainCatalogEntry};
+use crate::config::{CharacterProfileSnapshot, CoreConfig, DomainCatalogEntry, GroupTaskOverrides};
 use crate::hotkey::HotkeyAction;
 use crate::task::{PathSummary, TaskReport, TaskState, WindowCandidate};
 
@@ -126,6 +126,9 @@ pub struct ScriptGroupSummary {
     pub enabled_count: usize,
     #[serde(default)]
     pub notify_on_complete: bool,
+    /// 组级独立任务设置（跟随全局 / 本组独立覆写）。
+    #[serde(default)]
+    pub task_overrides: GroupTaskOverrides,
     /// 项目明细（序号 / 名称 / 类型 / 是否启用），供 UI 展示与删除。
     #[serde(default)]
     pub projects: Vec<ScriptGroupProjectSummary>,

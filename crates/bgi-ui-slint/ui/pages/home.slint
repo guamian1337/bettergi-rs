@@ -14,12 +14,14 @@ component StepCard inherits Rectangle {
 
     border-radius: Theme.radius-block;
     border-width: card-focus.has-focus ? 1.5px : 1px;
-    border-color: card-focus.has-focus ? Theme.accent-sky :
+    border-color: card-focus.has-focus ? Theme.border-focus :
                   (root.clickable && card-touch.has-hover) ? Theme.accent-blue :
                   root.active ? Theme.accent-sky :
                   root.warning ? Theme.accent-amber :
-                  root.done ? Theme.accent-green : Theme.border-subtle;
+                  root.done ? Theme.border-soft-blue : Theme.border-hairline;
     background: (root.clickable && card-touch.has-hover) ? Theme.bg-hover : Theme.bg-card-alt;
+    animate border-color { duration: Theme.anim-fast; }
+    animate background { duration: Theme.anim-fast; }
     min-width: 0px;
 
     card-focus := FocusScope {
@@ -73,7 +75,7 @@ component StepCard inherits Rectangle {
                     text: "" + root.step-num;
                     font-size: Theme.font-caption;
                     font-weight: 700;
-                    color: Theme.text-sky;
+                    color: root.active ? Theme.text-sky : Theme.accent-primary-text;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
@@ -144,8 +146,8 @@ component StepAssistCard inherits StepCard {
     title: root.task-busy ? @tr("任务运行中") : (ShellStore.capturer-starting ? @tr("正在开启辅助") : @tr("开启辅助与急停"));
     description: root.task-busy
         ? (ShellStore.emergency-stop-hotkey != ""
-            ? @tr("如需中止，请点击上方进度条「急停」或按 {}。", ShellStore.emergency-stop-hotkey)
-            : @tr("如需中止，请点击上方进度条「急停」。"))
+            ? @tr("如需中止，可点击「停止」按钮或按 {}。", ShellStore.emergency-stop-hotkey)
+            : @tr("如需中止，可点击「停止」按钮。"))
         : (root.capturer-active
             ? (ShellStore.emergency-stop-hotkey != ""
                 ? @tr("实时辅助已开启，可随时按 {} 急停。", ShellStore.emergency-stop-hotkey)
@@ -170,12 +172,14 @@ component SceneCard inherits Rectangle {
     accessible-label: root.title;
     border-radius: Theme.radius-card;
     border-width: s-focus.has-focus ? 1.5px : 1px;
-    border-color: s-focus.has-focus ? Theme.accent-sky :
+    border-color: s-focus.has-focus ? Theme.border-focus :
                   s-touch.has-hover ? Theme.accent-blue : Theme.border-subtle;
-    background: s-touch.has-hover ? Theme.bg-hover : Theme.bg-card;
-    drop-shadow-blur: Theme.dark ? 0px : 8px;
+    background: s-touch.has-hover ? (Theme.dark ? Theme.bg-card-alt : Theme.bg-card) : Theme.bg-card;
+    drop-shadow-blur: Theme.dark ? 0px : (s-touch.has-hover ? 14px : 10px);
     drop-shadow-offset-y: Theme.dark ? 0px : 2px;
     drop-shadow-color: Theme.card-shadow;
+    animate border-color { duration: Theme.anim-fast; }
+    animate background { duration: Theme.anim-fast; }
     min-width: 0px;
 
     s-focus := FocusScope {
@@ -194,19 +198,19 @@ component SceneCard inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding: 14px;
-        spacing: 12px;
+        padding: 15px;
+        spacing: 13px;
 
         Rectangle {
-            width: 36px;
-            height: 36px;
-            border-radius: 18px;
+            width: 40px;
+            height: 40px;
+            border-radius: 20px;
             background: root.icon-bg;
             y: (parent.height - self.height) / 2;
 
             BgiIcon {
                 name: root.icon-name;
-                size: 18px;
+                size: 19px;
                 tint: root.icon-tint;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
@@ -259,8 +263,9 @@ component SceneCard inherits Rectangle {
 }
 
 component OneDragonSceneCard inherits SceneCard {
-    title: @tr("跑每日一条龙");
-    description: @tr("一键完成日常委托、领取奖励、探索派遣与秘境等每日流程");
+    title: @tr("跑任务清单（一条龙 / 采集）");
+    badge-text: HomeStore.group-count > 0 ? @tr("{} 份清单", HomeStore.group-count) : "";
+    description: @tr("融合每日一条龙、采集路线与脚本，每组可独立配置任务参数");
     icon-name: IconName.play;
     icon-bg: Theme.soft-green;
     icon-tint: Theme.text-green;
@@ -271,23 +276,22 @@ component TriggersSceneCard inherits SceneCard {
     badge-text: ShellStore.trigger-badge != "" ? @tr("已开 {}", ShellStore.trigger-badge) : "";
     description: @tr("自动拾取、跳过对话、自动吃药与大地图快捷传送");
     icon-name: IconName.zap;
-    icon-bg: Theme.soft-blue;
+    icon-bg: Theme.soft-sky;
     icon-tint: Theme.text-sky;
 }
 
 component RepoSceneCard inherits SceneCard {
     title: @tr("找采集 / 挖矿路线");
     badge-text: HomeStore.path-count > 0 ? @tr("本地 {} 条", HomeStore.path-count) : "";
-    description: @tr("在在线仓库搜索特产、矿石或脚本，一键订阅并加入自由清单");
+    description: @tr("在在线仓库搜索特产、矿石或脚本，一键订阅并加入任务清单");
     icon-name: IconName.search;
-    icon-bg: Theme.soft-sky;
-    icon-tint: Theme.text-sky;
+    icon-bg: Theme.soft-blue;
+    icon-tint: Theme.accent-primary-text;
 }
 
 component GroupsSceneCard inherits SceneCard {
-    title: @tr("跑自由清单");
-    badge-text: HomeStore.group-count > 0 ? @tr("{} 份清单", HomeStore.group-count) : "";
-    description: @tr("按顺序自动执行你编排好的采集路线、脚本或子清单");
+    title: @tr("跑独立任务");
+    description: @tr("直接启动秘境、首领、地脉花、钓鱼与分解，并管理全局默认设置");
     icon-name: IconName.folder;
     icon-bg: Theme.soft-amber;
     icon-tint: Theme.text-amber;
@@ -319,16 +323,16 @@ export component HomePage inherits Flickable {
         @tr("已找到游戏，等待开启辅助");
     private property <string> hero-subtitle:
         root.task-busy
-            ? @tr("当前任务：{}。如需查看实时进度或中止任务，请使用上方进度条与「急停」。", (root.active-task-label == "" || root.active-task-label == "空闲") ? @tr("任务执行中…") : root.active-task-label)
+            ? @tr("当前任务：{}。如需查看日志或中止任务，请点击顶栏状态胶囊或「停止」。", (root.active-task-label == "" || root.active-task-label == "空闲") ? @tr("任务执行中…") : root.active-task-label)
             : root.is-paused
                 ? @tr("辅助当前已暂停，切回游戏窗口或检查状态后即可继续。")
                 : root.is-starting
                     ? @tr("正在初始化画面采集，完成后即可使用自动辅助与各类任务。")
                     : root.is-ready
-                        ? @tr("固定日常推荐点「前往每日一条龙」，自定义路线与脚本可打开「自由清单」。")
+                        ? @tr("日常一条龙与自定义路线统一在「任务清单」编排，单次运行请前往「独立任务」。")
                         : !root.window-connected
                             ? @tr("请先启动原神（或点顶栏刷新按钮识别已打开的游戏窗口）。")
-                            : @tr("请点击右上角「开启辅助」开始识别；也可以先编排每日一条龙或自由清单。");
+                            : @tr("请点击右上角「开启辅助」开始识别；也可以先编排任务清单或独立任务。");
     private property <string> hero-badge-text:
         root.task-busy
             ? (ShellStore.emergency-stop-hotkey != "" ? @tr("急停键：{}", ShellStore.emergency-stop-hotkey) : @tr("运行中"))
@@ -360,7 +364,16 @@ export component HomePage inherits Flickable {
                 accessible-label: @tr("当前状态与开跑准备");
 
                 HorizontalLayout {
-                    spacing: 12px;
+                    spacing: 14px;
+
+                    // 绮良良二次元轻快徽章
+                    Image {
+                        width: 44px;
+                        height: 44px;
+                        source: @image-url("../icons/logo-44.png");
+                        image-fit: contain;
+                        y: (parent.height - self.height) / 2;
+                    }
 
                     VerticalLayout {
                         horizontal-stretch: 1;
@@ -426,16 +439,16 @@ export component HomePage inherits Flickable {
                                 clicked => { HomeStore.launch-genshin(); }
                             }
                             if root.window-connected : BgiButton {
-                                label: @tr("前往每日一条龙");
+                                label: @tr("前往任务清单");
                                 variant: ButtonVariant.primary;
                                 has-icon: true;
                                 icon-name: IconName.play;
-                                clicked => { root.open-one-dragon-tab(); }
+                                clicked => { root.open-groups-tab(); }
                             }
                             if root.window-connected : BgiButton {
-                                label: @tr("打开自由清单");
+                                label: @tr("打开独立任务");
                                 variant: ButtonVariant.subtle;
-                                clicked => { root.open-groups-tab(); }
+                                clicked => { root.open-tasks-tab(); }
                             }
                         }
                     }
@@ -453,16 +466,16 @@ export component HomePage inherits Flickable {
                         clicked => { HomeStore.launch-genshin(); }
                     }
                     if root.window-connected : BgiButton {
-                        label: @tr("前往每日一条龙");
+                        label: @tr("前往任务清单");
                         variant: ButtonVariant.primary;
                         has-icon: true;
                         icon-name: IconName.play;
-                        clicked => { root.open-one-dragon-tab(); }
+                        clicked => { root.open-groups-tab(); }
                     }
                     if root.window-connected : BgiButton {
-                        label: @tr("打开自由清单");
+                        label: @tr("打开独立任务");
                         variant: ButtonVariant.subtle;
-                        clicked => { root.open-groups-tab(); }
+                        clicked => { root.open-tasks-tab(); }
                     }
                 }
 
@@ -608,7 +621,7 @@ export component HomePage inherits Flickable {
                         overflow: elide;
                     }
                     BgiButton {
-                        label: @tr("查看单项任务");
+                        label: @tr("查看独立任务");
                         variant: ButtonVariant.ghost;
                         compact: true;
                         y: (parent.height - self.height) / 2;
@@ -622,32 +635,32 @@ export component HomePage inherits Flickable {
                         spacing: 10px;
                         OneDragonSceneCard {
                             horizontal-stretch: 1;
-                            clicked => { root.open-one-dragon-tab(); }
+                            clicked => { root.open-groups-tab(); }
                         }
-                        TriggersSceneCard {
+                        GroupsSceneCard {
                             horizontal-stretch: 1;
-                            clicked => { root.open-triggers-tab(); }
+                            clicked => { root.open-tasks-tab(); }
                         }
                     }
                     HorizontalLayout {
                         spacing: 10px;
+                        TriggersSceneCard {
+                            horizontal-stretch: 1;
+                            clicked => { root.open-triggers-tab(); }
+                        }
                         RepoSceneCard {
                             horizontal-stretch: 1;
                             clicked => { root.open-repo-tab(); }
-                        }
-                        GroupsSceneCard {
-                            horizontal-stretch: 1;
-                            clicked => { root.open-groups-tab(); }
                         }
                     }
                 }
 
                 if root.width < Theme.bp-compact : VerticalLayout {
                     spacing: 8px;
-                    OneDragonSceneCard { clicked => { root.open-one-dragon-tab(); } }
+                    OneDragonSceneCard { clicked => { root.open-groups-tab(); } }
+                    GroupsSceneCard { clicked => { root.open-tasks-tab(); } }
                     TriggersSceneCard { clicked => { root.open-triggers-tab(); } }
                     RepoSceneCard { clicked => { root.open-repo-tab(); } }
-                    GroupsSceneCard { clicked => { root.open-groups-tab(); } }
                 }
             }
 

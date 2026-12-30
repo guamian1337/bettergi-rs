@@ -254,6 +254,9 @@ pub struct ScriptGroup {
     pub projects: Vec<ScriptGroupProject>,
     #[serde(default)]
     pub notify_on_complete: bool,
+    /// 组级独立任务配置（跟随全局或使用本组独立覆写）。
+    #[serde(default)]
+    pub task_overrides: bgi_control::GroupTaskOverrides,
     /// C# `NextFlag` 标了 JsonIgnore，这里同样不序列化。
     #[serde(skip)]
     pub next_flag: bool,

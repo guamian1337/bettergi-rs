@@ -1915,3 +1915,57 @@ fn mock_far_resort_falls_back_to_wheel_when_slider_ignored() {
     );
 }
 
+#[test]
+fn orientation_rotation_timeout_warns_and_continues() {
+    let task = PathingTaskFile {
+        info: PathingInfo {
+            name: "OrientationTimeoutRoute".into(),
+            ..Default::default()
+        },
+        positions: vec![
+            Waypoint {
+                x: 0.0,
+                y: 0.0,
+                waypoint_type: "path".into(),
+                ..Default::default()
+            },
+            Waypoint {
+                x: 10.0,
+                y: 0.0,
+                waypoint_type: "orientation".into(),
+                action: Some("log_output".into()),
+                action_params: Some("orientation_after_turn".into()),
+                ..Default::default()
+            },
+            Waypoint {
+                x: 0.5,
+                y: 0.0,
+                waypoint_type: "path".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut host = MockHost::new((0.0, 0.0));
+    // 初始朝向 0°，从 (0, 0) 看向 (10, 0) 对应 180°；关闭转向使 wait_until_rotated_to 超时。
+    host.turn_enabled = false;
+
+    PathExecutor::run(&mut host, "OrientationTimeoutRoute", &task).unwrap();
+    assert!(
+        host.events
+            .iter()
+            .any(|e| e.contains("方位点转向失败") && e.contains("继续执行")),
+        "expected warn log on orientation rotation timeout, got {:?}",
+        host.events
+    );
+    assert!(
+        host.events
+            .iter()
+            .any(|e| e.contains("orientation_after_turn")),
+        "expected subsequent log_output action to still execute, got {:?}",
+        host.events
+    );
+    assert_eq!(host.progress, vec![(1, 3), (2, 3), (3, 3)]);
+}
+
+

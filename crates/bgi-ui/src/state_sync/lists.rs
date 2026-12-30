@@ -15,6 +15,70 @@ use super::{
     PathingSkipKind, ProjectKind,
 };
 
+pub(crate) fn sync_group_task_overrides_to_store(
+    w: &AppWindow,
+    ov: &bgi_control::GroupTaskOverrides,
+    snap: &UiSnapshot,
+) {
+    let sg = w.global::<ScriptGroupStore>();
+    sg.set_selected_group_use_custom_tasks(ov.use_custom_tasks);
+    let country = if ov.guild_country.trim().is_empty() {
+        "蒙德"
+    } else {
+        ov.guild_country.as_str()
+    };
+    sg.set_selected_group_guild_country(SharedString::from(country));
+
+    let domain = ov.auto_domain.as_ref().unwrap_or(&snap.config.auto_domain);
+    let domain_idx = snap
+        .domain_names
+        .iter()
+        .position(|n| n == &domain.domain_name)
+        .unwrap_or(0) as i32;
+    sg.set_group_domain_idx(domain_idx);
+    sg.set_group_domain_rounds(SharedString::from(domain.rounds.to_string()));
+    sg.set_group_domain_party_name(SharedString::from(domain.party_name.as_str()));
+    sg.set_group_domain_prefer_condensed(domain.prefer_condensed);
+    sg.set_group_domain_use_transient(domain.use_transient_resin);
+    sg.set_group_domain_use_fragile(domain.use_fragile_resin);
+    sg.set_group_domain_auto_salvage(domain.auto_salvage);
+
+    let boss = ov.auto_boss.as_ref().unwrap_or(&snap.config.auto_boss);
+    sg.set_group_boss_country(SharedString::from(boss.country.as_str()));
+    sg.set_group_boss_name(SharedString::from(boss.boss_name.as_str()));
+    sg.set_group_boss_rounds(SharedString::from(boss.rounds.to_string()));
+    sg.set_group_boss_return_statue(boss.return_to_statue_after_each);
+
+    let stygian = ov.auto_stygian.as_ref().unwrap_or(&snap.config.auto_stygian);
+    sg.set_group_stygian_rounds(SharedString::from(stygian.rounds.to_string()));
+    sg.set_group_stygian_prefer_condensed(stygian.prefer_condensed);
+
+    let leyline = ov.auto_ley_line.as_ref().unwrap_or(&snap.config.auto_ley_line);
+    sg.set_group_leyline_country(SharedString::from(leyline.country.as_str()));
+    sg.set_group_leyline_type(SharedString::from(leyline.ley_line_type.as_str()));
+    sg.set_group_leyline_count(SharedString::from(leyline.count.to_string()));
+    sg.set_group_leyline_prefer_condensed(leyline.prefer_condensed);
+
+    let fight = ov.auto_fight.as_ref().unwrap_or(&snap.config.auto_fight);
+    let fight_idx = if fight.strategy_name.trim().is_empty() {
+        0
+    } else {
+        snap.fight_strategies
+            .iter()
+            .position(|s| s == &fight.strategy_name)
+            .map(|i| (i + 1) as i32)
+            .unwrap_or(0)
+    };
+    sg.set_group_fight_strategy_idx(fight_idx);
+    sg.set_group_fight_team_names(SharedString::from(fight.team_names.as_str()));
+    sg.set_group_fight_timeout_secs(SharedString::from(fight.timeout_secs.to_string()));
+    sg.set_group_fight_guardian_slot(SharedString::from(fight.guardian_slot.to_string()));
+    sg.set_group_fight_finish_detect(fight.finish_detect_enabled);
+    sg.set_group_fight_fast_check(fight.fast_check_enabled);
+    sg.set_group_fight_kazuha_pickup(fight.kazuha_pickup_enabled);
+    sg.set_group_fight_pick_drops(fight.pick_drops_after_fight_enabled);
+}
+
 pub(crate) fn sync_script_groups_to_window(w: &AppWindow, st: &mut UiState, snap: &UiSnapshot) {
     let mut sg_hasher = DefaultHasher::new();
     for g in &snap.script_groups {
@@ -22,6 +86,7 @@ pub(crate) fn sync_script_groups_to_window(w: &AppWindow, st: &mut UiState, snap
         g.project_count.hash(&mut sg_hasher);
         g.enabled_count.hash(&mut sg_hasher);
         g.notify_on_complete.hash(&mut sg_hasher);
+        g.task_overrides.hash(&mut sg_hasher);
         for p in &g.projects {
             p.index.hash(&mut sg_hasher);
             p.name.hash(&mut sg_hasher);
@@ -31,6 +96,8 @@ pub(crate) fn sync_script_groups_to_window(w: &AppWindow, st: &mut UiState, snap
             p.run_num.hash(&mut sg_hasher);
         }
     }
+    snap.domain_names.hash(&mut sg_hasher);
+    snap.fight_strategies.hash(&mut sg_hasher);
     for js in &snap.js_scripts {
         js.folder_name.hash(&mut sg_hasher);
         js.name.hash(&mut sg_hasher);
@@ -52,6 +119,7 @@ pub(crate) fn sync_script_groups_to_window(w: &AppWindow, st: &mut UiState, snap
             project_count: g.project_count as i32,
             enabled_count: g.enabled_count as i32,
             notify_on_complete: g.notify_on_complete,
+            has_custom_tasks: g.task_overrides.use_custom_tasks,
             selected: g.name == st.selected_group_name,
         })
         .collect();
@@ -85,6 +153,7 @@ pub(crate) fn sync_script_groups_to_window(w: &AppWindow, st: &mut UiState, snap
         .find(|g| g.name == st.selected_group_name)
     {
         w.global::<ScriptGroupStore>().set_selected_group_notify(sel.notify_on_complete);
+        sync_group_task_overrides_to_store(w, &sel.task_overrides, snap);
         let js_by_folder: HashMap<&str, &bgi_control::JsScriptSummary> = snap
             .js_scripts
             .iter()
@@ -110,7 +179,9 @@ pub(crate) fn sync_script_groups_to_window(w: &AppWindow, st: &mut UiState, snap
                     format_repo_display_name(p.name.as_str()).to_string()
                 };
                 let running = snap.script_group_progress.as_ref().is_some_and(|prog| {
-                    prog.group_name == sel.name && prog.project_index == p.index as usize
+                    prog.group_name == sel.name
+                        && (prog.project_name == p.name
+                            || prog.project_index == p.index as usize)
                 });
                 GroupProjectItem {
                     index: p.index,

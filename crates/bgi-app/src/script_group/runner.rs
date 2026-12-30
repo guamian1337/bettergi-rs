@@ -64,6 +64,11 @@ impl GroupRunner {
 
     /// 新建空组。若同名组已存在则拒绝。
     pub fn create_group(&mut self, name: &str) -> Result<(), String> {
+        self.create_group_with_template(name, "")
+    }
+
+    /// 按预设模板新建组（"" = 空白清单，"one_dragon" = 每日一条龙默认日常步骤）。
+    pub fn create_group_with_template(&mut self, name: &str, template: &str) -> Result<(), String> {
         let name = name.trim();
         if name.is_empty() {
             return Err("组名不能为空".into());
@@ -73,10 +78,16 @@ impl GroupRunner {
             return Err(format!("配置组「{name}」已存在"));
         }
         let next_index = self.groups.iter().map(|g| g.index).max().unwrap_or(0) + 1;
-        let group = ScriptGroup {
-            index: next_index,
-            name: name.to_string(),
-            ..Default::default()
+        let group = if template.eq_ignore_ascii_case("one_dragon") {
+            let mut cfg = bgi_control::OneDragonConfig::default();
+            cfg.profile_name = name.to_string();
+            one_dragon_to_script_group(&cfg, next_index)
+        } else {
+            ScriptGroup {
+                index: next_index,
+                name: name.to_string(),
+                ..Default::default()
+            }
         };
         self.store.save(&group)?;
         self.groups.push(group);
@@ -290,6 +301,8 @@ impl GroupRunner {
             name: new_name.to_string(),
             config: src.config,
             projects: src.projects,
+            notify_on_complete: src.notify_on_complete,
+            task_overrides: src.task_overrides,
             ..Default::default()
         };
         self.store.save(&cloned)?;
@@ -487,6 +500,41 @@ impl GroupRunner {
         self.groups[pos].notify_on_complete = notify_on_complete;
         self.store.save(&self.groups[pos])?;
         Ok(())
+    }
+
+    /// 更新组级独立任务配置（跟随全局或使用本组独立设置）。
+    pub fn update_group_task_overrides(
+        &mut self,
+        group_name: &str,
+        overrides: bgi_control::GroupTaskOverrides,
+    ) -> Result<(), String> {
+        if self.is_running() && self.group_name == group_name {
+            return Err("无法在运行期间修改该配置组的独立任务设置".into());
+        }
+        let pos = self
+            .groups
+            .iter()
+            .position(|g| g.name == group_name)
+            .ok_or_else(|| format!("找不到配置组「{group_name}」"))?;
+        self.groups[pos].task_overrides = overrides;
+        self.store.save(&self.groups[pos])?;
+        Ok(())
+    }
+
+    /// 解析当前项目生效的组级独立任务覆写：优先项目所属组，若未启用则回退至启动根组。
+    fn resolve_effective_task_overrides(
+        &self,
+        group_idx: usize,
+    ) -> Option<bgi_control::GroupTaskOverrides> {
+        if let Some(group) = self.groups.get(group_idx)
+            && group.task_overrides.use_custom_tasks
+        {
+            return Some(group.task_overrides.clone());
+        }
+        self.groups
+            .iter()
+            .find(|g| g.name == self.group_name && g.task_overrides.use_custom_tasks)
+            .map(|g| g.task_overrides.clone())
     }
 
     /// 当 `User/ScriptGroup` 为空时，自动将旧版 `OneDragonConfig` 迁移为默认配置组。
@@ -697,10 +745,12 @@ impl GroupRunner {
             ProjectType::Builtin => {
                 let kind = bgi_control::OneDragonStepKind::from_builtin_key(&project.folder_name)
                     .ok_or_else(|| format!("未知的内置日常任务: {}", project.folder_name))?;
+                let group_overrides = self.resolve_effective_task_overrides(entry.group_idx);
                 Ok(Step::RunBuiltin {
                     name: project.name.clone(),
                     kind,
                     settings: project.js_script_settings_object.clone(),
+                    group_overrides,
                 })
             }
             ProjectType::ScriptGroup | ProjectType::Unknown(_) => Ok(Step::Unsupported {
@@ -830,11 +880,12 @@ pub enum Step {
         timeout_secs: i64,
         output: bool,
     },
-    /// 执行一个内置日常任务（支持独立参数覆盖）。
+    /// 执行一个内置日常任务（支持组级独立任务覆写与单步参数覆盖）。
     RunBuiltin {
         name: String,
         kind: bgi_control::OneDragonStepKind,
         settings: Option<Value>,
+        group_overrides: Option<bgi_control::GroupTaskOverrides>,
     },
     /// 类型不支持时记日志后推进。
     Unsupported { project_type: String },

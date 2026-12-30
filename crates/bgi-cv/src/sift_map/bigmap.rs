@@ -255,9 +255,11 @@ impl BigMapSiftMatcher {
             return bypass;
         };
         // 实测 14/14 真大地图: bl_gear=0.37, tr_close=0.53~0.54, br_switch=0.37~0.39
-        // 主世界误入帧: bl_gear=0.27~0.28, br_switch=0.07~0.18; 抽屉展开/无 HUD: 全 0.00
+        // 当系统弹出顶部防沉迷/游玩时长横幅（如「累计游玩时长已达5小时」）时，米白横幅覆盖右上角 X 按钮
+        // 使 tr_close 升至 ~0.81，但左下齿轮与右下切区钮仍严格落在 [0.31,0.45] 与 [0.30,0.46]；
+        // 主世界误入帧: bl_gear=0.27~0.28, br_switch=0.04~0.18; 抽屉展开/无 HUD: 全 0.00; 纯白屏: 全 1.00。
         let visible = (0.31..=0.45).contains(&bl_gear)
-            && (0.45..=0.62).contains(&tr_close)
+            && tr_close >= 0.45
             && (0.30..=0.46).contains(&br_switch);
         BigMapUiCheck {
             visible,
@@ -679,5 +681,31 @@ mod tests {
         assert!((white_check.bl_gear - 1.0).abs() < 1e-5);
         assert!((white_check.tr_close - 1.0).abs() < 1e-5);
         assert!((white_check.br_switch - 1.0).abs() < 1e-5);
+
+        // 模拟顶部防沉迷横幅盖住右上关闭按钮（bl_gear≈0.37, br_switch≈0.38, tr_close≈0.85）：必须判定为真大地图
+        let mut with_banner =
+            Mat::new_rows_cols_with_default(1080, 1920, core::CV_8UC3, core::Scalar::all(30.0))
+                .unwrap();
+        let cream = core::Scalar::new(210.0, 225.0, 235.0, 0.0);
+        // bl_gear (24..70, 1008..1054) 填充约 37%（17/46 行）
+        Mat::roi_mut(&mut with_banner, Rect::new(24, 1008, 46, 17))
+            .unwrap()
+            .set_to(&cream, &core::no_array())
+            .unwrap();
+        // br_switch (1822..1872, 986..1036) 填充约 38%（19/50 行）
+        Mat::roi_mut(&mut with_banner, Rect::new(1822, 986, 50, 19))
+            .unwrap()
+            .set_to(&cream, &core::no_array())
+            .unwrap();
+        // 顶部防沉迷横幅覆盖右上 tr_close (1822..1868, 28..74) 达 ~85%
+        Mat::roi_mut(&mut with_banner, Rect::new(1822, 28, 46, 39))
+            .unwrap()
+            .set_to(&cream, &core::no_array())
+            .unwrap();
+        let banner_check = BigMapSiftMatcher::inspect_bigmap_ui_visible(&with_banner);
+        assert!(
+            banner_check.visible,
+            "top anti-addiction banner must not break bigmap UI precheck: {banner_check:?}"
+        );
     }
 }

@@ -1,7 +1,423 @@
 import { Theme, ButtonVariant, IconName } from "../theme.slint";
-import { ScriptGroupStore, ModalStore } from "../stores.slint";
-import { BgiButton, BgiCard, BgiSwitch, BgiBadge, BgiEmptyState, BgiDragHandle, BgiDropIndicator, BgiIcon } from "../components.slint";
+import { ScriptGroupStore, ModalStore, TasksStore, ShellStore } from "../stores.slint";
+import {
+    BgiButton, BgiCard, BgiSwitch, BgiBadge, BgiEmptyState, BgiDragHandle,
+    BgiDropIndicator, BgiIcon, BgiSubTab, BgiSubTabBar, BgiToggleRow,
+    BgiComboBox, BgiInputRow,
+} from "../components.slint";
 import { ListView } from "std-widgets.slint";
+
+/// 组级独立任务配置面板：支持「跟随全局独立任务设置」或「本组独立覆写」。
+component GroupTaskSettingsPanel inherits Flickable {
+    in property <bool> task-busy: false;
+    callback open-tasks-tab();
+
+    content-width: self.width;
+    content-height: settings-col.preferred-height;
+
+    settings-col := VerticalLayout {
+        width: parent.width;
+        padding-top: 2px;
+        padding-bottom: 10px;
+        padding-right: 4px;
+        spacing: 10px;
+        alignment: start;
+
+        // 1. 总开关与模式说明卡片
+        BgiCard {
+            alt: true;
+            flat: true;
+            card-padding: 12px;
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: @tr("本组独立任务设置");
+                            font-size: Theme.font-title;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+                        BgiBadge {
+                            label: ScriptGroupStore.selected-group-use-custom-tasks ? @tr("本组独立") : @tr("跟随全局");
+                            text-color: ScriptGroupStore.selected-group-use-custom-tasks ? Theme.accent-primary-text : Theme.text-secondary;
+                            bg-color: ScriptGroupStore.selected-group-use-custom-tasks ? Theme.soft-blue : Theme.bg-card;
+                            bordered: !ScriptGroupStore.selected-group-use-custom-tasks;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    Text {
+                        text: ScriptGroupStore.selected-group-use-custom-tasks
+                            ? @tr("当前组内的自动秘境、地脉花、首领讨伐、幽境危战、日常地区与自动战斗均使用下方专属参数，不影响全局或其他组。")
+                            : @tr("当前组未启用独立配置，执行内置独立任务时将自动继承左侧「独立任务」页面的全局设置。");
+                        font-size: Theme.font-caption;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+                BgiSwitch {
+                    checked: ScriptGroupStore.selected-group-use-custom-tasks;
+                    enabled: !root.task-busy;
+                    a11y-label: @tr("启用本组独立任务设置");
+                    y: (parent.height - self.height) / 2;
+                    toggled(v) => { ScriptGroupStore.set-group-use-custom-tasks(v); }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-divider; }
+
+            HorizontalLayout {
+                spacing: 8px;
+                if ScriptGroupStore.selected-group-use-custom-tasks : BgiButton {
+                    label: @tr("从全局配置同步");
+                    tooltip: @tr("用当前「独立任务」页面的全局配置覆盖本组参数");
+                    variant: ButtonVariant.subtle;
+                    compact: true;
+                    enabled: !root.task-busy;
+                    clicked => { ScriptGroupStore.copy-global-tasks-to-group(); }
+                }
+                if !ScriptGroupStore.selected-group-use-custom-tasks : BgiButton {
+                    label: @tr("启用本组独立设置");
+                    tooltip: @tr("自动复制当前全局参数作为起点，并切换为本组独立配置");
+                    variant: ButtonVariant.soft-blue;
+                    compact: true;
+                    enabled: !root.task-busy;
+                    clicked => { ScriptGroupStore.set-group-use-custom-tasks(true); }
+                }
+                BgiButton {
+                    label: @tr("前往全局「独立任务」");
+                    variant: ButtonVariant.ghost;
+                    compact: true;
+                    clicked => { root.open-tasks-tab(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+
+        // 2. 开启本组独立配置后的详细参数卡片
+        if ScriptGroupStore.selected-group-use-custom-tasks : VerticalLayout {
+            spacing: 10px;
+
+            // 2.1 日常与冒险家协会地区
+            BgiCard {
+                flat: true;
+                card-padding: 12px;
+                title: @tr("日常与冒险家协会");
+                subtitle: @tr("用于「合成浓缩树脂」「探索派遣」「领取每日奖励」步骤的目标国家。");
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: @tr("目标国家");
+                        width: 68px;
+                        font-size: Theme.font-ui;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                    BgiComboBox {
+                        width: 140px;
+                        height: 30px;
+                        enabled: !root.task-busy;
+                        y: (parent.height - self.height) / 2;
+                        model: ["蒙德", "璃月", "稻妻", "须弥", "枫丹", "纳塔"];
+                        current-value <=> ScriptGroupStore.selected-group-guild-country;
+                        selected(_) => { ScriptGroupStore.save-group-task-overrides(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+
+            // 2.2 自动秘境（本组独立）
+            BgiCard {
+                flat: true;
+                card-padding: 12px;
+                title: @tr("自动秘境");
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: @tr("目标秘境");
+                        width: 68px;
+                        font-size: Theme.font-ui;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                    if TasksStore.domain-names.length > 0 : BgiComboBox {
+                        horizontal-stretch: 1;
+                        min-width: 120px;
+                        height: 30px;
+                        enabled: !root.task-busy;
+                        y: (parent.height - self.height) / 2;
+                        model: TasksStore.domain-names;
+                        current-index <=> ScriptGroupStore.group-domain-idx;
+                        selected(_) => { ScriptGroupStore.save-group-task-overrides(); }
+                    }
+                    if TasksStore.domain-names.length == 0 : Text {
+                        horizontal-stretch: 1;
+                        text: @tr("暂无秘境目录，请先在「下载资源」更新仓库");
+                        font-size: Theme.font-body;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    BgiInputRow {
+                        width: 146px;
+                        label: @tr("刷取轮数");
+                        label-width: 68px;
+                        input-width: 70px;
+                        enabled: !root.task-busy && ScriptGroupStore.group-domain-rounds != "0";
+                        text <=> ScriptGroupStore.group-domain-rounds;
+                        placeholder: "0";
+                        edited(_) => { ScriptGroupStore.save-group-task-overrides(); }
+                    }
+                    BgiButton {
+                        label: ScriptGroupStore.group-domain-rounds == "0" ? @tr("刷完体力") : @tr("设为刷完体力");
+                        variant: ScriptGroupStore.group-domain-rounds == "0" ? ButtonVariant.soft-blue : ButtonVariant.subtle;
+                        has-icon: ScriptGroupStore.group-domain-rounds == "0";
+                        icon-name: IconName.check;
+                        compact: true;
+                        enabled: !root.task-busy;
+                        y: (parent.height - self.height) / 2;
+                        clicked => {
+                            ScriptGroupStore.group-domain-rounds = ScriptGroupStore.group-domain-rounds == "0" ? "3" : "0";
+                            ScriptGroupStore.save-group-task-overrides();
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+
+                BgiInputRow {
+                    label: @tr("切队名称");
+                    label-width: 68px;
+                    enabled: !root.task-busy;
+                    text <=> ScriptGroupStore.group-domain-party-name;
+                    placeholder: @tr("留空不切队（需与游戏内队伍名一致）");
+                    edited(_) => { ScriptGroupStore.save-group-task-overrides(); }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-divider; }
+
+                BgiToggleRow { max-width: 560px; enabled: !root.task-busy; title: @tr("优先使用浓缩树脂"); checked <=> ScriptGroupStore.group-domain-prefer-condensed; toggled(_) => { ScriptGroupStore.save-group-task-overrides(); } }
+                BgiToggleRow { max-width: 560px; enabled: !root.task-busy; title: @tr("允许使用须臾树脂"); checked <=> ScriptGroupStore.group-domain-use-transient; toggled(_) => { ScriptGroupStore.save-group-task-overrides(); } }
+                BgiToggleRow { max-width: 560px; enabled: !root.task-busy; title: @tr("允许使用脆弱树脂"); checked <=> ScriptGroupStore.group-domain-use-fragile; toggled(_) => { ScriptGroupStore.save-group-task-overrides(); } }
+                BgiToggleRow { max-width: 560px; enabled: !root.task-busy; title: @tr("结束后自动分解圣遗物"); checked <=> ScriptGroupStore.group-domain-auto-salvage; toggled(_) => { ScriptGroupStore.save-group-task-overrides(); } }
+            }
+
+            // 2.3 自动地脉花（本组独立）
+            BgiCard {
+                flat: true;
+                card-padding: 12px;
+                title: @tr("自动地脉花");
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: @tr("地区"); width: 42px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+                    BgiComboBox {
+                        width: 112px;
+                        height: 30px;
+                        enabled: !root.task-busy;
+                        y: (parent.height - self.height) / 2;
+                        model: ["蒙德", "璃月", "稻妻", "须弥", "枫丹", "纳塔"];
+                        current-value <=> ScriptGroupStore.group-leyline-country;
+                        selected(_) => { ScriptGroupStore.save-group-task-overrides(); }
+                    }
+                    Text { text: @tr("类型"); width: 42px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+                    BgiSubTabBar {
+                        y: (parent.height - self.height) / 2;
+                        BgiSubTab {
+                            label: @tr("启示之花");
+                            active: ScriptGroupStore.group-leyline-type != "藏金之花";
+                            clicked => {
+                                if !root.task-busy {
+                                    ScriptGroupStore.group-leyline-type = "启示之花";
+                                    ScriptGroupStore.save-group-task-overrides();
+                                }
+                            }
+                        }
+                        BgiSubTab {
+                            label: @tr("藏金之花");
+                            active: ScriptGroupStore.group-leyline-type == "藏金之花";
+                            clicked => {
+                                if !root.task-busy {
+                                    ScriptGroupStore.group-leyline-type = "藏金之花";
+                                    ScriptGroupStore.save-group-task-overrides();
+                                }
+                            }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    BgiInputRow {
+                        width: 124px;
+                        label: @tr("次数");
+                        label-width: 42px;
+                        input-width: 72px;
+                        enabled: !root.task-busy;
+                        text <=> ScriptGroupStore.group-leyline-count;
+                        placeholder: "4";
+                        edited(_) => { ScriptGroupStore.save-group-task-overrides(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+
+                BgiToggleRow { max-width: 560px; enabled: !root.task-busy; title: @tr("优先使用浓缩树脂"); checked <=> ScriptGroupStore.group-leyline-prefer-condensed; toggled(_) => { ScriptGroupStore.save-group-task-overrides(); } }
+            }
+
+            // 2.4 自动首领讨伐 & 幽境危战（本组独立）
+            BgiCard {
+                flat: true;
+                card-padding: 12px;
+                title: @tr("自动首领讨伐与幽境危战");
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: @tr("地区"); width: 42px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+                    BgiComboBox {
+                        width: 112px;
+                        height: 30px;
+                        enabled: !root.task-busy;
+                        y: (parent.height - self.height) / 2;
+                        model: ["蒙德", "璃月", "稻妻", "须弥", "枫丹", "纳塔"];
+                        current-value <=> ScriptGroupStore.group-boss-country;
+                        selected(c) => {
+                            ScriptGroupStore.group-boss-name = c == "蒙德" ? "急冻树" :
+                                c == "璃月" ? "爆炎树" :
+                                c == "稻妻" ? "恒常机关阵列" :
+                                c == "须弥" ? "掣电树" :
+                                c == "枫丹" ? "冰风组曲" : "秘源机兵·构型械";
+                            ScriptGroupStore.save-group-task-overrides();
+                        }
+                    }
+                    Text { text: @tr("首领"); width: 42px; font-size: Theme.font-ui; color: Theme.text-secondary; vertical-alignment: center; }
+                    BgiComboBox {
+                        horizontal-stretch: 1;
+                        min-width: 120px;
+                        height: 30px;
+                        enabled: !root.task-busy;
+                        y: (parent.height - self.height) / 2;
+                        model: ScriptGroupStore.group-boss-country == "蒙德" ? ["急冻树", "无相之雷", "无相之风"] :
+                               ScriptGroupStore.group-boss-country == "璃月" ? ["爆炎树", "纯水精灵", "无相之岩", "古岩龙蜥"] :
+                               ScriptGroupStore.group-boss-country == "稻妻" ? ["恒常机关阵列"] :
+                               ScriptGroupStore.group-boss-country == "须弥" ? ["掣电树", "翠翎恐蕈"] :
+                               ScriptGroupStore.group-boss-country == "枫丹" ? ["冰风组曲", "魔像督军"] :
+                               ["秘源机兵·构型械", "贪食匿叶龙山王"];
+                        current-value <=> ScriptGroupStore.group-boss-name;
+                        selected(_) => { ScriptGroupStore.save-group-task-overrides(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    BgiInputRow {
+                        width: 150px;
+                        label: @tr("首领轮数");
+                        label-width: 68px;
+                        input-width: 72px;
+                        enabled: !root.task-busy;
+                        text <=> ScriptGroupStore.group-boss-rounds;
+                        placeholder: "2";
+                        edited(_) => { ScriptGroupStore.save-group-task-overrides(); }
+                    }
+                    BgiInputRow {
+                        width: 150px;
+                        label: @tr("危战轮数");
+                        label-width: 68px;
+                        input-width: 72px;
+                        enabled: !root.task-busy;
+                        text <=> ScriptGroupStore.group-stygian-rounds;
+                        placeholder: "3";
+                        edited(_) => { ScriptGroupStore.save-group-task-overrides(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+
+                BgiToggleRow { max-width: 560px; enabled: !root.task-busy; title: @tr("首领每轮结束后回七天神像回血"); checked <=> ScriptGroupStore.group-boss-return-statue; toggled(_) => { ScriptGroupStore.save-group-task-overrides(); } }
+                BgiToggleRow { max-width: 560px; enabled: !root.task-busy; title: @tr("幽境危战优先使用浓缩树脂"); checked <=> ScriptGroupStore.group-stygian-prefer-condensed; toggled(_) => { ScriptGroupStore.save-group-task-overrides(); } }
+            }
+
+            // 2.5 自动战斗（本组独立，供秘境/地脉/首领/危战共用）
+            BgiCard {
+                flat: true;
+                card-padding: 12px;
+                title: @tr("自动战斗（本组战斗步骤共用）");
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: @tr("战斗策略");
+                        width: 68px;
+                        font-size: Theme.font-ui;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                    if TasksStore.fight-strategy-names.length > 0 : BgiComboBox {
+                        horizontal-stretch: 1;
+                        min-width: 120px;
+                        height: 30px;
+                        enabled: !root.task-busy;
+                        y: (parent.height - self.height) / 2;
+                        model: TasksStore.fight-strategy-names;
+                        current-index <=> ScriptGroupStore.group-fight-strategy-idx;
+                        selected(_) => { ScriptGroupStore.save-group-task-overrides(); }
+                    }
+                }
+
+                BgiInputRow {
+                    label: @tr("强制队伍");
+                    label-width: 68px;
+                    enabled: !root.task-busy;
+                    text <=> ScriptGroupStore.group-fight-team-names;
+                    placeholder: @tr("留空自动识别，多个用逗号分隔");
+                    edited(_) => { ScriptGroupStore.save-group-task-overrides(); }
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    BgiInputRow {
+                        width: 156px;
+                        label: @tr("超时（秒）");
+                        label-width: 72px;
+                        input-width: 74px;
+                        enabled: !root.task-busy;
+                        text <=> ScriptGroupStore.group-fight-timeout-secs;
+                        edited(_) => { ScriptGroupStore.save-group-task-overrides(); }
+                    }
+                    BgiInputRow {
+                        width: 196px;
+                        label: @tr("护盾/治疗位");
+                        label-width: 82px;
+                        input-width: 104px;
+                        enabled: !root.task-busy;
+                        text <=> ScriptGroupStore.group-fight-guardian-slot;
+                        placeholder: @tr("1～4，0 关闭");
+                        edited(_) => { ScriptGroupStore.save-group-task-overrides(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-divider; }
+
+                BgiToggleRow { max-width: 560px; enabled: !root.task-busy; title: @tr("启用战斗结束检测"); checked <=> ScriptGroupStore.group-fight-finish-detect; toggled(_) => { ScriptGroupStore.save-group-task-overrides(); } }
+                BgiToggleRow { max-width: 560px; enabled: !root.task-busy; title: @tr("启用快速结束检测"); checked <=> ScriptGroupStore.group-fight-fast-check; toggled(_) => { ScriptGroupStore.save-group-task-overrides(); } }
+                BgiToggleRow { max-width: 560px; enabled: !root.task-busy; title: @tr("战后万叶/琴聚怪拾取"); checked <=> ScriptGroupStore.group-fight-kazuha-pickup; toggled(_) => { ScriptGroupStore.save-group-task-overrides(); } }
+                BgiToggleRow { max-width: 560px; enabled: !root.task-busy; title: @tr("战后扫描光柱拾取掉落物"); checked <=> ScriptGroupStore.group-fight-pick-drops; toggled(_) => { ScriptGroupStore.save-group-task-overrides(); } }
+            }
+        }
+    }
+}
 
 export component ScriptGroupPage inherits HorizontalLayout {
     in property <bool> task-busy: false;
@@ -16,21 +432,23 @@ export component ScriptGroupPage inherits HorizontalLayout {
     private property <int> drag-target-idx: -1;
 
     callback open-resources-tab(int); // 0=repo, 1=pathing, 2=scripts
+    callback open-tasks-tab();
+    callback open-logs-tab();
 
     padding: 14px;
     spacing: 12px;
 
-    // Left: minimal groups list (+ 新建 opens lightweight modal)
+    // Left: 任务清单组列表（融合一条龙与自由清单）
     BgiCard {
         accessible-role: groupbox;
-        accessible-label: "自由清单列表";
-        width: root.effective-collapsed ? 56px : (root.narrow-mode ? 208px : 232px);
+        accessible-label: @tr("任务清单列表");
+        width: root.effective-collapsed ? 56px : (root.narrow-mode ? 216px : 244px);
 
         HorizontalLayout {
             spacing: 4px;
             alignment: root.effective-collapsed ? center : space-between;
             if !root.effective-collapsed : Text {
-                text: @tr("自由清单");
+                text: @tr("任务清单");
                 font-size: Theme.font-title;
                 font-weight: 600;
                 color: Theme.text-primary;
@@ -44,19 +462,20 @@ export component ScriptGroupPage inherits HorizontalLayout {
                 compact: true;
                 has-icon: true;
                 icon-name: root.effective-collapsed ? IconName.chevron-right : IconName.chevron-down;
-                tooltip: root.effective-collapsed ? "展开自由清单列表" : "折叠自由清单列表";
+                tooltip: root.effective-collapsed ? @tr("展开任务清单列表") : @tr("折叠任务清单列表");
                 clicked => { root.sidebar-collapsed = !root.sidebar-collapsed; }
             }
             if !root.effective-collapsed : BgiButton {
-                label: "+ 新建";
+                label: @tr("+ 新建");
                 variant: ButtonVariant.soft-blue;
                 compact: true;
-                tooltip: "新建自由清单";
+                tooltip: @tr("新建任务清单（支持空白或每日一条龙模板）");
                 clicked => {
                     ModalStore.group-name-modal-mode = "create";
-                    ModalStore.group-name-modal-title = "新建自由清单";
+                    ModalStore.group-name-modal-title = "新建任务清单";
                     ModalStore.group-name-modal-target = "";
                     ModalStore.group-name-modal-draft = "";
+                    ModalStore.group-name-modal-template = 0;
                     ModalStore.group-name-modal-open = true;
                 }
             }
@@ -65,17 +484,17 @@ export component ScriptGroupPage inherits HorizontalLayout {
         if !root.effective-collapsed && ScriptGroupStore.script-groups.length > 0 : ListView {
             vertical-stretch: 1;
             for g in ScriptGroupStore.script-groups : Rectangle {
-                height: 50px;
+                height: 54px;
                 background: transparent;
 
                 Rectangle {
                     y: 0px;
                     width: parent.width - 6px;
-                    height: 46px;
+                    height: 48px;
                     border-radius: Theme.radius-block;
                     background: g.selected ? (touch.has-hover ? Theme.soft-blue-hover : Theme.soft-blue) : (touch.has-hover ? Theme.bg-hover : Theme.bg-card-alt);
                     border-width: g-focus.has-focus ? 1.5px : 1px;
-                    border-color: g-focus.has-focus ? Theme.accent-sky : (g.selected ? Theme.accent-blue : Theme.border-subtle);
+                    border-color: g-focus.has-focus ? Theme.border-focus : (g.selected ? Theme.accent-blue : Theme.border-hairline);
                     accessible-role: button;
                     accessible-label: g.name + "，" + (g.project-count == 0 ? "暂无项目" : ("已启用 " + g.enabled-count + " / " + g.project-count + " 项"));
 
@@ -100,14 +519,39 @@ export component ScriptGroupPage inherits HorizontalLayout {
 
                     HorizontalLayout {
                         padding-left: 10px;
-                        padding-right: 10px;
+                        padding-right: 8px;
                         spacing: 6px;
                         VerticalLayout {
                             alignment: center;
                             horizontal-stretch: 1;
                             min-width: 0px;
-                            Text { text: g.name; font-size: Theme.font-ui; font-weight: 600; color: Theme.text-primary; overflow: elide; }
-                            Text { text: g.project-count == 0 ? "暂无项目" : ("已启用 " + g.enabled-count + " / " + g.project-count + " 项"); font-size: Theme.font-caption; color: Theme.text-secondary; overflow: elide; }
+                            spacing: 2px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: g.name;
+                                    font-size: Theme.font-ui;
+                                    font-weight: 600;
+                                    color: g.selected ? Theme.accent-primary-text : Theme.text-primary;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    vertical-alignment: center;
+                                }
+                                if g.has-custom-tasks : BgiBadge {
+                                    label: @tr("独立");
+                                    text-color: Theme.accent-primary-text;
+                                    bg-color: Theme.bg-card;
+                                    bordered: true;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                            }
+                            Text {
+                                text: g.project-count == 0 ? @tr("暂无步骤") : @tr("已启用 {} / {} 项", g.enabled-count, g.project-count);
+                                font-size: Theme.font-caption;
+                                color: Theme.text-secondary;
+                                overflow: elide;
+                            }
                         }
                     }
                 }
@@ -115,73 +559,85 @@ export component ScriptGroupPage inherits HorizontalLayout {
         }
         if !root.effective-collapsed && ScriptGroupStore.script-groups.length == 0 : BgiEmptyState {
             vertical-stretch: 1;
-            title: @tr("暂无自由清单");
-            description: @tr("点击上方「+ 新建」创建第一份自由清单。");
+            title: @tr("暂无任务清单");
+            description: @tr("点击上方「+ 新建」创建空白清单或每日一条龙模板。");
             icon-name: IconName.folder;
         }
     }
 
-    // Right: minimalist orchestration stage (4 core header controls: Title / Run / + Add / ···)
+    // Right: 任务清单编排 & 本组独立任务设置
     BgiCard {
         accessible-role: groupbox;
-        accessible-label: "自由清单编排";
+        accessible-label: @tr("任务清单编排与独立设置");
         horizontal-stretch: 1;
 
-        if ScriptGroupStore.selected-group-name == "" : BgiEmptyState {
+        if ScriptGroupStore.selected-group-name == "" : VerticalLayout {
             vertical-stretch: 1;
-            title: @tr("尚未选择自由清单");
-            description: @tr("在左侧选择一份清单，或新建清单来编排路线与脚本。");
-            icon-name: IconName.folder;
-            action-label: @tr("+ 新建清单");
-            action-clicked => {
-                ModalStore.group-name-modal-mode = "create";
-                ModalStore.group-name-modal-title = "新建自由清单";
-                ModalStore.group-name-modal-target = "";
-                ModalStore.group-name-modal-draft = "";
-                ModalStore.group-name-modal-open = true;
+            alignment: center;
+            spacing: 8px;
+            BgiEmptyState {
+                title: @tr("尚未选择任务清单");
+                description: @tr("一条龙与自由清单已融为一体：在左侧选择一份清单，或直接新建每日一条龙 / 自定义清单。");
+                icon-name: IconName.folder;
+                action-label: @tr("+ 从每日一条龙模板新建");
+                action-clicked => {
+                    ModalStore.group-name-modal-mode = "create";
+                    ModalStore.group-name-modal-title = "新建任务清单";
+                    ModalStore.group-name-modal-target = "";
+                    ModalStore.group-name-modal-draft = "每日一条龙";
+                    ModalStore.group-name-modal-template = 1;
+                    ModalStore.group-name-modal-open = true;
+                }
             }
         }
 
         if ScriptGroupStore.selected-group-name != "" : VerticalLayout {
-            spacing: 8px;
+            spacing: 10px;
             vertical-stretch: 1;
 
-            // Core 4-element header
+            // Core header: 标题 + 启动 + 添加项目 + 更多
             VerticalLayout {
-                spacing: 2px;
+                spacing: 8px;
                 HorizontalLayout {
                     spacing: 8px;
                     Text {
                         text: ScriptGroupStore.selected-group-name;
-                        font-size: Theme.font-title;
-                        font-weight: 600;
+                        font-size: Theme.font-heading;
+                        font-weight: 700;
                         color: Theme.text-primary;
                         vertical-alignment: center;
                         overflow: elide;
                         min-width: 0px;
                         horizontal-stretch: 1;
                     }
-                    BgiButton {
-                        label: ScriptGroupStore.script-group-running ? (root.narrow-mode ? "停止" : "停止并保留断点") : "从头运行";
-                        variant: ScriptGroupStore.script-group-running ? ButtonVariant.danger : ButtonVariant.success;
-                        enabled: ScriptGroupStore.script-group-running || (!root.task-busy && ScriptGroupStore.selected-group-projects.length > 0);
-                        tooltip: ScriptGroupStore.script-group-running ? "停止当前执行并保留断点" :
-                                 (root.task-busy ? "当前已有其他任务运行中" :
-                                 (ScriptGroupStore.selected-group-projects.length == 0 ? "清单为空，请先添加项目" : "从第一项启用任务开始执行"));
+                    // 就地反转：未运行时为绿色「运行」，运行中原地变为红色「停止」，哪里点开始就在哪里停
+                    if !ScriptGroupStore.script-group-running : BgiButton {
+                        label: @tr("运行");
+                        variant: ButtonVariant.success;
+                        enabled: !root.task-busy && ScriptGroupStore.selected-group-projects.length > 0;
+                        tooltip: root.task-busy ? @tr("当前已有其他任务运行中") :
+                                 (ScriptGroupStore.selected-group-projects.length == 0 ? @tr("清单为空，请先添加步骤") : @tr("从第一项启用任务开始按顺序执行"));
                         has-icon: true;
-                        icon-name: ScriptGroupStore.script-group-running ? IconName.stop : IconName.play;
+                        icon-name: IconName.play;
                         compact: true;
                         y: (parent.height - self.height) / 2;
-                        clicked => {
-                            if ScriptGroupStore.script-group-running {
-                                ScriptGroupStore.stop-group();
-                            } else {
-                                ScriptGroupStore.start-group(ScriptGroupStore.selected-group-name, -1);
-                            }
-                        }
+                        clicked => { ScriptGroupStore.start-group(ScriptGroupStore.selected-group-name, -1); }
                     }
-                    BgiButton {
-                        label: "+ 添加项目";
+                    if ScriptGroupStore.script-group-running : BgiButton {
+                        label: ShellStore.emergency-stop-hotkey != ""
+                            ? @tr("停止 ({})", ShellStore.emergency-stop-hotkey)
+                            : @tr("停止");
+                        tooltip: @tr("立即停止当前清单执行");
+                        variant: ButtonVariant.danger;
+                        has-icon: true;
+                        icon-name: IconName.stop;
+                        compact: true;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { ScriptGroupStore.stop-group(); }
+                    }
+                    if ScriptGroupStore.group-detail-view == 0 : BgiButton {
+                        label: @tr("+ 添加");
+                        tooltip: @tr("添加内置日常、采集路线、脚本或子清单");
                         variant: ButtonVariant.soft-blue;
                         compact: true;
                         y: (parent.height - self.height) / 2;
@@ -194,19 +650,29 @@ export component ScriptGroupPage inherits HorizontalLayout {
                         width: 30px;
                         variant: root.show-more-menu ? ButtonVariant.soft-blue : ButtonVariant.subtle;
                         compact: true;
-                        tooltip: "更多清单操作";
+                        tooltip: @tr("更多清单操作");
                         y: (parent.height - self.height) / 2;
                         clicked => { root.show-more-menu = !root.show-more-menu; }
                     }
                 }
-                Text {
-                    text: ScriptGroupStore.selected-group-projects.length > 0
-                        ? @tr("共 {} 项 · 按顺序执行，可通过开关启停或拖动排序。", ScriptGroupStore.selected-group-projects.length)
-                        : @tr("按顺序依次执行，可通过开关启停或拖动排序。");
-                    font-size: Theme.font-caption;
-                    color: Theme.text-muted;
-                    overflow: elide;
-                    min-width: 0px;
+
+                // 组内双视角切换：任务列表 / 独立任务设置
+                HorizontalLayout {
+                    spacing: 10px;
+                    BgiSubTabBar {
+                        y: (parent.height - self.height) / 2;
+                        BgiSubTab {
+                            label: @tr("任务列表 ({})", ScriptGroupStore.selected-group-projects.length);
+                            active: ScriptGroupStore.group-detail-view == 0;
+                            clicked => { ScriptGroupStore.group-detail-view = 0; }
+                        }
+                        BgiSubTab {
+                            label: ScriptGroupStore.selected-group-use-custom-tasks ? @tr("独立任务设置 · 已开启") : @tr("独立任务设置");
+                            active: ScriptGroupStore.group-detail-view == 1;
+                            clicked => { ScriptGroupStore.group-detail-view = 1; }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
                 }
             }
 
@@ -224,7 +690,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                     HorizontalLayout {
                         spacing: 8px;
                         Text {
-                            text: "编辑";
+                            text: @tr("编辑");
                             width: 40px;
                             font-size: Theme.font-caption;
                             font-weight: 600;
@@ -232,21 +698,21 @@ export component ScriptGroupPage inherits HorizontalLayout {
                             vertical-alignment: center;
                         }
                         BgiButton {
-                            label: "重命名";
+                            label: @tr("重命名");
                             variant: ButtonVariant.subtle;
                             compact: true;
                             y: (parent.height - self.height) / 2;
                             clicked => {
                                 root.show-more-menu = false;
                                 ModalStore.group-name-modal-mode = "rename";
-                                ModalStore.group-name-modal-title = "重命名自由清单";
+                                ModalStore.group-name-modal-title = "重命名任务清单";
                                 ModalStore.group-name-modal-target = ScriptGroupStore.selected-group-name;
                                 ModalStore.group-name-modal-draft = ScriptGroupStore.selected-group-name;
                                 ModalStore.group-name-modal-open = true;
                             }
                         }
                         BgiButton {
-                            label: "复制";
+                            label: @tr("复制");
                             variant: ButtonVariant.subtle;
                             compact: true;
                             y: (parent.height - self.height) / 2;
@@ -264,11 +730,11 @@ export component ScriptGroupPage inherits HorizontalLayout {
 
                     Rectangle { height: 1px; background: Theme.border-divider; }
 
-                    // Group 2: 提醒 (separate row prevents crowding at 720px)
+                    // Group 2: 提醒
                     HorizontalLayout {
                         spacing: 8px;
                         Text {
-                            text: "提醒";
+                            text: @tr("提醒");
                             width: 40px;
                             font-size: Theme.font-caption;
                             font-weight: 600;
@@ -276,7 +742,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                             vertical-alignment: center;
                         }
                         Text {
-                            text: "完成后发送通知";
+                            text: @tr("完成后发送通知");
                             font-size: Theme.font-body;
                             color: Theme.text-secondary;
                             vertical-alignment: center;
@@ -285,7 +751,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                         }
                         BgiSwitch {
                             checked: ScriptGroupStore.selected-group-notify;
-                            a11y-label: "完成后发送通知";
+                            a11y-label: @tr("完成后发送通知");
                             y: (parent.height - self.height) / 2;
                             toggled(v) => { ScriptGroupStore.set-group-notify(ScriptGroupStore.selected-group-name, v); }
                         }
@@ -298,7 +764,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                     HorizontalLayout {
                         spacing: 8px;
                         Text {
-                            text: "批量";
+                            text: @tr("批量");
                             width: 40px;
                             font-size: Theme.font-caption;
                             font-weight: 600;
@@ -306,7 +772,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                             vertical-alignment: center;
                         }
                         BgiButton {
-                            label: "全部启用";
+                            label: @tr("全部启用");
                             variant: ButtonVariant.subtle;
                             compact: true;
                             enabled: ScriptGroupStore.selected-group-projects.length > 0;
@@ -314,7 +780,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                             clicked => { ScriptGroupStore.set-all-projects-enabled(ScriptGroupStore.selected-group-name, true); }
                         }
                         BgiButton {
-                            label: "全部禁用";
+                            label: @tr("全部禁用");
                             variant: ButtonVariant.subtle;
                             compact: true;
                             enabled: ScriptGroupStore.selected-group-projects.length > 0;
@@ -330,7 +796,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                     HorizontalLayout {
                         spacing: 8px;
                         Text {
-                            text: "危险";
+                            text: @tr("危险");
                             width: 40px;
                             font-size: Theme.font-caption;
                             font-weight: 600;
@@ -338,7 +804,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                             vertical-alignment: center;
                         }
                         BgiButton {
-                            label: "删除清单";
+                            label: @tr("删除清单");
                             variant: ButtonVariant.ghost-danger;
                             compact: true;
                             has-icon: true;
@@ -354,34 +820,15 @@ export component ScriptGroupPage inherits HorizontalLayout {
                 }
             }
 
-            if ScriptGroupStore.script-group-progress-text != "" : Rectangle {
-                border-radius: Theme.radius-block;
-                background: Theme.soft-sky;
-                border-width: 1px;
-                border-color: Theme.accent-sky;
-                HorizontalLayout {
-                    padding: 8px;
-                    spacing: 8px;
-                    BgiIcon {
-                        name: IconName.zap;
-                        size: 13px;
-                        tint: Theme.text-sky;
-                        y: (parent.height - self.height) / 2;
-                    }
-                    Text {
-                        text: ScriptGroupStore.script-group-progress-text;
-                        font-size: Theme.font-body;
-                        font-weight: 600;
-                        color: Theme.text-sky;
-                        horizontal-stretch: 1;
-                        min-width: 0px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                }
+            // View 1: 组级独立任务设置（仅在任务清单运行期间锁定编辑，避免误锁其他场景）
+            if ScriptGroupStore.group-detail-view == 1 : GroupTaskSettingsPanel {
+                vertical-stretch: 1;
+                task-busy: ScriptGroupStore.script-group-running;
+                open-tasks-tab => { root.open-tasks-tab(); }
             }
 
-            if ScriptGroupStore.selected-group-projects.length > 0 : ListView {
+            // View 0: 执行步骤列表（运行中行保持 52px 轻巧高度，底边贴 3px 纤细进度条，零多余按钮）
+            if ScriptGroupStore.group-detail-view == 0 && ScriptGroupStore.selected-group-projects.length > 0 : ListView {
                 vertical-stretch: 1;
                 for proj[idx] in ScriptGroupStore.selected-group-projects : Rectangle {
                     height: root.row-stride;
@@ -393,7 +840,8 @@ export component ScriptGroupPage inherits HorizontalLayout {
                         property <string> type-label: proj.project-type == "Pathing" ? "采集路线" :
                                                       ((proj.project-type == "Javascript" || proj.project-type == "JsScript") ? "自动化脚本" :
                                                       (proj.project-type == "Combat" ? "战斗策略" :
-                                                      (proj.project-type == "Builtin" ? "内置日常" : "其他任务")));
+                                                      (proj.project-type == "Builtin" ? "内置日常" :
+                                                      (proj.project-type == "ScriptGroup" ? "子清单" : "其他任务"))));
 
                         accessible-role: groupbox;
                         accessible-label: (idx + 1) + ". " + proj.name + "，" + row-rect.type-label + (proj.running ? "，运行中" : (proj.failed ? "，失败" : (!proj.enabled ? "，已禁用" : "")));
@@ -402,6 +850,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                         width: parent.width - 6px;
                         height: 52px;
                         border-radius: Theme.radius-block;
+                        clip: true;
                         background: root.drag-from-idx == idx ? Theme.soft-blue :
                                     proj.running ? Theme.soft-green :
                                     proj.failed ? Theme.soft-red :
@@ -410,7 +859,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                         border-color: root.drag-from-idx == idx ? Theme.accent-blue :
                                       proj.running ? Theme.accent-green :
                                       proj.failed ? Theme.accent-red :
-                                      (!proj.enabled ? Theme.border-disabled : Theme.border-subtle);
+                                      (!proj.enabled ? Theme.border-disabled : Theme.border-hairline);
 
                         row-touch := TouchArea {}
 
@@ -502,14 +951,6 @@ export component ScriptGroupPage inherits HorizontalLayout {
                                         min-width: 0px;
                                         vertical-alignment: center;
                                     }
-                                    if !(root.narrow-mode && proj.failed) : BgiBadge {
-                                        label: row-rect.type-label;
-                                        max-width: 78px;
-                                        text-color: (!proj.enabled && !proj.running && !proj.failed) ? Theme.text-disabled : Theme.text-secondary;
-                                        bg-color: (proj.running || proj.failed || !proj.enabled) ? Theme.bg-card : Theme.bg-subtle-btn;
-                                        bordered: proj.running || proj.failed || !proj.enabled;
-                                        y: (parent.height - self.height) / 2;
-                                    }
                                     if proj.run-num > 1 : BgiBadge {
                                         label: "×" + proj.run-num;
                                         max-width: 54px;
@@ -518,9 +959,7 @@ export component ScriptGroupPage inherits HorizontalLayout {
                                         bordered: proj.running || proj.failed || !proj.enabled;
                                         y: (parent.height - self.height) / 2;
                                     }
-                                    if proj.running : BgiBadge { label: "运行中"; max-width: 64px; text-color: Theme.text-green; bg-color: Theme.bg-card; bordered: true; y: (parent.height - self.height) / 2; }
-                                    if proj.failed : BgiBadge { label: "失败"; max-width: 54px; text-color: Theme.text-red; bg-color: Theme.bg-card; bordered: true; y: (parent.height - self.height) / 2; }
-                                    Rectangle { horizontal-stretch: 1; }
+                                    if proj.failed : BgiBadge { label: @tr("失败"); max-width: 54px; text-color: Theme.text-red; bg-color: Theme.bg-card; bordered: true; y: (parent.height - self.height) / 2; }
                                 }
                                 if (proj.project-type == "Pathing" && proj.folder-name != "" && proj.folder-name != proj.name) || (root.narrow-mode && proj.failed) : Text {
                                     text: (root.narrow-mode && proj.failed)
@@ -532,12 +971,46 @@ export component ScriptGroupPage inherits HorizontalLayout {
                                 }
                             }
 
-                            HorizontalLayout {
-                                spacing: 4px;
+                            // 固定列宽的类型标签（所有行垂直严丝合缝对齐）
+                            if !(root.narrow-mode && proj.failed) : HorizontalLayout {
+                                width: 82px;
                                 alignment: center;
+                                BgiBadge {
+                                    label: row-rect.type-label;
+                                    max-width: 78px;
+                                    text-color: (!proj.enabled && !proj.running && !proj.failed) ? Theme.text-disabled :
+                                                (proj.project-type == "Builtin" ? Theme.accent-primary-text : Theme.text-secondary);
+                                    bg-color: (proj.running || proj.failed || !proj.enabled) ? Theme.bg-card :
+                                              (proj.project-type == "Builtin" ? Theme.soft-blue : Theme.bg-subtle-btn);
+                                    bordered: proj.running || proj.failed || !proj.enabled;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                width: 96px;
+                                spacing: 4px;
+                                alignment: end;
+                                if proj.running : Text {
+                                    text: ShellStore.current-step-progress-text != ""
+                                        ? ShellStore.current-step-progress-text
+                                        : @tr("执行中");
+                                    font-size: Theme.font-body;
+                                    font-weight: 700;
+                                    color: Theme.accent-primary-text;
+                                    vertical-alignment: center;
+                                }
+                                if proj.running : BgiButton {
+                                    label: @tr("日志");
+                                    tooltip: @tr("查看运行日志");
+                                    variant: ButtonVariant.ghost;
+                                    compact: true;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { root.open-logs-tab(); }
+                                }
                                 if proj.failed : BgiButton {
-                                    label: root.narrow-mode ? "日志" : "查看日志";
-                                    tooltip: "查看此项失败日志";
+                                    label: root.narrow-mode ? @tr("日志") : @tr("查看日志");
+                                    tooltip: @tr("查看此项失败日志");
                                     variant: ButtonVariant.soft-blue;
                                     compact: true;
                                     y: (parent.height - self.height) / 2;
@@ -548,32 +1021,38 @@ export component ScriptGroupPage inherits HorizontalLayout {
                                     }
                                 }
                                 run-btn := BgiButton {
+                                    visible: !proj.running;
+                                    width: proj.running ? 0px : self.preferred-width;
                                     variant: row-active ? ButtonVariant.soft-blue : ButtonVariant.ghost;
                                     enabled: !root.task-busy;
                                     compact: true;
                                     has-icon: true;
                                     icon-name: IconName.play;
-                                    tooltip: root.task-busy ? "当前已有其他任务运行中" : "从此项开始运行";
+                                    tooltip: root.task-busy ? @tr("当前已有其他任务运行中") : @tr("从此项开始运行");
                                     muted: !row-active;
                                     y: (parent.height - self.height) / 2;
                                     clicked => { ScriptGroupStore.start-group(ScriptGroupStore.selected-group-name, proj.index); }
                                 }
                                 edit-btn := BgiButton {
+                                    visible: !proj.running;
+                                    width: proj.running ? 0px : self.preferred-width;
                                     variant: ButtonVariant.ghost;
                                     compact: true;
                                     has-icon: true;
                                     icon-name: IconName.settings;
-                                    tooltip: "编辑运行次数与参数";
+                                    tooltip: proj.project-type == "Builtin" ? @tr("编辑运行次数（参数可在上方「独立任务设置」统一配置）") : @tr("编辑运行次数与参数");
                                     muted: !row-active;
                                     y: (parent.height - self.height) / 2;
                                     clicked => { ScriptGroupStore.edit-project(ScriptGroupStore.selected-group-name, proj.index); }
                                 }
                                 del-btn := BgiButton {
+                                    visible: !proj.running;
+                                    width: proj.running ? 0px : self.preferred-width;
                                     variant: proj.enabled ? ButtonVariant.ghost-danger : ButtonVariant.ghost;
                                     compact: true;
                                     has-icon: true;
                                     icon-name: IconName.trash;
-                                    tooltip: "从清单中移除";
+                                    tooltip: @tr("从清单中移除");
                                     muted: !row-active;
                                     y: (parent.height - self.height) / 2;
                                     clicked => { ScriptGroupStore.remove-project(ScriptGroupStore.selected-group-name, proj.index); }
@@ -583,15 +1062,15 @@ export component ScriptGroupPage inherits HorizontalLayout {
                     }
                 }
             }
-            if ScriptGroupStore.selected-group-projects.length == 0 : VerticalLayout {
+            if ScriptGroupStore.group-detail-view == 0 && ScriptGroupStore.selected-group-projects.length == 0 : VerticalLayout {
                 vertical-stretch: 1;
                 alignment: center;
                 spacing: 8px;
                 BgiEmptyState {
                     title: @tr("这份清单还是空的");
-                    description: @tr("添加采集路线、自动化脚本或内置日常项，按顺序自动执行。");
+                    description: @tr("添加内置日常、采集路线、自动化脚本或子清单，按顺序自动执行。");
                     icon-name: IconName.folder;
-                    action-label: "+ 添加项目";
+                    action-label: @tr("+ 添加步骤");
                     action-clicked => {
                         ModalStore.open-add-project-modal();
                     }

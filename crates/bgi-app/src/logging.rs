@@ -36,6 +36,10 @@ pub fn log_dir_path() -> PathBuf {
     crate::config_store::user_dir().join("log")
 }
 
+pub fn replay_dir_path() -> PathBuf {
+    log_dir_path().join("replay")
+}
+
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = year - if month <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;

@@ -243,6 +243,7 @@ impl ScriptHostRuntime {
             mining_limits: self.mining_limits,
             combat_vision: CombatVisionState::new(self.enable_e_skill_classify),
             minimap_filter: Default::default(),
+            fight_config_override: None,
         }
     }
 }

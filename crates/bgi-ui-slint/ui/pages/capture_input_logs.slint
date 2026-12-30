@@ -155,7 +155,7 @@ export component CapturePage inherits VerticalLayout {
                         label: @tr("录制路径");
                         label-width: 58px;
                         text <=> CaptureStore.record-dir-draft;
-                        placeholder: @tr("留空默认 log/replay/*.mp4，或填写 .mp4/目录路径…");
+                        placeholder: @tr("留空默认 User/log/replay/*.mp4，或填写 .mp4/目录路径…");
                     }
                     BgiButton {
                         label: CaptureStore.frame-recording ? @tr("停止录制") : @tr("录制 AV1");
@@ -181,7 +181,7 @@ export component CapturePage inherits VerticalLayout {
                         label: @tr("录制路径");
                         label-width: 58px;
                         text <=> CaptureStore.record-dir-draft;
-                        placeholder: @tr("留空默认 log/replay/*.mp4，或填写 .mp4/目录路径…");
+                        placeholder: @tr("留空默认 User/log/replay/*.mp4，或填写 .mp4/目录路径…");
                     }
                     HorizontalLayout {
                         spacing: 8px;

@@ -213,10 +213,28 @@ pub fn run(
             missing_names.push(command.name.clone());
         }
     }
-    for name in &missing_names {
+    // 专属策略缺少少量角色（<=4）时逐个告警；万能/多角色通用策略跳过大量无关角色时汇总打一条 Debug，避免每次进战刷屏 50+ 条 WRN。
+    if missing_names.len() <= 4 {
+        for name in &missing_names {
+            io.log(
+                L::Warn,
+                format!("队伍中不存在角色 {name}，跳过该角色的战斗命令"),
+            );
+        }
+    } else {
+        let preview = missing_names
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("、");
         io.log(
-            L::Warn,
-            format!("队伍中不存在角色 {name}，跳过该角色的战斗命令"),
+            L::Debug,
+            format!(
+                "已跳过策略中不在当前队伍的 {} 名角色（例如：{} 等）",
+                missing_names.len(),
+                preview
+            ),
         );
     }
     commands.retain(|command| {

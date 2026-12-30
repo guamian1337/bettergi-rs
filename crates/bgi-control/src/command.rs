@@ -245,6 +245,11 @@ pub enum CoreCommand {
     CreateScriptGroup {
         name: String,
     },
+    /// 配置组：按模板新建组（"" = 空白清单，"one_dragon" = 每日一条龙默认步骤）。
+    CreateScriptGroupWithTemplate {
+        name: String,
+        template: String,
+    },
     /// 配置组：删除组（同时删除其 JSON 文件）。
     DeleteScriptGroup {
         name: String,
@@ -299,6 +304,11 @@ pub enum CoreCommand {
     UpdateScriptGroupOptions {
         group: String,
         notify_on_complete: bool,
+    },
+    /// 配置组：更新组级独立任务设置（跟随全局或使用本组独立覆写）。
+    UpdateScriptGroupTaskOverrides {
+        group: String,
+        overrides: GroupTaskOverrides,
     },
     /// 配置组：删除一个项目（按索引）。
     RemoveScriptGroupProject {

@@ -1,17 +1,15 @@
 use std::time::Instant;
 
-/// 纯运动学小地图观测滤波器（零锁、零堆分配、全 `Copy` 标量）：
-/// - 前端先验：融合已知水平鼠标增量 `dx` 与 `raw_angle`，仅在满足因果生效窗口时消费 `dx`，
-///   并以带遗忘因子的 Huber-RLS 估计 $\Delta\theta = k \cdot dx$；
-/// - 后端门控：按真实帧采集时间戳 `obs_at` 与移动/惯性时间窗口校验位移合理性，
-///   防止原地转头错配毒化状态，同时保留连续拒收自愈重置，避免首帧毒化死锁。
+/// 小地图观测状态缓存与视角先验滤波器（零锁、零堆分配、全 `Copy` 标量）：
+/// - 记录最新已知坐标 `last_pos` 供下次局部搜索作提示；
+/// - 融合已知水平鼠标增量 `dx` 与 `raw_angle`，仅在满足因果生效窗口时消费 `dx`，
+///   并以带遗忘因子的 Huber-RLS 估计 $\Delta\theta = k \cdot dx$。
+/// 注意：不对坐标位移做运动学门控拒收，避免四叶印/技能位移/传送等非 WASD 位移被误杀。
 #[derive(Debug, Clone, Copy)]
 pub struct MinimapStateFilter {
     last_pos: Option<(f32, f32)>,
-    last_pos_at: Option<Instant>,
     /// 仅由高置信度**真实视觉观测**刷新时间戳，绝不用预测先验续命。
     last_angle: Option<(f32, Instant)>,
-    last_moving_at: Option<Instant>,
     /// Huber-RLS 充分统计量：num = Σ λ^t w·dx·Δθ，den = Σ λ^t w·dx²。
     rls_num: f32,
     rls_den: f32,
@@ -19,34 +17,24 @@ pub struct MinimapStateFilter {
     deg_per_px: f32,
     pending_dx: i32,
     pending_dx_at: Option<Instant>,
-    consecutive_pos_rejects: u8,
 }
 
 impl Default for MinimapStateFilter {
     fn default() -> Self {
         Self {
             last_pos: None,
-            last_pos_at: None,
             last_angle: None,
-            last_moving_at: None,
             rls_num: 0.0,
             rls_den: 0.0,
             calib_samples: 0,
             deg_per_px: 0.035,
             pending_dx: 0,
             pending_dx_at: None,
-            consecutive_pos_rejects: 0,
         }
     }
 }
 
 impl MinimapStateFilter {
-    /// 静止/纯转头时允许的单帧最大微漂移（世界单位）。
-    pub const STATIONARY_MAX_DRIFT: f32 = 35.0;
-    /// 跑图/冲刺/滑翔时的保守极速上限（世界单位/秒）。
-    pub const MOVING_MAX_SPEED: f32 = 45.0;
-    /// 松开移动键后的惯性/滑翔宽限时间（秒）。
-    const INERTIA_GRACE_SECS: f32 = 0.8;
     /// 标定灵敏度所需的最小帧间隔（秒），避开输入尚未渲染上屏的 1~2 帧管线延迟。
     const MIN_CALIBRATE_DT_SECS: f32 = 0.03;
     /// 标定最小像素位移：避免小 dx 时比率方差暴增（dx=40 方差是 dx=1000 的 625 倍）。
@@ -55,13 +43,11 @@ impl MinimapStateFilter {
     const PENDING_DX_HOLD_SECS: f32 = 0.25;
     /// 预测单帧转角上限（度），避免跨过 ±180° 产生 wrap-around 混叠毒化 RLS。
     const MAX_CALIBRATE_PRED_DEG: f32 = 120.0;
-    /// Huber 鲁棒核阈值（度）与遗忘因子（约覆盖最近 6~7 次有效大转头）。
+    /// Huber 鲁棒核阈值（度）与遗忘因子（约覆盖最近 9~10 次有效大转头，降低帧渲染抖动对灵敏度的影响）。
     const HUBER_DELTA_DEG: f32 = 5.0;
-    const RLS_FORGET: f32 = 0.85;
+    const RLS_FORGET: f32 = 0.90;
     /// 启用校准灵敏度转头所需的最小确认样本数。
     const MIN_CALIB_SAMPLES: u32 = 2;
-    /// 连续拒收多少帧后允许重置 `last_pos` 重新锚定，低于 `locate_minimap_retry(..., 5)` 保证留有自愈余量。
-    const MAX_CONSECUTIVE_REJECTS: u8 = 3;
     /// 灵敏度有效范围（度/像素，实测 dpi=1.5 约 0.031~0.045；收紧下界防极小 k 引发 ±3200 震荡）。
     const MIN_DEG_PER_PX: f32 = 0.012;
     const MAX_DEG_PER_PX: f32 = 0.15;
@@ -72,21 +58,16 @@ impl MinimapStateFilter {
     }
 
     #[inline]
-    pub fn set_pos(&mut self, pos: (f32, f32), now: Instant) {
+    pub fn set_pos(&mut self, pos: (f32, f32)) {
         self.last_pos = Some(pos);
-        self.last_pos_at = Some(now);
-        self.consecutive_pos_rejects = 0;
     }
 
     #[inline]
     pub fn reset(&mut self) {
         self.last_pos = None;
-        self.last_pos_at = None;
         self.last_angle = None;
-        self.last_moving_at = None;
         self.pending_dx = 0;
         self.pending_dx_at = None;
-        self.consecutive_pos_rejects = 0;
     }
 
     /// 累加已成功发送的水平鼠标移动增量（热路径无锁、无分配）。
@@ -113,45 +94,27 @@ impl MinimapStateFilter {
         (self.calib_samples >= Self::MIN_CALIB_SAMPLES).then_some(self.deg_per_px)
     }
 
-    /// 过滤单帧小地图观测：
+    /// 处理单帧小地图观测：
     /// - `obs_at` 必须是**帧真实采集时间戳**（`FrameView::captured_at`），而非后处理完的 `Instant::now()`；
     /// - `dx_ready` 为 `false` 表示该帧早于最近一次鼠标移动生效窗口，保留 `pending_dx` 不消费不标定；
-    /// - 返回 `(修正后的输出角, 是否接受更新 last_pos)`。
+    /// - `allow_pos_update` 为 `true` 时直接更新 `last_pos`，不做运动学位移拒收；
+    /// - 返回修正后的视角输出角。
     #[inline]
     pub fn filter_observation(
         &mut self,
         game_x: f32,
         game_y: f32,
-        confidence: f64,
         raw_angle: f32,
         camera_confidence: f32,
-        is_moving: bool,
         allow_pos_update: bool,
         dx_ready: bool,
         obs_at: Instant,
-    ) -> (f32, bool) {
+    ) -> f32 {
         let angle = self.filter_angle(raw_angle, camera_confidence, dx_ready, obs_at);
-        let accept_pos = if !allow_pos_update {
-            false
-        } else if self.should_accept_pos(game_x, game_y, confidence, is_moving, obs_at) {
+        if allow_pos_update {
             self.last_pos = Some((game_x, game_y));
-            self.last_pos_at = Some(obs_at);
-            self.consecutive_pos_rejects = 0;
-            true
-        } else {
-            self.consecutive_pos_rejects = self.consecutive_pos_rejects.saturating_add(1);
-            if self.consecutive_pos_rejects >= Self::MAX_CONSECUTIVE_REJECTS {
-                // 连续多帧拒收通常是首帧被毒化或发生未上报的位移，清空锚点允许下帧重定位。
-                self.last_pos = None;
-                self.last_pos_at = None;
-                self.consecutive_pos_rejects = 0;
-            }
-            false
-        };
-        if is_moving {
-            self.last_moving_at = Some(obs_at);
         }
-        (angle, accept_pos)
+        angle
     }
 
     #[inline]
@@ -252,41 +215,6 @@ impl MinimapStateFilter {
         }
         out_angle
     }
-
-    #[inline]
-    fn should_accept_pos(
-        &self,
-        game_x: f32,
-        game_y: f32,
-        confidence: f64,
-        is_moving: bool,
-        obs_at: Instant,
-    ) -> bool {
-        let (Some((px, py)), Some(prev_at)) = (self.last_pos, self.last_pos_at) else {
-            return true;
-        };
-        let dt = obs_at.saturating_duration_since(prev_at).as_secs_f32().clamp(0.0, 10.0);
-        let jump = (game_x - px).hypot(game_y - py);
-        // 单独计算移动+惯性覆盖时长，避免“停下 0.7s 但距上帧已 5s”按全速 5s 放宽。
-        let moving_dt = if is_moving {
-            dt
-        } else if let Some(last_mov) = self.last_moving_at {
-            let grace_end = last_mov + std::time::Duration::from_secs_f32(Self::INERTIA_GRACE_SECS);
-            if grace_end > prev_at {
-                grace_end
-                    .min(obs_at)
-                    .saturating_duration_since(prev_at)
-                    .as_secs_f32()
-                    .clamp(0.0, dt)
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-        let max_allowed = Self::STATIONARY_MAX_DRIFT + Self::MOVING_MAX_SPEED * moving_dt;
-        jump <= max_allowed || (confidence >= 0.992 && dt >= 1.5)
-    }
 }
 
 /// 返回 `from_deg -> to_deg` 的最短有向角差（`to - from`，范围 `[-180, 180)`）。
@@ -303,59 +231,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stationary_turn_rejects_poisoning_jump_and_self_heals_after_limit() {
+    fn large_displacement_updates_pos_without_kinematic_rejection() {
         let mut f = MinimapStateFilter::default();
         let t0 = Instant::now();
-        f.set_pos((5540.6, -2052.7), t0);
-        f.record_camera_dx(-1000, t0);
-        let (_, accepted) = f.filter_observation(
-            5686.7,
-            -1694.5,
-            0.944,
-            4.0,
-            0.10,
-            false,
+        f.set_pos((4390.7, -1875.5));
+        let _ = f.filter_observation(
+            4302.6,
+            -1889.2,
+            12.0,
+            0.90,
             true,
             true,
             t0 + Duration::from_millis(600),
         );
-        assert!(!accepted);
-        assert_eq!(f.last_pos(), Some((5540.6, -2052.7)));
-
-        // 连续拒收达到上限后清空锚点，防止首帧毒化导致永久死锁
-        for i in 2..=MinimapStateFilter::MAX_CONSECUTIVE_REJECTS {
-            let (_, ok) = f.filter_observation(
-                5686.7,
-                -1694.5,
-                0.944,
-                4.0,
-                0.10,
-                false,
-                true,
-                true,
-                t0 + Duration::from_millis(600 + u64::from(i) * 100),
-            );
-            assert!(!ok);
-        }
-        assert_eq!(f.last_pos(), None);
+        assert_eq!(f.last_pos(), Some((4302.6, -1889.2)));
     }
 
     #[test]
     fn huber_rls_calibrates_after_two_large_turns_and_ignores_stale_frames() {
         let mut f = MinimapStateFilter::default();
         let t0 = Instant::now();
-        f.set_pos((1000.0, 1000.0), t0);
-        let _ = f.filter_observation(1000.0, 1000.0, 0.99, 100.0, 0.90, false, true, true, t0);
+        f.set_pos((1000.0, 1000.0));
+        let _ = f.filter_observation(1000.0, 1000.0, 100.0, 0.90, true, true, t0);
 
         // 帧早于生效窗口：dx_ready=false 时不得吞掉 pending_dx
         f.record_camera_dx(500, t0 + Duration::from_millis(10));
         let _ = f.filter_observation(
             1001.0,
             1000.0,
-            0.98,
             100.0,
             0.90,
-            false,
             true,
             false,
             t0 + Duration::from_millis(20),
@@ -368,10 +273,8 @@ mod tests {
         let _ = f.filter_observation(
             1040.0,
             1000.0,
-            0.98,
             120.0,
             0.85,
-            true,
             true,
             true,
             t0 + Duration::from_secs(1),
@@ -383,10 +286,8 @@ mod tests {
         let _ = f.filter_observation(
             1045.0,
             1000.0,
-            0.98,
             129.0,
             0.90,
-            true,
             true,
             true,
             t0 + Duration::from_millis(1200),
@@ -399,16 +300,14 @@ mod tests {
     fn low_conf_prior_does_not_refresh_ttl_and_expires() {
         let mut f = MinimapStateFilter::default();
         let t0 = Instant::now();
-        let _ = f.filter_observation(0.0, 0.0, 0.99, 120.0, 0.90, false, true, true, t0);
+        let _ = f.filter_observation(0.0, 0.0, 120.0, 0.90, true, true, t0);
 
         // 0.5s 后低置信度异常 0°：返回先验 120° 但不续命时间戳
-        let (ang1, _) = f.filter_observation(
+        let ang1 = f.filter_observation(
             0.0,
             0.0,
-            0.99,
             0.0,
             0.10,
-            false,
             true,
             true,
             t0 + Duration::from_millis(500),
@@ -416,51 +315,15 @@ mod tests {
         assert!((ang1 - 120.0).abs() < 1e-3);
 
         // 1.3s 后距上次真实观测已超过 1.2s，先验必须过期不再锁死
-        let (ang2, _) = f.filter_observation(
+        let ang2 = f.filter_observation(
             0.0,
             0.0,
-            0.99,
             0.0,
             0.10,
-            false,
             true,
             true,
             t0 + Duration::from_millis(1300),
         );
         assert!((ang2 - 0.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn inertia_window_caps_moving_dt_instead_of_using_full_gap() {
-        let mut f = MinimapStateFilter::default();
-        let t0 = Instant::now();
-        let _ = f.filter_observation(0.0, 0.0, 0.99, 0.0, 0.90, true, true, true, t0);
-        // 停下后间隔 0.9s，但仅前 0.8s 处于惯性宽限 -> max_allowed = 35 + 45*0.8 = 71
-        let (_, ok_small) = f.filter_observation(
-            68.0,
-            0.0,
-            0.98,
-            0.0,
-            0.90,
-            false,
-            true,
-            true,
-            t0 + Duration::from_millis(900),
-        );
-        assert!(ok_small);
-
-        // 又过 2s（完全静止），大跳变 50 应被拒收
-        let (_, ok_jump) = f.filter_observation(
-            118.0,
-            0.0,
-            0.98,
-            0.0,
-            0.90,
-            false,
-            true,
-            true,
-            t0 + Duration::from_millis(2900),
-        );
-        assert!(!ok_jump);
     }
 }

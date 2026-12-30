@@ -1,12 +1,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use bgi_control::CoreCommand;
+use bgi_control::{CoreCommand, GroupTaskOverrides};
 use slint::{ComponentHandle, SharedString};
 
-use crate::state_sync::sync_script_groups_to_window;
+use crate::state_sync::{sync_group_task_overrides_to_store, sync_script_groups_to_window};
 use crate::{AppWindow, PendingConfirmAction, ScriptGroupStore, UiState};
-use super::{open_confirm_dialog, open_group_project_modal};
+use super::{open_confirm_dialog, open_group_project_modal, parse_u32, parse_u64, parse_u8};
 
 
 pub(super) fn wire_script_group(
@@ -161,6 +161,100 @@ pub(super) fn wire_script_group(
     }
     {
         let st = state.clone();
+        let w_weak = window.as_weak();
+        window
+            .global::<ScriptGroupStore>()
+            .on_set_group_use_custom_tasks(move |enabled| {
+                let Some(w) = w_weak.upgrade() else { return };
+                let mut st = super::try_borrow_state!(st, "script_group.set_group_use_custom_tasks");
+                let group_name = st.selected_group_name.clone();
+                if group_name.is_empty() {
+                    return;
+                }
+                let existing = st
+                    .last_snapshot
+                    .script_groups
+                    .iter()
+                    .find(|g| g.name == group_name)
+                    .map(|g| g.task_overrides.clone())
+                    .unwrap_or_default();
+                let mut overrides = if enabled && existing.auto_domain.is_none() && existing.auto_fight.is_none() {
+                    build_overrides_from_global(&st.last_snapshot.config, true)
+                } else {
+                    let mut ov = build_group_task_overrides(&w, &st, enabled);
+                    if !enabled {
+                        // 关闭独立模式时保留历史自定义草稿，方便随时重新打开
+                        ov = existing;
+                        ov.use_custom_tasks = false;
+                    }
+                    ov
+                };
+                overrides.use_custom_tasks = enabled;
+                sync_group_task_overrides_to_store(&w, &overrides, &st.last_snapshot);
+                let toast = if enabled {
+                    format!("已为「{group_name}」启用本组独立任务设置")
+                } else {
+                    format!("「{group_name}」已切换为跟随全局独立任务设置")
+                };
+                st.send_cmd_with_ok_toast(
+                    "更新组独立任务模式",
+                    CoreCommand::UpdateScriptGroupTaskOverrides {
+                        group: group_name,
+                        overrides,
+                    },
+                    toast,
+                );
+            });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window
+            .global::<ScriptGroupStore>()
+            .on_save_group_task_overrides(move || {
+                let Some(w) = w_weak.upgrade() else { return };
+                let mut st = super::try_borrow_state!(st, "script_group.save_group_task_overrides");
+                let group_name = st.selected_group_name.clone();
+                if group_name.is_empty() {
+                    return;
+                }
+                let use_custom = w.global::<ScriptGroupStore>().get_selected_group_use_custom_tasks();
+                let overrides = build_group_task_overrides(&w, &st, use_custom);
+                st.send_cmd_silent(
+                    "保存组独立任务设置",
+                    CoreCommand::UpdateScriptGroupTaskOverrides {
+                        group: group_name,
+                        overrides,
+                    },
+                );
+            });
+    }
+    {
+        let st = state.clone();
+        let w_weak = window.as_weak();
+        window
+            .global::<ScriptGroupStore>()
+            .on_copy_global_tasks_to_group(move || {
+                let Some(w) = w_weak.upgrade() else { return };
+                let mut st = super::try_borrow_state!(st, "script_group.copy_global_tasks_to_group");
+                let group_name = st.selected_group_name.clone();
+                if group_name.is_empty() {
+                    return;
+                }
+                let overrides = build_overrides_from_global(&st.last_snapshot.config, true);
+                sync_group_task_overrides_to_store(&w, &overrides, &st.last_snapshot);
+                st.send_cmd_with_ok_toast(
+                    "同步全局独立任务配置",
+                    CoreCommand::UpdateScriptGroupTaskOverrides {
+                        group: group_name.clone(),
+                        overrides,
+                    },
+                    format!("已将当前全局独立任务配置同步到「{group_name}」"),
+                );
+            });
+    }
+    {
+        let st = state.clone();
         window.global::<ScriptGroupStore>().on_toggle_project(move |group, index, enabled| {
             let mut st = super::try_borrow_state!(st, "script_group.toggle_project");
             st.send_cmd_silent(
@@ -273,34 +367,168 @@ pub(super) fn wire_script_group(
             let mut st = super::try_borrow_state!(st, "script_group.submit_group_name_modal");
             match mode.as_str() {
                 "rename" => st.send_cmd(
-                    "重命名自由清单",
+                    "重命名任务清单",
                     CoreCommand::RenameScriptGroup {
                         old_name: target.to_string(),
                         new_name: trimmed,
                     },
                 ),
                 "duplicate" => st.send_cmd(
-                    "复制自由清单",
+                    "复制任务清单",
                     CoreCommand::DuplicateScriptGroup {
                         source_name: target.to_string(),
                         new_name: trimmed,
                     },
                 ),
-                _ => st.send_cmd_select_group_on_ok(
-                    "新建自由清单",
-                    CoreCommand::CreateScriptGroup {
-                        name: trimmed.clone(),
-                    },
-                    trimmed,
-                ),
+                _ => {
+                    let tpl = w_weak
+                        .upgrade()
+                        .map(|w| w.global::<crate::ModalStore>().get_group_name_modal_template())
+                        .unwrap_or(0);
+                    if tpl == 1 {
+                        st.send_cmd_select_group_on_ok(
+                            "按每日一条龙模板新建清单",
+                            CoreCommand::CreateScriptGroupWithTemplate {
+                                name: trimmed.clone(),
+                                template: "one_dragon".to_string(),
+                            },
+                            trimmed,
+                        );
+                    } else {
+                        st.send_cmd_select_group_on_ok(
+                            "新建任务清单",
+                            CoreCommand::CreateScriptGroup {
+                                name: trimmed.clone(),
+                            },
+                            trimmed,
+                        );
+                    }
+                }
             }
             if let Some(w) = w_weak.upgrade() {
+                w.global::<crate::ModalStore>().set_group_name_modal_template(0);
                 w.global::<crate::ModalStore>().set_group_name_modal_open(false);
             }
         });
     }
 
 
+}
+
+fn build_overrides_from_global(
+    cfg: &bgi_control::CoreConfig,
+    use_custom_tasks: bool,
+) -> GroupTaskOverrides {
+    GroupTaskOverrides {
+        use_custom_tasks,
+        guild_country: "蒙德".to_string(),
+        auto_domain: Some(cfg.auto_domain.clone()),
+        auto_boss: Some(cfg.auto_boss.clone()),
+        auto_stygian: Some(cfg.auto_stygian.clone()),
+        auto_ley_line: Some(cfg.auto_ley_line.clone()),
+        auto_fight: Some(cfg.auto_fight.clone()),
+    }
+}
+
+fn build_group_task_overrides(
+    w: &AppWindow,
+    st: &UiState,
+    use_custom_tasks: bool,
+) -> GroupTaskOverrides {
+    let sg = w.global::<ScriptGroupStore>();
+    let existing = st
+        .last_snapshot
+        .script_groups
+        .iter()
+        .find(|g| g.name == st.selected_group_name)
+        .map(|g| g.task_overrides.clone())
+        .unwrap_or_default();
+
+    let mut domain = existing
+        .auto_domain
+        .unwrap_or_else(|| st.last_snapshot.config.auto_domain.clone());
+    let domain_idx = sg.get_group_domain_idx();
+    if let Ok(i) = usize::try_from(domain_idx)
+        && let Some(name) = st.last_snapshot.domain_names.get(i)
+    {
+        domain.domain_name = name.clone();
+    }
+    domain.rounds = parse_u32(&sg.get_group_domain_rounds(), domain.rounds);
+    domain.party_name = sg.get_group_domain_party_name().trim().to_string();
+    domain.prefer_condensed = sg.get_group_domain_prefer_condensed();
+    domain.use_transient_resin = sg.get_group_domain_use_transient();
+    domain.use_fragile_resin = sg.get_group_domain_use_fragile();
+    domain.auto_salvage = sg.get_group_domain_auto_salvage();
+
+    let mut boss = existing
+        .auto_boss
+        .unwrap_or_else(|| st.last_snapshot.config.auto_boss.clone());
+    let boss_country = sg.get_group_boss_country().trim().to_string();
+    if !boss_country.is_empty() {
+        boss.country = boss_country;
+    }
+    let boss_name = sg.get_group_boss_name().trim().to_string();
+    if !boss_name.is_empty() {
+        boss.boss_name = boss_name;
+    }
+    boss.rounds = parse_u32(&sg.get_group_boss_rounds(), boss.rounds).max(1);
+    boss.return_to_statue_after_each = sg.get_group_boss_return_statue();
+
+    let mut stygian = existing
+        .auto_stygian
+        .unwrap_or_else(|| st.last_snapshot.config.auto_stygian.clone());
+    stygian.rounds = parse_u32(&sg.get_group_stygian_rounds(), stygian.rounds).max(1);
+    stygian.prefer_condensed = sg.get_group_stygian_prefer_condensed();
+
+    let mut leyline = existing
+        .auto_ley_line
+        .unwrap_or_else(|| st.last_snapshot.config.auto_ley_line.clone());
+    let ley_country = sg.get_group_leyline_country().trim().to_string();
+    if !ley_country.is_empty() {
+        leyline.country = ley_country;
+    }
+    let ley_type = sg.get_group_leyline_type().trim().to_string();
+    if !ley_type.is_empty() {
+        leyline.ley_line_type = ley_type;
+    }
+    leyline.count = parse_u32(&sg.get_group_leyline_count(), leyline.count).max(1);
+    leyline.prefer_condensed = sg.get_group_leyline_prefer_condensed();
+
+    let mut fight = existing
+        .auto_fight
+        .unwrap_or_else(|| st.last_snapshot.config.auto_fight.clone());
+    let fidx = sg.get_group_fight_strategy_idx();
+    fight.strategy_name = if fidx <= 0 {
+        String::new()
+    } else {
+        st.last_snapshot
+            .fight_strategies
+            .get((fidx - 1) as usize)
+            .cloned()
+            .unwrap_or_default()
+    };
+    fight.team_names = sg.get_group_fight_team_names().trim().to_string();
+    fight.timeout_secs = parse_u64(&sg.get_group_fight_timeout_secs(), fight.timeout_secs).clamp(5, 3600);
+    fight.guardian_slot = parse_u8(&sg.get_group_fight_guardian_slot(), fight.guardian_slot).min(4);
+    fight.finish_detect_enabled = sg.get_group_fight_finish_detect();
+    fight.fast_check_enabled = sg.get_group_fight_fast_check();
+    fight.kazuha_pickup_enabled = sg.get_group_fight_kazuha_pickup();
+    fight.pick_drops_after_fight_enabled = sg.get_group_fight_pick_drops();
+
+    let country = sg.get_selected_group_guild_country().trim().to_string();
+    GroupTaskOverrides {
+        use_custom_tasks,
+        guild_country: if country.is_empty() {
+            "蒙德".to_string()
+        } else {
+            country
+        },
+        auto_domain: Some(domain),
+        auto_boss: Some(boss),
+        auto_stygian: Some(stygian),
+        auto_ley_line: Some(leyline),
+        auto_fight: Some(fight),
+    }
 }
 
 fn normalize_group_name(raw: &str) -> Option<String> {

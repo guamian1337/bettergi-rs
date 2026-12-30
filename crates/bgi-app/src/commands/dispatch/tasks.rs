@@ -205,6 +205,7 @@ pub(super) async fn try_handle(
                     snapshot.config.enable_e_skill_classify,
                 ),
                 minimap_filter: Default::default(),
+                fight_config_override: None,
             };
             let assets_dir = PathBuf::from(&snapshot.config.assets_dir);
             let tx = pathing_tx.clone();
@@ -298,6 +299,7 @@ pub(super) async fn try_handle(
                     snapshot.config.enable_e_skill_classify,
                 ),
                 minimap_filter: Default::default(),
+                fight_config_override: None,
             };
             let assets_dir = PathBuf::from(&snapshot.config.assets_dir);
             let tx = pathing_tx.clone();

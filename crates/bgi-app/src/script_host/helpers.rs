@@ -304,67 +304,8 @@ pub(super) fn parse_vk(value: &Value) -> Result<u16, HostError> {
             "应为 VK 数值或键名，例如 F2、VK_ESCAPE、B".into(),
         )
     })?;
-    let upper = raw.trim().to_ascii_uppercase();
-    let key = upper.strip_prefix("VK_").unwrap_or(&upper);
-    if key.len() == 1 {
-        let byte = key.as_bytes()[0];
-        if byte.is_ascii_alphanumeric() {
-            return Ok(byte as u16);
-        }
-    }
-    if let Some(number) = key.strip_prefix('F')
-        && let Ok(number) = number.parse::<u16>()
-        && (1..=24).contains(&number)
-    {
-        return Ok(0x70 + number - 1);
-    }
-    let vk = match key {
-        "ESCAPE" | "ESC" => 0x1B,
-        "ENTER" | "RETURN" => 0x0D,
-        "SPACE" => 0x20,
-        "TAB" => 0x09,
-        "BACK" | "BACKSPACE" => 0x08,
-        "SHIFT" => 0x10,
-        "CONTROL" | "CTRL" => 0x11,
-        "MENU" | "ALT" => 0x12,
-        "LSHIFT" => 0xA0,
-        "RSHIFT" => 0xA1,
-        "LCONTROL" | "LCTRL" => 0xA2,
-        "RCONTROL" | "RCTRL" => 0xA3,
-        "LMENU" | "LALT" => 0xA4,
-        "RMENU" | "RALT" => 0xA5,
-        "LEFT" => 0x25,
-        "UP" => 0x26,
-        "RIGHT" => 0x27,
-        "DOWN" => 0x28,
-        "INSERT" => 0x2D,
-        "DELETE" => 0x2E,
-        "HOME" => 0x24,
-        "END" => 0x23,
-        "PRIOR" | "PAGEUP" => 0x21,
-        "NEXT" | "PAGEDOWN" => 0x22,
-        "CAPITAL" | "CAPSLOCK" => 0x14,
-        "LWIN" => 0x5B,
-        "RWIN" => 0x5C,
-        "OEM_1" => 0xBA,
-        "OEM_PLUS" => 0xBB,
-        "OEM_COMMA" => 0xBC,
-        "OEM_MINUS" => 0xBD,
-        "OEM_PERIOD" => 0xBE,
-        "OEM_2" => 0xBF,
-        "OEM_3" => 0xC0,
-        "OEM_4" => 0xDB,
-        "OEM_5" => 0xDC,
-        "OEM_6" => 0xDD,
-        "OEM_7" => 0xDE,
-        _ => {
-            return Err(HostError::InvalidArgs(
-                "vk".into(),
-                format!("未知键名: {raw}"),
-            ));
-        }
-    };
-    Ok(vk)
+    bgi_task::fight::parser::parse_vk_name(raw)
+        .ok_or_else(|| HostError::InvalidArgs("vk".into(), format!("未知键名: {raw}")))
 }
 
 pub(super) fn link_cts_cancel(

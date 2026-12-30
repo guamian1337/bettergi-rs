@@ -85,7 +85,7 @@ component NavSidebarItem inherits Rectangle {
     in property <color> dot-color: Theme.accent-green;
     callback clicked();
 
-    height: 32px;
+    height: 36px;
     background: transparent;
     accessible-role: button;
     accessible-label: (root.compact && root.badge != "" && root.badge != "0") ? (root.label + "（" + root.badge + "）") : root.label;
@@ -95,9 +95,10 @@ component NavSidebarItem inherits Rectangle {
         width: 100%;
         height: 100%;
         border-radius: Theme.radius-block;
-        background: root.active ? Theme.soft-blue : (touch.has-hover ? Theme.bg-chrome-pill-hover : transparent);
+        background: root.active ? (touch.has-hover ? Theme.accent-blue-hover : Theme.accent-blue) :
+                    (touch.has-hover ? Theme.bg-chrome-pill-hover : transparent);
         border-width: nav-focus.has-focus ? 1.5px : 0px;
-        border-color: Theme.accent-sky;
+        border-color: Theme.border-focus;
         animate background { duration: Theme.anim-fast; }
     }
 
@@ -111,18 +112,9 @@ component NavSidebarItem inherits Rectangle {
         }
     }
 
-    if root.active : Rectangle {
-        x: 0px;
-        y: 8px;
-        width: 3px;
-        height: 16px;
-        border-radius: 1.5px;
-        background: Theme.accent-blue;
-    }
-
     if !root.compact : HorizontalLayout {
-        padding-left: 11px;
-        padding-right: 8px;
+        padding-left: 12px;
+        padding-right: 10px;
         spacing: 7px;
         alignment: start;
 
@@ -130,23 +122,23 @@ component NavSidebarItem inherits Rectangle {
             text: root.label;
             font-size: Theme.font-ui;
             font-weight: root.active ? 600 : 500;
-            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            color: root.active ? Theme.text-on-accent : Theme.text-secondary;
             vertical-alignment: center;
             horizontal-stretch: 1;
             overflow: elide;
         }
 
         if root.has-dot : Rectangle {
-            width: 6px;
-            height: 6px;
-            border-radius: 3px;
-            background: root.dot-color;
+            width: 7px;
+            height: 7px;
+            border-radius: 3.5px;
+            background: root.active ? Theme.text-on-accent : root.dot-color;
             y: (parent.height - self.height) / 2;
         }
 
         if root.badge != "" && root.badge != "0" : Rectangle {
-            height: 17px;
-            border-radius: 8.5px;
+            height: 18px;
+            border-radius: 9px;
             background: root.active ? Theme.bg-nav-badge-active : Theme.bg-nav-badge;
             y: (parent.height - self.height) / 2;
             HorizontalLayout {
@@ -155,8 +147,8 @@ component NavSidebarItem inherits Rectangle {
                 Text {
                     text: root.badge;
                     font-size: Theme.font-micro;
-                    font-weight: 500;
-                    color: root.active ? Theme.text-sky : Theme.text-muted;
+                    font-weight: 600;
+                    color: root.active ? Theme.text-on-accent : Theme.text-muted;
                     vertical-alignment: center;
                 }
             }
@@ -167,18 +159,114 @@ component NavSidebarItem inherits Rectangle {
         text: root.short-label;
         font-size: Theme.font-caption;
         font-weight: root.active ? 700 : 500;
-        color: root.active ? Theme.text-primary : Theme.text-secondary;
+        color: root.active ? Theme.text-on-accent : Theme.text-secondary;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
 
     if root.compact && (root.has-dot || (root.badge != "" && root.badge != "0")) : Rectangle {
         x: parent.width - 10px;
-        y: 5px;
+        y: 6px;
         width: 6px;
         height: 6px;
         border-radius: 3px;
-        background: root.has-dot ? root.dot-color : (root.active ? Theme.accent-blue : Theme.accent-sky);
+        background: root.active ? Theme.text-on-accent : (root.has-dot ? root.dot-color : Theme.accent-blue);
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// 顶栏后台辅助总开关（只管游戏画面采集与后台实时辅助，不与具体任务的启停混用）：
+/// - 未开启：草绿微渐变按钮 + 电源图标 +「开启辅助」
+/// - 开启中：柔和草绿底 + 电源图标 +「开启中…」
+/// - 已开启：平时柔和草绿底 + 绿点 +「辅助已开」；悬停时平滑切换为柔和珊瑚红 +「停止辅助」
+component AssistSwitchButton inherits Rectangle {
+    in property <bool> active: false;
+    in property <bool> starting: false;
+    in property <bool> icon-only: false;
+    callback clicked();
+
+    height: 30px;
+    min-width: root.icon-only ? 30px : 88px;
+    background: transparent;
+    accessible-role: button;
+    accessible-label: root.active ? @tr("停止辅助") : (root.starting ? @tr("正在开启辅助") : @tr("开启辅助"));
+    accessible-checked: root.active;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: Theme.radius-block;
+        background: root.active
+            ? (touch.pressed
+                ? Theme.soft-red.darker(Theme.dark ? 0.12 : 0.05)
+                : (touch.has-hover ? Theme.soft-red : Theme.soft-blue))
+            : root.starting
+                ? Theme.soft-blue
+                : (touch.pressed
+                    ? Theme.accent-blue-hover
+                    : (touch.has-hover
+                        ? @linear-gradient(180deg, Theme.accent-blue.brighter(0.14) 0%, Theme.accent-blue-hover 100%)
+                        : @linear-gradient(180deg, Theme.accent-blue.brighter(0.08) 0%, Theme.accent-blue 100%)));
+        border-width: pwr-focus.has-focus ? 1.5px : 1px;
+        border-color: pwr-focus.has-focus ? Theme.border-focus :
+                      root.active ? (touch.has-hover ? Theme.toast-border-error : Theme.border-soft-blue) :
+                      root.starting ? Theme.accent-blue :
+                      Theme.accent-blue.brighter(0.18);
+        drop-shadow-blur: (!root.active && !root.starting) ? 6px : 0px;
+        drop-shadow-offset-y: (!root.active && !root.starting) ? 2px : 0px;
+        drop-shadow-color: Theme.accent-blue.with-alpha(Theme.dark ? 0.30 : 0.22);
+        animate background { duration: Theme.anim-fast; }
+        animate border-color { duration: Theme.anim-fast; }
+    }
+
+    HorizontalLayout {
+        padding-left: root.icon-only ? 7px : 10px;
+        padding-right: root.icon-only ? 7px : 11px;
+        spacing: root.icon-only ? 0px : 6px;
+        alignment: center;
+
+        if root.active && !touch.has-hover && !root.icon-only : Rectangle {
+            width: 7px;
+            height: 7px;
+            border-radius: 3.5px;
+            background: Theme.accent-green;
+            y: (parent.height - self.height) / 2;
+        }
+
+        if !root.active || touch.has-hover || root.icon-only : BgiIcon {
+            name: IconName.power;
+            size: 13px;
+            tint: root.active
+                ? (touch.has-hover ? Theme.text-red : Theme.accent-primary-text)
+                : (root.starting ? Theme.accent-primary-text : Theme.text-on-accent);
+            y: (parent.height - self.height) / 2;
+        }
+
+        if !root.icon-only : Text {
+            text: root.active
+                ? (touch.has-hover ? @tr("停止辅助") : @tr("辅助已开"))
+                : (root.starting ? @tr("开启中…") : @tr("开启辅助"));
+            font-size: Theme.font-body;
+            font-weight: 600;
+            color: root.active
+                ? (touch.has-hover ? Theme.text-red : Theme.accent-primary-text)
+                : (root.starting ? Theme.accent-primary-text : Theme.text-on-accent);
+            vertical-alignment: center;
+        }
+    }
+
+    pwr-focus := FocusScope {
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == Key.Space || ev.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
     }
 
     touch := TouchArea {
@@ -206,12 +294,22 @@ export component AppWindow inherits Window {
     private property <bool> logs-auto-scroll: true;
     private property <int> logs-selected-seq: -1;
     private property <string> logs-selected-detail: "";
+    private property <int> prev-main-tab: 0;
+    private property <bool> in-settings-mode: root.active-tab == 7 || root.active-tab == 8 || root.active-tab == 9 || root.active-tab == 10;
+    // 当前页面本身已有原位停止按钮时（任务清单页跑清单 / 独立任务页），顶栏不重复显示急停按钮
+    private property <bool> current-page-has-inline-stop: (root.active-tab == 4 && ScriptGroupStore.script-group-running) || root.active-tab == 2;
     private property <string> current-page-title:
         root.active-tab == 0 ? @tr("开始") :
         root.active-tab == 1 ? @tr("自动辅助") :
-        (root.active-tab == 2 || root.active-tab == 4) ? @tr("任务清单") :
+        root.active-tab == 4 ? @tr("任务清单") :
+        root.active-tab == 2 ? @tr("独立任务") :
         (root.active-tab == 3 || root.active-tab == 5 || root.active-tab == 6) ? @tr("下载资源") :
-        @tr("设置与工具");
+        root.active-tab == 7 ? @tr("画面调试") :
+        root.active-tab == 8 ? @tr("快捷键") :
+        root.active-tab == 9 ? @tr("运行日志") :
+        root.settings-sub-tab == 1 ? @tr("消息通知") :
+        root.settings-sub-tab == 2 ? @tr("关于") :
+        @tr("常规设置");
 
     init => {
         Theme.dark = root.dark-theme;
@@ -435,9 +533,9 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     spacing: 0px;
 
-                    // Brand Header (48px, aligned with right Top Bar divider)
+                    // Brand Header (52px, BetterGI 简平轻快二次元双色品牌区)
                     Rectangle {
-                        height: 48px;
+                        height: 52px;
                         HorizontalLayout {
                             padding-left: root.sidebar-compact ? 0px : 14px;
                             padding-right: root.sidebar-compact ? 0px : 12px;
@@ -445,32 +543,43 @@ export component AppWindow inherits Window {
                             alignment: root.sidebar-compact ? center : start;
 
                             Image {
-                                width: 22px;
-                                height: 22px;
-                                source: @image-url("../../../assets/logo.png");
+                                width: 36px;
+                                height: 36px;
+                                source: @image-url("icons/logo-36.png");
                                 image-fit: contain;
                                 y: (parent.height - self.height) / 2;
                             }
-                            if !root.sidebar-compact : Text {
-                                text: "BetterGI";
-                                font-size: Theme.font-heading;
-                                font-weight: 700;
-                                color: Theme.text-primary;
-                                vertical-alignment: center;
+                            if !root.sidebar-compact : HorizontalLayout {
+                                spacing: 0px;
+                                alignment: start;
+                                Text {
+                                    text: "Better";
+                                    font-size: Theme.font-heading;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: "GI";
+                                    font-size: Theme.font-heading;
+                                    font-weight: 800;
+                                    color: Theme.accent-blue;
+                                    vertical-alignment: center;
+                                }
                             }
                             if !root.sidebar-compact : Rectangle {
                                 height: 18px;
-                                border-radius: Theme.radius-sm;
-                                background: Theme.bg-chrome-pill;
+                                border-radius: 9px;
+                                background: Theme.bg-brand-badge;
                                 y: (parent.height - self.height) / 2;
                                 HorizontalLayout {
-                                    padding-left: 5px;
-                                    padding-right: 5px;
+                                    padding-left: 6px;
+                                    padding-right: 6px;
                                     Text {
                                         text: "RS";
                                         font-size: Theme.font-micro;
-                                        font-weight: 600;
-                                        color: Theme.text-muted;
+                                        font-weight: 700;
+                                        color: Theme.accent-primary-text;
                                         vertical-alignment: center;
                                     }
                                 }
@@ -480,7 +589,7 @@ export component AppWindow inherits Window {
 
                     Rectangle { height: 1px; background: Theme.border-hairline; }
 
-                    // Simplified 4 primary entries + 1 bottom "设置与工具" (NavTab indices 0..=10 preserved verbatim)
+                    // 主导航模式 vs 设置模式侧边栏切换 (NavTab indices 0..=10 preserved verbatim)
                     Flickable {
                         vertical-stretch: 1;
                         content-width: self.width;
@@ -488,51 +597,119 @@ export component AppWindow inherits Window {
 
                         nav-col := VerticalLayout {
                             width: parent.width;
-                            padding-top: 8px;
+                            padding-top: 10px;
                             padding-bottom: 12px;
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            spacing: 2px;
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 4px;
                             alignment: start;
 
-                            NavGroupHeader { title: @tr("常用"); compact: root.sidebar-compact; }
-                            NavSidebarItem { label: @tr("开始"); short-label: @tr("开始"); active: root.active-tab == 0; compact: root.sidebar-compact; has-dot: ShellStore.capturer-active; dot-color: Theme.accent-green; clicked => { root.active-tab = 0; } }
-                            NavSidebarItem { label: @tr("自动辅助"); short-label: @tr("辅助"); badge: ShellStore.trigger-badge; active: root.active-tab == 1; compact: root.sidebar-compact; clicked => { root.active-tab = 1; } }
-                            NavSidebarItem { label: @tr("任务清单"); short-label: @tr("清单"); badge: ShellStore.group-badge; active: root.active-tab == 4 || root.active-tab == 2; compact: root.sidebar-compact; has-dot: ScriptGroupStore.script-group-running || ShellStore.task-busy; dot-color: ScriptGroupStore.script-group-running ? Theme.accent-sky : Theme.accent-amber; clicked => { root.active-tab = 4; } }
-                            NavSidebarItem { label: @tr("下载资源"); short-label: @tr("资源"); badge: ShellStore.repo-badge; active: root.active-tab == 3 || root.active-tab == 5 || root.active-tab == 6; compact: root.sidebar-compact; has-dot: ShellStore.repo-has-dot || ScriptsStore.active-script-name != ""; dot-color: ShellStore.repo-has-dot ? Theme.accent-amber : Theme.accent-green; clicked => { root.active-tab = 3; } }
+                            if !root.in-settings-mode : VerticalLayout {
+                                spacing: 4px;
+                                NavSidebarItem { label: @tr("开始"); short-label: @tr("开始"); active: root.active-tab == 0; compact: root.sidebar-compact; has-dot: ShellStore.capturer-active; dot-color: Theme.accent-green; clicked => { root.active-tab = 0; } }
+                                NavSidebarItem { label: @tr("自动辅助"); short-label: @tr("辅助"); badge: ShellStore.trigger-badge; active: root.active-tab == 1; compact: root.sidebar-compact; clicked => { root.active-tab = 1; } }
+                                NavSidebarItem { label: @tr("任务清单"); short-label: @tr("清单"); badge: ShellStore.group-badge; active: root.active-tab == 4; compact: root.sidebar-compact; has-dot: ScriptGroupStore.script-group-running; dot-color: Theme.accent-sky; clicked => { root.active-tab = 4; } }
+                                NavSidebarItem { label: @tr("独立任务"); short-label: @tr("独立"); active: root.active-tab == 2; compact: root.sidebar-compact; has-dot: ShellStore.task-busy && !ScriptGroupStore.script-group-running; dot-color: Theme.accent-amber; clicked => { root.active-tab = 2; } }
+                                NavSidebarItem { label: @tr("下载资源"); short-label: @tr("资源"); badge: ShellStore.repo-badge; active: root.active-tab == 3 || root.active-tab == 5 || root.active-tab == 6; compact: root.sidebar-compact; has-dot: ShellStore.repo-has-dot || ScriptsStore.active-script-name != ""; dot-color: ShellStore.repo-has-dot ? Theme.accent-amber : Theme.accent-green; clicked => { root.active-tab = 3; } }
+                            }
+
+                            if root.in-settings-mode : VerticalLayout {
+                                spacing: 4px;
+                                NavSidebarItem {
+                                    label: @tr("← 返回");
+                                    short-label: @tr("返回");
+                                    active: false;
+                                    compact: root.sidebar-compact;
+                                    clicked => { root.active-tab = root.prev-main-tab; }
+                                }
+
+                                Rectangle { height: 6px; }
+
+                                NavGroupHeader { title: @tr("偏好设置"); compact: root.sidebar-compact; }
+                                NavSidebarItem {
+                                    label: @tr("常规设置");
+                                    short-label: @tr("常规");
+                                    active: root.active-tab == 10 && root.settings-sub-tab == 0;
+                                    compact: root.sidebar-compact;
+                                    clicked => { root.active-tab = 10; root.settings-sub-tab = 0; }
+                                }
+                                NavSidebarItem {
+                                    label: @tr("快捷键");
+                                    short-label: @tr("热键");
+                                    active: root.active-tab == 8;
+                                    compact: root.sidebar-compact;
+                                    clicked => { root.active-tab = 8; }
+                                }
+                                NavSidebarItem {
+                                    label: @tr("消息通知");
+                                    short-label: @tr("通知");
+                                    active: root.active-tab == 10 && root.settings-sub-tab == 1;
+                                    compact: root.sidebar-compact;
+                                    clicked => { root.active-tab = 10; root.settings-sub-tab = 1; }
+                                }
+                                NavSidebarItem {
+                                    label: @tr("关于");
+                                    short-label: @tr("关于");
+                                    active: root.active-tab == 10 && root.settings-sub-tab == 2;
+                                    compact: root.sidebar-compact;
+                                    clicked => { root.active-tab = 10; root.settings-sub-tab = 2; }
+                                }
+
+                                Rectangle { height: 8px; }
+
+                                NavGroupHeader { title: @tr("工具与调试"); compact: root.sidebar-compact; }
+                                NavSidebarItem {
+                                    label: @tr("运行日志");
+                                    short-label: @tr("日志");
+                                    active: root.active-tab == 9;
+                                    compact: root.sidebar-compact;
+                                    clicked => { root.active-tab = 9; }
+                                }
+                                NavSidebarItem {
+                                    label: @tr("画面调试");
+                                    short-label: @tr("调试");
+                                    active: root.active-tab == 7;
+                                    compact: root.sidebar-compact;
+                                    clicked => { root.active-tab = 7; }
+                                }
+                            }
                         }
                     }
 
-                    Rectangle { height: 1px; background: Theme.border-hairline; }
+                    if !root.in-settings-mode : Rectangle { height: 1px; background: Theme.border-hairline; }
 
-                    VerticalLayout {
-                        padding: 8px;
+                    if !root.in-settings-mode : VerticalLayout {
+                        padding: 10px;
                         NavSidebarItem {
                             label: @tr("设置与工具");
                             short-label: @tr("设置");
-                            active: root.active-tab == 7 || root.active-tab == 8 || root.active-tab == 9 || root.active-tab == 10;
+                            active: false;
                             compact: root.sidebar-compact;
-                            clicked => { root.active-tab = 10; }
+                            clicked => {
+                                root.prev-main-tab = root.active-tab;
+                                root.active-tab = 10;
+                                root.settings-sub-tab = 0;
+                            }
                         }
                     }
                 }
             }
 
             // Vertical divider between sidebar and main column
-            Rectangle { width: 1px; background: Theme.border-subtle; }
+            Rectangle { width: 1px; background: Theme.border-hairline; }
 
-            // Right Main Column: Unified 48px Top Bar + Optional Progress + Content Canvas
+            // Right Main Column: Unified 52px Top Bar + Optional Progress + Content Canvas
             VerticalLayout {
                 horizontal-stretch: 1;
                 spacing: 0px;
 
-                // Unified Top Bar (48px, 30px control alignment, minimal border noise)
+                // Unified Top Bar (52px, 30px control alignment, minimal border noise)
                 Rectangle {
-                    height: 48px;
+                    height: 52px;
                     background: Theme.bg-topbar;
                     HorizontalLayout {
-                        padding-left: root.ultra-compact-topbar ? 12px : 16px;
-                        padding-right: root.ultra-compact-topbar ? 10px : 14px;
+                        padding-left: root.ultra-compact-topbar ? 14px : 18px;
+                        padding-right: root.ultra-compact-topbar ? 12px : 16px;
                         spacing: root.ultra-compact-topbar ? 8px : 10px;
                         alignment: space-between;
 
@@ -545,38 +722,74 @@ export component AppWindow inherits Window {
                                 min-width: 0px;
                                 text: root.current-page-title;
                                 font-size: Theme.font-heading;
-                                font-weight: 600;
+                                font-weight: 700;
                                 color: Theme.text-primary;
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
 
-                            if !ShellStore.task-busy : Rectangle {
-                                height: 24px;
-                                border-radius: 12px;
-                                min-width: 0px;
-                                max-width: root.ultra-compact-topbar ? 128px : (root.compact-topbar ? 160px : 196px);
-                                background: Theme.bg-chrome-pill;
-                                y: (parent.height - self.height) / 2;
-                                HorizontalLayout {
-                                    padding-left: 9px;
-                                    padding-right: 10px;
-                                    spacing: 6px;
-                                    Rectangle {
-                                        width: 6px;
-                                        height: 6px;
-                                        border-radius: 3px;
-                                        background: ShellStore.status-dot-color;
-                                        y: (parent.height - self.height) / 2;
+                            // 极简状态胶囊：当前页有原位停止按钮时仅展示进度跳转日志；切到其他页时附带轻量急停段
+                            HorizontalLayout {
+                                spacing: 6px;
+
+                                Rectangle {
+                                    height: 24px;
+                                    border-radius: 12px;
+                                    min-width: 0px;
+                                    max-width: 140px;
+                                    background: ShellStore.task-busy
+                                        ? (status-pill-touch.has-hover ? Theme.soft-blue-hover : Theme.soft-blue)
+                                        : Theme.bg-chrome-pill;
+                                    y: (parent.height - self.height) / 2;
+                                    animate background { duration: Theme.anim-fast; }
+
+                                    status-pill-touch := TouchArea {
+                                        enabled: ShellStore.task-busy;
+                                        mouse-cursor: ShellStore.task-busy ? pointer : default;
+                                        clicked => { root.active-tab = 9; }
                                     }
-                                    Text {
-                                        min-width: 0px;
-                                        text: ShellStore.status-summary;
-                                        font-size: Theme.font-body;
-                                        color: Theme.text-secondary;
-                                        vertical-alignment: center;
-                                        overflow: elide;
+
+                                    HorizontalLayout {
+                                        padding-left: 9px;
+                                        padding-right: 10px;
+                                        spacing: 6px;
+                                        Rectangle {
+                                            width: 6px;
+                                            height: 6px;
+                                            border-radius: 3px;
+                                            background: ShellStore.task-busy ? Theme.accent-blue : ShellStore.status-dot-color;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                        Text {
+                                            min-width: 0px;
+                                            text: ShellStore.task-busy
+                                                ? (ShellStore.topbar-run-badge-text != ""
+                                                    ? ShellStore.topbar-run-badge-text
+                                                    : @tr("运行中"))
+                                                : ShellStore.status-summary;
+                                            font-size: Theme.font-body;
+                                            font-weight: ShellStore.task-busy ? 600 : 400;
+                                            color: ShellStore.task-busy ? Theme.accent-primary-text : Theme.text-secondary;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
                                     }
+                                }
+
+                                // 仅当切离任务页（当前页无原位停止按钮）时显示轻量全局急停
+                                if ShellStore.task-busy && !root.current-page-has-inline-stop : BgiButton {
+                                    height: 24px;
+                                    label: ShellStore.emergency-stop-hotkey != ""
+                                        ? @tr("停止 ({})", ShellStore.emergency-stop-hotkey)
+                                        : @tr("停止");
+                                    tooltip: @tr("立即停止当前运行中的任务");
+                                    variant: ButtonVariant.danger;
+                                    has-icon: true;
+                                    icon-name: IconName.stop;
+                                    icon-size: 10px;
+                                    compact: true;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { ShellStore.emergency-stop(); }
                                 }
                             }
 
@@ -618,7 +831,7 @@ export component AppWindow inherits Window {
                                 border-radius: Theme.radius-block;
                                 background: search-touch.has-hover ? Theme.bg-chrome-pill-hover : Theme.bg-chrome-pill;
                                 border-width: search-focus.has-focus ? 1.5px : 1px;
-                                border-color: search-focus.has-focus ? Theme.accent-sky : (search-touch.has-hover ? Theme.border-subtle : Theme.border-hairline);
+                                border-color: search-focus.has-focus ? Theme.border-focus : (search-touch.has-hover ? Theme.border-subtle : Theme.border-hairline);
                                 y: (parent.height - self.height) / 2;
                                 accessible-role: button;
                                 accessible-label: @tr("搜索");
@@ -671,14 +884,10 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            BgiButton {
-                                height: 30px;
-                                label: ShellStore.capturer-active ? @tr("停止辅助") : (ShellStore.capturer-starting ? @tr("正在开启") : @tr("开启辅助"));
-                                variant: ShellStore.capturer-active ? ButtonVariant.subtle : ButtonVariant.success;
-                                loading: !ShellStore.capturer-active && ShellStore.capturer-starting;
-                                has-icon: true;
-                                icon-name: ShellStore.capturer-active ? IconName.stop : IconName.play;
-                                compact: true;
+                            AssistSwitchButton {
+                                active: ShellStore.capturer-active;
+                                starting: !ShellStore.capturer-active && ShellStore.capturer-starting;
+                                icon-only: root.ultra-compact-topbar;
                                 y: (parent.height - self.height) / 2;
                                 clicked => { ShellStore.toggle-capturer(); }
                             }
@@ -705,63 +914,6 @@ export component AppWindow inherits Window {
 
                 Rectangle { height: 1px; background: Theme.border-hairline; }
 
-                // Global active-task progress bar (34px, shown only when task-busy)
-                if ShellStore.task-busy : Rectangle {
-                    height: 34px;
-                    background: Theme.soft-sky;
-                    HorizontalLayout {
-                        padding-left: 14px;
-                        padding-right: 14px;
-                        spacing: 10px;
-                        BgiIcon {
-                            name: IconName.zap;
-                            size: 13px;
-                            tint: Theme.text-sky;
-                            y: (parent.height - self.height) / 2;
-                        }
-                        Text {
-                            min-width: 0px;
-                            text: ShellStore.task-progress-detail != "" ? ShellStore.task-progress-detail : ((ShellStore.active-task-label != "" && ShellStore.active-task-label != "空闲") ? ShellStore.active-task-label : @tr("任务执行中…"));
-                            font-size: Theme.font-body;
-                            font-weight: 600;
-                            color: Theme.text-sky;
-                            vertical-alignment: center;
-                            overflow: elide;
-                            max-width: root.main-width * 0.36;
-                        }
-                        BgiProgressBar {
-                            horizontal-stretch: 1;
-                            min-width: 60px;
-                            ratio: ShellStore.task-progress-ratio;
-                            bar-height: 5px;
-                            bar-color: Theme.accent-sky;
-                            y: (parent.height - self.height) / 2;
-                        }
-                        BgiButton {
-                            label: @tr("查看日志");
-                            tooltip: @tr("打开运行日志");
-                            variant: ButtonVariant.subtle;
-                            compact: true;
-                            y: (parent.height - self.height) / 2;
-                            clicked => { root.active-tab = 9; }
-                        }
-                        BgiButton {
-                            label: ShellStore.emergency-stop-hotkey != "" ? @tr("急停（{}）", ShellStore.emergency-stop-hotkey) : @tr("急停");
-                            tooltip: @tr("立即停止当前任务");
-                            variant: ButtonVariant.danger;
-                            compact: true;
-                            y: (parent.height - self.height) / 2;
-                            clicked => { ShellStore.emergency-stop(); }
-                        }
-                    }
-                    Rectangle {
-                        y: parent.height - 1px;
-                        width: 100%;
-                        height: 1px;
-                        background: Theme.border-hairline;
-                    }
-                }
-
                 // Main Content Area
                 Rectangle {
                     vertical-stretch: 1;
@@ -781,8 +933,7 @@ export component AppWindow inherits Window {
                 open-tasks-tab => { root.active-tab = 2; }
                 open-groups-tab => { root.active-tab = 4; }
                 open-one-dragon-tab => {
-                    root.active-tab = 2;
-                    root.tasks-sub-tab = 1;
+                    root.active-tab = 4;
                 }
             }
 
@@ -794,84 +945,44 @@ export component AppWindow inherits Window {
                 toggle-auto-fishing-trigger(v) => { root.toggle-auto-fishing-trigger(v); }
             }
 
-            // 任务清单: 每日一条龙 (2, tasks-sub-tab=1) / 自由清单 (4) / 单项任务 (2, tasks-sub-tab!=1)
-            if root.active-tab == 4 || root.active-tab == 2 : VerticalLayout {
-                width: 100%;
-                height: 100%;
-                spacing: 0px;
-
-                HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 14px;
-                    padding-top: 10px;
-                    spacing: 8px;
-                    BgiSubTabBar {
-                        y: (parent.height - self.height) / 2;
-                        BgiSubTab {
-                            label: @tr("每日一条龙");
-                            active: root.active-tab == 2 && root.tasks-sub-tab == 1;
-                            clicked => {
-                                root.active-tab = 2;
-                                root.tasks-sub-tab = 1;
-                            }
-                        }
-                        BgiSubTab {
-                            label: @tr("自由清单");
-                            active: root.active-tab == 4;
-                            clicked => { root.active-tab = 4; }
-                        }
-                        BgiSubTab {
-                            label: @tr("单项任务");
-                            active: root.active-tab == 2 && root.tasks-sub-tab != 1;
-                            clicked => {
-                                root.active-tab = 2;
-                                if root.tasks-sub-tab == 1 {
-                                    root.tasks-sub-tab = 0;
-                                }
-                            }
-                        }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
+            // 任务清单（彻底融合一条龙与自由清单，独立页面，每组支持独立任务配置）
+            if root.active-tab == 4 : ScriptGroupPage {
+                width: 100%; height: 100%;
+                task-busy: ShellStore.task-busy;
+                open-logs-tab => { root.active-tab = 9; }
+                open-tasks-tab => {
+                    root.active-tab = 2;
+                    root.tasks-sub-tab = 0;
                 }
-
-                Rectangle {
-                    vertical-stretch: 1;
-                    min-height: 0px;
-                    background: transparent;
-
-                    if root.active-tab == 4 : ScriptGroupPage {
-                        width: 100%; height: 100%;
-                        task-busy: ShellStore.task-busy;
-                        open-resources-tab(t) => {
-                            if t == 0 {
-                                root.active-tab = 3;
-                            } else if t == 1 {
-                                root.active-tab = 6;
-                            } else {
-                                root.active-tab = 5;
-                            }
-                        }
-                    }
-
-                    if root.active-tab == 2 : TasksPage {
-                        width: 100%; height: 100%;
-                        sub-tab <=> root.tasks-sub-tab;
-                        task-busy: ShellStore.task-busy;
-                        salvage-validation-error: root.salvage-validation-error;
-                        salvage-can-execute: root.salvage-can-execute;
-                        domain-auto-salvage <=> root.domain-auto-salvage;
-                        fishing-dry-run <=> root.fishing-dry-run;
-                        macro-salvage-max-star <=> root.macro-salvage-max-star;
-                        last-salvage-summary: root.last-salvage-summary;
-                        start-fishing => { root.start-fishing(); }
-                        start-continuous-fishing => { root.start-continuous-fishing(); }
-                        toggle-fishing-dry-run(v) => { root.toggle-fishing-dry-run(v); }
-                        start-salvage-preview => { root.start-salvage-preview(); }
-                        start-salvage-execute => { root.start-salvage-execute(); }
-                        open-repo-tab => { root.active-tab = 3; }
-                        open-groups-tab => { root.active-tab = 4; }
+                open-resources-tab(t) => {
+                    if t == 0 {
+                        root.active-tab = 3;
+                    } else if t == 1 {
+                        root.active-tab = 6;
+                    } else {
+                        root.active-tab = 5;
                     }
                 }
+            }
+
+            // 独立任务（独立页面：可直接单次运行，也作为各任务清单默认继承的全局设置）
+            if root.active-tab == 2 : TasksPage {
+                width: 100%; height: 100%;
+                sub-tab <=> root.tasks-sub-tab;
+                task-busy: ShellStore.task-busy;
+                salvage-validation-error: root.salvage-validation-error;
+                salvage-can-execute: root.salvage-can-execute;
+                domain-auto-salvage <=> root.domain-auto-salvage;
+                fishing-dry-run <=> root.fishing-dry-run;
+                macro-salvage-max-star <=> root.macro-salvage-max-star;
+                last-salvage-summary: root.last-salvage-summary;
+                start-fishing => { root.start-fishing(); }
+                start-continuous-fishing => { root.start-continuous-fishing(); }
+                toggle-fishing-dry-run(v) => { root.toggle-fishing-dry-run(v); }
+                start-salvage-preview => { root.start-salvage-preview(); }
+                start-salvage-execute => { root.start-salvage-execute(); }
+                open-repo-tab => { root.active-tab = 3; }
+                open-groups-tab => { root.active-tab = 4; }
             }
 
             if root.active-tab == 3 || root.active-tab == 5 || root.active-tab == 6 : ResourcesPage {
@@ -916,37 +1027,6 @@ export component AppWindow inherits Window {
                 width: 100%;
                 height: 100%;
                 spacing: 0px;
-
-                HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 14px;
-                    padding-top: 10px;
-                    spacing: 8px;
-                    BgiSubTabBar {
-                        y: (parent.height - self.height) / 2;
-                        BgiSubTab {
-                            label: @tr("常用设置");
-                            active: root.active-tab == 10;
-                            clicked => { root.active-tab = 10; }
-                        }
-                        BgiSubTab {
-                            label: @tr("快捷键");
-                            active: root.active-tab == 8;
-                            clicked => { root.active-tab = 8; }
-                        }
-                        BgiSubTab {
-                            label: @tr("运行日志");
-                            active: root.active-tab == 9;
-                            clicked => { root.active-tab = 9; }
-                        }
-                        BgiSubTab {
-                            label: @tr("画面调试");
-                            active: root.active-tab == 7;
-                            clicked => { root.active-tab = 7; }
-                        }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                }
 
                 Rectangle {
                     vertical-stretch: 1;
@@ -1022,7 +1102,7 @@ export component AppWindow inherits Window {
                     width: 3px;
                     height: Math.max(0px, parent.height - 2px);
                     border-radius: 1.5px;
-                    background: ShellStore.toast-is-error ? Theme.accent-red : Theme.accent-sky;
+                    background: ShellStore.toast-is-error ? Theme.accent-red : Theme.accent-blue;
                 }
 
                 toast-row := HorizontalLayout {
@@ -1036,7 +1116,7 @@ export component AppWindow inherits Window {
                     BgiIcon {
                         name: ShellStore.toast-is-error ? IconName.alert : IconName.check;
                         size: 14px;
-                        tint: ShellStore.toast-is-error ? Theme.text-red : Theme.text-sky;
+                        tint: ShellStore.toast-is-error ? Theme.text-red : Theme.accent-primary-text;
                         y: (parent.height - self.height) / 2;
                     }
                     Text {

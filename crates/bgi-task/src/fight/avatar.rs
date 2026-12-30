@@ -102,6 +102,39 @@ impl CombatAvatarTable {
         self.by_name.contains_key(name)
     }
 
+    /// OCR 缺字/噪点字容错：仅当在所有已知标准角色名中唯一命中时返回对应标准名。
+    ///
+    /// - 优先匹配缺字场景（`text` 长度 >= 2 且为某个标准名的子串，例如 `"涅芙"` → `"伊涅芙"`）。
+    /// - 其次匹配多噪点字场景（`text` 包含某个长度 >= 2 的标准名，例如 `"一伊涅芙"` → `"伊涅芙"`）。
+    /// - 命中超过 1 个角色（存在歧义，例如 `"神里"`）时返回 `None`，绝不猜测。
+    pub fn unique_substring_match(&self, text: &str) -> Option<&str> {
+        if text.chars().count() < 2 {
+            return None;
+        }
+        let mut contained_in_name = self
+            .entries
+            .iter()
+            .filter(|cfg| cfg.name != "未知角色" && cfg.name.contains(text));
+        if let Some(first) = contained_in_name.next() {
+            if contained_in_name.next().is_none() {
+                return Some(first.name.as_str());
+            }
+            return None;
+        }
+
+        let mut name_in_text = self.entries.iter().filter(|cfg| {
+            cfg.name != "未知角色"
+                && cfg.name.chars().count() >= 2
+                && text.contains(cfg.name.as_str())
+        });
+        if let Some(first) = name_in_text.next()
+            && name_in_text.next().is_none()
+        {
+            return Some(first.name.as_str());
+        }
+        None
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -467,5 +500,20 @@ mod tests {
         let recorded = apply_e_cd_fallback("玛薇卡");
         assert!((recorded - 2.0).abs() < 0.1, "recorded={recorded}");
         clear_e_cd();
+    }
+
+    #[test]
+    fn unique_substring_match_handles_missing_and_extra_chars() {
+        let table = CombatAvatarTable::global();
+        // 缺字唯一命中
+        assert_eq!(table.unique_substring_match("涅芙"), Some("伊涅芙"));
+        assert_eq!(table.unique_substring_match("绫华"), Some("神里绫华"));
+        // 多噪点字唯一命中
+        assert_eq!(table.unique_substring_match("一伊涅芙"), Some("伊涅芙"));
+        // 歧义（神里绫华 / 神里绫人）必须拒绝
+        assert_eq!(table.unique_substring_match("神里"), None);
+        // 单字不做子串匹配
+        assert_eq!(table.unique_substring_match("伊"), None);
+        assert_eq!(table.unique_substring_match("琴"), None);
     }
 }

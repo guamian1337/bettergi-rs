@@ -25,7 +25,7 @@ export component AppModals inherits Rectangle {
             height: 30px;
             border-radius: Theme.radius-block;
             border-width: repo-uri-edit.has-focus ? 1.5px : 1px;
-            border-color: repo-uri-edit.has-focus ? Theme.accent-sky : Theme.border-strong;
+            border-color: repo-uri-edit.has-focus ? Theme.border-focus : Theme.border-subtle;
             background: Theme.bg-input;
             clip: true;
 
@@ -387,7 +387,7 @@ export component AppModals inherits Rectangle {
                                         height: 30px;
                                         border-radius: Theme.radius-block;
                                         border-width: field-edit.has-focus ? 1.5px : 1px;
-                                        border-color: field-edit.has-focus ? Theme.accent-sky : Theme.border-strong;
+                                        border-color: field-edit.has-focus ? Theme.border-focus : Theme.border-subtle;
                                         background: Theme.bg-input;
                                         clip: true;
 
@@ -467,28 +467,69 @@ export component AppModals inherits Rectangle {
 
     // Z-Order 4b: New / Rename / Duplicate ScriptGroup Modal
     if ModalStore.group-name-modal-open : BgiModal {
-        dialog-max-width: 420px;
+        dialog-max-width: 440px;
         a11y-label: ModalStore.group-name-modal-title;
         title: ModalStore.group-name-modal-title;
         show-close-button: true;
-        dismissed => { ModalStore.group-name-modal-open = false; ModalStore.group-name-modal-draft = ""; }
+        dismissed => {
+            ModalStore.group-name-modal-open = false;
+            ModalStore.group-name-modal-draft = "";
+            ModalStore.group-name-modal-template = 0;
+        }
 
         Text {
             text: ModalStore.group-name-modal-mode == "rename"
-                ? @tr("输入新的清单名称，清单内的项目与顺序将完整保留。")
+                ? @tr("输入新的清单名称，清单内的步骤顺序与独立任务配置将完整保留。")
                 : (ModalStore.group-name-modal-mode == "duplicate"
-                    ? @tr("将复制当前清单的全部项目与参数，请为新清单命名。")
-                    : @tr("为新的自由清单命名，创建后即可添加路线、脚本或内置日常。"));
+                    ? @tr("将复制当前清单的全部步骤与独立任务设置，请为新清单命名。")
+                    : @tr("每个任务清单都可自由编排内置日常、采集路线、脚本与子清单，并支持独立任务配置。"));
             font-size: Theme.font-body;
             color: Theme.text-secondary;
             wrap: word-wrap;
+        }
+
+        if ModalStore.group-name-modal-mode == "create" : VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: @tr("初始模板");
+                    font-size: Theme.font-ui;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+                BgiSubTabBar {
+                    BgiSubTab {
+                        label: @tr("空白清单");
+                        active: ModalStore.group-name-modal-template == 0;
+                        clicked => { ModalStore.group-name-modal-template = 0; }
+                    }
+                    BgiSubTab {
+                        label: @tr("每日一条龙模板");
+                        active: ModalStore.group-name-modal-template == 1;
+                        clicked => {
+                            ModalStore.group-name-modal-template = 1;
+                            if ModalStore.group-name-modal-draft == "" {
+                                ModalStore.group-name-modal-draft = "每日一条龙";
+                            }
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if ModalStore.group-name-modal-template == 1 : Text {
+                text: @tr("预置领取邮件、合成浓缩树脂、探索派遣、秘境、地脉、领取每日奖励与尘歌壶等常用步骤。");
+                font-size: Theme.font-caption;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
         }
 
         Rectangle {
             height: 30px;
             border-radius: Theme.radius-block;
             border-width: group-name-edit.has-focus ? 1.5px : 1px;
-            border-color: group-name-edit.has-focus ? Theme.accent-sky : Theme.border-strong;
+            border-color: group-name-edit.has-focus ? Theme.border-focus : Theme.border-subtle;
             background: Theme.bg-input;
             clip: true;
 
@@ -498,7 +539,7 @@ export component AppModals inherits Rectangle {
                 width: parent.width + 2px;
                 height: parent.height + 2px;
                 text <=> ModalStore.group-name-modal-draft;
-                placeholder-text: @tr("输入自由清单名称…");
+                placeholder-text: @tr("输入任务清单名称…");
                 init => { self.focus(); }
                 accepted(v) => {
                     if v != "" {
@@ -517,7 +558,11 @@ export component AppModals inherits Rectangle {
                 label: @tr("取消");
                 variant: ButtonVariant.subtle;
                 compact: true;
-                clicked => { ModalStore.group-name-modal-open = false; ModalStore.group-name-modal-draft = ""; }
+                clicked => {
+                    ModalStore.group-name-modal-open = false;
+                    ModalStore.group-name-modal-draft = "";
+                    ModalStore.group-name-modal-template = 0;
+                }
             }
             BgiButton {
                 label: ModalStore.group-name-modal-mode == "rename" ? @tr("重命名") :

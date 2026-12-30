@@ -29,9 +29,9 @@ use slint::{Color, SharedString};
 use crate::LogItem;
 
 pub(crate) use lists::{
-    split_relative_pathing_folder_and_name, strip_pathing_root, sync_js_scripts_to_window,
-    sync_paths_to_window, sync_script_groups_to_window, JsFilterKey, PathsFilterKey,
-    ScriptGroupsKey,
+    split_relative_pathing_folder_and_name, strip_pathing_root, sync_group_task_overrides_to_store,
+    sync_js_scripts_to_window, sync_paths_to_window, sync_script_groups_to_window, JsFilterKey,
+    PathsFilterKey, ScriptGroupsKey,
 };
 pub(crate) use logs::{sync_logs_to_window, LogFilterKey, LogsFilterKey};
 pub(crate) use repo_model::{
@@ -381,6 +381,44 @@ pub(super) fn compute_task_progress(snap: &UiSnapshot) -> (f32, String) {
         }
         TaskState::Idle | TaskState::Previewing | TaskState::Error(_) => (0.0, String::new()),
         other => (0.0, format_task_label_inner(other)),
+    }
+}
+
+pub(super) fn format_topbar_run_badge(snap: &UiSnapshot) -> String {
+    if let Some(prog) = &snap.script_group_progress {
+        if prog.project_total > 0 {
+            return format!("运行中 · {}/{}", prog.project_index, prog.project_total);
+        }
+        return "运行中".to_string();
+    }
+    match &snap.task_state {
+        TaskState::Pathing {
+            current_index,
+            total_points,
+            ..
+        }
+        | TaskState::Stopping {
+            current_index,
+            total_points,
+            ..
+        } if *total_points > 0 => format!("运行中 · {current_index}/{total_points}"),
+        _ => "运行中".to_string(),
+    }
+}
+
+pub(super) fn format_current_step_progress(snap: &UiSnapshot) -> String {
+    match &snap.task_state {
+        TaskState::Pathing {
+            current_index,
+            total_points,
+            ..
+        }
+        | TaskState::Stopping {
+            current_index,
+            total_points,
+            ..
+        } if *total_points > 0 => format!("{current_index}/{total_points}"),
+        _ => String::new(),
     }
 }
 

@@ -64,7 +64,35 @@ export global ScriptGroupStore {
     in-out property <[ScriptGroupItem]> script-groups: [];
     in-out property <[string]> group-names: [];
     in-out property <string> selected-group-name: "";
+    in-out property <int> group-detail-view: 0; // 0=执行步骤, 1=本组独立任务设置
     in-out property <bool> selected-group-notify: false;
+    in-out property <bool> selected-group-use-custom-tasks: false;
+    in-out property <string> selected-group-guild-country: "蒙德";
+    in-out property <int> group-domain-idx: 0;
+    in-out property <string> group-domain-rounds: "0";
+    in-out property <string> group-domain-party-name: "";
+    in-out property <bool> group-domain-prefer-condensed: true;
+    in-out property <bool> group-domain-use-transient: false;
+    in-out property <bool> group-domain-use-fragile: false;
+    in-out property <bool> group-domain-auto-salvage: false;
+    in-out property <string> group-boss-country: "蒙德";
+    in-out property <string> group-boss-name: "急冻树";
+    in-out property <string> group-boss-rounds: "2";
+    in-out property <bool> group-boss-return-statue: false;
+    in-out property <string> group-stygian-rounds: "3";
+    in-out property <bool> group-stygian-prefer-condensed: true;
+    in-out property <string> group-leyline-country: "蒙德";
+    in-out property <string> group-leyline-type: "启示之花";
+    in-out property <string> group-leyline-count: "4";
+    in-out property <bool> group-leyline-prefer-condensed: true;
+    in-out property <int> group-fight-strategy-idx: 0;
+    in-out property <string> group-fight-team-names: "";
+    in-out property <string> group-fight-timeout-secs: "120";
+    in-out property <string> group-fight-guardian-slot: "0";
+    in-out property <bool> group-fight-finish-detect: true;
+    in-out property <bool> group-fight-fast-check: false;
+    in-out property <bool> group-fight-kazuha-pickup: true;
+    in-out property <bool> group-fight-pick-drops: true;
     in-out property <[GroupProjectItem]> selected-group-projects: [];
     in-out property <string> script-group-progress-text: "";
     in-out property <bool> script-group-running: false;
@@ -80,6 +108,9 @@ export global ScriptGroupStore {
     callback start-group(string, int);
     callback stop-group();
     callback set-group-notify(string, bool);
+    callback set-group-use-custom-tasks(bool);
+    callback save-group-task-overrides();
+    callback copy-global-tasks-to-group();
     callback toggle-project(string, int, bool);
     callback set-all-projects-enabled(string, bool);
     callback move-project(string, int, int);
@@ -368,9 +399,10 @@ export global ModalStore {
     // New / Rename / Duplicate ScriptGroup Modal
     in-out property <bool> group-name-modal-open: false;
     in property <string> group-name-modal-mode: "create"; // "create" | "rename" | "duplicate"
-    in property <string> group-name-modal-title: "新建自由清单";
+    in property <string> group-name-modal-title: "新建任务清单";
     in property <string> group-name-modal-target: "";
     in-out property <string> group-name-modal-draft: "";
+    in-out property <int> group-name-modal-template: 0; // 0=空白清单, 1=每日一条龙模板
     callback submit-group-name-modal(string, string, string); // (mode, target, new-name)
 
     // Unsubscribe Confirm Modal (with persistent delete-local checkbox)
@@ -431,6 +463,8 @@ export global ShellStore {
     in property <bool> task-busy: false;
     in property <float> task-progress-ratio: -1.0;
     in property <string> task-progress-detail: "";
+    in property <string> topbar-run-badge-text: "";
+    in property <string> current-step-progress-text: "";
     in property <string> emergency-stop-hotkey: "";
     in property <bool> any-hotkey-capturing: false;
     in property <bool> raw-input-active: false;

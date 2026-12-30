@@ -246,8 +246,11 @@ pub(super) fn handle_capture_tick(
         active_pathing: active_pathing.is_some(),
         lease_publish_hub: lease_summary.publish_to_hub,
     });
+    // 防止 30fps 录制（capture_interval=33ms）与 50ms trigger_interval 错相导致跳过整拍变成 66~108ms 抖动：
+    // 门限预留半个抓取周期（至少 6ms），确保每一帧到达稳定落在 33~55ms 均匀节拍上。
+    let gate_slack = (capture_interval / 2).max(Duration::from_millis(6));
     let trigger_gate = trigger_interval
-        .saturating_sub(Duration::from_millis(6))
+        .saturating_sub(gate_slack)
         .max(Duration::from_millis(1));
     let trigger_due = (snapshot.triggers_active || snapshot.config.skill_cd.enabled)
         && (snapshot.capturer_active || snapshot.task_state.is_task_active())

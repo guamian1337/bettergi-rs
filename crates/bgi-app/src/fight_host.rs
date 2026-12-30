@@ -19,7 +19,7 @@ use bgi_cv::{
     hsv_white_mask_view, rgb_in_range_connected_rects_4_view,
 };
 use bgi_pathing::PathingHost;
-use bgi_task::fight::engine::{FightOutcome, FightParam, execute_once, run};
+use bgi_task::fight::engine::{FightOutcome, FightParam, execute_once, run, script_needs_team};
 use bgi_task::fight::finish::FinishDetectConfig;
 use bgi_task::fight::io::{ESkillReadiness, FightIo, FightLogLevel, SkillCdState, TeamRecognition};
 use bgi_task::fight::json_strategy::{
@@ -1130,31 +1130,67 @@ pub(crate) fn run_fight_action(
     host: &mut CorePathingHost,
     params: Option<&str>,
 ) -> Result<(), String> {
-    let cfg = crate::config_store::load_config(&crate::config_store::config_path())
-        .map(|core| core.auto_fight)
-        .unwrap_or_default();
+    let cfg = host.fight_config_override.clone().unwrap_or_else(|| {
+        crate::config_store::load_config(&crate::config_store::config_path())
+            .map(|core| core.auto_fight)
+            .unwrap_or_default()
+    });
     run_fight_with_config(host, &cfg, params)
 }
 
 /// combat_script 动作入口（`CombatScriptExecutor.ExecuteAsync`）：单遍执行。
-/// 战斗脚本要求完整队伍身份；识别失败时直接返回错误，不降级为空队伍。
+/// 纯键鼠/等待宏直接执行，不触发队伍识图；涉及命名角色或技能时才识别队伍。
+/// 对齐 C# `CombatScriptExecutor`：队伍部分槽位未识别或识图失败时不中断外层寻路，
+/// 保留已识别槽位的真实编号继续执行，未命中角色由 `execute_once` 告警跳过。
 pub(crate) fn run_combat_script_action(
     host: &mut CorePathingHost,
     script: &str,
     default_avatar: Option<&str>,
 ) -> Result<(), String> {
-    let _combat_mask_guard = crate::combat_vision::CombatMaskGuard;
     let parsed = parse_context(script, false, default_avatar)?;
     if parsed.commands.is_empty() {
         return Ok(());
     }
-    prepare_combat_vision(host)?;
-    let recognition = recognize_team_with_retry(host)?;
-    if !recognition.identities_complete {
-        return Err("战斗脚本队伍身份不完整，已停止执行".to_string());
+    if !script_needs_team(&parsed) {
+        return execute_once(host, &parsed, None);
     }
-    let mut team = avatars_from_team(&recognition);
-    execute_once(host, &parsed, Some(&mut team.as_mut_slice()))
+    let _combat_mask_guard = crate::combat_vision::CombatMaskGuard;
+    prepare_combat_vision(host)?;
+    match recognize_team_with_retry(host) {
+        Ok(recognition) => {
+            if !recognition.identities_complete {
+                let unknown_slots: Vec<String> = recognition
+                    .slots
+                    .iter()
+                    .filter(|slot| slot.name.is_none())
+                    .map(|slot| slot.position.to_string())
+                    .collect();
+                FightIo::log(
+                    host,
+                    FightLogLevel::Warn,
+                    format!(
+                        "[combat_script] 队伍身份不完整（未知槽位: [{}]），将按已识别槽位继续执行",
+                        unknown_slots.join(", ")
+                    ),
+                );
+            }
+            let mut team = avatars_from_team(&recognition);
+            execute_once(host, &parsed, Some(&mut team.as_mut_slice()))
+        }
+        Err(error) => {
+            if FightIo::is_cancelled(host) {
+                return Err(error);
+            }
+            FightIo::log(
+                host,
+                FightLogLevel::Warn,
+                format!(
+                    "[combat_script] 队伍识别失败（{error}），跳过命名角色并仅执行无前缀命令"
+                ),
+            );
+            execute_once(host, &parsed, None)
+        }
+    }
 }
 
 #[cfg(test)]

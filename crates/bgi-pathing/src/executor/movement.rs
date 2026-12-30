@@ -4,7 +4,7 @@ use bgi_control::LogLevel;
 
 use crate::planner::{
     PlannedWaypoint, StuckMonitor, distance_2d, signed_angle_diff_deg, target_orientation_deg,
-    turn_mouse_dx,
+    turn_mouse_dx_calibrated,
 };
 
 use super::{
@@ -38,10 +38,11 @@ impl PathExecutor {
     ) -> Result<(), String> {
         let dpi = host.dpi_scale();
         let started = Instant::now();
-        let mut last_diff = None;
+        let mut last_diff: Option<f32> = None;
         let mut total_dx: i32 = 0;
         let mut tries = 0usize;
         let mut misses = 0usize;
+        let mut damping = 0.82f32;
         let max_misses = max_tries.saturating_mul(4).max(16);
         let mut recent_steps: Vec<String> = Vec::new();
         while tries < max_tries {
@@ -59,6 +60,12 @@ impl PathExecutor {
             misses = 0;
             tries += 1;
             let diff = signed_angle_diff_deg(obs.camera_angle, target_angle);
+            if let Some(prev) = last_diff
+                && prev * diff < 0.0
+            {
+                // 检测到过冲反向：立即收紧本轮阻尼防震荡。
+                damping = (damping * 0.65).max(0.35);
+            }
             last_diff = Some(diff);
             if diff.abs() < max_diff {
                 host.on_log(
@@ -72,7 +79,7 @@ impl PathExecutor {
                 );
                 return Ok(());
             }
-            let dx = turn_mouse_dx(diff, dpi);
+            let dx = turn_mouse_dx_calibrated(diff, dpi, host.camera_deg_per_px(), damping);
             if recent_steps.len() >= 12 {
                 recent_steps.remove(0);
             }
@@ -84,7 +91,9 @@ impl PathExecutor {
                 total_dx = total_dx.saturating_add(dx);
                 host.mouse_move_rel(dx, 0);
             }
-            host.sleep_ms(50);
+            // capture_minimap_for_turn 内部自带 ActionSettle::CameraTurn (45ms) 因果等待屏障；
+            // 此处仅做短暂停顿，避免 50ms 硬睡 + 额外等下一帧导致每步浪费 15~25ms。
+            host.sleep_ms(20);
         }
         host.on_log(
             LogLevel::Debug,
@@ -119,8 +128,14 @@ impl PathExecutor {
         let idx1 = item.index + 1;
         let mut initial_opt = None;
         for attempt in 1..=6 {
-            let obs = Self::locate_minimap_retry(host, None, 2)?
-                .ok_or_else(|| format!("[{idx1}/{total}] 小地图初始定位失败"))?;
+            let Some(obs) = Self::locate_minimap_retry(host, None, 5)? else {
+                if attempt == 6 {
+                    break;
+                }
+                host.reset_minimap_prev_pos();
+                host.sleep_ms(120);
+                continue;
+            };
             let d = distance_2d(obs.game_x as f64, obs.game_y as f64, wp.x, wp.y);
             if d <= 250.0 || attempt == 6 {
                 initial_opt = Some(obs);
@@ -149,7 +164,7 @@ impl PathExecutor {
                 initial.game_x, initial.game_y, wp.x, wp.y, wp.move_mode, initial.camera_angle
             ),
         );
-        if let Err(err) = Self::wait_until_rotated_to(host, init_angle, 5.0, 30) {
+        if let Err(err) = Self::wait_until_rotated_to(host, init_angle, 5.0, 50) {
             if host.is_cancelled() || err == "已取消" {
                 return Err(err);
             }
@@ -326,7 +341,8 @@ impl PathExecutor {
             if diff.abs() > 38.0 {
                 need_stationary_turn = Some((5.0, 20, "大偏角"));
             } else {
-                let dx = turn_mouse_dx(diff, dpi);
+                // 跑图中平滑纠偏使用较保守阻尼 (0.55)，既能单帧收敛偏角防持续 >5° 触发原地罚站，又避免视角急抖。
+                let dx = turn_mouse_dx_calibrated(diff, dpi, host.camera_deg_per_px(), 0.55);
                 if dx != 0 {
                     host.mouse_move_rel(dx, 0);
                 }
@@ -568,6 +584,10 @@ impl PathExecutor {
                 // C# WaitUntilRotatedTo 失败会先清异常界面再试一次，最终不报错；
                 // 对齐为：旋转失败不阻断精确接近，继续小碎步。
                 if let Err(err) = Self::wait_until_rotated_to(host, target_angle, 4.0, 12) {
+                    if host.is_cancelled() || err == "已取消" {
+                        host.key_up(VK_W);
+                        return Err(err);
+                    }
                     host.on_log(
                         LogLevel::Debug,
                         format!("MoveCloseTo: 转向未完成，继续小碎步接近: {err}"),

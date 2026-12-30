@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// 自动战斗完整配置（对齐 C# `AutoFightConfig` / `FightFinishDetectConfig`）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoFightConfig {
     /// 战斗策略文件名（留空则按队伍自动选择）
@@ -115,7 +115,7 @@ pub struct DomainCatalogEntry {
 }
 
 /// 自动秘境配置（对齐 C# `AutoDomainConfig` / `AutoDomainParam`）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoDomainConfig {
     pub domain_name: String,
@@ -171,7 +171,7 @@ impl Default for AutoDomainConfig {
 }
 
 /// 自动地脉花配置（对齐 C# `AutoLeyLineOutcropConfig`）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoLeyLineConfig {
     pub country: String,
@@ -213,7 +213,7 @@ impl Default for AutoMusicGameConfig {
 }
 
 /// 自动首领讨伐配置（对齐 C# `AutoBossConfig`）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoBossConfig {
     pub country: String,
@@ -238,7 +238,7 @@ impl Default for AutoBossConfig {
 }
 
 /// 幽境危战配置（对齐 C# `AutoStygianOnslaughtConfig`）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoStygianConfig {
     pub strategy: String,
@@ -287,6 +287,43 @@ impl Default for GenshinStartConfig {
             install_path: String::new(),
             start_args: String::new(),
             auto_disable_hdr: false,
+        }
+    }
+}
+
+/// 任务组级独立任务配置覆写（一条龙与自由清单彻底融合后的组内独立参数）。
+///
+/// - `use_custom_tasks == false`：该组内所有独立任务步骤继承「独立任务」页的全局设置；
+/// - `use_custom_tasks == true`：该组执行内置独立任务时优先使用本组覆写配置（缺省项仍回退全局）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GroupTaskOverrides {
+    /// 是否启用本组独立任务设置（false = 跟随全局，true = 使用本组独立设置）
+    pub use_custom_tasks: bool,
+    /// 冒险家协会/合成台所属国家（用于合成浓缩树脂、探索派遣、领取每日奖励；留空则默认「蒙德」）
+    pub guild_country: String,
+    /// 本组独立的自动秘境设置
+    pub auto_domain: Option<AutoDomainConfig>,
+    /// 本组独立的自动首领讨伐设置
+    pub auto_boss: Option<AutoBossConfig>,
+    /// 本组独立的幽境危战设置
+    pub auto_stygian: Option<AutoStygianConfig>,
+    /// 本组独立的自动地脉花设置
+    pub auto_ley_line: Option<AutoLeyLineConfig>,
+    /// 本组独立的自动战斗设置
+    pub auto_fight: Option<AutoFightConfig>,
+}
+
+impl Default for GroupTaskOverrides {
+    fn default() -> Self {
+        Self {
+            use_custom_tasks: false,
+            guild_country: "蒙德".to_string(),
+            auto_domain: None,
+            auto_boss: None,
+            auto_stygian: None,
+            auto_ley_line: None,
+            auto_fight: None,
         }
     }
 }

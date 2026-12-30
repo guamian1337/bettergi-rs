@@ -46,6 +46,9 @@ pub(crate) struct TriggerRuntime {
     auto_pick_gate: AutoPickPromptGate,
     auto_pick_vk: u16,
     last_pick_log: Option<(String, u64)>,
+    last_serviced_item: Option<(String, Instant)>,
+    consecutive_same_item_picks: u32,
+    auto_pick_backoff_until: Option<Instant>,
     standalone_auto_pick: bool,
     auto_skip: bool,
     auto_eat: bool,
@@ -75,6 +78,9 @@ impl TriggerRuntime {
             auto_pick_gate: AutoPickPromptGate::default(),
             auto_pick_vk: 0x46, // VK_F
             last_pick_log: None,
+            last_serviced_item: None,
+            consecutive_same_item_picks: 0,
+            auto_pick_backoff_until: None,
             standalone_auto_pick: false,
             auto_skip,
             auto_eat,
@@ -182,6 +188,9 @@ impl TriggerRuntime {
         self.pending_auto_pick = false;
         self.force_auto_pick = false;
         self.last_pick_log = None;
+        self.last_serviced_item = None;
+        self.consecutive_same_item_picks = 0;
+        self.auto_pick_backoff_until = None;
     }
 
     /// 对齐 C# `AutoPickTrigger.ShouldLogPick`：同一物品名 5 帧内只在 Info 日志输出一次，允许继续补按。
@@ -280,11 +289,17 @@ impl TriggerRuntime {
         let Some(config) = &self.auto_pick_config else {
             return 0;
         };
+        let now = Instant::now();
+        if self
+            .auto_pick_backoff_until
+            .is_some_and(|until| now < until)
+        {
+            return 0;
+        }
         let mut matched_item: Option<String> = None;
         let accepted = if force {
             true
         } else {
-            let now = Instant::now();
             let mut hit_text = None;
             for hit in hits {
                 let candidate_text = hit.text.clone();
@@ -311,13 +326,43 @@ impl TriggerRuntime {
         if !accepted {
             return 0;
         }
+        let item_label = if force {
+            "强制交互".to_string()
+        } else {
+            matched_item.unwrap_or_default()
+        };
+        // 同物品防双砸与圣遗物满仓退避：
+        // 1. 同一物品在 85ms 内（游戏淡出 1~2 帧尚未完成）不重复砸 F，避免忽快忽慢的抽搐连击；
+        // 2. 同一物品连续按 F 达到 5 次仍未消失（典型如圣遗物背包空间不足），退避 1.5s 防止持续弹窗卡死开图。
+        if !force
+            && let Some((prev_item, prev_at)) = &self.last_serviced_item
+            && prev_item == &item_label
+        {
+            let since_last = now.saturating_duration_since(*prev_at);
+            if since_last < Duration::from_millis(85) {
+                return 0;
+            }
+            if since_last <= Duration::from_secs(2) && self.consecutive_same_item_picks >= 5 {
+                self.auto_pick_backoff_until = Some(now + Duration::from_millis(1500));
+                self.consecutive_same_item_picks = 0;
+                core.emit_log(
+                    LogLevel::Warn,
+                    "AutoPick",
+                    format!(
+                        "自动拾取：连续多次拾取「{item_label}」未消失（疑似圣遗物背包空间不足或交互受阻），退避 1.5s 避免持续弹窗"
+                    ),
+                );
+                return 0;
+            }
+        }
         let Ok(Some(_pause)) = self.dispatcher.pauses().try_pause() else {
             return 0;
         };
+        // 按键按住时长由 40ms 优化为 20ms，降低对 core 事件循环的阻塞抖动（原神 30/60fps 稳定触发）。
         if bgi_input::key_tap_checked_if(
             context.hwnd,
             self.auto_pick_vk,
-            40,
+            20,
             context.frame_size,
             || {
                 let valid_now = active_task_id == Some(context.task_id)
@@ -337,11 +382,17 @@ impl TriggerRuntime {
             return 0;
         }
         self.auto_pick_gate.mark_serviced(context.prompt.identity);
-        let item_label = if force {
-            "强制交互".to_string()
-        } else {
-            matched_item.unwrap_or_default()
-        };
+        if !force {
+            let same_within_window = self.last_serviced_item.as_ref().is_some_and(|(prev, at)| {
+                prev == &item_label && now.saturating_duration_since(*at) <= Duration::from_secs(2)
+            });
+            if same_within_window {
+                self.consecutive_same_item_picks = self.consecutive_same_item_picks.saturating_add(1);
+            } else {
+                self.consecutive_same_item_picks = 1;
+            }
+            self.last_serviced_item = Some((item_label.clone(), now));
+        }
         let level = if self.should_log_pick(&item_label, context.frame_id) {
             LogLevel::Info
         } else {
@@ -506,7 +557,8 @@ impl TriggerRuntime {
         if self.replay.is_some() {
             return Err("请先停止回放再开始录制".into());
         }
-        let recorder = FrameRecorder::create(path).map_err(|e| e.to_string())?;
+        let target = resolve_replay_target(path.as_ref());
+        let recorder = FrameRecorder::create(target).map_err(|e| e.to_string())?;
         let output_path = recorder.path().to_path_buf();
         self.recorder = Some(recorder);
         self.last_recorded_at = None;
@@ -569,7 +621,8 @@ impl TriggerRuntime {
         if self.recorder.is_some() {
             return Err("请先停止录制再开始回放".into());
         }
-        let replay = FrameReplay::open(path).map_err(|e| e.to_string())?;
+        let target = resolve_replay_target(path.as_ref());
+        let replay = FrameReplay::open(target).map_err(|e| e.to_string())?;
         let resolved = replay.path().to_path_buf();
         self.replay = Some(replay);
         Ok(resolved)
@@ -1359,5 +1412,38 @@ mod tests {
         assert!(!runtime.should_log_pick("日落果", 15));
         assert!(runtime.should_log_pick("日落果", 20));
         assert!(runtime.should_log_pick("树莓", 21));
+    }
+
+    #[test]
+    fn resolve_replay_target_uses_user_log_replay_and_anchors_relative_paths() {
+        assert_eq!(
+            resolve_replay_target(Path::new("")),
+            crate::logging::replay_dir_path()
+        );
+        assert_eq!(
+            resolve_replay_target(Path::new("   ")),
+            crate::logging::replay_dir_path()
+        );
+        assert_eq!(
+            resolve_replay_target(Path::new("custom/test.mp4")),
+            crate::config_store::app_root().join("custom/test.mp4")
+        );
+        let abs = std::env::temp_dir().join("clip.mp4");
+        assert_eq!(resolve_replay_target(&abs), abs);
+    }
+}
+
+/// 统一录制/回放目标路径：留空落到 `User/log/replay`，相对路径锚定到 `app_root`，不受命令行 CWD 影响。
+fn resolve_replay_target(path: &Path) -> std::path::PathBuf {
+    let trimmed = path.to_string_lossy();
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return crate::logging::replay_dir_path();
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        crate::config_store::app_root().join(p)
     }
 }

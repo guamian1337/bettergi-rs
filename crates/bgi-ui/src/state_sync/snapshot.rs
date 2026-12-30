@@ -15,9 +15,10 @@ use crate::{
     TasksStore, TriggersStore, UiState,
 };
 use super::{
-    compute_task_progress, format_compact_timestamp, format_js_display_and_desc,
-    format_mask_overlay_status, format_repo_display_name, format_repo_version,
-    format_status_summary, format_task_label, hotkey_action_id, hydrate_config_drafts,
+    compute_task_progress, format_compact_timestamp, format_current_step_progress,
+    format_js_display_and_desc, format_mask_overlay_status, format_repo_display_name,
+    format_repo_version, format_status_summary, format_task_label, format_topbar_run_badge,
+    hotkey_action_id, hydrate_config_drafts,
     lists::{format_skipped_actions, split_relative_pathing_folder_and_name, strip_pathing_root},
     matches_all_tokens, path_parent_dir, sync_js_scripts_to_window, sync_paths_to_window,
     sync_repo_entries_to_window, sync_script_groups_to_window, ProjectKind, BUILTIN_DAILY_ITEMS,
@@ -293,10 +294,12 @@ fn apply_task_state_and_report_snapshot(
 ) {
     set_str_if_changed!(w.global::<ShellStore>(), get_active_task_label, set_active_task_label, format_task_label(snap));
 
-    // Task progress ratio & detail
+    // Task progress ratio & detail (distinguish whole-group step index vs active single-step progress)
     let (progress_ratio, progress_detail) = compute_task_progress(snap);
     set_if_changed!(w.global::<ShellStore>(), get_task_progress_ratio, set_task_progress_ratio, progress_ratio);
     set_str_if_changed!(w.global::<ShellStore>(), get_task_progress_detail, set_task_progress_detail, progress_detail);
+    set_str_if_changed!(w.global::<ShellStore>(), get_topbar_run_badge_text, set_topbar_run_badge_text, format_topbar_run_badge(snap));
+    set_str_if_changed!(w.global::<ShellStore>(), get_current_step_progress_text, set_current_step_progress_text, format_current_step_progress(snap));
 
     if let Some(salv) = &snap.last_salvage_preview_report {
         let failure_suffix = salv
@@ -1242,6 +1245,27 @@ mod tests {
         let (ratio, detail) = compute_task_progress(&snap);
         assert!((ratio - 0.25).abs() < 1e-6);
         assert_eq!(detail, "璃月路线（2/8）");
+        assert_eq!(format_topbar_run_badge(&snap), "运行中 · 2/8");
+        assert_eq!(format_current_step_progress(&snap), "2/8");
+
+        // 清单运行中同时执行路线：顶栏显示整组步数，行内显示单任务点位进度，互不混淆
+        snap.script_group_progress = Some(ScriptGroupProgress {
+            group_name: "默认日常".to_string(),
+            project_name: "01-松珀香".to_string(),
+            project_index: 4,
+            project_total: 5,
+            run_num: 1,
+        });
+        assert_eq!(format_topbar_run_badge(&snap), "运行中 · 4/5");
+        assert_eq!(format_current_step_progress(&snap), "2/8");
+
+        // 清单运行中执行无点位内置日常：顶栏显示整组步数，行内为空（UI 回退显示「执行中」）
+        snap.task_state = TaskState::Fighting {
+            task_id: 3,
+            task_name: "自动秘境".to_string(),
+        };
+        assert_eq!(format_topbar_run_badge(&snap), "运行中 · 4/5");
+        assert_eq!(format_current_step_progress(&snap), "");
 
         // script_group_progress 中 project_total == 0 安全保护（1-based）
         snap.script_group_progress = Some(ScriptGroupProgress {
