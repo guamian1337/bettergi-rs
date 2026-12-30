@@ -46,8 +46,6 @@ fn evict_drawer_coord(width: u32, height: u32, display_name: &str) {
     let _ = (width, height, display_name);
 }
 
-use std::sync::atomic::{AtomicU32, Ordering};
-
 use crate::planner::{
     CountryAnchor, DragGainTracker, compute_bigmap_drag_to_target_avoiding_icons_affine,
     distance_2d, estimate_bigmap_zoom_level, evaluate_country_switch, is_bigmap_click_in_safe_zone,
@@ -57,44 +55,9 @@ use crate::planner::{
 };
 
 use super::{
-    BIGMAP_CLICK_MAX_ZOOM, BIGMAP_CLICK_TARGET_ZOOM, BIGMAP_MAX_WHEEL_BATCH,
-    BIGMAP_ZOOM_OUT_TARGET_ZOOM, BIGMAP_ZOOM_PER_NOTCH, BigMapObservation, PathingHost, VK_ESCAPE,
-    VK_F, VK_M,
+    BIGMAP_CLICK_MAX_ZOOM, BIGMAP_CLICK_TARGET_ZOOM, BIGMAP_ZOOM_OUT_TARGET_ZOOM,
+    BigMapObservation, PathingHost, VK_ESCAPE, VK_F, VK_M,
 };
-
-/// 单批滚轮缩放最大格数（对齐 GeminiTeleport，避免一次 +34 格直接从 6.0 砸穿到 1.0）。
-const MAX_WHEEL_NOTCHES_SINGLE_SHOT: i32 = 10;
-/// 滚轮每格缩放步距在线校准值（初值 0.085，范围 [0.02, 0.25]）。
-static WHEEL_ZOOM_PER_NOTCH_BITS: AtomicU32 = AtomicU32::new(0.085f32.to_bits());
-
-fn wheel_zoom_per_notch() -> f32 {
-    f32::from_bits(WHEEL_ZOOM_PER_NOTCH_BITS.load(Ordering::Relaxed)).clamp(0.02, 0.25)
-}
-
-fn next_wheel_zoom_per_notch(
-    cur: f32,
-    cur_zoom: f32,
-    after_zoom: f32,
-    target_zoom: f32,
-    notches: i32,
-) -> Option<f32> {
-    let actual_delta = after_zoom - cur_zoom;
-    let count = notches.unsigned_abs() as f32;
-    if count < 1.0 || actual_delta * (target_zoom - cur_zoom) <= 0.0 || actual_delta.abs() < 0.03 {
-        return None;
-    }
-    let measured = (actual_delta.abs() / count).clamp(0.02, 0.25);
-    let rel_diff = (measured - cur).abs() / cur.max(0.02);
-    let alpha = if rel_diff > 0.25 { 0.7 } else { 0.3 };
-    Some((cur * (1.0 - alpha) + measured * alpha).clamp(0.02, 0.25))
-}
-
-fn observe_wheel_zoom_per_notch(cur_zoom: f32, after_zoom: f32, target_zoom: f32, notches: i32) {
-    let cur = wheel_zoom_per_notch();
-    if let Some(next) = next_wheel_zoom_per_notch(cur, cur_zoom, after_zoom, target_zoom, notches) {
-        WHEEL_ZOOM_PER_NOTCH_BITS.store(next.to_bits(), Ordering::Relaxed);
-    }
-}
 
 // 对齐 GeminiTeleport 的拖拽与停稳参数（1080p 基准）；
 // 有了按住左键等停稳 + 余弦减速后，放宽步长至 75px 将长拖压回 ~16 步（省 ~100-130ms）。
@@ -647,9 +610,9 @@ impl TpTask {
                     } else {
                         host.set_minimap_prev_pos(arrive_x as f32, arrive_y as f32);
                     }
-                    // 对齐 C# HandleTeleportWaypoint 的 Delay(500)：小地图刚出现时游戏往往仍处于
-                    // 落地淡入/视角锁定尾声，留足 500ms 缓冲可减少后续按 M 被吞或转头输入积压过冲。
-                    host.sleep_ms(500);
+                    // 小地图已清晰出现且派蒙菜单可见，仅保留 100ms 轻度落地稳定缓冲（避免原 500ms 死等导致
+                    // 每次传送落地原地呆住 0.6~0.7s；若紧接下一次开图被吞 M，open_bigmap_with_m_retry 自带闭环补按）。
+                    host.sleep_ms(100);
                     let load_ms = started.elapsed().as_millis();
                     let total_ms = total_started.elapsed().as_millis();
                     host.on_log(
@@ -689,7 +652,7 @@ impl TpTask {
                         if arrived_dist <= 160.0 {
                             // 第二轮强制最大放大后仍落在此处（常见于路线坐标本身相对实际锚点写偏 >45u），放行并告警。
                             host.set_minimap_prev_pos(obs.game_x, obs.game_y);
-                            host.sleep_ms(500);
+                            host.sleep_ms(100);
                             let load_ms = started.elapsed().as_millis();
                             let total_ms = total_started.elapsed().as_millis();
                             host.on_log(
@@ -777,19 +740,6 @@ impl TpTask {
         Err("TpTask: 等待传送加载回到大世界超时 (25s)".to_string())
     }
 
-    fn zoom_bigmap_centered<H: PathingHost + ?Sized>(
-        host: &mut H,
-        frame_width: u32,
-        frame_height: u32,
-        notches: i32,
-    ) {
-        let cx = (frame_width.max(320) / 2) as i32;
-        let cy = (frame_height.max(240) / 2) as i32;
-        host.mouse_move_client(cx, cy);
-        host.sleep_ms(20);
-        host.mouse_wheel_zoom(notches);
-    }
-
     fn closest_country_anchor(tp_x: f64, tp_y: f64) -> Option<&'static CountryAnchor> {
         crate::planner::TEYVAT_COUNTRY_ANCHORS
             .iter()
@@ -799,27 +749,38 @@ impl TpTask {
             })
     }
 
-    fn capture_bigmap_after_zoom<H: PathingHost + ?Sized>(
+    /// 盲缩放恢复（当大地图 SIFT 尚未命中、`cur_zoom` 未知时）：
+    /// 严禁使用鼠标滚轮；先直读左侧滑块 `◇` 质心确认当前倍率，若可读则从当前质心拖向 `target_zoom`，
+    /// 否则从轨道中段稳妥拖至 `target_zoom`（或直接点击目标轨道位置）。
+    fn capture_bigmap_after_blind_slider_zoom<H: PathingHost + ?Sized>(
         host: &mut H,
         frame_width: u32,
         frame_height: u32,
-        notches: i32,
+        target_zoom: f32,
         delay_ms: u64,
     ) -> Result<Option<BigMapObservation>, String> {
-        Self::zoom_bigmap_centered(host, frame_width, frame_height, notches);
-        host.sleep_ms(delay_ms);
-        host.capture_bigmap()
+        let cur_zoom = host
+            .read_bigmap_slider_zoom()?
+            .unwrap_or(if target_zoom >= 4.0 { 2.5 } else { 5.2 });
+        let out = Self::capture_bigmap_after_zoom_to_ex(
+            host,
+            frame_width,
+            frame_height,
+            cur_zoom,
+            target_zoom,
+            delay_ms,
+        )?;
+        Ok(out.obs)
     }
 
-    /// 大跨度缩放时优先拖拽左侧缩放条（含 25ms 稳抓节奏、画布停稳检测与漏抓原地补拖 1 次）；
-    /// 若仍未生效则回退滚轮缩放（单批 <= 10 格，按实测步距在线自校准，绝不一口气砸穿到 1.0）。
+    /// 纯左侧滑块缩放（严禁调用任何鼠标滚轮事件）：
+    /// 含 25ms 稳抓节奏、画布停稳检测、滑块质心直读闭环与漏抓按实测质心原地补拖 1 次。
     fn capture_bigmap_after_zoom_to<H: PathingHost + ?Sized>(
         host: &mut H,
         frame_width: u32,
         frame_height: u32,
         cur_zoom: f32,
         target_zoom: f32,
-        fallback_notches: i32,
         delay_ms: u64,
     ) -> Result<Option<BigMapObservation>, String> {
         Ok(Self::capture_bigmap_after_zoom_to_ex(
@@ -828,7 +789,6 @@ impl TpTask {
             frame_height,
             cur_zoom,
             target_zoom,
-            fallback_notches,
             delay_ms,
         )?
         .obs)
@@ -840,217 +800,142 @@ impl TpTask {
         frame_height: u32,
         cur_zoom: f32,
         target_zoom: f32,
-        fallback_notches: i32,
         delay_ms: u64,
     ) -> Result<ZoomOutcome, String> {
-        if (target_zoom - cur_zoom).abs() >= 0.8 {
-            let max_attempts = if host.supports_held_drag() { 2 } else { 1 };
-            let mut attempt_cur_zoom = cur_zoom;
-            for attempt in 0..max_attempts {
-                let ((x1, y1), (x2, y2)) =
-                    slider_drag_endpoints(attempt_cur_zoom, target_zoom, frame_width, frame_height);
-                host.on_log(
-                    LogLevel::Info,
-                    format!(
-                        "TpTask: 滑块缩放 {attempt_cur_zoom:.2} -> {target_zoom:.2} ({x1},{y1})->({x2},{y2}){}",
-                        if attempt > 0 { " (漏抓补拖)" } else { "" }
-                    ),
-                );
-                let after_opt = if host.supports_held_drag() {
-                    let zoom_delta = (attempt_cur_zoom - target_zoom).abs();
-                    let sample_before = host.sample_bigmap_canvas()?.filter(|s| s.len() >= 48);
-                    let sample_is_flat = sample_before
-                        .as_deref()
-                        .is_some_and(|s| is_sample_range_within(&sample_subset_12(s), 10));
+        let max_attempts = if host.supports_held_drag() { 2 } else { 1 };
+        let mut attempt_cur_zoom = cur_zoom;
+        let mut last_obs: Option<BigMapObservation> = None;
+        let mut last_slider_zoom: Option<f32> = None;
+        let min_effective_delta = ((target_zoom - cur_zoom).abs() * 0.25).clamp(0.08, 0.15);
 
-                    host.mouse_move_client(x1, y1);
-                    host.sleep_ms(SLIDER_OP_STEP_DELAY_MS);
-                    {
-                        let guard = LeftButtonGuard::press(host);
-                        guard.host.sleep_ms(SLIDER_OP_STEP_DELAY_MS);
-                        guard.host.mouse_move_client(x2, y2);
-                        guard.host.sleep_ms(SLIDER_OP_STEP_DELAY_MS);
-                        guard.release();
-                    }
-                    let cx = (frame_width.max(320) / 2) as i32;
-                    let cy = (frame_height.max(240) / 2) as i32;
-                    host.sleep_ms(SLIDER_OP_STEP_DELAY_MS);
-                    host.mouse_move_client(cx, cy);
-                    host.sleep_ms(SLIDER_POST_MOVE_SETTLE_MS);
-
-                    let is_large = zoom_delta >= 1.2;
-                    let _ = wait_canvas_settle(
-                        host,
-                        sample_before.as_deref(),
-                        None,
-                        false,
-                        sample_before.is_some() && !sample_is_flat && zoom_delta >= 0.25,
-                        SLIDER_MOTION_WAIT_MS,
-                        if is_large {
-                            SLIDER_MIN_SETTLE_LONG_MS
-                        } else {
-                            SLIDER_MIN_SETTLE_SHORT_MS
-                        },
-                        if is_large {
-                            SLIDER_STABLE_TIMEOUT_LONG_MS
-                        } else {
-                            SLIDER_STABLE_TIMEOUT_SHORT_MS
-                        },
-                        true,
-                    )?;
-                    host.capture_bigmap()?
-                } else {
-                    host.mouse_drag_client_raw(x1, y1, x2, y2, 6, SLIDER_OP_STEP_DELAY_MS, 25);
-                    host.sleep_ms(delay_ms);
-                    host.capture_bigmap()?
-                };
-
-                // 实测 p32520：沙漠低纹理区域缩放到 2.45 后可能只有 7~11 个 RANSAC 内点，但投影误差仅 ~1px；
-                // 只要过了 SIFT 最小内点阈值 (>=7) 且缩放确实变化 (>=0.15)，绝不能误判成「滑块未生效」而盲补滚轮。
-                if let Some(after) = &after_opt {
-                    let after_zoom = estimate_bigmap_zoom_level(&after.projection);
-                    if after.inliers >= 7 && (after_zoom - attempt_cur_zoom).abs() >= 0.15 {
-                        let err = after_zoom - target_zoom;
-                        if err.abs() > 0.6 {
-                            host.on_log(
-                                LogLevel::Warn,
-                                format!(
-                                    "TpTask: 滑块缩放未达预期 {attempt_cur_zoom:.2} -> target={target_zoom:.2}, 实际={after_zoom:.2} (偏差={err:+.2}, ({x1},{y1})->({x2},{y2}))"
-                                ),
-                            );
-                        }
-                        return Ok(ZoomOutcome {
-                            obs: after_opt,
-                            slider_zoom: None,
-                        });
-                    }
-                    attempt_cur_zoom = after_zoom;
-                } else if let Some(z_slider) = host.read_bigmap_slider_zoom()? {
-                    // 关键修复（p19680 杜南纳深坑）：低纹理海域缩放后 SIFT 返回 None，
-                    // 先直读左侧滑块 `◇` 像素质心确认是否真的缩放到位，绝不误判为漏抓而盲补 +10。
-                    if (z_slider - attempt_cur_zoom).abs() >= 0.15 {
-                        host.on_log(
-                            LogLevel::Info,
-                            format!(
-                                "TpTask: 滑块已到位 (质心 zoom≈{z_slider:.2}，目标 {target_zoom:.2})，跳过 SIFT 失败重试与滚轮回退"
-                            ),
-                        );
-                        return Ok(ZoomOutcome {
-                            obs: None,
-                            slider_zoom: Some(z_slider),
-                        });
-                    }
-                    attempt_cur_zoom = z_slider;
-                }
+        for attempt in 0..max_attempts {
+            if attempt > 0
+                && let Ok(Some(z_live)) = host.read_bigmap_slider_zoom()
+            {
+                attempt_cur_zoom = z_live;
             }
-
-            let sign = if target_zoom < cur_zoom { 1 } else { -1 };
-            let mut wheel_cur = cur_zoom;
-            let mut last_fb: Option<BigMapObservation> = None;
+            let ((x1, y1), (x2, y2)) =
+                slider_drag_endpoints(attempt_cur_zoom, target_zoom, frame_width, frame_height);
             host.on_log(
-                LogLevel::Warn,
+                LogLevel::Info,
                 format!(
-                    "TpTask: 滑块缩放未生效 {cur_zoom:.2} -> target={target_zoom:.2}，回退限幅滚轮缩放 (单批≤{MAX_WHEEL_NOTCHES_SINGLE_SHOT}, step≈{:.3})",
-                    wheel_zoom_per_notch()
+                    "TpTask: 滑块缩放 {attempt_cur_zoom:.2} -> {target_zoom:.2} ({x1},{y1})->({x2},{y2}){}",
+                    if attempt > 0 { " (按实测质心补拖)" } else { "" }
                 ),
             );
-            for shot in 0..4 {
-                let per_notch = wheel_zoom_per_notch();
-                let est_notches = ((target_zoom - wheel_cur).abs() / per_notch)
-                    .round()
-                    .clamp(1.0, MAX_WHEEL_NOTCHES_SINGLE_SHOT as f32) as i32;
-                let notches = if shot == 0 && fallback_notches != 0 {
-                    fallback_notches.abs().min(est_notches).min(MAX_WHEEL_NOTCHES_SINGLE_SHOT)
-                        * sign
-                } else {
-                    est_notches * sign
-                };
-                let fb_opt = Self::capture_bigmap_after_zoom(
+            let after_opt = if host.supports_held_drag() {
+                let zoom_delta = (attempt_cur_zoom - target_zoom).abs();
+                let sample_before = host.sample_bigmap_canvas()?.filter(|s| s.len() >= 48);
+                let sample_is_flat = sample_before
+                    .as_deref()
+                    .is_some_and(|s| is_sample_range_within(&sample_subset_12(s), 10));
+
+                host.mouse_move_client(x1, y1);
+                host.sleep_ms(SLIDER_OP_STEP_DELAY_MS);
+                {
+                    let guard = LeftButtonGuard::press(host);
+                    guard.host.sleep_ms(SLIDER_OP_STEP_DELAY_MS);
+                    guard.host.mouse_move_client(x2, y2);
+                    guard.host.sleep_ms(SLIDER_OP_STEP_DELAY_MS);
+                    guard.release();
+                }
+                let cx = (frame_width.max(320) / 2) as i32;
+                let cy = (frame_height.max(240) / 2) as i32;
+                host.sleep_ms(SLIDER_OP_STEP_DELAY_MS);
+                host.mouse_move_client(cx, cy);
+                host.sleep_ms(SLIDER_POST_MOVE_SETTLE_MS);
+
+                let is_large = zoom_delta >= 1.2;
+                let _ = wait_canvas_settle(
                     host,
-                    frame_width,
-                    frame_height,
-                    notches,
-                    delay_ms,
+                    sample_before.as_deref(),
+                    None,
+                    false,
+                    sample_before.is_some() && !sample_is_flat && zoom_delta >= 0.25,
+                    SLIDER_MOTION_WAIT_MS,
+                    if is_large {
+                        SLIDER_MIN_SETTLE_LONG_MS
+                    } else {
+                        SLIDER_MIN_SETTLE_SHORT_MS
+                    },
+                    if is_large {
+                        SLIDER_STABLE_TIMEOUT_LONG_MS
+                    } else {
+                        SLIDER_STABLE_TIMEOUT_SHORT_MS
+                    },
+                    true,
                 )?;
-                match fb_opt {
-                    Some(fb) => {
-                        let fb_zoom = estimate_bigmap_zoom_level(&fb.projection);
-                        observe_wheel_zoom_per_notch(wheel_cur, fb_zoom, target_zoom, notches);
-                        let err = fb_zoom - target_zoom;
-                        let moved = (fb_zoom - wheel_cur).abs();
-                        host.on_log(
-                            LogLevel::Debug,
-                            format!(
-                                "TpTask: 回退滚轮缩放#{}: {wheel_cur:.2} -> {fb_zoom:.2} (target={target_zoom:.2}, notches={notches:+}, step≈{:.3})",
-                                shot + 1,
-                                wheel_zoom_per_notch()
-                            ),
-                        );
-                        last_fb = Some(fb);
-                        wheel_cur = fb_zoom;
-                        if moved < 0.05
-                            || err.abs() <= 0.6
-                            || (sign > 0 && fb_zoom <= target_zoom + 0.15)
-                            || (sign < 0 && fb_zoom >= target_zoom - 0.15)
-                        {
-                            return Ok(ZoomOutcome {
-                                obs: last_fb,
-                                slider_zoom: None,
-                            });
-                        }
-                    }
-                    None => {
+                host.capture_bigmap()?
+            } else {
+                host.mouse_drag_client_raw(x1, y1, x2, y2, 6, SLIDER_OP_STEP_DELAY_MS, 25);
+                host.sleep_ms(delay_ms);
+                host.capture_bigmap()?
+            };
+
+            // 实测 p32520：沙漠低纹理区域缩放到 2.45 后可能只有 7~11 个 RANSAC 内点，但投影误差仅 ~1px；
+            // 只要过了 SIFT 最小内点阈值 (>=7) 且缩放确实变化，直接接受。
+            if let Some(after) = after_opt {
+                let after_zoom = estimate_bigmap_zoom_level(&after.projection);
+                last_obs = Some(after);
+                if after.inliers >= 7 && (after_zoom - attempt_cur_zoom).abs() >= min_effective_delta
+                {
+                    let err = after_zoom - target_zoom;
+                    if err.abs() > 0.6 {
                         host.on_log(
                             LogLevel::Warn,
                             format!(
-                                "TpTask: 回退滚轮缩放后未能定位大地图 (target={target_zoom:.2}, notches={notches:+})"
+                                "TpTask: 滑块缩放未达预期 {attempt_cur_zoom:.2} -> target={target_zoom:.2}, 实际={after_zoom:.2} (偏差={err:+.2}, ({x1},{y1})->({x2},{y2}))"
                             ),
                         );
-                        return Ok(ZoomOutcome {
-                            obs: last_fb,
-                            slider_zoom: host.read_bigmap_slider_zoom()?,
-                        });
                     }
+                    return Ok(ZoomOutcome {
+                        obs: last_obs,
+                        slider_zoom: None,
+                    });
                 }
-            }
-            if let Some(fb) = &last_fb {
-                let fb_zoom = estimate_bigmap_zoom_level(&fb.projection);
-                let err = fb_zoom - target_zoom;
-                if err.abs() > 0.6 {
+                attempt_cur_zoom = after_zoom;
+            } else if let Some(z_slider) = host.read_bigmap_slider_zoom()? {
+                last_slider_zoom = Some(z_slider);
+                // 低纹理海域缩放后 SIFT 返回 None，直读左侧滑块 `◇` 像素质心确认是否已缩放到位。
+                if (z_slider - attempt_cur_zoom).abs() >= min_effective_delta {
                     host.on_log(
-                        LogLevel::Warn,
+                        LogLevel::Info,
                         format!(
-                            "TpTask: 回退滚轮缩放偏差过大 {cur_zoom:.2} -> target={target_zoom:.2}, 实际={fb_zoom:.2} (偏差={err:+.2})"
+                            "TpTask: 滑块已到位 (质心 zoom≈{z_slider:.2}，目标 {target_zoom:.2})，跳过重试"
                         ),
                     );
+                    return Ok(ZoomOutcome {
+                        obs: None,
+                        slider_zoom: Some(z_slider),
+                    });
                 }
+                attempt_cur_zoom = z_slider;
             }
-            return Ok(ZoomOutcome {
-                obs: last_fb,
-                slider_zoom: None,
-            });
         }
-        let clamped_notches = fallback_notches.clamp(
-            -MAX_WHEEL_NOTCHES_SINGLE_SHOT,
-            MAX_WHEEL_NOTCHES_SINGLE_SHOT,
-        );
-        let res = Self::capture_bigmap_after_zoom(
-            host,
-            frame_width,
-            frame_height,
-            clamped_notches,
-            delay_ms,
-        )?;
-        let mut slider_zoom = None;
-        if let Some(obs) = &res {
-            let after_zoom = estimate_bigmap_zoom_level(&obs.projection);
-            observe_wheel_zoom_per_notch(cur_zoom, after_zoom, target_zoom, clamped_notches);
-        } else {
-            slider_zoom = host.read_bigmap_slider_zoom()?;
+
+        // 若两次滑块拖拽仍未产生预期位移，再直接点击目标轨道位置兜底一次（绝不使用滚轮）。
+        if last_obs.as_ref().is_none_or(|o| {
+            (estimate_bigmap_zoom_level(&o.projection) - cur_zoom).abs() < min_effective_delta
+        }) {
+            let (tx, ty) = slider_client_pos(target_zoom, frame_width, frame_height);
+            host.on_log(
+                LogLevel::Warn,
+                format!(
+                    "TpTask: 滑块拖拽未达目标 {cur_zoom:.2} -> {target_zoom:.2}，改为直点滑块轨道 ({tx},{ty}) 兜底（不使用滚轮）"
+                ),
+            );
+            host.mouse_left_click_client(tx, ty);
+            host.sleep_ms(delay_ms.max(180));
+            if let Some(after) = host.capture_bigmap()? {
+                last_obs = Some(after);
+            } else {
+                last_slider_zoom = host.read_bigmap_slider_zoom()?;
+            }
         }
+
         Ok(ZoomOutcome {
-            obs: res,
-            slider_zoom,
+            obs: last_obs,
+            slider_zoom: last_slider_zoom,
         })
     }
 
@@ -1134,11 +1019,17 @@ impl TpTask {
                 if Self::switch_country_map(host, anchor, w, h)? {
                     bigmap = match host.capture_bigmap()? {
                         Some(bm) if bm.inliers >= 12 => bm,
-                        _ => match Self::capture_bigmap_after_zoom(host, w, h, -5, 220)? {
+                        _ => match Self::capture_bigmap_after_blind_slider_zoom(host, w, h, 4.5, 220)? {
                             Some(bm) if bm.inliers >= 12 => bm,
-                            _ => match Self::capture_bigmap_after_zoom(host, w, h, 3, 220)? {
+                            _ => match Self::capture_bigmap_after_blind_slider_zoom(host, w, h, 3.2, 220)? {
                                 Some(bm) if bm.inliers >= 12 => bm,
-                                _ => match Self::capture_bigmap_after_zoom(host, w, h, -12, 260)? {
+                                _ => match Self::capture_bigmap_after_blind_slider_zoom(
+                                    host,
+                                    w,
+                                    h,
+                                    BIGMAP_ZOOM_OUT_TARGET_ZOOM,
+                                    260,
+                                )? {
                                     Some(bm) if bm.inliers >= 12 => bm,
                                     _ => {
                                         return Err(format!(
@@ -1209,13 +1100,10 @@ impl TpTask {
                         is_bigmap_click_in_safe_zone(px, py, w, h)
                     });
                     if let Some(tz) = target_zoom {
-                        let notches = ((est_zoom - tz) / BIGMAP_ZOOM_PER_NOTCH)
-                            .round()
-                            .clamp(2.0, BIGMAP_MAX_WHEEL_BATCH) as i32;
                         host.on_log(
                             LogLevel::Info,
                             format!(
-                                "TpTask: 当前大地图过小 (zoom≈{est_zoom:.2} > {click_zoom_limit:.2})，缩放至 {tz:.2} (+{notches}) 后点击"
+                                "TpTask: 当前大地图过小 (zoom≈{est_zoom:.2} > {click_zoom_limit:.2})，滑块缩放至 {tz:.2} 后点击"
                             ),
                         );
                         zoom_ins += 1;
@@ -1226,7 +1114,6 @@ impl TpTask {
                             h,
                             est_zoom,
                             tz,
-                            notches,
                             170,
                         )?;
                         match outcome.obs {
@@ -1266,10 +1153,16 @@ impl TpTask {
                                     continue;
                                 }
                                 zoom_ins = 4;
-                                bigmap = match Self::capture_bigmap_after_zoom(host, w, h, -15, 240)? {
+                                bigmap = match Self::capture_bigmap_after_blind_slider_zoom(
+                                    host,
+                                    w,
+                                    h,
+                                    BIGMAP_ZOOM_OUT_TARGET_ZOOM,
+                                    240,
+                                )? {
                                     Some(bm) if bm.inliers >= 7 => bm,
                                     _ => {
-                                        return Err("滚轮放大后大地图 SIFT 定位失效".to_string());
+                                        return Err("滑块放大后大地图 SIFT 定位失效".to_string());
                                     }
                                 };
                                 continue;
@@ -1311,15 +1204,12 @@ impl TpTask {
                 );
             if should_zoom_out_for_pan {
                 let off_dist = ((cx - w as f32 * 0.5).powi(2) + (cy - h as f32 * 0.5).powi(2)).sqrt();
-                let notches = -(((BIGMAP_ZOOM_OUT_TARGET_ZOOM - est_zoom) / BIGMAP_ZOOM_PER_NOTCH)
-                    .ceil()
-                    .clamp(5.0, BIGMAP_MAX_WHEEL_BATCH) as i32);
                 zoom_outs += 1;
                 last_center = None;
                 host.on_log(
                     LogLevel::Debug,
                     format!(
-                        "TpTask: L∞ 最优判定缩小更省时 ({off_dist:.0}px, zoom≈{est_zoom:.2} -> {BIGMAP_ZOOM_OUT_TARGET_ZOOM:.1}, {zoom_outs}/4)"
+                        "TpTask: L∞ 最优判定滑块缩小更省时 ({off_dist:.0}px, zoom≈{est_zoom:.2} -> {BIGMAP_ZOOM_OUT_TARGET_ZOOM:.1}, {zoom_outs}/4)"
                     ),
                 );
                 if let Some(bm) = Self::capture_bigmap_after_zoom_to(
@@ -1328,20 +1218,18 @@ impl TpTask {
                     h,
                     est_zoom,
                     BIGMAP_ZOOM_OUT_TARGET_ZOOM,
-                    notches,
                     170,
                 )?
                     && bm.inliers >= 12
                 {
                     let after_zoom = estimate_bigmap_zoom_level(&bm.projection);
                     bigmap = bm;
-                    // 若滑块与滚轮回退均未改变缩放（如 p14004 连续 4 次停在 3.25），立即停止重试避免白耗 4s。
                     if (after_zoom - est_zoom).abs() < 0.15 {
                         zoom_outs = 4;
                         host.on_log(
                             LogLevel::Warn,
                             format!(
-                                "TpTask: 滑块与滚轮缩小均未生效 (zoom≈{after_zoom:.2})，跳过剩余缩小重试"
+                                "TpTask: 滑块缩小未生效 (zoom≈{after_zoom:.2})，跳过剩余缩小重试"
                             ),
                         );
                     } else {
@@ -1503,11 +1391,23 @@ impl TpTask {
                         && bm.inliers >= 12
                     {
                         bm
-                    } else if let Some(bm) = Self::capture_bigmap_after_zoom(host, w, h, -12, 260)?
+                    } else if let Some(bm) = Self::capture_bigmap_after_blind_slider_zoom(
+                        host,
+                        w,
+                        h,
+                        BIGMAP_ZOOM_OUT_TARGET_ZOOM,
+                        260,
+                    )?
                         && bm.inliers >= 12
                     {
                         bm
-                    } else if let Some(bm) = Self::capture_bigmap_after_zoom(host, w, h, -12, 260)?
+                    } else if let Some(bm) = Self::capture_bigmap_after_blind_slider_zoom(
+                        host,
+                        w,
+                        h,
+                        4.5,
+                        260,
+                    )?
                         && bm.inliers >= 12
                     {
                         bm
@@ -1526,7 +1426,7 @@ impl TpTask {
                             if let Some(bm) = host.capture_bigmap()?
                                 && bm.inliers >= 12
                             {
-                                // 重切地区后若仍处于较近缩放，先拉远视野避免再次拖入空白海域。
+                                // 重切地区后若仍处于较近缩放，先用滑块拉远视野避免再次拖入空白海域。
                                 let rz = estimate_bigmap_zoom_level(&bm.projection);
                                 if rz < 3.8
                                     && let Some(zoomed) = Self::capture_bigmap_after_zoom_to(
@@ -1535,7 +1435,6 @@ impl TpTask {
                                         h,
                                         rz,
                                         BIGMAP_ZOOM_OUT_TARGET_ZOOM,
-                                        -12,
                                         170,
                                     )?
                                     && zoomed.inliers >= 12
@@ -1544,8 +1443,13 @@ impl TpTask {
                                 } else {
                                     bm
                                 }
-                            } else if let Some(bm) =
-                                Self::capture_bigmap_after_zoom(host, w, h, -12, 260)?
+                            } else if let Some(bm) = Self::capture_bigmap_after_blind_slider_zoom(
+                                host,
+                                w,
+                                h,
+                                BIGMAP_ZOOM_OUT_TARGET_ZOOM,
+                                260,
+                            )?
                                 && bm.inliers >= 12
                             {
                                 bm
@@ -1679,11 +1583,8 @@ impl TpTask {
                 }
                 let zoom_now = estimate_bigmap_zoom_level(&current_bm.projection);
                 if zoom_now > 1.25 {
-                    let notches = ((zoom_now - 1.0) / BIGMAP_ZOOM_PER_NOTCH)
-                        .round()
-                        .clamp(4.0, BIGMAP_MAX_WHEEL_BATCH) as i32;
                     let outcome = Self::capture_bigmap_after_zoom_to_ex(
-                        host, w, h, zoom_now, 1.0, notches, 170,
+                        host, w, h, zoom_now, 1.0, 170,
                     )?;
                     if let Some(bm) = outcome.obs
                         && bm.inliers >= 7
@@ -1734,12 +1635,17 @@ impl TpTask {
                 );
             } else if !tried_zoom_in {
                 tried_zoom_in = true;
+                let zoom_now = estimate_bigmap_zoom_level(&current_bm.projection);
+                let target_z = (zoom_now - 0.6).clamp(1.0, 5.5);
                 host.on_log(
                     LogLevel::Warn,
-                    "TpTask: 重试点击仍未命中传送面板，尝试轻微放大 (+3) 后重新定位点击"
-                        .to_string(),
+                    format!(
+                        "TpTask: 重试点击仍未命中传送面板，尝试通过左侧滑块放大 ({zoom_now:.2} -> {target_z:.2}) 后重新定位点击"
+                    ),
                 );
-                let Some(bm) = Self::capture_bigmap_after_zoom(host, w, h, 3, 240)? else {
+                let Some(bm) =
+                    Self::capture_bigmap_after_zoom_to(host, w, h, zoom_now, target_z, 240)?
+                else {
                     break;
                 };
                 if bm.inliers < 12 {
@@ -2210,8 +2116,15 @@ impl TpTask {
                 }
             }
 
-            host.mouse_wheel_zoom(-10);
-            host.sleep_ms(850);
+            let (vw, vh) = host.viewport_size();
+            let _ = Self::capture_bigmap_after_blind_slider_zoom(
+                host,
+                vw,
+                vh,
+                BIGMAP_ZOOM_OUT_TARGET_ZOOM,
+                320,
+            )?;
+            host.sleep_ms(300);
         }
         Err(format!(
             "TpTask: 打开大地图后仍无法通过 SIFT 定位当前视图 (map={})",
@@ -3507,9 +3420,9 @@ mod tests {
             fn on_log(&mut self, _: LogLevel, _: String) {}
         }
         let mut host = LowInlierSliderHost { wheel_calls: 0 };
-        let res = TpTask::capture_bigmap_after_zoom_to(&mut host, 1920, 1080, 5.99, 2.40, 36, 0).unwrap();
+        let res = TpTask::capture_bigmap_after_zoom_to(&mut host, 1920, 1080, 5.99, 2.40, 0).unwrap();
         assert!(res.is_some());
-        assert_eq!(host.wheel_calls, 0, "must not fire +36 fallback wheel when slider already zoomed");
+        assert_eq!(host.wheel_calls, 0, "must never fire mouse wheel when zooming bigmap");
     }
 
     #[test]
@@ -3525,10 +3438,42 @@ mod tests {
     }
 
     #[test]
-    fn wheel_zoom_per_notch_calibrates_fast_on_large_deviation() {
-        // 模拟高缩放 6.0 -> 4.5（+10 格，实测 0.15/格，相对误差 > 25% -> alpha=0.7）
-        let next = super::next_wheel_zoom_per_notch(0.085, 6.0, 4.5, 3.2, 10).unwrap();
-        assert!((next - 0.1305).abs() < 0.002, "expected ~0.1305, got {next}");
+    fn small_and_blind_zoom_adjustments_never_use_mouse_wheel() {
+        struct NoWheelHost {
+            wheel_calls: usize,
+            drags: usize,
+            clicks: usize,
+        }
+        impl PathingHost for NoWheelHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> { Ok(None) }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> { Ok(Vec::new()) }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, _: u16, _: u64) {}
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, _: i32, _: i32) { self.clicks += 1; }
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) { self.drags += 1; }
+            fn mouse_wheel(&mut self, _: i32) { self.wheel_calls += 1; }
+            fn mouse_wheel_zoom(&mut self, _: i32) { self.wheel_calls += 1; }
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+        let mut host = NoWheelHost { wheel_calls: 0, drags: 0, clicks: 0 };
+        let _ = TpTask::capture_bigmap_after_zoom_to(&mut host, 1920, 1080, 3.20, 2.75, 0).unwrap();
+        let _ = TpTask::capture_bigmap_after_blind_slider_zoom(&mut host, 1920, 1080, 5.9, 0).unwrap();
+        assert_eq!(host.wheel_calls, 0, "bigmap zoom must NEVER call mouse_wheel or mouse_wheel_zoom");
+        assert!(host.drags >= 2, "expected slider drag calls");
+        assert!(host.clicks >= 2, "expected slider track click fallback when SIFT stays None");
     }
 
     #[test]
@@ -3658,7 +3603,7 @@ mod tests {
             fn on_log(&mut self, _: LogLevel, _: String) {}
         }
         let mut host = SeaIslandHost { wheel_calls: 0, slider_reads: 0 };
-        let out = TpTask::capture_bigmap_after_zoom_to_ex(&mut host, 1920, 1080, 5.99, 3.20, 33, 0).unwrap();
+        let out = TpTask::capture_bigmap_after_zoom_to_ex(&mut host, 1920, 1080, 5.99, 3.20, 0).unwrap();
         assert!(out.obs.is_none());
         assert_eq!(out.slider_zoom, Some(3.20));
         assert_eq!(host.slider_reads, 1);

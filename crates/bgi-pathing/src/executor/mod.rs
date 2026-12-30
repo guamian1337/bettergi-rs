@@ -18,8 +18,6 @@ use crate::{PathingTaskFile, Waypoint};
 const BIGMAP_CLICK_MAX_ZOOM: f32 = 3.4;
 const BIGMAP_CLICK_TARGET_ZOOM: f32 = 2.4;
 const BIGMAP_ZOOM_OUT_TARGET_ZOOM: f32 = 5.9;
-const BIGMAP_ZOOM_PER_NOTCH: f32 = 0.085;
-const BIGMAP_MAX_WHEEL_BATCH: f32 = 36.0;
 
 /// 对齐 C# RetryException 语义（PathExecutor.cs:656/:672/:810/:897 + Avatar.cs:151/:224）：
 /// 仅「3 次卡死」「单点超时」「神像复活恢复」「战斗游泳恢复」「回血完成后重试」
@@ -766,13 +764,14 @@ impl PathExecutor {
                 );
                 let combat_started = Instant::now();
                 host.run_combat_script(wp.action_params.as_deref().unwrap_or(""))?;
-                // 脚本内可能包含四叶印/角色位移技能，清空旧坐标提示。
-                host.reset_minimap_prev_pos();
-                // 若为 target 点（前一步 MoveCloseTo 刚停顿 1s）且脚本几乎零耗时（如全部角色不匹配跳过），
-                // 不再叠加第二个 1000ms 无效发呆；其余情况保留 1s 窗口。
-                let skip_redundant_wait =
-                    is_target_point(wp) && combat_started.elapsed().as_millis() < 80;
-                if !skip_redundant_wait {
+                // 若脚本几乎零耗时（如队伍中不存在对应角色全部跳过、未产生任何键鼠动作），
+                // 角色原地未移动且无需等待：
+                // 1. 不重置小地图坐标提示（避免下一点被迫触发 400~650ms 全图重搜发呆）；
+                // 2. 不叠加 1000ms 无效原地罚站。
+                let skipped_noop = combat_started.elapsed().as_millis() < 80;
+                if !skipped_noop {
+                    // 脚本内可能包含四叶印/角色位移技能，清空旧坐标提示。
+                    host.reset_minimap_prev_pos();
                     host.sleep_ms(1000);
                 }
             }

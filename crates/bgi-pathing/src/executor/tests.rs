@@ -857,7 +857,6 @@ impl PathingHost for ZoomInMockHost {
     }
     fn mouse_wheel(&mut self, notches: i32) {
         self.events.push(format!("wheel({notches})"));
-        self.zoom = (self.zoom - notches as f32 * BIGMAP_ZOOM_PER_NOTCH).clamp(1.0, 6.0);
     }
     fn release_all_keys(&mut self) {}
     fn on_progress(&mut self, _: usize, _: usize) {}
@@ -1748,11 +1747,10 @@ fn mock_far_resort_zooms_out_past_5_before_dragging() {
             }
         }
         fn mouse_wheel(&mut self, _: i32) {
-            panic!("TpTask 缩放应走 mouse_wheel_zoom 而不是 mouse_wheel");
+            panic!("TpTask 缩放严禁调用 mouse_wheel");
         }
-        fn mouse_wheel_zoom(&mut self, notches: i32) {
-            self.zoom_wheel_calls.push(notches);
-            self.zoom = (self.zoom - notches as f32 * BIGMAP_ZOOM_PER_NOTCH).clamp(1.0, 6.0);
+        fn mouse_wheel_zoom(&mut self, _: i32) {
+            panic!("TpTask 缩放严禁调用 mouse_wheel_zoom");
         }
         fn release_all_keys(&mut self) {}
         fn on_progress(&mut self, _: usize, _: usize) {}
@@ -1785,18 +1783,19 @@ fn mock_far_resort_zooms_out_past_5_before_dragging() {
 }
 
 #[test]
-fn mock_far_resort_falls_back_to_wheel_when_slider_ignored() {
-    // 若左侧滑块拖拽因遮挡/动画未生效，必须自动回退 mouse_wheel_zoom 缩小到 >= 5.0。
-    struct WheelFallbackHost {
+fn mock_far_resort_falls_back_to_slider_track_click_without_wheel() {
+    // 若左侧滑块拖拽因遮挡/动画未生效，必须改用直点左侧滑块轨道兜底，严禁调用任何滚轮事件。
+    struct SliderTrackFallbackHost {
         view_center: (f64, f64),
         zoom: f32,
         bigmap_open: bool,
-        saw_slider: bool,
+        saw_slider_drag: bool,
+        slider_clicks: Vec<(i32, i32)>,
         wheel_calls: Vec<i32>,
         max_zoom_before_drag: f32,
         saw_drag: bool,
     }
-    impl PathingHost for WheelFallbackHost {
+    impl PathingHost for SliderTrackFallbackHost {
         fn is_cancelled(&self) -> bool {
             false
         }
@@ -1856,7 +1855,13 @@ fn mock_far_resort_falls_back_to_wheel_when_slider_ignored() {
         fn mouse_move_rel(&mut self, _: i32, _: i32) {}
         fn mouse_move_client(&mut self, _: i32, _: i32) {}
         fn mouse_left_click(&mut self) {}
-        fn mouse_left_click_client(&mut self, _: i32, _: i32) {}
+        fn mouse_left_click_client(&mut self, x: i32, y: i32) {
+            if x < 80 {
+                self.slider_clicks.push((x, y));
+                let t = ((y as f32 - 468.0) / (612.0 - 468.0)).clamp(0.0, 1.0);
+                self.zoom = 1.0 + t * 5.0;
+            }
+        }
         fn mouse_drag_client(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) {
             if !self.saw_drag {
                 self.saw_drag = true;
@@ -1877,40 +1882,40 @@ fn mock_far_resort_falls_back_to_wheel_when_slider_ignored() {
             _hold_before_up_ms: u64,
         ) {
             if x1 == x2 && x1 < 80 {
-                self.saw_slider = true; // intentionally no zoom change
+                self.saw_slider_drag = true; // intentionally no zoom change
             } else {
                 self.mouse_drag_client(x1, y1, x2, y2);
             }
         }
-        fn mouse_wheel(&mut self, _: i32) {
-            panic!("should use mouse_wheel_zoom");
+        fn mouse_wheel(&mut self, notches: i32) {
+            self.wheel_calls.push(notches);
         }
         fn mouse_wheel_zoom(&mut self, notches: i32) {
             self.wheel_calls.push(notches);
-            self.zoom = (self.zoom - notches as f32 * BIGMAP_ZOOM_PER_NOTCH).clamp(1.0, 6.0);
         }
         fn release_all_keys(&mut self) {}
         fn on_progress(&mut self, _: usize, _: usize) {}
         fn on_log(&mut self, _: LogLevel, _: String) {}
     }
 
-    let mut host = WheelFallbackHost {
+    let mut host = SliderTrackFallbackHost {
         view_center: (10416.8, 1657.9),
         zoom: 2.53,
         bigmap_open: false,
-        saw_slider: false,
+        saw_slider_drag: false,
+        slider_clicks: Vec::new(),
         wheel_calls: Vec::new(),
         max_zoom_before_drag: 0.0,
         saw_drag: false,
     };
     TpTask::teleport(&mut host, 13616.8, 380.3).unwrap();
-    assert!(host.saw_slider);
+    assert!(host.saw_slider_drag);
+    assert!(!host.slider_clicks.is_empty(), "expected slider track click fallback");
     assert!(host.saw_drag);
     assert!(host.max_zoom_before_drag >= 5.0);
-    let zoom_out_sum: i32 = host.wheel_calls.iter().copied().filter(|&n| n < 0).sum();
     assert!(
-        zoom_out_sum <= -20 && host.wheel_calls.iter().all(|&n| n.abs() <= 10),
-        "expected capped wheel fallback batches (zoom-out sum <= -20), got {:?}",
+        host.wheel_calls.is_empty(),
+        "bigmap zoom must never call mouse wheel, got {:?}",
         host.wheel_calls
     );
 }

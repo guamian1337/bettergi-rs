@@ -51,6 +51,8 @@ pub(super) fn handle_auto_pick_result(result: AutoPickJoinResult, ctx: &mut Loop
     let last_preview_sent: &mut tokio::time::Instant = ctx.last_preview_sent;
     let force_trigger_eval: &mut bool = ctx.force_trigger_eval;
     let auto_pick_matcher_cache: &Arc<Mutex<Option<bgi_cv::auto_pick_templates::AutoPickPromptMatcher>>> = ctx.auto_pick_matcher_cache;
+    let auto_pick_fast_active_until: &mut Option<std::time::Instant> = ctx.auto_pick_fast_active_until;
+    let auto_pick_input_in_flight: &Arc<std::sync::atomic::AtomicBool> = ctx.auto_pick_input_in_flight;
     let core: &CoreEndpoint = ctx.core;
     let job = pending_auto_pick.take().expect("guarded job");
     pipeline.observe(PipelineStage::Recognition, job.started.elapsed());
@@ -64,6 +66,11 @@ pub(super) fn handle_auto_pick_result(result: AutoPickJoinResult, ctx: &mut Loop
                     && job.task_id
                         == crate::trigger_runtime::STANDALONE_AUTO_PICK_TASK_ID) =>
         {
+            if prompt_opt.is_some() {
+                // 检测到 `[F]` 提示即锁定 1.5s 的 60Hz 突发捕获窗口，使后续连续物品零延迟响应。
+                *auto_pick_fast_active_until =
+                    Some(std::time::Instant::now() + Duration::from_millis(1500));
+            }
             let state = trigger_runtime
                 .observe_auto_pick_prompt(prompt_opt.map(|prompt| prompt.identity));
             if let (AutoPickGateState::Ready(identity), Some(prompt)) =
@@ -78,27 +85,75 @@ pub(super) fn handle_auto_pick_result(result: AutoPickJoinResult, ctx: &mut Loop
                     task_id: job.task_id,
                     observed_at: job.observed_at,
                 };
-                let cancelled = active_pathing.as_ref().is_some_and(|task| {
-                    task.cancel.load(std::sync::atomic::Ordering::Acquire)
+                let cancel_flag = active_pathing
+                    .as_ref()
+                    .map(|task| task.cancel.clone());
+                let cancelled = cancel_flag.as_ref().is_some_and(|c| {
+                    c.load(std::sync::atomic::Ordering::Acquire)
                 });
-                let _picked = if job.force {
-                    trigger_runtime.apply_auto_pick_force(
-                        &context,
-                        active_pathing.as_ref().map(|task| task.id),
-                        snapshot.selected_window.as_ref().map(|window| window.hwnd),
-                        cancelled,
-                        &core,
-                    )
-                } else {
-                    trigger_runtime.apply_auto_pick_hits(
+                if !auto_pick_input_in_flight.load(std::sync::atomic::Ordering::Acquire)
+                    && let Some((plan, pause_guard)) = trigger_runtime.prepare_auto_pick_action(
                         &context,
                         active_pathing.as_ref().map(|task| task.id),
                         snapshot.selected_window.as_ref().map(|window| window.hwnd),
                         hits,
                         cancelled,
-                        &core,
+                        job.force,
+                        core,
                     )
-                };
+                    && auto_pick_input_in_flight
+                        .compare_exchange(
+                            false,
+                            true,
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                        )
+                        .is_ok()
+                {
+                    // 非阻塞异步按键执行：彻底脱离 `bgi-core-rt` 主循环，消除 20~40ms 同步 sleep 导致的帧率/采样相位抖动。
+                    let in_flight = auto_pick_input_in_flight.clone();
+                    let log_pub = core.log_publisher();
+                    tokio::task::spawn_blocking(move || {
+                        struct InFlightReset(Arc<std::sync::atomic::AtomicBool>);
+                        impl Drop for InFlightReset {
+                            fn drop(&mut self) {
+                                self.0.store(false, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                        let _reset = InFlightReset(in_flight);
+                        let _pause = pause_guard;
+                        let ok = bgi_input::key_tap_checked_if(
+                            plan.hwnd,
+                            plan.vk,
+                            plan.hold_ms,
+                            plan.frame_size,
+                            || {
+                                let not_cancelled = cancel_flag.as_ref().is_none_or(|c| {
+                                    !c.load(std::sync::atomic::Ordering::Acquire)
+                                });
+                                not_cancelled
+                                    && plan.observed_at.elapsed() <= AUTO_PICK_MAX_OBSERVATION_AGE
+                                    && _pause.is_active()
+                            },
+                        )
+                        .is_ok();
+                        if ok {
+                            log_pub.emit(
+                                plan.log_level,
+                                "AutoPick",
+                                if plan.force {
+                                    "自动拾取：强制交互".to_string()
+                                } else {
+                                    format!(
+                                        "自动拾取：按 {} 拾取「{}」",
+                                        char::from(plan.vk as u8),
+                                        plan.item_label
+                                    )
+                                },
+                            );
+                        }
+                    });
+                }
             }
         }
         Ok(Ok(_)) => core.emit_log(

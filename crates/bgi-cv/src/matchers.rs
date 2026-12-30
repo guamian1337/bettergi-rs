@@ -699,12 +699,13 @@ impl FastSqDiffMatcher {
 ///
 /// 对任意逐通道正仿射光照/染色混合变换 $T_c(x) = a_c I_c(x) + b_c\;(a_c > 0)$，
 /// 去均值后消除加性染色偏置 $b_c$，单位化后消除缩放因子 $a_c$；
-/// 若某通道因极端过曝/红雾截断导致有效标准差过低（$\sigma_{T,c} < 2.0$），自动剔除该失效通道。
+/// 若某通道因极端过曝/红雾截断导致有效标准差过低（$\sigma_{T,c} < 2.0$），自动剔除该失效通道；
+/// 其余有效通道按信号能量（$\sigma_{T,c}^2$）归一化加权，避免低方差噪声通道（如草地弱蓝通道叠加外圈透底）拖垮高信噪比通道。
 pub struct PreparedZnccTemplate {
     /// 原始模板通道数（`3` 表示 BGR 彩色，`1` 表示单通道灰度）。
     pub(crate) source_channels: usize,
-    /// 有效通道的 `(channel_idx, unit_zero_mean_masked_f32_template)`。
-    pub(crate) active_channels: Vec<(usize, Mat)>,
+    /// 有效通道的 `(channel_idx, energy_weight, unit_zero_mean_masked_f32_template)`，权重和为 `1.0`。
+    pub(crate) active_channels: Vec<(usize, f32, Mat)>,
     /// 二值掩膜（`CV_32F`，取值为 `0.0` 或 `1.0`）。
     pub(crate) mask_f: Mat,
     /// `1.0 / count_non_zero(mask)`。
@@ -759,17 +760,25 @@ impl PreparedZnccTemplate {
             return Ok(None);
         }
 
-        let mut active_channels: Vec<(usize, Mat)> = candidates
+        let mut kept: Vec<(usize, f64, Mat)> = candidates
             .iter()
             .filter(|(_, sd, _)| *sd >= Self::MIN_CHANNEL_STDDEV)
-            .map(|(c, _, m)| (*c, m.clone()))
+            .map(|(c, sd, m)| (*c, *sd, m.clone()))
             .collect();
-        if active_channels.is_empty() {
+        if kept.is_empty() {
             // 极端低对比度兜底：至少保留对比度最高的单通道
             candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let (c, _, m) = candidates.into_iter().next().unwrap();
-            active_channels.push((c, m));
+            kept.push(candidates.into_iter().next().unwrap());
         }
+        let energy_sum: f64 = kept.iter().map(|(_, sd, _)| sd * sd).sum();
+        let active_channels: Vec<(usize, f32, Mat)> = if energy_sum > 1e-9 {
+            kept.into_iter()
+                .map(|(c, sd, m)| (c, ((sd * sd) / energy_sum) as f32, m))
+                .collect()
+        } else {
+            let eq = 1.0f32 / (kept.len() as f32);
+            kept.into_iter().map(|(c, _, m)| (c, eq, m)).collect()
+        };
 
         Ok(Some(Self {
             source_channels: n_ch,
@@ -1101,7 +1110,6 @@ impl FastZnccMatcher {
         if source_f32.is_empty() || tpl.active_channels.is_empty() {
             return Err(CvError::InvalidImage("ZNCC 源图像或模板通道为空".into()));
         }
-        let weight = 1.0f32 / (tpl.active_channels.len() as f32);
         let inv_n = tpl.inv_n as f32;
         let var_floor = tpl.var_floor_ch as f32;
 
@@ -1111,7 +1119,7 @@ impl FastZnccMatcher {
         let mut sq_sum = Mat::default();
         let mut mean_sum = Mat::default();
 
-        for (step, (ch_idx, unit_tpl)) in tpl.active_channels.iter().enumerate() {
+        for (step, (ch_idx, weight, unit_tpl)) in tpl.active_channels.iter().enumerate() {
             let Some(src_ch) = source_f32.get(*ch_idx) else {
                 return Err(CvError::InvalidImage(format!(
                     "ZNCC 通道索引越界: ch_idx={ch_idx}, source_channels={}",
@@ -1141,7 +1149,7 @@ impl FastZnccMatcher {
                 &mean_sum,
                 inv_n,
                 var_floor,
-                weight,
+                *weight,
                 step == 0,
             )?;
         }
@@ -1172,7 +1180,6 @@ impl FastZnccMatcher {
         if source.is_empty() || tpl.active_channels.is_empty() {
             return Err(CvError::InvalidImage("ZNCC 源图像或模板通道为空".into()));
         }
-        let weight = 1.0f32 / (tpl.active_channels.len() as f32);
         let n_valid = 1.0f64 / tpl.inv_n;
         let var_floor = tpl.var_floor_ch;
 
@@ -1182,7 +1189,8 @@ impl FastZnccMatcher {
         let mut isum = Mat::default();
         let mut isq = Mat::default();
 
-        for (step, (ch_idx, unit_tpl)) in tpl.active_channels.iter().enumerate() {
+        for (step, (ch_idx, weight_ref, unit_tpl)) in tpl.active_channels.iter().enumerate() {
+            let weight = *weight_ref;
             let Some(&src_ch) = source.get(*ch_idx) else {
                 return Err(CvError::InvalidImage(format!(
                     "ZNCC 通道索引越界: ch_idx={ch_idx}, source_channels={}",

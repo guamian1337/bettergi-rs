@@ -636,17 +636,24 @@ impl PathingHost for CorePathingHost {
         if view.seq > self.last_minimap_hub_seq {
             self.last_minimap_hub_seq = view.seq;
         }
-        let motion_rect =
-            crate::cv_service::motion_status_roi_rect(view.full_width, view.full_height);
-        let include_motion = motion_rect.is_some_and(|m| view.covers(m));
-        let hint = self.minimap_filter.last_pos();
-        let guard = &self.cv_ocr;
-        // 兼容边跑图边转头：纯视觉层只做局部匹配并禁用 761ms 全图回退。
+        // 转头闭环仅依赖小地图视角角，彻底与位置定位（模板/SIFT）解耦：
+        // ~0.2ms 纯视角计算 + Huber-RLS 在线标定，杜绝位置匹配偶发失配时角色原地不转头呆住 500ms。
         let obs_at = view.captured_at;
-        let angle_prior = self.minimap_filter.peek_predicted_angle(obs_at);
-        let obs =
-            guard.locate_minimap_step_view_ex(&view, hint, include_motion, false, angle_prior)?;
-        Ok(self.apply_minimap_filter(obs, true, obs_at))
+        let Some((raw_angle, camera_confidence)) =
+            self.cv_ocr.detect_camera_orientation_view(&view)?
+        else {
+            return Ok(None);
+        };
+        let (gx, gy) = self.minimap_filter.last_pos().unwrap_or((0.0, 0.0));
+        let obs = MinimapObservation {
+            game_x: gx,
+            game_y: gy,
+            confidence: 1.0,
+            camera_angle: raw_angle,
+            camera_confidence,
+            motion: MotionStatus::Normal,
+        };
+        Ok(self.apply_minimap_filter(Some(obs), false, obs_at))
     }
 
     fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
@@ -915,6 +922,13 @@ impl PathingHost for CorePathingHost {
     }
 
     fn key_tap(&mut self, vk: u16, hold_ms: u64) {
+        // 跑图跳跃/滑翔（Space = 0x20）属于常态移动输入，不得暂停实时自动拾取触发器，
+        // 避免路过采集物时因 250ms 节拍跳跃反复打断 AutoPick 造成拾取忽快忽慢。
+        const VK_SPACE: u16 = 0x20;
+        if vk == VK_SPACE {
+            bgi_input::key_tap(vk, hold_ms);
+            return;
+        }
         let _pause = self.pauses.pause().expect("pause owner overflow");
         bgi_input::key_tap(vk, hold_ms);
     }
@@ -1076,7 +1090,7 @@ impl PathingHost for CorePathingHost {
     }
 
     fn mouse_right_click(&mut self) {
-        let _pause = self.pauses.pause().expect("pause owner overflow");
+        // 跑图冲刺（dash 每 1s / walk 每 2.5s 右键点按）属于常态移动输入，绝不暂停 AutoPick。
         bgi_input::mouse_right_click();
     }
 

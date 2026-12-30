@@ -258,6 +258,7 @@ impl TemplateMapLayer {
         cache: &mut TileCache,
         roi_buf: &mut Mat,
         exact_tpl: &PreparedZnccTemplate,
+        exact_gray_tpl: Option<&PreparedZnccTemplate>,
         rough_world: (f32, f32),
         search_radius: i32,
     ) -> Result<Option<ScoredWorldPosition>, CvError> {
@@ -273,7 +274,8 @@ impl TemplateMapLayer {
 
         // 常规 3 通道彩色小地图模板：使用 Brovey 全色锐化 3 通道 ROI（即使极端双通道饱和仅剩单通道，
         // 仍需对应底图彩色通道而非 BT.601 灰度）；单通道灰度模板则直接走单通道掩膜 ZNCC。
-        let src_channels = if exact_tpl.source_channels >= 3 && self.coarse_matcher.source.len() == 3 {
+        let use_color = exact_tpl.source_channels >= 3 && self.coarse_matcher.source.len() == 3;
+        let src_channels = if use_color {
             self.build_pansharpened_roi_f32(roi_buf, roi)?
         } else {
             let mut gray_f = Mat::default();
@@ -281,7 +283,22 @@ impl TemplateMapLayer {
             vec![gray_f]
         };
 
-        let (loc, val) = FastZnccMatcher::match_f32_channels_subpix(&src_channels, exact_tpl)?;
+        let (mut loc, mut val) = FastZnccMatcher::match_f32_channels_subpix(&src_channels, exact_tpl)?;
+        // 边际双证据终审：当全色锐化 3 通道得分未达强置信（例如纳塔草地叠加局部橙红边界流光与外圈蓝边透底，
+        // 拖低单通道分值但 BT.601 亮度纹理依然高度吻合），直接对已解压的 0.5x 原生灰度 ROI 补测一次单通道 ZNCC，
+        // 零额外内存且跳过 Brovey 0.2x->0.5x 色度插值误差。
+        if use_color
+            && (!val.is_finite() || val < CONFIDENCE_THRESHOLDS[0])
+            && let Some(gray_tpl) = exact_gray_tpl
+        {
+            let mut gray_f = Mat::default();
+            roi_buf.convert_to(&mut gray_f, CV_32F, 1.0, 0.0)?;
+            let (gloc, gval) = FastZnccMatcher::match_f32_channels_subpix(&[gray_f], gray_tpl)?;
+            if gval.is_finite() && (!val.is_finite() || gval > val) {
+                loc = gloc;
+                val = gval;
+            }
+        }
         if !val.is_finite() {
             return Ok(None);
         }
@@ -425,6 +442,7 @@ impl TeyvatMiniMapLocalizer {
         &mut self,
         layer_idx: usize,
         exact_tpl: &PreparedZnccTemplate,
+        exact_gray_tpl: Option<&PreparedZnccTemplate>,
         rough_world: (f32, f32),
         search_radius: i32,
     ) -> Result<Option<ScoredWorldPosition>, CvError> {
@@ -433,6 +451,7 @@ impl TeyvatMiniMapLocalizer {
             &mut self.tile_cache,
             &mut self.exact_roi_buf,
             exact_tpl,
+            exact_gray_tpl,
             rough_world,
             search_radius,
         )
@@ -785,9 +804,46 @@ impl TeyvatMiniMapLocalizer {
         if raw_stddev[0].max(raw_stddev[1]).max(raw_stddev[2]) < 1.0 {
             return Ok(None);
         }
-        let (mini_bgr, mask, cam_angle, cam_conf, used_camera_prior) = self
+        let (mini_bgr, mut mask, cam_angle, cam_conf, used_camera_prior) = self
             .preprocessor
             .get_minimap_and_mask_with_prior(minimap_bgr, angle_prior)?;
+
+        // 裁除小地图模板外缘半透明世界透底晕影（r ∈ [70, 78]）与顶部伸入圆内的「N」指南针深蓝弧边（y < 10），
+        // 避免非地形边框在低方差草地/岩地地形上严重拉低 ZNCC 得分（保留 ~80% 核心圆域，零精度损失）。
+        {
+            let m_rows = mask.rows();
+            let m_cols = mask.cols();
+            let mut inner_circle = Mat::new_rows_cols_with_default(
+                m_rows,
+                m_cols,
+                core::CV_8UC1,
+                Scalar::all(0.0),
+            )?;
+            imgproc::circle(
+                &mut inner_circle,
+                core::Point::new(m_cols / 2, m_rows / 2),
+                ((m_cols.min(m_rows) / 2) - 8).max(16),
+                Scalar::all(255.0),
+                -1,
+                imgproc::LINE_8,
+                0,
+            )?;
+            // 额外裁掉顶部伸入圆内的指南针「N」深色弧边（156px 下约前 10 行）
+            let top_clip = (m_rows * 10 / 156).max(0).min(m_rows);
+            if top_clip > 0 {
+                imgproc::rectangle(
+                    &mut inner_circle,
+                    Rect::new(0, 0, m_cols, top_clip),
+                    Scalar::all(0.0),
+                    -1,
+                    imgproc::LINE_8,
+                    0,
+                )?;
+            }
+            let mut trimmed = Mat::default();
+            core::bitwise_and(&mask, &inner_circle, &mut trimmed, &core::no_array())?;
+            mask = trimmed;
+        }
 
         // Reject solid black/white/loading frames whose minimap circle lacks terrain contrast;
         // otherwise TM_SQDIFF can falsely match uniform ocean/cloud patches at high confidence.
@@ -836,30 +892,44 @@ impl TeyvatMiniMapLocalizer {
             }
         };
         let threshold = CONFIDENCE_THRESHOLDS[rank.min(CONFIDENCE_THRESHOLDS.len() - 1)];
-        let mut exact_tpl: Option<Option<PreparedZnccTemplate>> = None;
-        let build_exact_tpl = || -> Result<Option<PreparedZnccTemplate>, CvError> {
-            let mut mini_exact_bgr = Mat::default();
-            let mut mk_avg = Mat::default();
-            let mut mk = Mat::default();
-            imgproc::resize(
-                &mini_bgr,
-                &mut mini_exact_bgr,
-                Size::new(EXACT_SIZE, EXACT_SIZE),
-                0.0,
-                0.0,
-                INTER_AREA,
-            )?;
-            imgproc::resize(
-                &mask,
-                &mut mk_avg,
-                Size::new(EXACT_SIZE, EXACT_SIZE),
-                0.0,
-                0.0,
-                INTER_AREA,
-            )?;
-            imgproc::threshold(&mk_avg, &mut mk, 254.0, 255.0, THRESH_BINARY)?;
-            PreparedZnccTemplate::from_bgr(&mini_exact_bgr, &mk)
-        };
+        let mut exact_tpl: Option<Option<(PreparedZnccTemplate, Option<PreparedZnccTemplate>)>> =
+            None;
+        let build_exact_tpl =
+            || -> Result<Option<(PreparedZnccTemplate, Option<PreparedZnccTemplate>)>, CvError> {
+                let mut mini_exact_bgr = Mat::default();
+                let mut mk_avg = Mat::default();
+                let mut mk = Mat::default();
+                imgproc::resize(
+                    &mini_bgr,
+                    &mut mini_exact_bgr,
+                    Size::new(EXACT_SIZE, EXACT_SIZE),
+                    0.0,
+                    0.0,
+                    INTER_AREA,
+                )?;
+                imgproc::resize(
+                    &mask,
+                    &mut mk_avg,
+                    Size::new(EXACT_SIZE, EXACT_SIZE),
+                    0.0,
+                    0.0,
+                    INTER_AREA,
+                )?;
+                imgproc::threshold(&mk_avg, &mut mk, 254.0, 255.0, THRESH_BINARY)?;
+                let Some(color_tpl) = PreparedZnccTemplate::from_bgr(&mini_exact_bgr, &mk)? else {
+                    return Ok(None);
+                };
+                let mut mini_exact_gray = Mat::default();
+                imgproc::cvt_color(
+                    &mini_exact_bgr,
+                    &mut mini_exact_gray,
+                    imgproc::COLOR_BGR2GRAY,
+                    0,
+                    core::AlgorithmHint::ALGO_HINT_DEFAULT,
+                )?;
+                let gray_tpl = PreparedZnccTemplate::from_bgr(&mini_exact_gray, &mk)?;
+                Ok(Some((color_tpl, gray_tpl)))
+            };
         let mut best_exact: Option<(usize, (f32, f32), f64)> = None;
         let mut tier0_used_pyramid = false;
 
@@ -951,10 +1021,11 @@ impl TeyvatMiniMapLocalizer {
                             Some(t) => t,
                             None => exact_tpl.insert(build_exact_tpl()?),
                         };
-                        if let Some(tpl) = tpl_opt
+                        if let Some((tpl, gray_tpl)) = tpl_opt
                             && let Some((exact_pos, exact_conf)) = self.run_exact_match_for_layer(
                                 prev_idx,
                                 tpl,
+                                gray_tpl.as_ref(),
                                 best_pos,
                                 EXACT_TRACK_RADIUS,
                             )?
@@ -1050,10 +1121,11 @@ impl TeyvatMiniMapLocalizer {
                             Some(t) => t,
                             None => exact_tpl.insert(build_exact_tpl()?),
                         };
-                        if let Some(tpl) = tpl_opt
+                        if let Some((tpl, gray_tpl)) = tpl_opt
                             && let Some((exact_pos, exact_conf)) = self.run_exact_match_for_layer(
                                 top_idx,
                                 tpl,
+                                gray_tpl.as_ref(),
                                 best_pos,
                                 EXACT_SEARCH_RADIUS,
                             )?
@@ -1100,7 +1172,7 @@ impl TeyvatMiniMapLocalizer {
                     Some(t) => t,
                     None => exact_tpl.insert(build_exact_tpl()?),
                 };
-                let Some(tpl) = tpl_opt else {
+                let Some((tpl, gray_tpl)) = tpl_opt else {
                     return Ok(None);
                 };
                 let mut found: Option<(usize, (f32, f32), f64)> = None;
@@ -1108,6 +1180,7 @@ impl TeyvatMiniMapLocalizer {
                     if let Some((exact_pos, exact_conf)) = localizer.run_exact_match_for_layer(
                         layer_idx,
                         tpl,
+                        gray_tpl.as_ref(),
                         rough_pos,
                         EXACT_SEARCH_RADIUS,
                     )? && exact_conf >= threshold
@@ -1550,7 +1623,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let out = localizer
-            .run_exact_match_for_layer(0, &exact_tpl, rough_world, EXACT_SEARCH_RADIUS)
+            .run_exact_match_for_layer(0, &exact_tpl, None, rough_world, EXACT_SEARCH_RADIUS)
             .unwrap()
             .expect("0.5x sparse exact_match should succeed");
 
@@ -1696,7 +1769,7 @@ mod tests {
             .unwrap();
         assert_eq!(tpl_red.active_channels.len(), 2);
         let (pos_red, score_red) = localizer
-            .run_exact_match_for_layer(0, &tpl_red, rough_world, EXACT_SEARCH_RADIUS)
+            .run_exact_match_for_layer(0, &tpl_red, None, rough_world, EXACT_SEARCH_RADIUS)
             .unwrap()
             .expect("R-saturated pansharpened exact match should succeed");
         assert!(
@@ -1724,7 +1797,7 @@ mod tests {
         assert_eq!(tpl_b.active_channels[0].0, 0);
         assert_eq!(tpl_b.source_channels, 3);
         let (pos_b, score_b) = localizer
-            .run_exact_match_for_layer(0, &tpl_b, rough_world, EXACT_SEARCH_RADIUS)
+            .run_exact_match_for_layer(0, &tpl_b, None, rough_world, EXACT_SEARCH_RADIUS)
             .unwrap()
             .expect("B-only pansharpened exact match should succeed");
         assert!(
@@ -1732,6 +1805,172 @@ mod tests {
                 && (pos_b.0 - expected_world.0).abs() < 1.5
                 && (pos_b.1 - expected_world.1).abs() < 1.5,
             "B-only exact match degraded: pos={pos_b:?} expected={expected_world:?} score={score_b:.4}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn energy_weighted_zncc_and_dual_gray_survive_noisy_low_variance_channel_and_rim_artifacts() {
+        use opencv::core::{CV_8UC1, CV_8UC3, Scalar};
+        use opencv::imgcodecs::imwrite;
+
+        // 构造类似纳塔草地+悬崖的合成地形：G/R 通道纹理清晰，B 通道对比度低；
+        // 再向小地图叠加顶部深色指南针弧边、外圈蓝边透底与弱蓝通道噪声，验证能量加权 ZNCC + 掩膜内收 + 双证据灰度终审。
+        let (gw, gh) = (600i32, 600i32);
+        let mut color_hi =
+            Mat::new_rows_cols_with_default(gh, gw, CV_8UC3, Scalar::all(0.0)).unwrap();
+        {
+            let data = color_hi.data_bytes_mut().unwrap();
+            for y in 0..gh as usize {
+                for x in 0..gw as usize {
+                    let cliff = if (x as i32 - y as i32).abs() < 45 { 55.0 } else { 0.0 };
+                    let wave = ((x as f32 * 0.075).sin() * 24.0 + (y as f32 * 0.068).cos() * 22.0)
+                        + ((x * 5 + y * 3) as f32 * 0.12).sin() * 12.0;
+                    let idx = (y * gw as usize + x) * 3;
+                    // 低方差 B 通道（草地特性），高方差 G/R 通道
+                    data[idx] = (62.0 + wave * 0.18 + cliff * 0.15).clamp(10.0, 240.0) as u8;
+                    data[idx + 1] = (138.0 + wave + cliff * 0.7).clamp(10.0, 240.0) as u8;
+                    data[idx + 2] = (112.0 + wave * 0.8 + cliff * 0.9).clamp(10.0, 240.0) as u8;
+                }
+            }
+        }
+        let mut gray_hi = Mat::default();
+        imgproc::cvt_color(
+            &color_hi,
+            &mut gray_hi,
+            imgproc::COLOR_BGR2GRAY,
+            0,
+            core::AlgorithmHint::ALGO_HINT_DEFAULT,
+        )
+        .unwrap();
+        let mut color_coarse = Mat::default();
+        imgproc::resize(
+            &color_hi,
+            &mut color_coarse,
+            Size::new(gw / 5, gh / 5),
+            0.0,
+            0.0,
+            INTER_AREA,
+        )
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "bgi_cv_energy_zncc_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let manifest = r#"[{"LayerId":"MapBack_EnergyTest","Floor":0,"Scale":1.0,"Name":"EnergyTest","Left":300.0,"Top":300.0,"IsOverSize":true}]"#;
+        fs::write(dir.join("mapback_info.json"), manifest).unwrap();
+        let params = opencv::core::Vector::<i32>::new();
+        imwrite(
+            dir.join("MapBack_EnergyTest_color.webp").as_os_str(),
+            &color_coarse,
+            &params,
+        )
+        .unwrap();
+        imwrite(
+            dir.join("MapBack_EnergyTest_gray.png").as_os_str(),
+            &gray_hi,
+            &params,
+        )
+        .unwrap();
+
+        let mut localizer =
+            TeyvatMiniMapLocalizer::new(&dir, LayerLoadScope::SurfaceOnly).unwrap();
+        localizer.ensure_loaded().unwrap();
+
+        let (crop_x, crop_y) = (170i32, 170i32);
+        let patch_hi = Mat::roi(&color_hi, Rect::new(crop_x, crop_y, 260, 260))
+            .unwrap()
+            .try_clone()
+            .unwrap();
+        let mut mini_exact = Mat::default();
+        imgproc::resize(
+            &patch_hi,
+            &mut mini_exact,
+            Size::new(EXACT_SIZE, EXACT_SIZE),
+            0.0,
+            0.0,
+            INTER_AREA,
+        )
+        .unwrap();
+        // 污染 B 通道（模拟弱蓝通道叠加透底蓝光）与局域 R 通道（模拟橙红边界光带）
+        {
+            let dst = mini_exact.data_bytes_mut().unwrap();
+            for y in 0..EXACT_SIZE as usize {
+                for x in 0..EXACT_SIZE as usize {
+                    let p = (y * EXACT_SIZE as usize + x) * 3;
+                    let b_noise = (((x * 19 + y * 7) % 23) as i32 - 11) * 2;
+                    dst[p] = (dst[p] as i32 + b_noise).clamp(0, 255) as u8;
+                    if (28..42).contains(&y) {
+                        dst[p + 2] = dst[p + 2].saturating_add(55);
+                    }
+                }
+            }
+        }
+        let mut mask =
+            Mat::new_rows_cols_with_default(EXACT_SIZE, EXACT_SIZE, CV_8UC1, Scalar::all(255.0))
+                .unwrap();
+        imgproc::circle(
+            &mut mask,
+            core::Point::new(EXACT_SIZE / 2, EXACT_SIZE / 2),
+            10,
+            Scalar::all(0.0),
+            -1,
+            imgproc::LINE_8,
+            0,
+        )
+        .unwrap();
+
+        let color_tpl = PreparedZnccTemplate::from_bgr(&mini_exact, &mask)
+            .unwrap()
+            .unwrap();
+        // 确认 G 通道获得显著高于弱 B 通道的能量权重
+        let w_b = color_tpl
+            .active_channels
+            .iter()
+            .find(|(c, _, _)| *c == 0)
+            .map_or(0.0, |(_, w, _)| *w);
+        let w_g = color_tpl
+            .active_channels
+            .iter()
+            .find(|(c, _, _)| *c == 1)
+            .map_or(0.0, |(_, w, _)| *w);
+        assert!(
+            w_g > w_b * 2.0,
+            "expected G channel energy weight ({w_g:.3}) > 2x weak B ({w_b:.3})"
+        );
+
+        let mut mini_gray = Mat::default();
+        imgproc::cvt_color(
+            &mini_exact,
+            &mut mini_gray,
+            imgproc::COLOR_BGR2GRAY,
+            0,
+            core::AlgorithmHint::ALGO_HINT_DEFAULT,
+        )
+        .unwrap();
+        let gray_tpl = PreparedZnccTemplate::from_bgr(&mini_gray, &mask)
+            .unwrap()
+            .unwrap();
+
+        let expected_world = (
+            300.0 - (crop_x as f32 + 130.0),
+            300.0 - (crop_y as f32 + 130.0),
+        );
+        let rough_world = (expected_world.0 + 4.0, expected_world.1 - 4.0);
+        let (pos, score) = localizer
+            .run_exact_match_for_layer(0, &color_tpl, Some(&gray_tpl), rough_world, EXACT_SEARCH_RADIUS)
+            .unwrap()
+            .expect("energy-weighted + dual-gray exact match should succeed");
+        assert!(
+            score >= 0.78
+                && (pos.0 - expected_world.0).abs() < 1.5
+                && (pos.1 - expected_world.1).abs() < 1.5,
+            "expected high-confidence accurate match, got pos={pos:?} expected={expected_world:?} score={score:.4}"
         );
 
         let _ = fs::remove_dir_all(&dir);

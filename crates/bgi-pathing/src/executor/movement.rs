@@ -164,7 +164,10 @@ impl PathExecutor {
                 initial.game_x, initial.game_y, wp.x, wp.y, wp.move_mode, initial.camera_angle
             ),
         );
-        if let Err(err) = Self::wait_until_rotated_to(host, init_angle, 5.0, 50) {
+        // 初始朝向已对准目标方向（< 5°）时直接起步，跳过多余的 capture_minimap_for_turn 等待帧。
+        if signed_angle_diff_deg(initial.camera_angle, init_angle).abs() >= 5.0
+            && let Err(err) = Self::wait_until_rotated_to(host, init_angle, 5.0, 50)
+        {
             if host.is_cancelled() || err == "已取消" {
                 return Err(err);
             }

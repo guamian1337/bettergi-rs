@@ -48,6 +48,9 @@ pub(super) async fn process_raw_signal(sig: RawInputSignal, ctx: &mut LoopCtx<'_
     let last_trigger_enqueue: &mut std::time::Instant = ctx.last_trigger_enqueue;
     let latest_frame_hub: &Arc<bgi_capture::LatestFrameHub> = ctx.latest_frame_hub;
     let auto_pick_matcher_cache: &Arc<Mutex<Option<bgi_cv::auto_pick_templates::AutoPickPromptMatcher>>> = ctx.auto_pick_matcher_cache;
+    let auto_pick_fast_active_until: &mut Option<std::time::Instant> = ctx.auto_pick_fast_active_until;
+    let last_auto_pick_dispatch: &mut std::time::Instant = ctx.last_auto_pick_dispatch;
+    let auto_pick_input_in_flight: &Arc<std::sync::atomic::AtomicBool> = ctx.auto_pick_input_in_flight;
     let core: &CoreEndpoint = ctx.core;
     if let RawInputSignal::KeyObserved { vk, pressed, .. } = &sig {
         if km_recorder.is_active() {
@@ -185,6 +188,9 @@ pub(super) fn handle_capture_tick(
     let last_trigger_enqueue: &mut std::time::Instant = ctx.last_trigger_enqueue;
     let latest_frame_hub: &Arc<bgi_capture::LatestFrameHub> = ctx.latest_frame_hub;
     let auto_pick_matcher_cache: &Arc<Mutex<Option<bgi_cv::auto_pick_templates::AutoPickPromptMatcher>>> = ctx.auto_pick_matcher_cache;
+    let auto_pick_fast_active_until: &mut Option<std::time::Instant> = ctx.auto_pick_fast_active_until;
+    let last_auto_pick_dispatch: &mut std::time::Instant = ctx.last_auto_pick_dispatch;
+    let auto_pick_input_in_flight: &Arc<std::sync::atomic::AtomicBool> = ctx.auto_pick_input_in_flight;
     let core: &CoreEndpoint = ctx.core;
     let capture_started = std::time::Instant::now();
     let now = tokio::time::Instant::now();
@@ -262,6 +268,29 @@ pub(super) fn handle_capture_tick(
             >= Duration::from_millis(((preview_period.as_millis() as u64) * 4 / 5).max(1));
     let should_publish_hub_base =
         latest_frame_hub.has_subscribers() || lease_summary.publish_to_hub;
+    let auto_pick_fast_force = if !trigger_runtime.is_replaying() && game_fg {
+        trigger_runtime.auto_pick_fast_state()
+    } else {
+        None
+    };
+    let auto_pick_burst_now =
+        auto_pick_fast_active_until.is_some_and(|until| std::time::Instant::now() < until);
+    let auto_pick_min_gap = if auto_pick_burst_now {
+        Duration::from_millis(14)
+    } else {
+        Duration::from_millis(28)
+    };
+    let auto_pick_fast_due = auto_pick_fast_force.is_some()
+        && pending_auto_pick.is_none()
+        && !auto_pick_input_in_flight.load(std::sync::atomic::Ordering::Acquire)
+        && last_auto_pick_dispatch.elapsed() >= auto_pick_min_gap;
+    // 非录制、非预览到期、非触发器到期的 60Hz 高速帧：
+    // 只回读导航所需的小地图 + 运动状态 +（必要时）AutoPick ROI，杜绝高频全屏打包白烧 GPU。
+    let only_nav_this_tick = !trigger_runtime.is_recording()
+        && !trigger_due
+        && !preview_due
+        && !lease_summary.full_frame
+        && (demand.need_minimap_and_motion || auto_pick_fast_due);
     let captured = if trigger_runtime.is_replaying() {
         trigger_runtime.next_frame().map(|opt| {
             opt.map(|(seq, frame)| {
@@ -279,13 +308,6 @@ pub(super) fn handle_capture_tick(
             })
         })
     } else {
-        // 非录制、非预览到期、非触发器到期的 60Hz 高速帧：
-        // 只回读导航所需的小地图 + 运动状态 ROI（~2.5% 像素量），杜绝 60Hz 全屏 CS 打包白烧 GPU。
-        let only_nav_this_tick = !trigger_runtime.is_recording()
-            && !trigger_due
-            && !preview_due
-            && !lease_summary.full_frame
-            && demand.need_minimap_and_motion;
         let rois = if let Some((w, h)) = snapshot
             .selected_window
             .as_ref()
@@ -294,7 +316,7 @@ pub(super) fn handle_capture_tick(
             && h > 0
         {
             if only_nav_this_tick {
-                demand.nav_only_rois(w, h)
+                demand.nav_only_rois(w, h, auto_pick_fast_due)
             } else if !demand.need_full_frame && !lease_summary.full_frame {
                 demand.capture_rois(w, h)
             } else {
@@ -371,6 +393,30 @@ pub(super) fn handle_capture_tick(
             }
             if should_publish_hub && trigger_runtime.is_replaying() {
                 latest_frame_hub.publish_arc_view(Arc::clone(&view));
+            }
+            // 高频事件驱动 AutoPick 快路径：新帧到达即直接派发识别，彻底绕过 50ms trigger_gate 与 FrameScheduler，
+            // 消除 30fps 录制与 50ms 触发器错相导致的 66ms 跳帧抖动。
+            if !reused
+                && auto_pick_fast_due
+                && let Some(force) = auto_pick_fast_force
+                && let Some(hwnd) = snapshot.selected_window.as_ref().map(|w| w.hwnd)
+                && let Some(task_id) = active_pathing.as_ref().map(|t| t.id).or_else(|| {
+                    (snapshot.capturer_active && snapshot.config.pathing_auto_pick)
+                        .then_some(crate::trigger_runtime::STANDALONE_AUTO_PICK_TASK_ID)
+                })
+            {
+                *last_auto_pick_dispatch = std::time::Instant::now();
+                *pending_auto_pick = Some(super::recognition_tick::spawn_auto_pick_job(
+                    seq,
+                    hwnd,
+                    task_id,
+                    capture_started,
+                    force,
+                    snapshot.config.auto_pick_rec_only,
+                    Arc::clone(&view),
+                    cv_ocr.clone(),
+                    auto_pick_matcher_cache.clone(),
+                ));
             }
             let should_enqueue_trigger = trigger_due && (!reused || *force_trigger_eval);
             if should_enqueue_trigger {

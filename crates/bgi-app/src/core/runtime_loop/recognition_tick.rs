@@ -2,6 +2,157 @@
 use crate::core::*;
 use super::LoopCtx;
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_auto_pick_job(
+    frame_id: u64,
+    hwnd: isize,
+    task_id: u64,
+    observed_at: std::time::Instant,
+    force: bool,
+    rec_only: bool,
+    view_for_pick: Arc<bgi_capture::FrameView>,
+    cv: Arc<CvOcrServices>,
+    matcher_cache: Arc<Mutex<Option<bgi_cv::auto_pick_templates::AutoPickPromptMatcher>>>,
+) -> PendingAutoPick {
+    let width = view_for_pick.full_width;
+    let height = view_for_pick.full_height;
+    let is_bgr24 = view_for_pick.format.is_bgr24();
+    let started = std::time::Instant::now();
+    let join = tokio::spawn(async move {
+        tokio::task::spawn_blocking(move || {
+            let (obs, fast_crop) = {
+                let mut cache_guard = matcher_cache.lock().unwrap();
+                if cache_guard.is_none() {
+                    let matcher = cv.clone_auto_pick_matcher()?;
+                    *cache_guard = Some(matcher);
+                }
+                let matcher = cache_guard.as_ref().unwrap();
+                if let Some(full_bytes) = view_for_pick.as_full_slice() {
+                    if force || !rec_only {
+                        (
+                            matcher
+                                .observe_frame(full_bytes, width, height, is_bgr24)
+                                .map_err(|e| e.to_string())?,
+                            None,
+                        )
+                    } else {
+                        matcher
+                            .observe_frame_with_ocr_crop(full_bytes, width, height, is_bgr24)
+                            .map_err(|e| e.to_string())?
+                    }
+                } else {
+                    let (rx, ry, rw, rh) =
+                        bgi_cv::auto_pick_templates::auto_pick_capture_roi(width, height);
+                    let Some((roi_slice, row_stride)) =
+                        view_for_pick.subrect_view(bgi_capture::RoiRect {
+                            x: rx,
+                            y: ry,
+                            width: rw,
+                            height: rh,
+                        })
+                    else {
+                        return Ok((None, Vec::new()));
+                    };
+                    if force || !rec_only {
+                        (
+                            matcher
+                                .observe_roi(
+                                    roi_slice, rx, ry, rw, rh, row_stride, width, height, is_bgr24,
+                                )
+                                .map_err(|e| e.to_string())?,
+                            None,
+                        )
+                    } else {
+                        matcher
+                            .observe_roi_with_ocr_crop(
+                                roi_slice, rx, ry, rw, rh, row_stride, width, height, is_bgr24,
+                            )
+                            .map_err(|e| e.to_string())?
+                    }
+                }
+            };
+            if force {
+                Ok((obs.prompt, Vec::new()))
+            } else if let Some(prompt) = obs.prompt {
+                let hits = if let Some(crop) = fast_crop {
+                    if let Ok(Some(rec_bgr)) = crop.rec_only_image_view() {
+                        cv.ocr_rec_only_auto_pick_step(rec_bgr, crop.center_x, crop.center_y)?
+                    } else {
+                        // rec-only 模式下连低阈值（125）都没有检测到白字前景，说明原神正处于
+                        // 「[F] 图标已出现、白字尚未渲染」的 1~2 帧过渡动画期；直接快速跳过，
+                        // 避免在空白条上空耗 8~11ms 跑 det+rec 甚至产生单字误识别。
+                        Vec::new()
+                    }
+                } else if let Some(full_bytes) = view_for_pick.as_full_slice() {
+                    let roi = prompt.text_roi;
+                    cv.ocr_roi_step_with_level(
+                        full_bytes,
+                        width,
+                        height,
+                        is_bgr24,
+                        roi.x0,
+                        roi.y0,
+                        roi.x1,
+                        roi.y1,
+                        LogLevel::Debug,
+                    )?
+                } else {
+                    let roi = prompt.text_roi;
+                    let x0 = ((roi.x0 * width as f32).floor() as i32)
+                        .clamp(0, (width as i32 - 1).max(0));
+                    let y0 = ((roi.y0 * height as f32).floor() as i32)
+                        .clamp(0, (height as i32 - 1).max(0));
+                    let x1 = ((roi.x1 * width as f32).ceil() as i32).clamp(x0 + 1, width as i32);
+                    let y1 = ((roi.y1 * height as f32).ceil() as i32).clamp(y0 + 1, height as i32);
+                    let roi_rect = bgi_capture::RoiRect {
+                        x: x0 as u32,
+                        y: y0 as u32,
+                        width: (x1 - x0) as u32,
+                        height: (y1 - y0) as u32,
+                    };
+                    if let Some((sub_slice, row_stride)) = view_for_pick.subrect_view(roi_rect) {
+                        let ocr_res = crate::cv_service::with_strided_image_view(
+                            sub_slice,
+                            roi_rect.width,
+                            roi_rect.height,
+                            row_stride,
+                            is_bgr24,
+                            |view| cv.ocr_script_view(view, None),
+                        )?;
+                        ocr_res
+                            .regions
+                            .into_iter()
+                            .map(|r| bgi_pathing::OcrHit {
+                                text: r.text,
+                                center_x: x0 + (r.x + r.width * 0.5).round() as i32,
+                                center_y: y0 + (r.y + r.height * 0.5).round() as i32,
+                                confidence: r.score,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                Ok((Some(prompt), hits))
+            } else {
+                Ok((None, Vec::new()))
+            }
+        })
+        .await
+        .map_err(|e| format!("实时拾取 OCR 线程失败: {e}"))?
+    });
+    PendingAutoPick {
+        frame_id,
+        frame_size: (width, height),
+        hwnd,
+        task_id,
+        observed_at,
+        join,
+        started,
+        force,
+    }
+}
+
 #[allow(unused_variables)]
 pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
     let snapshot: &mut UiSnapshot = ctx.snapshot;
@@ -395,176 +546,28 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
 
         if trigger_runtime.take_auto_pick_request()
             && pending_auto_pick.is_none()
+            && !ctx
+                .auto_pick_input_in_flight
+                .load(std::sync::atomic::Ordering::Acquire)
             && captured_at.elapsed() <= AUTO_PICK_MAX_OBSERVATION_AGE
             && let (Some(task_id), Some(hwnd)) = (
                 captured_task_id,
                 snapshot.selected_window.as_ref().map(|window| window.hwnd),
             )
         {
-            let width = view.full_width;
-            let height = view.full_height;
-            let is_bgr24 = view.format.is_bgr24();
-            let started = std::time::Instant::now();
             let force = trigger_runtime.take_auto_pick_force();
-            let rec_only = snapshot.config.auto_pick_rec_only;
-            let cv = cv_ocr.clone();
-            let matcher_cache = auto_pick_matcher_cache.clone();
-            let view_for_pick = Arc::clone(&view);
-            let join = tokio::spawn(async move {
-                tokio::task::spawn_blocking(move || {
-                    let (obs, fast_crop) = {
-                        let mut cache_guard = matcher_cache.lock().unwrap();
-                        if cache_guard.is_none() {
-                            let matcher =
-                                cv.clone_auto_pick_matcher()?;
-                            *cache_guard = Some(matcher);
-                        }
-                        let matcher = cache_guard.as_ref().unwrap();
-                        if let Some(full_bytes) = view_for_pick.as_full_slice() {
-                            if force || !rec_only {
-                                (
-                                    matcher
-                                        .observe_frame(full_bytes, width, height, is_bgr24)
-                                        .map_err(|e| e.to_string())?,
-                                    None,
-                                )
-                            } else {
-                                matcher
-                                    .observe_frame_with_ocr_crop(
-                                        full_bytes, width, height, is_bgr24,
-                                    )
-                                    .map_err(|e| e.to_string())?
-                            }
-                        } else {
-                            let (rx, ry, rw, rh) =
-                                bgi_cv::auto_pick_templates::auto_pick_capture_roi(width, height);
-                            let Some((roi_slice, row_stride)) = view_for_pick.subrect_view(
-                                bgi_capture::RoiRect {
-                                    x: rx,
-                                    y: ry,
-                                    width: rw,
-                                    height: rh,
-                                },
-                            ) else {
-                                return Ok((None, Vec::new()));
-                            };
-                            if force || !rec_only {
-                                (
-                                    matcher
-                                        .observe_roi(
-                                            roi_slice,
-                                            rx,
-                                            ry,
-                                            rw,
-                                            rh,
-                                            row_stride,
-                                            width,
-                                            height,
-                                            is_bgr24,
-                                        )
-                                        .map_err(|e| e.to_string())?,
-                                    None,
-                                )
-                            } else {
-                                matcher
-                                    .observe_roi_with_ocr_crop(
-                                        roi_slice,
-                                        rx,
-                                        ry,
-                                        rw,
-                                        rh,
-                                        row_stride,
-                                        width,
-                                        height,
-                                        is_bgr24,
-                                    )
-                                    .map_err(|e| e.to_string())?
-                            }
-                        }
-                    };
-                    if force {
-                        Ok((obs.prompt, Vec::new()))
-                    } else if let Some(prompt) = obs.prompt {
-                        let hits = if let Some(crop) = fast_crop
-                            && let Ok(Some(rec_bgr)) = crop.rec_only_image_view()
-                        {
-                            cv.ocr_rec_only_auto_pick_step(
-                                rec_bgr,
-                                crop.center_x,
-                                crop.center_y,
-                            )?
-                        } else if let Some(full_bytes) = view_for_pick.as_full_slice() {
-                            let roi = prompt.text_roi;
-                            cv.ocr_roi_step_with_level(
-                                full_bytes,
-                                width,
-                                height,
-                                is_bgr24,
-                                roi.x0,
-                                roi.y0,
-                                roi.x1,
-                                roi.y1,
-                                LogLevel::Debug,
-                            )?
-                        } else {
-                            let roi = prompt.text_roi;
-                            let x0 = ((roi.x0 * width as f32).floor() as i32)
-                                .clamp(0, (width as i32 - 1).max(0));
-                            let y0 = ((roi.y0 * height as f32).floor() as i32)
-                                .clamp(0, (height as i32 - 1).max(0));
-                            let x1 = ((roi.x1 * width as f32).ceil() as i32)
-                                .clamp(x0 + 1, width as i32);
-                            let y1 = ((roi.y1 * height as f32).ceil() as i32)
-                                .clamp(y0 + 1, height as i32);
-                            let roi_rect = bgi_capture::RoiRect {
-                                x: x0 as u32,
-                                y: y0 as u32,
-                                width: (x1 - x0) as u32,
-                                height: (y1 - y0) as u32,
-                            };
-                            if let Some((sub_slice, row_stride)) =
-                                view_for_pick.subrect_view(roi_rect)
-                            {
-                                let ocr_res = crate::cv_service::with_strided_image_view(
-                                    sub_slice,
-                                    roi_rect.width,
-                                    roi_rect.height,
-                                    row_stride,
-                                    is_bgr24,
-                                    |view| cv.ocr_script_view(view, None),
-                                )?;
-                                ocr_res
-                                    .regions
-                                    .into_iter()
-                                    .map(|r| bgi_pathing::OcrHit {
-                                        text: r.text,
-                                        center_x: x0 + (r.x + r.width * 0.5).round() as i32,
-                                        center_y: y0 + (r.y + r.height * 0.5).round() as i32,
-                                        confidence: r.score,
-                                    })
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            }
-                        };
-                        Ok((Some(prompt), hits))
-                    } else {
-                        Ok((None, Vec::new()))
-                    }
-                })
-                .await
-                .map_err(|e| format!("实时拾取 OCR 线程失败: {e}"))?
-            });
-            *pending_auto_pick = Some(PendingAutoPick {
-                frame_id: ticket.frame_id,
-                frame_size: (width, height),
+            *ctx.last_auto_pick_dispatch = std::time::Instant::now();
+            *pending_auto_pick = Some(spawn_auto_pick_job(
+                ticket.frame_id,
                 hwnd,
                 task_id,
-                observed_at: captured_at,
-                join,
-                started,
+                captured_at,
                 force,
-            });
+                snapshot.config.auto_pick_rec_only,
+                Arc::clone(&view),
+                cv_ocr.clone(),
+                auto_pick_matcher_cache.clone(),
+            ));
         }
         pipeline.observe(PipelineStage::Decision, decision_started.elapsed());
         scheduler.complete();

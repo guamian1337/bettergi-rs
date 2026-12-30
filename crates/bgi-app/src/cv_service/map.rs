@@ -301,6 +301,65 @@ impl CvOcrServices {
         }))
     }
 
+    /// 零拷贝纯视角识别入口（~0.2ms，不执行小地图位置匹配）：
+    /// 专供 `wait_until_rotated_to` 转头闭环使用，避免小地图位置模板/SIFT 偶发失配导致角色中途停止转头呆住。
+    pub(crate) fn detect_camera_orientation_view(
+        &self,
+        view: &bgi_capture::FrameView,
+    ) -> Result<Option<(f32, f32)>, String> {
+        let rect = minimap_roi_rect(view.full_width, view.full_height);
+        if !view.covers(rect) {
+            return Ok(None);
+        }
+        let Some((sub_slice, stride)) = view.subrect_view(rect) else {
+            return Ok(None);
+        };
+        with_strided_image_view(
+            sub_slice,
+            rect.width,
+            rect.height,
+            stride,
+            view.format.is_bgr24(),
+            |roi_bgr| {
+                let compute_from_212 =
+                    |mm_view: bgi_cv::ImageView<'_>| -> Result<Option<(f32, f32)>, String> {
+                        if !TeyvatMiniMapLocalizer::has_terrain_contrast_view(mm_view)
+                            .unwrap_or(false)
+                        {
+                            return Ok(None);
+                        }
+                        let mut map = self.map.lock().unwrap();
+                        if map.orient.is_none() {
+                            map.orient = Some(
+                                MiniMapPreprocessor::new().map_err(|e| e.to_string())?,
+                            );
+                        }
+                        let (angle, conf) = map
+                            .orient
+                            .as_mut()
+                            .unwrap()
+                            .compute_camera_orientation_view(mm_view)
+                            .map_err(|e| e.to_string())?;
+                        Ok(Some((angle, conf)))
+                    };
+                if rect.width == 212 && rect.height == 212 {
+                    compute_from_212(roi_bgr)
+                } else {
+                    let owned =
+                        bgi_cv::CvImage::from_view(roi_bgr).map_err(|e| e.to_string())?;
+                    let resized = if rect.width > 212 {
+                        owned.resize_area(212, 212)
+                    } else {
+                        owned.resize_cubic(212, 212)
+                    }
+                    .map_err(|e| e.to_string())?;
+                    let resized_view = resized.as_image_view().map_err(|e| e.to_string())?;
+                    compute_from_212(resized_view)
+                }
+            },
+        )
+    }
+
     pub(crate) fn locate_minimap_step_view_ex(
         &self,
         view: &bgi_capture::FrameView,

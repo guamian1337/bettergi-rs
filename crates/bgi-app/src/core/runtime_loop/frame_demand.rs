@@ -132,16 +132,29 @@ impl FrameDemand {
         }
     }
 
-    /// 仅用于 60Hz 导航快拍帧的最小 ROI 集合（小地图 + 运动状态），
-    /// 像素量仅为 1080p 全屏的 ~2.5%，避免把 `auto_skip` / `preview` 全屏需求带进 60Hz 节拍。
-    pub(super) fn nav_only_rois(&self, w: u32, h: u32) -> Vec<RoiRect> {
-        if !self.need_minimap_and_motion || w == 0 || h == 0 {
+    /// 仅用于 60Hz 导航/自动拾取快拍帧的最小 ROI 集合（小地图 + 运动状态 + 可选拾取区），
+    /// 像素量仅为 1080p 全屏的 ~2.5%～11%，避免把 `auto_skip` / `preview` 全屏需求带进高频节拍。
+    pub(super) fn nav_only_rois(&self, w: u32, h: u32, include_auto_pick: bool) -> Vec<RoiRect> {
+        if w == 0 || h == 0 {
             return Vec::new();
         }
-        let mut rois = Vec::with_capacity(2);
-        rois.push(crate::cv_service::minimap_roi_rect(w, h));
-        if let Some(m) = crate::cv_service::motion_status_roi_rect(w, h) {
-            rois.push(m);
+        let mut rois = Vec::with_capacity(3);
+        if self.need_minimap_and_motion {
+            rois.push(crate::cv_service::minimap_roi_rect(w, h));
+            if let Some(m) = crate::cv_service::motion_status_roi_rect(w, h) {
+                rois.push(m);
+            }
+        }
+        if include_auto_pick {
+            let (rx, ry, rw, rh) = bgi_cv::auto_pick_templates::auto_pick_capture_roi(w, h);
+            if rw > 0 && rh > 0 {
+                rois.push(RoiRect {
+                    x: rx,
+                    y: ry,
+                    width: rw,
+                    height: rh,
+                });
+            }
         }
         rois
     }
