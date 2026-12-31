@@ -77,35 +77,6 @@ pub fn turn_mouse_dx(diff_deg: f32, dpi_scale: f32) -> i32 {
     (-ratio * diff_deg * dpi_scale.max(0.5)).round() as i32
 }
 
-/// 结合在线 Huber-RLS 标定灵敏度 `deg_per_px` 的闭环转向鼠标位移计算。
-/// - 已标定时按 `-diff_deg / k * damping` 一步逼近目标，避免固定小增益导致的 8~20 步原地发呆；
-/// - 未标定时使用适度保守增益（绝不过冲），便于 1~2 次大转头快速完成标定。
-pub fn turn_mouse_dx_calibrated(
-    diff_deg: f32,
-    dpi_scale: f32,
-    deg_per_px: Option<f32>,
-    damping: f32,
-) -> i32 {
-    let abs = diff_deg.abs();
-    if !abs.is_finite() || abs < 0.4 {
-        return 0;
-    }
-    if let Some(k) = deg_per_px
-        && k.is_finite()
-        && (0.012..=0.15).contains(&k)
-    {
-        let gain = damping.clamp(0.30, 0.90);
-        let raw = (-diff_deg / k * gain).clamp(-2600.0, 2600.0).round() as i32;
-        return if raw == 0 {
-            if diff_deg > 0.0 { -2 } else { 2 }
-        } else {
-            raw
-        };
-    }
-    // 未标定时严格沿用保守分段增益，防止高 DPI / 高灵敏度环境下首步过冲震荡。
-    turn_mouse_dx(diff_deg, dpi_scale)
-}
-
 /// Projects a Genshin world `(target_x, target_y)` to client pixel coordinates `(x, y)` inside `proj`.
 pub fn project_bigmap_click(
     proj: &BigMapProjection,
@@ -1404,12 +1375,6 @@ mod tests {
         assert!((signed_angle_diff_deg(350.0, 10.0) + 20.0).abs() < 1e-3);
         assert!(turn_mouse_dx(20.0, 1.0) < 0);
         assert!(turn_mouse_dx(-20.0, 1.0) > 0);
-        // 校准灵敏度 k=0.033 deg/px 时，转 30° 应一步给出 ~727px（阻尼 0.80）而非旧算法的 90px
-        let cal_dx = turn_mouse_dx_calibrated(30.0, 1.5, Some(0.033), 0.80);
-        assert!((-760..=-700).contains(&cal_dx), "expected ~-727px, got {cal_dx}");
-        // 微小偏角在阈值内保持 0，超过阈值给出非零最小步长
-        assert_eq!(turn_mouse_dx_calibrated(0.2, 1.5, Some(0.033), 0.80), 0);
-        assert!(turn_mouse_dx_calibrated(-6.0, 1.5, Some(0.033), 0.80) > 100);
     }
 
     #[test]

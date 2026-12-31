@@ -4,7 +4,7 @@ use bgi_control::LogLevel;
 
 use crate::planner::{
     PlannedWaypoint, StuckMonitor, distance_2d, signed_angle_diff_deg, target_orientation_deg,
-    turn_mouse_dx_calibrated,
+    turn_mouse_dx,
 };
 
 use super::{
@@ -38,11 +38,10 @@ impl PathExecutor {
     ) -> Result<(), String> {
         let dpi = host.dpi_scale();
         let started = Instant::now();
-        let mut last_diff: Option<f32> = None;
+        let mut last_diff = None;
         let mut total_dx: i32 = 0;
         let mut tries = 0usize;
         let mut misses = 0usize;
-        let mut damping = 0.82f32;
         let max_misses = max_tries.saturating_mul(4).max(16);
         let mut recent_steps: Vec<String> = Vec::new();
         while tries < max_tries {
@@ -60,12 +59,6 @@ impl PathExecutor {
             misses = 0;
             tries += 1;
             let diff = signed_angle_diff_deg(obs.camera_angle, target_angle);
-            if let Some(prev) = last_diff
-                && prev * diff < 0.0
-            {
-                // 检测到过冲反向：立即收紧本轮阻尼防震荡。
-                damping = (damping * 0.65).max(0.35);
-            }
             last_diff = Some(diff);
             if diff.abs() < max_diff {
                 host.on_log(
@@ -79,7 +72,7 @@ impl PathExecutor {
                 );
                 return Ok(());
             }
-            let dx = turn_mouse_dx_calibrated(diff, dpi, host.camera_deg_per_px(), damping);
+            let dx = turn_mouse_dx(diff, dpi);
             if recent_steps.len() >= 12 {
                 recent_steps.remove(0);
             }
@@ -91,9 +84,7 @@ impl PathExecutor {
                 total_dx = total_dx.saturating_add(dx);
                 host.mouse_move_rel(dx, 0);
             }
-            // capture_minimap_for_turn 内部自带 ActionSettle::CameraTurn (45ms) 因果等待屏障；
-            // 此处仅做短暂停顿，避免 50ms 硬睡 + 额外等下一帧导致每步浪费 15~25ms。
-            host.sleep_ms(20);
+            host.sleep_ms(50);
         }
         host.on_log(
             LogLevel::Debug,
@@ -164,7 +155,7 @@ impl PathExecutor {
                 initial.game_x, initial.game_y, wp.x, wp.y, wp.move_mode, initial.camera_angle
             ),
         );
-        if let Err(err) = Self::wait_until_rotated_to(host, init_angle, 5.0, 50) {
+        if let Err(err) = Self::wait_until_rotated_to(host, init_angle, 5.0, 30) {
             if host.is_cancelled() || err == "已取消" {
                 return Err(err);
             }
@@ -341,8 +332,7 @@ impl PathExecutor {
             if diff.abs() > 38.0 {
                 need_stationary_turn = Some((5.0, 20, "大偏角"));
             } else {
-                // 跑图中平滑纠偏使用较保守阻尼 (0.55)，既能单帧收敛偏角防持续 >5° 触发原地罚站，又避免视角急抖。
-                let dx = turn_mouse_dx_calibrated(diff, dpi, host.camera_deg_per_px(), 0.55);
+                let dx = turn_mouse_dx(diff, dpi);
                 if dx != 0 {
                     host.mouse_move_rel(dx, 0);
                 }
