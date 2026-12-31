@@ -19,14 +19,18 @@ use bgi_cv::{
     hsv_white_mask_view, rgb_in_range_connected_rects_4_view,
 };
 use bgi_pathing::PathingHost;
-use bgi_task::fight::engine::{FightOutcome, FightParam, execute_once, run, script_needs_team};
+use bgi_task::fight::avatar::Avatar;
+use bgi_task::fight::engine::{
+    FightOutcome, FightParam, execute_command, run, script_needs_team,
+};
 use bgi_task::fight::finish::FinishDetectConfig;
 use bgi_task::fight::io::{ESkillReadiness, FightIo, FightLogLevel, SkillCdState, TeamRecognition};
 use bgi_task::fight::json_strategy::{
     JsonCombatStrategy, parse_json_strategy_file, run_json_strategy,
 };
 use bgi_task::fight::parser::{
-    CombatScriptBag, parse_context, parse_fast_check_end_delay_string, read_and_parse,
+    CURRENT_AVATAR_NAME, CombatMethod, CombatScript, CombatScriptBag, parse_context,
+    parse_fast_check_end_delay_string, read_and_parse,
 };
 
 use crate::combat_vision::{
@@ -35,7 +39,7 @@ use crate::combat_vision::{
 };
 use crate::pathing_host::CorePathingHost;
 
-pub(crate) use crate::combat_vision::recognize_team_with_retry;
+pub(crate) use crate::combat_vision::{recognize_team_cached, recognize_team_with_retry};
 
 /// E 技能 CD 矩形（1080p：1679,983,41,18；`AutoFightAssets.cs:70-71`）。
 const E_COOLDOWN_X_FROM_RIGHT: i32 = 241;
@@ -1138,22 +1142,140 @@ pub(crate) fn run_fight_action(
     run_fight_with_config(host, &cfg, params)
 }
 
-/// combat_script 动作入口（`CombatScriptExecutor.ExecuteAsync`）：单遍执行。
-/// 纯键鼠/等待宏直接执行，不触发队伍识图；涉及命名角色或技能时才识别队伍。
-/// 对齐 C# `CombatScriptExecutor`：队伍部分槽位未识别或识图失败时不中断外层寻路，
-/// 保留已识别槽位的真实编号继续执行，未命中角色由 `execute_once` 告警跳过。
+/// 对齐 C# `CombatScriptExecutor.ExecuteAsync` 的单遍执行，并返回实际成功执行的动作条数。
+/// - 队伍缺失某命名角色时按角色告警并跳过其指令（不计入执行条数）；
+/// - 非动作标记（`Round` / `Check`）或失败指令不计入执行条数；
+/// - 仅恢复类 typed error（复活/游泳重试）向上传播。
+pub(crate) fn execute_combat_script_once(
+    io: &mut dyn FightIo,
+    script: &CombatScript,
+    mut team: Option<&mut [Avatar]>,
+) -> Result<usize, String> {
+    let mut missing_names = Vec::new();
+    for command in &script.commands {
+        let present = team
+            .as_ref()
+            .is_some_and(|t| t.iter().any(|avatar| avatar.name == command.name));
+        if command.name != CURRENT_AVATAR_NAME && !present && !missing_names.contains(&command.name)
+        {
+            missing_names.push(command.name.clone());
+        }
+    }
+    for name in missing_names {
+        io.log(
+            FightLogLevel::Warn,
+            format!("队伍中不存在角色 {name}，跳过该角色的战斗命令"),
+        );
+    }
+
+    let mut executed = 0usize;
+    for i in 0..script.commands.len() {
+        if io.is_cancelled() {
+            break;
+        }
+        let command = &script.commands[i];
+        let command_missing = command.name != CURRENT_AVATAR_NAME
+            && !team
+                .as_ref()
+                .is_some_and(|t| t.iter().any(|avatar| avatar.name == command.name));
+        if command_missing {
+            continue;
+        }
+        let last_command_name = if i == 0 {
+            command.name.clone()
+        } else {
+            script.commands[i - 1].name.clone()
+        };
+        let empty: &mut [Avatar] = &mut [];
+        let avatars: &mut [Avatar] = match team.as_deref_mut() {
+            Some(t) => t,
+            None => empty,
+        };
+        match execute_command(io, avatars, command, &last_command_name, false) {
+            Ok(()) => {
+                if !matches!(command.method, CombatMethod::Round | CombatMethod::Check) {
+                    executed += 1;
+                }
+            }
+            Err(e) if e.is_retry() => {
+                io.log(
+                    FightLogLevel::Warn,
+                    format!("简易策略脚本执行时出现重试异常，原因：{e}，重试中..."),
+                );
+                return Err(e.to_string());
+            }
+            Err(e) => {
+                io.log(FightLogLevel::Error, format!("执行简易策略脚本时发生错误！{e}"));
+            }
+        }
+    }
+    Ok(executed)
+}
+
+/// 提取脚本涉及的去重命名角色列表（不含 `"当前角色"`）。
+fn script_required_avatar_names(script: &CombatScript) -> Vec<&str> {
+    let mut names = Vec::new();
+    for cmd in &script.commands {
+        if cmd.name != CURRENT_AVATAR_NAME && !names.contains(&cmd.name.as_str()) {
+            names.push(cmd.name.as_str());
+        }
+    }
+    names
+}
+
+/// 判断脚本在给定队伍下是否至少存在一条可执行的动作命令。
+fn script_has_executable_command(script: &CombatScript, team: &TeamRecognition) -> bool {
+    script.commands.iter().any(|cmd| {
+        !matches!(cmd.method, CombatMethod::Round | CombatMethod::Check)
+            && (cmd.name == CURRENT_AVATAR_NAME
+                || team
+                    .slots
+                    .iter()
+                    .any(|slot| slot.name.as_deref() == Some(cmd.name.as_str())))
+    })
+}
+
+/// combat_script 动作入口（对齐 C# `CombatScriptHandler` + `RunnerContext.GetCombatScenes`）：
+/// - 纯键鼠/等待宏直接执行，不触发队伍识图；
+/// - 涉及命名角色或技能时优先复用已缓存的队伍角色（全部识别后零重复 OCR/分类）；
+/// - 真实返回实际执行的动作条数（全跳过或无动作返回 `Ok(0)`）。
 pub(crate) fn run_combat_script_action(
     host: &mut CorePathingHost,
     script: &str,
     default_avatar: Option<&str>,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let parsed = parse_context(script, false, default_avatar)?;
     if parsed.commands.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     if !script_needs_team(&parsed) {
-        return execute_once(host, &parsed, None);
+        return execute_combat_script_once(host, &parsed, None);
     }
+
+    let required_names = script_required_avatar_names(&parsed);
+    if let Some(cached) = host
+        .cv_ocr
+        .cached_team_for_script(host.hwnd, &required_names)
+    {
+        host.combat_vision.last_team = Some(cached.clone());
+        FightIo::log(
+            host,
+            FightLogLevel::Debug,
+            format!(
+                "[combat_script] 复用缓存队伍: [{}]",
+                cached.names().join(", ")
+            ),
+        );
+        let mut team = avatars_from_team(&cached);
+        if !script_has_executable_command(&parsed, &cached) {
+            // 缓存队伍明确不含所需角色：零识图、零加载直接告警跳过并返回 0。
+            return execute_combat_script_once(host, &parsed, Some(&mut team.as_mut_slice()));
+        }
+        let _combat_mask_guard = crate::combat_vision::CombatMaskGuard;
+        prepare_combat_vision(host)?;
+        return execute_combat_script_once(host, &parsed, Some(&mut team.as_mut_slice()));
+    }
+
     let _combat_mask_guard = crate::combat_vision::CombatMaskGuard;
     prepare_combat_vision(host)?;
     match recognize_team_with_retry(host) {
@@ -1175,7 +1297,7 @@ pub(crate) fn run_combat_script_action(
                 );
             }
             let mut team = avatars_from_team(&recognition);
-            execute_once(host, &parsed, Some(&mut team.as_mut_slice()))
+            execute_combat_script_once(host, &parsed, Some(&mut team.as_mut_slice()))
         }
         Err(error) => {
             if FightIo::is_cancelled(host) {
@@ -1188,7 +1310,7 @@ pub(crate) fn run_combat_script_action(
                     "[combat_script] 队伍识别失败（{error}），跳过命名角色并仅执行无前缀命令"
                 ),
             );
-            execute_once(host, &parsed, None)
+            execute_combat_script_once(host, &parsed, None)
         }
     }
 }
@@ -1228,5 +1350,91 @@ mod strategy_path_tests {
         );
         assert!(resolve_strategy_path_in(&auto_fight, "../secret.txt", true).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[derive(Default)]
+    struct MockCombatScriptIo {
+        active_slot: i32,
+        taps: Vec<u16>,
+        clicks: usize,
+        logs: Vec<(FightLogLevel, String)>,
+    }
+
+    impl FightIo for MockCombatScriptIo {
+        fn sleep_ms(&mut self, _ms: u64) {}
+
+        fn log(&mut self, level: FightLogLevel, message: String) {
+            self.logs.push((level, message));
+        }
+
+        fn key_tap(&mut self, vk: u16, _hold_ms: u64) {
+            self.taps.push(vk);
+        }
+
+        fn mouse_left_click(&mut self) {
+            self.clicks += 1;
+        }
+
+        fn active_avatar_index(&mut self) -> i32 {
+            self.active_slot
+        }
+    }
+
+    #[test]
+    fn execute_combat_script_once_reports_actual_executed_command_count() {
+        // 1. 纯短宏（如 keypress(t)、jump、click）无需队伍，返回真实执行条数
+        let mut io = MockCombatScriptIo::default();
+        let macro_script = parse_context("keypress(t),jump,click", false, None).unwrap();
+        assert!(!script_needs_team(&macro_script));
+        let count = execute_combat_script_once(&mut io, &macro_script, None).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(io.taps.len(), 2);
+        assert_eq!(io.clicks, 1);
+
+        // 2. 队伍中无脚本指定角色：全部跳过，返回 0 并打告警
+        let team_rec = TeamRecognition::from_names(&["钟离", "枫原万叶", "班尼特", "香菱"]);
+        let mut avatars = avatars_from_team(&team_rec);
+        let mut io = MockCombatScriptIo {
+            active_slot: 1,
+            ..Default::default()
+        };
+        let missing_script = parse_context("玛薇卡 e(hold)", false, None).unwrap();
+        assert!(!script_has_executable_command(&missing_script, &team_rec));
+        let count =
+            execute_combat_script_once(&mut io, &missing_script, Some(avatars.as_mut_slice()))
+                .unwrap();
+        assert_eq!(count, 0);
+        assert!(io.taps.is_empty());
+        assert!(
+            io.logs
+                .iter()
+                .any(|(lvl, msg)| *lvl == FightLogLevel::Warn && msg.contains("玛薇卡"))
+        );
+
+        // 3. 混合脚本（1 缺失 + 1 命中）：仅计入真正执行的动作条数
+        let mut io = MockCombatScriptIo {
+            active_slot: 1,
+            ..Default::default()
+        };
+        let mixed_script = parse_context("玛薇卡 e; 钟离 jump", false, None).unwrap();
+        assert!(script_has_executable_command(&mixed_script, &team_rec));
+        let count =
+            execute_combat_script_once(&mut io, &mixed_script, Some(avatars.as_mut_slice()))
+                .unwrap();
+        assert_eq!(count, 1);
+
+        // 4. 切人失败时不计入执行条数
+        let mut io = MockCombatScriptIo {
+            active_slot: 2, // 永远无法切到 1 号位钟离 -> switch_avatar 返回 Err(Switch)
+            ..Default::default()
+        };
+        let switch_fail_script = parse_context("钟离 e", false, None).unwrap();
+        let count = execute_combat_script_once(
+            &mut io,
+            &switch_fail_script,
+            Some(avatars.as_mut_slice()),
+        )
+        .unwrap();
+        assert_eq!(count, 0);
     }
 }

@@ -250,6 +250,7 @@ impl CoreHostKernel {
                         let second = runtime.capture_mat(&cancel)?;
                         Self::click_white_confirm(&runtime, &second, false)?;
                         job_sleep(&cancel, 500)?;
+                        runtime.cv_ocr.clear_team_cache();
                         if opened_by_job {
                             Self::return_main_ui(runtime, cancel)?;
                         }

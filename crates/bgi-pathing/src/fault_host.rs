@@ -227,6 +227,10 @@ impl<H: PathingHost> PathingHost for FaultHost<H> {
         self.inner.detect_motion_status()
     }
 
+    fn run_combat_script(&mut self, script: &str) -> Result<usize, String> {
+        self.inner.run_combat_script(script)
+    }
+
     fn release_all_keys(&mut self) {
         self.inner.release_all_keys();
     }

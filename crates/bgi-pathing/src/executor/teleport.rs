@@ -82,6 +82,41 @@ const SLIDER_MIN_SETTLE_LONG_MS: u64 = 85;
 const SLIDER_STABLE_TIMEOUT_SHORT_MS: u64 = 210;
 const SLIDER_STABLE_TIMEOUT_LONG_MS: u64 = 300;
 const LOW_CONTRAST_RANGE: u8 = 30;
+/// 传送落地后的输入稳定缓冲（对齐 C# `HandleTeleportWaypoint` 的 `Delay(500)`，
+/// 覆盖落地淡入与 200~700ms 输入锁定期，避免首键 W/M/转头被吞）。
+const TELEPORT_LANDING_SETTLE_MS: u64 = 500;
+/// 缩放已足够接近目标时直接早退的误差门限。
+const ZOOM_ALREADY_CLOSE_EPS: f32 = 0.12;
+/// 仅对极短单格缩放（`|target - cur| <= 0.35` 且非盲缩放）允许发 1 次 `mouse_wheel_zoom(±1)`。
+const SINGLE_WHEEL_MAX_DELTA: f32 = 0.35;
+/// 滑块缩放有效收敛判定：距目标误差 `<= 0.45` 或完成至少 50% 行程。
+const ZOOM_CONVERGED_ERR_THRESHOLD: f32 = 0.45;
+const ZOOM_CONVERGED_PROGRESS_RATIO: f32 = 0.50;
+/// 大地图缩放后接受 SIFT 观测的最小 RANSAC 内点数。
+const BIGMAP_ZOOM_MIN_INLIERS: usize = 7;
+
+/// 判定一次缩放是否沿目标方向并达成足够收敛进度：
+/// - 必须与 `target_zoom - start_zoom` 同向；
+/// - 实际位移量不小于最小有效步长（防止微小噪声误判）；
+/// - 距目标剩余误差 `<= 0.45` 或已完成 `>= 50%` 行程（防止贴边起点偏置 ±0.18 骗过小阈值）。
+fn is_zoom_progress_sufficient(start_zoom: f32, after_zoom: f32, target_zoom: f32) -> bool {
+    if !start_zoom.is_finite() || !after_zoom.is_finite() || !target_zoom.is_finite() {
+        return false;
+    }
+    let requested = target_zoom - start_zoom;
+    let requested_abs = requested.abs();
+    if requested_abs < ZOOM_ALREADY_CLOSE_EPS {
+        return true;
+    }
+    let moved = after_zoom - start_zoom;
+    let min_effective_delta = (requested_abs * 0.25).clamp(0.08, 0.15);
+    if moved * requested <= 0.0 || moved.abs() < min_effective_delta {
+        return false;
+    }
+    let remaining = (target_zoom - after_zoom).abs();
+    let progress = (requested_abs - remaining) / requested_abs;
+    remaining <= ZOOM_CONVERGED_ERR_THRESHOLD || progress >= ZOOM_CONVERGED_PROGRESS_RATIO
+}
 
 /// RAII 保护：确保按住左键拖拽/滑块期间即使取消或出错也一定会释放左键。
 struct LeftButtonGuard<'a, H: PathingHost + ?Sized> {
@@ -610,9 +645,9 @@ impl TpTask {
                     } else {
                         host.set_minimap_prev_pos(arrive_x as f32, arrive_y as f32);
                     }
-                    // 小地图已清晰出现且派蒙菜单可见，仅保留 100ms 轻度落地稳定缓冲（避免原 500ms 死等导致
-                    // 每次传送落地原地呆住 0.6~0.7s；若紧接下一次开图被吞 M，open_bigmap_with_m_retry 自带闭环补按）。
-                    host.sleep_ms(100);
+                    // 对齐 C# HandleTeleportWaypoint 的 Delay(500)：小地图刚出现时游戏往往仍处于
+                    // 落地淡入与 200~700ms 输入锁定尾声，留足 500ms 稳妥缓冲避免首键被吞。
+                    host.sleep_ms(TELEPORT_LANDING_SETTLE_MS);
                     let load_ms = started.elapsed().as_millis();
                     let total_ms = total_started.elapsed().as_millis();
                     host.on_log(
@@ -652,7 +687,7 @@ impl TpTask {
                         if arrived_dist <= 160.0 {
                             // 第二轮强制最大放大后仍落在此处（常见于路线坐标本身相对实际锚点写偏 >45u），放行并告警。
                             host.set_minimap_prev_pos(obs.game_x, obs.game_y);
-                            host.sleep_ms(100);
+                            host.sleep_ms(TELEPORT_LANDING_SETTLE_MS);
                             let load_ms = started.elapsed().as_millis();
                             let total_ms = total_started.elapsed().as_millis();
                             host.on_log(
@@ -750,8 +785,8 @@ impl TpTask {
     }
 
     /// 盲缩放恢复（当大地图 SIFT 尚未命中、`cur_zoom` 未知时）：
-    /// 严禁使用鼠标滚轮；先直读左侧滑块 `◇` 质心确认当前倍率，若可读则从当前质心拖向 `target_zoom`，
-    /// 否则从轨道中段稳妥拖至 `target_zoom`（或直接点击目标轨道位置）。
+    /// 始终使用左侧滑块（不使用滚轮）；先直读左侧滑块 `◇` 质心确认当前倍率，若可读则从当前质心拖向
+    /// `target_zoom`，否则从轨道中段稳妥拖至 `target_zoom`（或直接点击目标轨道位置）。
     fn capture_bigmap_after_blind_slider_zoom<H: PathingHost + ?Sized>(
         host: &mut H,
         frame_width: u32,
@@ -762,19 +797,20 @@ impl TpTask {
         let cur_zoom = host
             .read_bigmap_slider_zoom()?
             .unwrap_or(if target_zoom >= 4.0 { 2.5 } else { 5.2 });
-        let out = Self::capture_bigmap_after_zoom_to_ex(
+        let out = Self::capture_bigmap_after_zoom_to_impl(
             host,
             frame_width,
             frame_height,
             cur_zoom,
             target_zoom,
             delay_ms,
+            false,
         )?;
         Ok(out.obs)
     }
 
-    /// 纯左侧滑块缩放（严禁调用任何鼠标滚轮事件）：
-    /// 含 25ms 稳抓节奏、画布停稳检测、滑块质心直读闭环与漏抓按实测质心原地补拖 1 次。
+    /// 大地图缩放（极短 1 格允许单次 `mouse_wheel_zoom(±1)`，中大跨度使用左侧缩放滑块）：
+    /// 滑块路径含 25ms 稳抓节奏、画布停稳检测、同向收敛校验、滑块质心直读闭环与漏抓补拖/轨道直点兜底。
     fn capture_bigmap_after_zoom_to<H: PathingHost + ?Sized>(
         host: &mut H,
         frame_width: u32,
@@ -802,17 +838,79 @@ impl TpTask {
         target_zoom: f32,
         delay_ms: u64,
     ) -> Result<ZoomOutcome, String> {
+        Self::capture_bigmap_after_zoom_to_impl(
+            host,
+            frame_width,
+            frame_height,
+            cur_zoom,
+            target_zoom,
+            delay_ms,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_bigmap_after_zoom_to_impl<H: PathingHost + ?Sized>(
+        host: &mut H,
+        frame_width: u32,
+        frame_height: u32,
+        cur_zoom: f32,
+        target_zoom: f32,
+        delay_ms: u64,
+        allow_single_wheel: bool,
+    ) -> Result<ZoomOutcome, String> {
+        let requested = target_zoom - cur_zoom;
+        if !requested.is_finite() || requested.abs() < ZOOM_ALREADY_CLOSE_EPS {
+            return Ok(ZoomOutcome {
+                obs: None,
+                slider_zoom: cur_zoom.is_finite().then_some(cur_zoom),
+            });
+        }
+
+        let cx = (frame_width.max(320) / 2) as i32;
+        let cy = (frame_height.max(240) / 2) as i32;
+
+        // 极短单格缩放允许用一次 ±1 滚轮（最多滚 1 下，绝不连滚多下）；中大跨度与盲缩放统一走左侧滑块。
+        if allow_single_wheel && requested.abs() <= SINGLE_WHEEL_MAX_DELTA {
+            let notch = if requested < 0.0 { 1 } else { -1 };
+            host.on_log(
+                LogLevel::Info,
+                format!(
+                    "TpTask: 极短缩放 {cur_zoom:.2} -> {target_zoom:.2}，单次滚轮 ({notch:+})"
+                ),
+            );
+            host.mouse_move_client(cx, cy);
+            host.sleep_ms(20);
+            host.mouse_wheel_zoom(notch);
+            host.sleep_ms(delay_ms);
+            let after_opt = host
+                .capture_bigmap()?
+                .filter(|o| o.inliers >= BIGMAP_ZOOM_MIN_INLIERS);
+            let slider_zoom = if after_opt.is_none() {
+                host.read_bigmap_slider_zoom()?
+            } else {
+                None
+            };
+            return Ok(ZoomOutcome {
+                obs: after_opt,
+                slider_zoom,
+            });
+        }
+
         let max_attempts = if host.supports_held_drag() { 2 } else { 1 };
         let mut attempt_cur_zoom = cur_zoom;
-        let mut last_obs: Option<BigMapObservation> = None;
-        let mut last_slider_zoom: Option<f32> = None;
-        let min_effective_delta = ((target_zoom - cur_zoom).abs() * 0.25).clamp(0.08, 0.15);
 
         for attempt in 0..max_attempts {
             if attempt > 0
                 && let Ok(Some(z_live)) = host.read_bigmap_slider_zoom()
             {
                 attempt_cur_zoom = z_live;
+                if is_zoom_progress_sufficient(cur_zoom, attempt_cur_zoom, target_zoom) {
+                    return Ok(ZoomOutcome {
+                        obs: None,
+                        slider_zoom: Some(attempt_cur_zoom),
+                    });
+                }
             }
             let ((x1, y1), (x2, y2)) =
                 slider_drag_endpoints(attempt_cur_zoom, target_zoom, frame_width, frame_height);
@@ -839,8 +937,6 @@ impl TpTask {
                     guard.host.sleep_ms(SLIDER_OP_STEP_DELAY_MS);
                     guard.release();
                 }
-                let cx = (frame_width.max(320) / 2) as i32;
-                let cy = (frame_height.max(240) / 2) as i32;
                 host.sleep_ms(SLIDER_OP_STEP_DELAY_MS);
                 host.mouse_move_client(cx, cy);
                 host.sleep_ms(SLIDER_POST_MOVE_SETTLE_MS);
@@ -870,15 +966,14 @@ impl TpTask {
                 host.mouse_drag_client_raw(x1, y1, x2, y2, 6, SLIDER_OP_STEP_DELAY_MS, 25);
                 host.sleep_ms(delay_ms);
                 host.capture_bigmap()?
-            };
+            }
+            .filter(|o| o.inliers >= BIGMAP_ZOOM_MIN_INLIERS);
 
             // 实测 p32520：沙漠低纹理区域缩放到 2.45 后可能只有 7~11 个 RANSAC 内点，但投影误差仅 ~1px；
-            // 只要过了 SIFT 最小内点阈值 (>=7) 且缩放确实变化，直接接受。
+            // 统一过滤 inliers >= 7 后再校验同向且达成足够收敛进度，防止伪匹配污染或贴边偏置半途误判成功。
             if let Some(after) = after_opt {
                 let after_zoom = estimate_bigmap_zoom_level(&after.projection);
-                last_obs = Some(after);
-                if after.inliers >= 7 && (after_zoom - attempt_cur_zoom).abs() >= min_effective_delta
-                {
+                if is_zoom_progress_sufficient(cur_zoom, after_zoom, target_zoom) {
                     let err = after_zoom - target_zoom;
                     if err.abs() > 0.6 {
                         host.on_log(
@@ -889,15 +984,14 @@ impl TpTask {
                         );
                     }
                     return Ok(ZoomOutcome {
-                        obs: last_obs,
+                        obs: Some(after),
                         slider_zoom: None,
                     });
                 }
                 attempt_cur_zoom = after_zoom;
             } else if let Some(z_slider) = host.read_bigmap_slider_zoom()? {
-                last_slider_zoom = Some(z_slider);
-                // 低纹理海域缩放后 SIFT 返回 None，直读左侧滑块 `◇` 像素质心确认是否已缩放到位。
-                if (z_slider - attempt_cur_zoom).abs() >= min_effective_delta {
+                // 低纹理海域缩放后 SIFT 返回 None（或内点 < 7 被过滤），直读左侧滑块 `◇` 像素质心确认是否收敛到位。
+                if is_zoom_progress_sufficient(cur_zoom, z_slider, target_zoom) {
                     host.on_log(
                         LogLevel::Info,
                         format!(
@@ -913,29 +1007,30 @@ impl TpTask {
             }
         }
 
-        // 若两次滑块拖拽仍未产生预期位移，再直接点击目标轨道位置兜底一次（绝不使用滚轮）。
-        if last_obs.as_ref().is_none_or(|o| {
-            (estimate_bigmap_zoom_level(&o.projection) - cur_zoom).abs() < min_effective_delta
-        }) {
-            let (tx, ty) = slider_client_pos(target_zoom, frame_width, frame_height);
-            host.on_log(
-                LogLevel::Warn,
-                format!(
-                    "TpTask: 滑块拖拽未达目标 {cur_zoom:.2} -> {target_zoom:.2}，改为直点滑块轨道 ({tx},{ty}) 兜底（不使用滚轮）"
-                ),
-            );
-            host.mouse_left_click_client(tx, ty);
-            host.sleep_ms(delay_ms.max(180));
-            if let Some(after) = host.capture_bigmap()? {
-                last_obs = Some(after);
-            } else {
-                last_slider_zoom = host.read_bigmap_slider_zoom()?;
-            }
-        }
+        // 滑块拖拽未达预期收敛进度，直点目标轨道位置兜底一次；点击后先短等再将光标移回中心避免亮色光标遮挡 ◇。
+        let (tx, ty) = slider_client_pos(target_zoom, frame_width, frame_height);
+        host.on_log(
+            LogLevel::Warn,
+            format!(
+                "TpTask: 滑块拖拽未达目标 {cur_zoom:.2} -> {target_zoom:.2}，改为直点滑块轨道 ({tx},{ty}) 兜底"
+            ),
+        );
+        host.mouse_left_click_client(tx, ty);
+        host.sleep_ms(SLIDER_OP_STEP_DELAY_MS);
+        host.mouse_move_client(cx, cy);
+        host.sleep_ms(delay_ms.max(180));
+        let click_obs = host
+            .capture_bigmap()?
+            .filter(|o| o.inliers >= BIGMAP_ZOOM_MIN_INLIERS);
+        let slider_zoom = if click_obs.is_none() {
+            host.read_bigmap_slider_zoom()?
+        } else {
+            None
+        };
 
         Ok(ZoomOutcome {
-            obs: last_obs,
-            slider_zoom: last_slider_zoom,
+            obs: click_obs,
+            slider_zoom,
         })
     }
 
@@ -1096,8 +1191,10 @@ impl TpTask {
                         vec![target_click_zoom]
                     };
                     let target_zoom = candidates.iter().copied().find(|&tz| {
-                        let (px, py) = predict_post_zoom_click(cx, cy, w, h, est_zoom, tz);
-                        is_bigmap_click_in_safe_zone(px, py, w, h)
+                        (est_zoom - tz).abs() >= ZOOM_ALREADY_CLOSE_EPS && {
+                            let (px, py) = predict_post_zoom_click(cx, cy, w, h, est_zoom, tz);
+                            is_bigmap_click_in_safe_zone(px, py, w, h)
+                        }
                     });
                     if let Some(tz) = target_zoom {
                         host.on_log(
@@ -1212,24 +1309,44 @@ impl TpTask {
                         "TpTask: L∞ 最优判定滑块缩小更省时 ({off_dist:.0}px, zoom≈{est_zoom:.2} -> {BIGMAP_ZOOM_OUT_TARGET_ZOOM:.1}, {zoom_outs}/4)"
                     ),
                 );
-                if let Some(bm) = Self::capture_bigmap_after_zoom_to(
+                let outcome = Self::capture_bigmap_after_zoom_to_ex(
                     host,
                     w,
                     h,
                     est_zoom,
                     BIGMAP_ZOOM_OUT_TARGET_ZOOM,
                     170,
-                )?
-                    && bm.inliers >= 12
+                )?;
+                if let Some(bm) = outcome.obs
+                    && bm.inliers >= BIGMAP_ZOOM_MIN_INLIERS
                 {
                     let after_zoom = estimate_bigmap_zoom_level(&bm.projection);
                     bigmap = bm;
-                    if (after_zoom - est_zoom).abs() < 0.15 {
+                    if after_zoom <= est_zoom + 0.15 {
                         zoom_outs = 4;
                         host.on_log(
                             LogLevel::Warn,
                             format!(
                                 "TpTask: 滑块缩小未生效 (zoom≈{after_zoom:.2})，跳过剩余缩小重试"
+                            ),
+                        );
+                    } else {
+                        continue;
+                    }
+                } else if let Some(z_after) = outcome.slider_zoom
+                    && let Some(scaled) =
+                        scale_bigmap_projection(&bigmap.projection, est_zoom, z_after)
+                {
+                    bigmap = BigMapObservation {
+                        projection: scaled,
+                        inliers: bigmap.inliers,
+                    };
+                    if z_after <= est_zoom + 0.15 {
+                        zoom_outs = 4;
+                        host.on_log(
+                            LogLevel::Warn,
+                            format!(
+                                "TpTask: 滑块缩小未生效 (质心 zoom≈{z_after:.2})，跳过剩余缩小重试"
                             ),
                         );
                     } else {
@@ -3887,5 +4004,534 @@ mod tests {
         assert_eq!(host.tp_count, 2, "must automatically re-teleport once after landing on wrong neighbor");
         assert_eq!(host.pause_acquires, 2);
         assert_eq!(active_pauses.load(AtomicOrd::SeqCst), 0, "trigger pause guard must drop cleanly");
+    }
+
+    fn make_zoom_obs(center: (f64, f64), zoom: f32, inliers: usize) -> BigMapObservation {
+        let half_w = 960.0 * zoom / 2.361;
+        let half_h = 540.0 * zoom / 2.361;
+        BigMapObservation {
+            projection: crate::planner::BigMapProjection {
+                game_tl_x: center.0 as f32 + half_w,
+                game_tl_y: center.1 as f32 + half_h,
+                game_br_x: center.0 as f32 - half_w,
+                game_br_y: center.1 as f32 - half_h,
+                frame_width: 1920,
+                frame_height: 1080,
+            },
+            inliers,
+        }
+    }
+
+    #[test]
+    fn very_short_zoom_uses_single_wheel_notch_while_close_exits_early_and_blind_uses_slider() {
+        struct ZoomPolicyHost {
+            wheel_notches: Vec<i32>,
+            drags: usize,
+            clicks: usize,
+            moves: Vec<(i32, i32)>,
+            slider_zoom: Option<f32>,
+            next_obs: Option<BigMapObservation>,
+        }
+        impl PathingHost for ZoomPolicyHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> { Ok(self.next_obs) }
+            fn read_bigmap_slider_zoom(&mut self) -> Result<Option<f32>, String> { Ok(self.slider_zoom) }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> { Ok(Vec::new()) }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, _: u16, _: u64) {}
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_move_client(&mut self, x: i32, y: i32) { self.moves.push((x, y)); }
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, _: i32, _: i32) { self.clicks += 1; }
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) { self.drags += 1; }
+            fn mouse_wheel(&mut self, n: i32) { self.wheel_notches.push(n); }
+            fn mouse_wheel_zoom(&mut self, n: i32) { self.wheel_notches.push(n); }
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+
+        // 1. 入口已接近目标 (|3.12 - 3.20| = 0.08 < 0.12)：直接早退，零滚轮、零拖拽、零点击
+        let mut host = ZoomPolicyHost {
+            wheel_notches: Vec::new(),
+            drags: 0,
+            clicks: 0,
+            moves: Vec::new(),
+            slider_zoom: None,
+            next_obs: None,
+        };
+        let out = TpTask::capture_bigmap_after_zoom_to_ex(&mut host, 1920, 1080, 3.20, 3.12, 0).unwrap();
+        assert!(out.obs.is_none());
+        assert_eq!(out.slider_zoom, Some(3.20));
+        assert!(host.wheel_notches.is_empty());
+        assert_eq!(host.drags, 0);
+        assert_eq!(host.clicks, 0);
+
+        // 2. 极短单格放大 (3.20 -> 3.00, Δ=0.20)：居中后仅发 1 次 +1 滚轮，不走滑块
+        host.next_obs = Some(make_zoom_obs((0.0, 0.0), 3.02, 20));
+        let out = TpTask::capture_bigmap_after_zoom_to_ex(&mut host, 1920, 1080, 3.20, 3.00, 0).unwrap();
+        assert!(out.obs.is_some());
+        assert_eq!(host.wheel_notches, vec![1], "expected single +1 notch for short zoom-in");
+        assert_eq!(host.moves.last(), Some(&(960, 540)));
+        assert_eq!(host.drags, 0);
+        assert_eq!(host.clicks, 0);
+
+        // 3. 极短单格缩小 (3.00 -> 3.25, Δ=0.25)：仅发 1 次 -1 滚轮
+        host.wheel_notches.clear();
+        host.next_obs = Some(make_zoom_obs((0.0, 0.0), 3.22, 18));
+        let out = TpTask::capture_bigmap_after_zoom_to_ex(&mut host, 1920, 1080, 3.00, 3.25, 0).unwrap();
+        assert!(out.obs.is_some());
+        assert_eq!(host.wheel_notches, vec![-1], "expected single -1 notch for short zoom-out");
+        assert_eq!(host.drags, 0);
+
+        // 4. 盲缩放即使实测滑块距目标仅 0.20 (5.70 -> 5.90)，也严禁滚轮，必须走左侧滑块
+        host.wheel_notches.clear();
+        host.slider_zoom = Some(5.70);
+        host.next_obs = None;
+        let _ = TpTask::capture_bigmap_after_blind_slider_zoom(&mut host, 1920, 1080, 5.90, 0).unwrap();
+        assert!(host.wheel_notches.is_empty(), "blind zoom must never use wheel");
+        assert!(host.drags >= 1, "blind zoom must use slider drag");
+    }
+
+    #[test]
+    fn held_drag_slider_zoom_path_drags_handle_and_centers_cursor() {
+        struct HeldSliderHost {
+            events: Vec<String>,
+            sample_seq: usize,
+            zoom: f32,
+        }
+        impl PathingHost for HeldSliderHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn supports_held_drag(&self) -> bool { true }
+            fn sample_bigmap_canvas(&mut self) -> Result<Option<Vec<[u8; 3]>>, String> {
+                self.sample_seq += 1;
+                let base = if self.sample_seq == 1 { 30u8 } else { 150u8 };
+                Ok(Some((0..48).map(|i| [base.wrapping_add((i * 3) as u8), base, 90]).collect()))
+            }
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+                self.events.push("capture_bigmap".into());
+                Ok(Some(make_zoom_obs((5000.0, 2000.0), self.zoom, 65)))
+            }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> { Ok(Vec::new()) }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, _: u16, _: u64) {}
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_move_client(&mut self, x: i32, y: i32) {
+                self.events.push(format!("move({x},{y})"));
+                if x < 80 && self.events.iter().any(|e| e == "left_down") && !self.events.iter().any(|e| e == "left_up") {
+                    let t = ((y as f32 - 468.0) / (612.0 - 468.0)).clamp(0.0, 1.0);
+                    self.zoom = 1.0 + t * 5.0;
+                }
+            }
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_down(&mut self) { self.events.push("left_down".into()); }
+            fn mouse_left_up(&mut self) { self.events.push("left_up".into()); }
+            fn mouse_left_click_client(&mut self, x: i32, y: i32) { self.events.push(format!("click({x},{y})")); }
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) { self.events.push("raw_drag".into()); }
+            fn mouse_wheel(&mut self, n: i32) { self.events.push(format!("wheel({n})")); }
+            fn mouse_wheel_zoom(&mut self, n: i32) { self.events.push(format!("wheel({n})")); }
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+
+        let mut host = HeldSliderHost {
+            events: Vec::new(),
+            sample_seq: 0,
+            zoom: 5.90,
+        };
+        let out = TpTask::capture_bigmap_after_zoom_to_ex(&mut host, 1920, 1080, 5.90, 2.40, 0).unwrap();
+        let bm = out.obs.expect("expected converged bigmap obs");
+        let after_z = crate::planner::estimate_bigmap_zoom_level(&bm.projection);
+        assert!((after_z - 2.40).abs() < 0.1, "got {after_z}");
+        let idx_down = host.events.iter().position(|e| e == "left_down").unwrap();
+        let idx_up = host.events.iter().position(|e| e == "left_up").unwrap();
+        let idx_center = host.events.iter().position(|e| e == "move(960,540)").unwrap();
+        let idx_cap = host.events.iter().position(|e| e == "capture_bigmap").unwrap();
+        assert!(idx_down < idx_up && idx_up < idx_center && idx_center < idx_cap, "{:?}", host.events);
+        assert!(!host.events.iter().any(|e| e.starts_with("click(") || e.starts_with("wheel(")), "{:?}", host.events);
+    }
+
+    #[test]
+    fn slider_zoom_filters_low_inliers_on_drag_and_track_click_without_polluting_attempt_zoom() {
+        struct LowInlierPollutionHost {
+            captures: usize,
+            slider_reads: usize,
+            drag_starts: Vec<(i32, i32)>,
+            clicks: Vec<(i32, i32)>,
+            current_down: bool,
+            last_move: (i32, i32),
+        }
+        impl PathingHost for LowInlierPollutionHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn supports_held_drag(&self) -> bool { true }
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+                self.captures += 1;
+                // 全部返回 inliers=5 (<7) 且带有伪造的极小 zoom=1.10：必须被过滤，不得污染 attempt_cur_zoom 或被当作有效结果！
+                Ok(Some(make_zoom_obs((0.0, 0.0), 1.10, 5)))
+            }
+            fn read_bigmap_slider_zoom(&mut self) -> Result<Option<f32>, String> {
+                self.slider_reads += 1;
+                // 拖拽期间质心仍停在 5.90（未动）；轨道直点后质心到达 2.40。
+                if self.clicks.is_empty() {
+                    Ok(Some(5.90))
+                } else {
+                    Ok(Some(2.40))
+                }
+            }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> { Ok(Vec::new()) }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, _: u16, _: u64) {}
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_move_client(&mut self, x: i32, y: i32) { self.last_move = (x, y); }
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_down(&mut self) {
+                self.current_down = true;
+                self.drag_starts.push(self.last_move);
+            }
+            fn mouse_left_up(&mut self) { self.current_down = false; }
+            fn mouse_left_click_client(&mut self, x: i32, y: i32) { self.clicks.push((x, y)); }
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn mouse_wheel(&mut self, _: i32) {}
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+
+        let mut host = LowInlierPollutionHost {
+            captures: 0,
+            slider_reads: 0,
+            drag_starts: Vec::new(),
+            clicks: Vec::new(),
+            current_down: false,
+            last_move: (0, 0),
+        };
+        let out = TpTask::capture_bigmap_after_zoom_to_ex(&mut host, 1920, 1080, 5.90, 2.40, 0).unwrap();
+        assert!(out.obs.is_none(), "inliers < 7 must be filtered on both drag and track-click");
+        assert_eq!(out.slider_zoom, Some(2.40), "must fall through to slider centroid read after track-click");
+        assert_eq!(host.drag_starts.len(), 2, "must attempt both held drags");
+        // 第二次补拖起点应来自真实质心 5.90（y=609），绝不是被低内点伪匹配污染的 1.10（y=471）
+        let expected_y = slider_client_pos(5.90, 1920, 1080).1;
+        assert_eq!(host.drag_starts[1].1, expected_y, "attempt_cur_zoom must not be polluted by inliers < 7");
+        assert_eq!(host.clicks.len(), 1, "must trigger track-click fallback");
+    }
+
+    #[test]
+    fn slider_zoom_edge_bias_without_convergence_continues_retry_and_track_click() {
+        // 复现贴边起点偏置 6.00 -> 5.82 (Δ=0.18)：绝不能骗过有效缩放判定半途误判成功，
+        // 必须继续第 2 次补拖，若仍未收敛则走轨道直点兜底，且反向位移同样被拒收。
+        assert!(!super::is_zoom_progress_sufficient(6.00, 5.82, 2.40));
+        assert!(!super::is_zoom_progress_sufficient(3.00, 3.60, 2.00)); // 反向
+        assert!(!super::is_zoom_progress_sufficient(2.80, 2.79, 2.40)); // 噪声未动
+        assert!(super::is_zoom_progress_sufficient(6.00, 4.10, 2.40));  // >=50% 行程
+        assert!(super::is_zoom_progress_sufficient(6.00, 2.80, 2.40));  // 距目标 <=0.45
+
+        struct EdgeBiasHost {
+            drags: usize,
+            clicks: Vec<(i32, i32)>,
+            succeed_on_second_drag: bool,
+            zoom: f32,
+        }
+        impl PathingHost for EdgeBiasHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn supports_held_drag(&self) -> bool { true }
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+                Ok(Some(make_zoom_obs((0.0, 0.0), self.zoom, 50)))
+            }
+            fn read_bigmap_slider_zoom(&mut self) -> Result<Option<f32>, String> { Ok(Some(self.zoom)) }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> { Ok(Vec::new()) }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, _: u16, _: u64) {}
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_move_client(&mut self, _: i32, _: i32) {}
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_down(&mut self) {
+                self.drags += 1;
+                if self.drags == 1 {
+                    self.zoom = 5.82; // 贴边起点偏置，仅移 0.18，未收敛
+                } else if self.succeed_on_second_drag {
+                    self.zoom = 2.45;
+                } else {
+                    self.zoom = 5.65; // 第二次仍未收敛
+                }
+            }
+            fn mouse_left_up(&mut self) {}
+            fn mouse_left_click_client(&mut self, x: i32, y: i32) {
+                self.clicks.push((x, y));
+                self.zoom = 2.40;
+            }
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn mouse_wheel(&mut self, _: i32) {}
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+
+        // Case A: 第 1 次贴边偏置未收敛 -> 第 2 次补拖收敛，无需直点
+        let mut host_a = EdgeBiasHost { drags: 0, clicks: Vec::new(), succeed_on_second_drag: true, zoom: 6.00 };
+        let out_a = TpTask::capture_bigmap_after_zoom_to_ex(&mut host_a, 1920, 1080, 6.00, 2.40, 0).unwrap();
+        assert_eq!(host_a.drags, 2);
+        assert!(host_a.clicks.is_empty());
+        assert!((crate::planner::estimate_bigmap_zoom_level(&out_a.obs.unwrap().projection) - 2.45).abs() < 0.05);
+
+        // Case B: 两次均未收敛 -> 触发轨道直点兜底到达 2.40
+        let mut host_b = EdgeBiasHost { drags: 0, clicks: Vec::new(), succeed_on_second_drag: false, zoom: 6.00 };
+        let out_b = TpTask::capture_bigmap_after_zoom_to_ex(&mut host_b, 1920, 1080, 6.00, 2.40, 0).unwrap();
+        assert_eq!(host_b.drags, 2);
+        assert_eq!(host_b.clicks, vec![slider_client_pos(2.40, 1920, 1080)]);
+        assert!((crate::planner::estimate_bigmap_zoom_level(&out_b.obs.unwrap().projection) - 2.40).abs() < 0.05);
+    }
+
+    #[test]
+    fn slider_track_click_fallback_moves_cursor_to_center_before_capture_and_centroid_read() {
+        struct CursorOrderHost {
+            events: Vec<String>,
+            clicked_track: bool,
+        }
+        impl PathingHost for CursorOrderHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+                if self.clicked_track {
+                    self.events.push("post_click_capture".into());
+                }
+                Ok(None)
+            }
+            fn read_bigmap_slider_zoom(&mut self) -> Result<Option<f32>, String> {
+                if self.clicked_track {
+                    self.events.push("post_click_read_slider".into());
+                    Ok(Some(2.40))
+                } else {
+                    Ok(Some(5.90))
+                }
+            }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> { Ok(Vec::new()) }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, ms: u64) {
+                if self.clicked_track {
+                    self.events.push(format!("sleep({ms})"));
+                }
+            }
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, _: u16, _: u64) {}
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_move_client(&mut self, x: i32, y: i32) {
+                if self.clicked_track {
+                    self.events.push(format!("move({x},{y})"));
+                }
+            }
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, x: i32, y: i32) {
+                self.clicked_track = true;
+                self.events.push(format!("click({x},{y})"));
+            }
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn mouse_wheel(&mut self, _: i32) {}
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+
+        let mut host = CursorOrderHost { events: Vec::new(), clicked_track: false };
+        let out = TpTask::capture_bigmap_after_zoom_to_ex(&mut host, 1920, 1080, 5.90, 2.40, 0).unwrap();
+        assert_eq!(out.slider_zoom, Some(2.40));
+        let idx_click = host.events.iter().position(|e| e.starts_with("click(")).unwrap();
+        let idx_move = host.events.iter().position(|e| e == "move(960,540)").unwrap();
+        let idx_cap = host.events.iter().position(|e| e == "post_click_capture").unwrap();
+        let idx_slider = host.events.iter().position(|e| e == "post_click_read_slider").unwrap();
+        assert!(
+            idx_click < idx_move && idx_move < idx_cap && idx_cap < idx_slider,
+            "must move cursor back to center before capturing/reading slider centroid: {:?}",
+            host.events
+        );
+    }
+
+    #[test]
+    fn should_zoom_out_for_pan_accepts_low_inliers_and_slider_zoom_projection_update() {
+        struct PanZoomOutHost {
+            view_center: (f64, f64),
+            zoom: f32,
+            return_none_on_zoom_out: bool,
+            zoom_out_inliers: usize,
+            zoom_before_first_drag: Option<f32>,
+            zoomed_out: bool,
+        }
+        impl PathingHost for PanZoomOutHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> { Ok(None) }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+                if self.return_none_on_zoom_out && self.zoomed_out && self.zoom_before_first_drag.is_none() {
+                    return Ok(None);
+                }
+                let inliers = if self.zoomed_out && self.zoom_before_first_drag.is_none() {
+                    self.zoom_out_inliers
+                } else {
+                    80
+                };
+                Ok(Some(make_zoom_obs(self.view_center, self.zoom, inliers)))
+            }
+            fn read_bigmap_slider_zoom(&mut self) -> Result<Option<f32>, String> {
+                Ok(Some(self.zoom))
+            }
+            fn detect_teleport_confirm_button(&mut self) -> Result<Option<(i32, i32)>, String> {
+                Ok(Some((1600, 960)))
+            }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> { Ok(Vec::new()) }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, _: u16, _: u64) {}
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_move_client(&mut self, _: i32, _: i32) {}
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, _: i32, _: i32) {}
+            fn mouse_drag_client(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) {
+                if x1 == x2 && x1 < 80 {
+                    let t = ((y2 as f32 - 468.0) / (612.0 - 468.0)).clamp(0.0, 1.0);
+                    let next = 1.0 + t * 5.0;
+                    if next > self.zoom + 0.5 {
+                        self.zoomed_out = true;
+                    }
+                    self.zoom = next;
+                } else {
+                    if self.zoom_before_first_drag.is_none() {
+                        self.zoom_before_first_drag = Some(self.zoom);
+                    }
+                    let scale = self.zoom as f64 / 2.361;
+                    self.view_center.0 += (x2 - x1) as f64 * scale;
+                    self.view_center.1 += (y2 - y1) as f64 * scale;
+                }
+            }
+            fn mouse_wheel(&mut self, _: i32) {}
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+
+        // Case A: 缩小时 SIFT 返回 inliers=8 (7..11) 应被接受并先拉远到 >=5.0 再拖图
+        let mut host_a = PanZoomOutHost {
+            view_center: (10416.8, 1657.9),
+            zoom: 2.53,
+            return_none_on_zoom_out: false,
+            zoom_out_inliers: 8,
+            zoom_before_first_drag: None,
+            zoomed_out: false,
+        };
+        let bm_a = make_zoom_obs(host_a.view_center, host_a.zoom, 100);
+        TpTask::select_and_confirm_teleport(&mut host_a, bm_a, 13616.8, 380.3).unwrap();
+        assert!(host_a.zoom_before_first_drag.unwrap_or(0.0) >= 5.0);
+
+        // Case B: 缩小时 SIFT 返回 None，结合 slider_zoom 更新投影后再按 zoom≈5.9 拖图
+        let mut host_b = PanZoomOutHost {
+            view_center: (10416.8, 1657.9),
+            zoom: 2.53,
+            return_none_on_zoom_out: true,
+            zoom_out_inliers: 0,
+            zoom_before_first_drag: None,
+            zoomed_out: false,
+        };
+        let bm_b = make_zoom_obs(host_b.view_center, host_b.zoom, 100);
+        TpTask::select_and_confirm_teleport(&mut host_b, bm_b, 13616.8, 380.3).unwrap();
+        assert!(host_b.zoom_before_first_drag.unwrap_or(0.0) >= 5.0);
+    }
+
+    #[test]
+    fn teleport_arrival_uses_500ms_landing_settle_buffer() {
+        struct LandingSleepHost {
+            sleeps_after_minimap: Vec<u64>,
+            saw_minimap_hit: bool,
+        }
+        impl PathingHost for LandingSleepHost {
+            fn is_cancelled(&self) -> bool { false }
+            fn dpi_scale(&self) -> f32 { 1.0 }
+            fn focus_game_window(&mut self) {}
+            fn capture_minimap(&mut self, _: Option<(f32, f32)>) -> Result<Option<MinimapObservation>, String> {
+                self.saw_minimap_hit = true;
+                Ok(Some(MinimapObservation {
+                    game_x: 100.0,
+                    game_y: 200.0,
+                    confidence: 0.95,
+                    camera_angle: 0.0,
+                    camera_confidence: 0.9,
+                    motion: crate::executor::MotionStatus::Normal,
+                }))
+            }
+            fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+                Ok(Some(make_zoom_obs((100.0, 200.0), 2.4, 80)))
+            }
+            fn probe_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> { self.capture_bigmap() }
+            fn detect_teleport_confirm_button(&mut self) -> Result<Option<(i32, i32)>, String> {
+                Ok(Some((1600, 960)))
+            }
+            fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> { Ok(Vec::new()) }
+            fn key_tap_checked(&mut self, _: u16, _: u64, _: (u32, u32), _: Instant) -> Result<(), String> { Ok(()) }
+            fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+            fn reset_minimap_prev_pos(&mut self) {}
+            fn sleep_ms(&mut self, ms: u64) {
+                if self.saw_minimap_hit {
+                    self.sleeps_after_minimap.push(ms);
+                }
+            }
+            fn key_down(&mut self, _: u16) {}
+            fn key_up(&mut self, _: u16) {}
+            fn key_tap(&mut self, _: u16, _: u64) {}
+            fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+            fn mouse_left_click(&mut self) {}
+            fn mouse_left_click_client(&mut self, _: i32, _: i32) {}
+            fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn mouse_wheel(&mut self, _: i32) {}
+            fn release_all_keys(&mut self) {}
+            fn on_progress(&mut self, _: usize, _: usize) {}
+            fn on_log(&mut self, _: LogLevel, _: String) {}
+        }
+
+        let mut host = LandingSleepHost {
+            sleeps_after_minimap: Vec::new(),
+            saw_minimap_hit: false,
+        };
+        TpTask::teleport(&mut host, 100.0, 200.0).unwrap();
+        assert_eq!(host.sleeps_after_minimap, vec![500], "landing buffer must be 500ms");
     }
 }

@@ -52,13 +52,6 @@ pub(super) struct LoopCtx<'a> {
     pub last_trigger_enqueue: &'a mut std::time::Instant,
     pub latest_frame_hub: &'a Arc<bgi_capture::LatestFrameHub>,
     pub auto_pick_matcher_cache: &'a Arc<Mutex<Option<bgi_cv::auto_pick_templates::AutoPickPromptMatcher>>>,
-    /// 高频自动拾取突发窗口截止时间：最近 1.5s 内检测到 `[F]` 提示或刚完成拾取时拉升至 60Hz（16ms）节拍，
-    /// 彻底消除多物品连拾时的 66ms 相位量化抖动。
-    pub auto_pick_fast_active_until: &'a mut Option<std::time::Instant>,
-    /// 上次高频快路径派发 AutoPick 视觉任务的时间戳。
-    pub last_auto_pick_dispatch: &'a mut std::time::Instant,
-    /// 非阻塞异步按键执行器的在途标记，避免重叠发送 F 键同时绝不阻塞 `bgi-core-rt` 主循环。
-    pub auto_pick_input_in_flight: &'a Arc<std::sync::atomic::AtomicBool>,
     pub startup_cancelled: &'a mut bool,
     pub finished_non_group_task_id: &'a mut Option<u64>,
     pub core: &'a CoreEndpoint,
@@ -506,9 +499,6 @@ pub(super) async fn run_core_loop(
     let mut frame_arrived_rx: Option<tokio::sync::watch::Receiver<u64>> = None;
     let mut last_event_capture = tokio::time::Instant::now() - Duration::from_secs(1);
     let auto_pick_matcher_cache = cv_ocr.auto_pick_matcher_cache();
-    let mut auto_pick_fast_active_until: Option<std::time::Instant> = None;
-    let mut last_auto_pick_dispatch = std::time::Instant::now() - Duration::from_secs(1);
-    let auto_pick_input_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let (dialog_tx, mut dialog_rx) = mpsc::unbounded_channel::<CoreCommand>();
     let supports_exit_after = matches!(
@@ -815,19 +805,6 @@ pub(super) async fn run_core_loop(
         } else {
             capture_interval
         };
-        // 自动拾取独立高频节拍：常态 30Hz (33ms，与 30fps 录制天然同频零拍频跳帧)，
-        // 检测到 `[F]` 提示后的 1.5s 活跃拾取窗口自动拉升至 60Hz (16ms)，将多物品连拾相位抖动压缩 4×。
-        let auto_pick_fast_enabled =
-            !trigger_runtime.is_replaying() && trigger_runtime.auto_pick_fast_state().is_some();
-        let auto_pick_burst_active = auto_pick_fast_enabled
-            && auto_pick_fast_active_until.is_some_and(|until| std::time::Instant::now() < until);
-        let capture_interval = if auto_pick_burst_active {
-            capture_interval.min(Duration::from_millis(16))
-        } else if auto_pick_fast_enabled {
-            capture_interval.min(Duration::from_millis(33))
-        } else {
-            capture_interval
-        };
 
         let event_mode_wanted =
             crate::capture_host::is_event_delivery_mode(&snapshot)
@@ -955,6 +932,7 @@ pub(super) async fn run_core_loop(
                             | CoreCommand::StopActiveScript
                     ) {
                         startup_queue.cancel();
+                        cv_ocr.clear_team_cache();
                     }
                     let prev_recording = snapshot.key_mouse_recording;
                     let result = group_commands::handle_group_command(
@@ -1171,9 +1149,6 @@ pub(super) async fn run_core_loop(
                 last_trigger_enqueue: &mut last_trigger_enqueue,
                 latest_frame_hub: &latest_frame_hub,
                 auto_pick_matcher_cache: &auto_pick_matcher_cache,
-                auto_pick_fast_active_until: &mut auto_pick_fast_active_until,
-                last_auto_pick_dispatch: &mut last_auto_pick_dispatch,
-                auto_pick_input_in_flight: &auto_pick_input_in_flight,
                 startup_cancelled: &mut startup_cancelled,
                 finished_non_group_task_id: &mut finished_non_group_task_id,
                 core: &core,

@@ -94,6 +94,9 @@ pub(super) async fn handle_script_finished(finished: ScriptFinished, ctx: &mut L
             snapshot.script_group_progress = None;
         }
     }
+    if !group_runner.is_running() {
+        cv_ocr.clear_team_cache();
+    }
     core.publish_snapshot(Arc::new(snapshot.clone()));
 }
 
@@ -292,6 +295,9 @@ pub(super) async fn handle_pathing_event(pev: PathingEvent, ctx: &mut LoopCtx<'_
                 if stopping {
                     *startup_cancelled = true;
                 }
+            }
+            if !group_runner.is_running() {
+                cv_ocr.clear_team_cache();
             }
             core.publish_snapshot(Arc::new(snapshot.clone()));
         }

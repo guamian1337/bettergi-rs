@@ -141,6 +141,7 @@ fn exit_and_relogin(host: &mut CorePathingHost) -> Result<(), String> {
         );
     }
     PathingHost::sleep_ms(host, 500);
+    host.cv_ocr.clear_team_cache();
     Ok(())
 }
 
@@ -290,5 +291,6 @@ fn wonderland_cycle(host: &mut CorePathingHost) -> Result<(), String> {
         );
     }
     PathingHost::sleep_ms(host, 500);
+    host.cv_ocr.clear_team_cache();
     Ok(())
 }

@@ -697,10 +697,13 @@ impl FastSqDiffMatcher {
 
 /// 预处理后的逐通道零均值归一化模板（用于 [`FastZnccMatcher`]）。
 ///
-/// 对任意逐通道正仿射光照/染色混合变换 $T_c(x) = a_c I_c(x) + b_c\;(a_c > 0)$，
-/// 去均值后消除加性染色偏置 $b_c$，单位化后消除缩放因子 $a_c$；
-/// 若某通道因极端过曝/红雾截断导致有效标准差过低（$\sigma_{T,c} < 2.0$），自动剔除该失效通道；
-/// 其余有效通道按信号能量（$\sigma_{T,c}^2$）归一化加权，避免低方差噪声通道（如草地弱蓝通道叠加外圈透底）拖垮高信噪比通道。
+/// 对任意逐通道正仿射光照/染色混合变换 $T_c(x) = a_c I_c(x) + b_c\;(a_c > 0)$：
+/// - 逐通道去均值消除加性染色偏置 $b_c$，逐通道单位化消除模板侧正缩放因子 $a_c$，
+///   因此单个通道内的 ZNCC 分数具备正仿射不变性（源图侧叠加方差正则底噪 `var_floor_ch` 以抑制平坦区假高分）；
+/// - 若某通道因极端过曝/红雾截断导致有效标准差过低（$\sigma_{T,c} < 2.0$），自动剔除该失效通道；
+/// - 其余有效通道按截顶信号能量 $\min(\sigma_{T,c}, 25.0)^2$ 加权并限制单通道最大权重 $\le 0.55$
+///   （有效通道数 $\ge 2$ 时）后重新归一化，使多通道综合分对逐通道加性偏置 $b_c$ 及全局等比例正缩放保持不变，
+///   在非等比例通道缩放下各通道权重平滑有界调整，既抑制低方差弱噪声通道，也防止高方差彩色污染通道垄断得分。
 pub struct PreparedZnccTemplate {
     /// 原始模板通道数（`3` 表示 BGR 彩色，`1` 表示单通道灰度）。
     pub(crate) source_channels: usize,
@@ -719,6 +722,88 @@ impl PreparedZnccTemplate {
     const FLAT_SIGMA_FLOOR: f64 = 6.0;
     /// 认定通道未被饱和截断的最低有效标准差（灰度级）。
     const MIN_CHANNEL_STDDEV: f64 = 2.0;
+    /// 能量加权时单通道标准差软截顶上限（灰度级），防止高方差彩色污染反向放大坏通道权重。
+    const WEIGHT_STDDEV_CAP: f64 = 25.0;
+    /// 多通道（`>= 2` 个有效通道）时单通道最大权重上限，防止单一高方差通道垄断综合得分。
+    const MAX_CHANNEL_WEIGHT: f64 = 0.55;
+
+    /// 计算防污染限幅后的通道能量权重（权重和归一化为 `1.0`）。
+    ///
+    /// 先以 `sd.min(WEIGHT_STDDEV_CAP)^2` 计算各通道截顶能量，再在有效通道数 `>= 2` 时
+    /// 通过迭代封顶重分配（water-filling）将单通道权重限制在 `MAX_CHANNEL_WEIGHT` 内。
+    fn compute_capped_energy_weights(stddevs: &[f64]) -> Vec<f32> {
+        let k = stddevs.len();
+        if k == 0 {
+            return Vec::new();
+        }
+        if k == 1 {
+            return vec![1.0f32];
+        }
+
+        let energies: Vec<f64> = stddevs
+            .iter()
+            .map(|&sd| {
+                if sd.is_finite() && sd > 0.0 {
+                    let capped = sd.min(Self::WEIGHT_STDDEV_CAP);
+                    capped * capped
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let energy_sum: f64 = energies.iter().sum();
+        if !energy_sum.is_finite() || energy_sum <= 1e-9 {
+            return vec![1.0f32 / (k as f32); k];
+        }
+
+        let max_w = Self::MAX_CHANNEL_WEIGHT.max(1.0 / (k as f64));
+        let mut weights = vec![0.0f64; k];
+        let mut capped = vec![false; k];
+        let mut remaining_budget = 1.0f64;
+
+        loop {
+            let free_energy: f64 = energies
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| !capped[i])
+                .map(|(_, &e)| e)
+                .sum();
+            let free_count = capped.iter().filter(|&&c| !c).count();
+            if free_count == 0 {
+                break;
+            }
+            let budget_before = remaining_budget;
+            let mut newly_capped = false;
+            for i in 0..k {
+                if capped[i] {
+                    continue;
+                }
+                let w = if free_energy.is_finite() && free_energy > 1e-12 {
+                    budget_before * (energies[i] / free_energy)
+                } else {
+                    budget_before / (free_count as f64)
+                };
+                if w > max_w {
+                    weights[i] = max_w;
+                    capped[i] = true;
+                    remaining_budget = (remaining_budget - max_w).max(0.0);
+                    newly_capped = true;
+                } else {
+                    weights[i] = w;
+                }
+            }
+            if !newly_capped {
+                break;
+            }
+        }
+
+        let total: f64 = weights.iter().sum();
+        if total.is_finite() && total > 1e-12 {
+            weights.into_iter().map(|w| (w / total) as f32).collect()
+        } else {
+            vec![1.0f32 / (k as f32); k]
+        }
+    }
 
     pub(crate) fn from_bgr(template: &Mat, mask: &Mat) -> Result<Option<Self>, CvError> {
         if mask.typ() != CV_8UC1 {
@@ -744,17 +829,24 @@ impl PreparedZnccTemplate {
         for c in 0..n_ch {
             let ch = split.get(c)?;
             let mean = core::mean(&ch, mask)?[0];
+            if !mean.is_finite() {
+                continue;
+            }
             let mut ch_f = Mat::default();
             ch.convert_to(&mut ch_f, CV_32F, 1.0, -mean)?;
             let mut masked = Mat::default();
             core::multiply(&ch_f, &mask_f, &mut masked, 1.0, CV_32F)?;
             let norm_sq = core::norm(&masked, NORM_L2SQR, &core::no_array())?;
-            let stddev = (norm_sq * inv_n).sqrt();
-            if norm_sq > 1e-6 {
-                let mut unit = Mat::default();
-                masked.convert_to(&mut unit, CV_32F, 1.0 / norm_sq.sqrt(), 0.0)?;
-                candidates.push((c, stddev, unit));
+            if !norm_sq.is_finite() || norm_sq <= 1e-6 {
+                continue;
             }
+            let stddev = (norm_sq * inv_n).sqrt();
+            if !stddev.is_finite() {
+                continue;
+            }
+            let mut unit = Mat::default();
+            masked.convert_to(&mut unit, CV_32F, 1.0 / norm_sq.sqrt(), 0.0)?;
+            candidates.push((c, stddev, unit));
         }
         if candidates.is_empty() {
             return Ok(None);
@@ -770,15 +862,13 @@ impl PreparedZnccTemplate {
             candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
             kept.push(candidates.into_iter().next().unwrap());
         }
-        let energy_sum: f64 = kept.iter().map(|(_, sd, _)| sd * sd).sum();
-        let active_channels: Vec<(usize, f32, Mat)> = if energy_sum > 1e-9 {
-            kept.into_iter()
-                .map(|(c, sd, m)| (c, ((sd * sd) / energy_sum) as f32, m))
-                .collect()
-        } else {
-            let eq = 1.0f32 / (kept.len() as f32);
-            kept.into_iter().map(|(c, _, m)| (c, eq, m)).collect()
-        };
+        let stddevs: Vec<f64> = kept.iter().map(|(_, sd, _)| *sd).collect();
+        let weights = Self::compute_capped_energy_weights(&stddevs);
+        let active_channels: Vec<(usize, f32, Mat)> = kept
+            .into_iter()
+            .zip(weights)
+            .map(|((c, _, m), w)| (c, w, m))
+            .collect();
 
         Ok(Some(Self {
             source_channels: n_ch,
@@ -790,11 +880,12 @@ impl PreparedZnccTemplate {
     }
 }
 
-/// 逐通道独立掩膜 ZNCC 快速粗匹配器（替代非仿射不变的 `FastSqDiffMatcher`）。
+/// 逐通道独立掩膜 ZNCC 快速粗匹配器（替代对光照敏感的 `FastSqDiffMatcher`）。
 ///
 /// 相比 `FastSqDiffMatcher`：
-/// 1. 数学上严格具备逐通道正仿射光照/染色混合不变性 $T_c = a_c I_c + b_c\;(a_c > 0)$，
-///    对红雾/紫雾/暗夜/活动染色区域完全免疫，且纯色平坦区不会产生假高分。
+/// 1. 单个通道内的 ZNCC 消除加性染色偏置 $b_c$ 与模板侧正缩放 $a_c > 0$，配合截顶限幅能量加权、
+///    饱和通道自动剔除与源图侧方差底噪正则（`var_floor_ch`），对红雾/紫雾/暗夜/活动染色及
+///    局域高方差彩色污染具备高鲁棒性，且纯色平坦区不会产生假高分。
 /// 2. 无需常驻 `source_sq_sum`（仅存 `CV_8UC1` 逐通道原图），粗匹配常驻内存从 7 B/px 降至 3 B/px。
 pub struct FastZnccMatcher {
     pub(crate) source: Vec<Mat>,
@@ -1638,5 +1729,506 @@ mod tests {
             })
             .unwrap();
         assert_eq!(bgra_bytes.as_slice(), expected_bgra.data_bytes().unwrap());
+    }
+
+    #[test]
+    fn prepared_zncc_weights_sum_to_one_and_rejects_flat_or_non_finite() {
+        let mask =
+            Mat::new_rows_cols_with_default(52, 52, CV_8UC1, Scalar::all(255.0)).unwrap();
+
+        // 1. 全平坦三通道图 -> 应返回 Ok(None)
+        let flat = Mat::new_rows_cols_with_default(
+            52,
+            52,
+            core::CV_8UC3,
+            Scalar::new(90.0, 140.0, 180.0, 0.0),
+        )
+        .unwrap();
+        assert!(PreparedZnccTemplate::from_bgr(&flat, &mask).unwrap().is_none());
+
+        // 2. 有效掩膜像素不足 16 -> 应返回 Ok(None)
+        let mut tiny_mask =
+            Mat::new_rows_cols_with_default(52, 52, CV_8UC1, Scalar::all(0.0)).unwrap();
+        imgproc::rectangle(
+            &mut tiny_mask,
+            Rect::new(10, 10, 3, 4),
+            Scalar::all(255.0),
+            -1,
+            imgproc::LINE_8,
+            0,
+        )
+        .unwrap();
+        let mut textured =
+            Mat::new_rows_cols_with_default(52, 52, core::CV_8UC3, Scalar::all(0.0)).unwrap();
+        {
+            let data = textured.data_bytes_mut().unwrap();
+            for y in 0..52usize {
+                for x in 0..52usize {
+                    let p = (y * 52 + x) * 3;
+                    let v = (x as f32 * 0.25).sin() * 35.0 + (y as f32 * 0.19).cos() * 25.0;
+                    data[p] = (110.0 + v * 0.5).clamp(0.0, 255.0) as u8;
+                    data[p + 1] = (125.0 + v * 0.9).clamp(0.0, 255.0) as u8;
+                    data[p + 2] = (130.0 - v * 0.7).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        assert!(
+            PreparedZnccTemplate::from_bgr(&textured, &tiny_mask)
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. 3 通道 / 2 有效通道 / 1 通道灰度：所有权重有限、为正且总和 ≈ 1.0
+        let prep3 = PreparedZnccTemplate::from_bgr(&textured, &mask)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prep3.active_channels.len(), 3);
+        let sum3: f32 = prep3.active_channels.iter().map(|(_, w, _)| *w).sum();
+        assert!((sum3 - 1.0).abs() < 1e-5, "3ch weight sum={sum3}");
+        assert!(prep3.active_channels.iter().all(|(_, w, _)| w.is_finite() && *w > 0.0));
+
+        let mut two_ch = textured.try_clone().unwrap();
+        for p in two_ch.data_bytes_mut().unwrap().chunks_exact_mut(3) {
+            p[0] = 255;
+        }
+        let prep2 = PreparedZnccTemplate::from_bgr(&two_ch, &mask)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prep2.active_channels.len(), 2);
+        let sum2: f32 = prep2.active_channels.iter().map(|(_, w, _)| *w).sum();
+        assert!((sum2 - 1.0).abs() < 1e-5, "2ch weight sum={sum2}");
+
+        let mut gray = Mat::default();
+        imgproc::cvt_color(
+            &textured,
+            &mut gray,
+            imgproc::COLOR_BGR2GRAY,
+            0,
+            core::AlgorithmHint::ALGO_HINT_DEFAULT,
+        )
+        .unwrap();
+        let prep1 = PreparedZnccTemplate::from_bgr(&gray, &mask)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prep1.active_channels.len(), 1);
+        assert!((prep1.active_channels[0].1 - 1.0).abs() < 1e-6);
+
+        // 4. 非有限输入（NaN/Inf）：单通道含 NaN 时安全剔除坏通道，不污染其余通道
+        let mut f32_nan = Mat::default();
+        textured.convert_to(&mut f32_nan, core::CV_32FC3, 1.0, 0.0).unwrap();
+        f32_nan.data_typed_mut::<core::Vec3f>().unwrap()[10 * 52 + 10][0] = f32::NAN;
+        let prep_nan = PreparedZnccTemplate::from_bgr(&f32_nan, &mask)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prep_nan.active_channels.len(), 2);
+        assert!(prep_nan.active_channels.iter().all(|(c, _, _)| *c != 0));
+        let sum_nan: f32 = prep_nan.active_channels.iter().map(|(_, w, _)| *w).sum();
+        assert!((sum_nan - 1.0).abs() < 1e-5, "nan-filtered sum={sum_nan}");
+
+        // 5. 权重函数边界条件：空、单通道、非有限标准差
+        assert!(PreparedZnccTemplate::compute_capped_energy_weights(&[]).is_empty());
+        assert_eq!(
+            PreparedZnccTemplate::compute_capped_energy_weights(&[12.0]),
+            vec![1.0f32]
+        );
+        let fallback_eq =
+            PreparedZnccTemplate::compute_capped_energy_weights(&[f64::NAN, f64::INFINITY, 0.0]);
+        assert_eq!(fallback_eq.len(), 3);
+        let sum_fb: f32 = fallback_eq.iter().sum();
+        assert!((sum_fb - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn prepared_zncc_suppresses_low_variance_channel_and_caps_polluted_channel() {
+        let mask =
+            Mat::new_rows_cols_with_default(52, 52, CV_8UC1, Scalar::all(255.0)).unwrap();
+
+        // A. 低方差弱通道受抑制：B 标准差约 3.5，G/R 标准差约 22
+        let mut weak_b =
+            Mat::new_rows_cols_with_default(52, 52, core::CV_8UC3, Scalar::all(0.0)).unwrap();
+        {
+            let data = weak_b.data_bytes_mut().unwrap();
+            for y in 0..52usize {
+                for x in 0..52usize {
+                    let p = (y * 52 + x) * 3;
+                    let s = (x as f32 * 0.22).sin() + (y as f32 * 0.18).cos();
+                    data[p] = (80.0 + s * 3.5).clamp(0.0, 255.0) as u8;
+                    data[p + 1] = (130.0 + s * 22.0).clamp(0.0, 255.0) as u8;
+                    data[p + 2] = (120.0 - s * 22.0).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        let prep_weak = PreparedZnccTemplate::from_bgr(&weak_b, &mask)
+            .unwrap()
+            .unwrap();
+        let w_b = prep_weak
+            .active_channels
+            .iter()
+            .find(|(c, _, _)| *c == 0)
+            .unwrap()
+            .1;
+        let w_g = prep_weak
+            .active_channels
+            .iter()
+            .find(|(c, _, _)| *c == 1)
+            .unwrap()
+            .1;
+        let w_r = prep_weak
+            .active_channels
+            .iter()
+            .find(|(c, _, _)| *c == 2)
+            .unwrap()
+            .1;
+        assert!(w_b < 0.05, "weak B channel should be suppressed, got {w_b:.4}");
+        assert!(w_g > 0.45 && w_r > 0.45, "G/R should dominate: g={w_g:.4} r={w_r:.4}");
+        assert!((w_b + w_g + w_r - 1.0).abs() < 1e-5);
+
+        // B. 高方差污染通道权重被封顶（<= 0.55）且不垄断：
+        //    B/G 保持中等地形对比度（stddev ~11~13），R 叠加极强高饱和红光污染（stddev > 75）。
+        let mut polluted_r =
+            Mat::new_rows_cols_with_default(52, 52, core::CV_8UC3, Scalar::all(0.0)).unwrap();
+        {
+            let data = polluted_r.data_bytes_mut().unwrap();
+            for y in 0..52usize {
+                for x in 0..52usize {
+                    let p = (y * 52 + x) * 3;
+                    let s = (x as f32 * 0.21).sin() + (y as f32 * 0.17).cos();
+                    data[p] = (110.0 + s * 11.0).clamp(0.0, 255.0) as u8;
+                    data[p + 1] = (125.0 + s * 13.0).clamp(0.0, 255.0) as u8;
+                    // R 通道极端二分污染（0 与 255 交替，stddev ≈ 120）
+                    data[p + 2] = if (10..34).contains(&y) { 255 } else { 5 };
+                }
+            }
+        }
+        let prep_poll = PreparedZnccTemplate::from_bgr(&polluted_r, &mask)
+            .unwrap()
+            .unwrap();
+        let pw_b = prep_poll
+            .active_channels
+            .iter()
+            .find(|(c, _, _)| *c == 0)
+            .unwrap()
+            .1;
+        let pw_g = prep_poll
+            .active_channels
+            .iter()
+            .find(|(c, _, _)| *c == 1)
+            .unwrap()
+            .1;
+        let pw_r = prep_poll
+            .active_channels
+            .iter()
+            .find(|(c, _, _)| *c == 2)
+            .unwrap()
+            .1;
+        assert!(
+            pw_r <= 0.55 + 1e-5,
+            "polluted R weight must be capped <= 0.55, got {pw_r:.4}"
+        );
+        assert!(
+            pw_b + pw_g >= 0.45 - 1e-5,
+            "clean B+G channels must retain >= 0.45 weight, got {:.4}",
+            pw_b + pw_g
+        );
+        assert!((pw_b + pw_g + pw_r - 1.0).abs() < 1e-5);
+
+        // C. 双有效通道场景（B 饱和被剔除，G 中等方差，R 高方差污染）：R 仍封顶 <= 0.55，G >= 0.45
+        let mut two_ch_poll = polluted_r.try_clone().unwrap();
+        for p in two_ch_poll.data_bytes_mut().unwrap().chunks_exact_mut(3) {
+            p[0] = 255;
+        }
+        let prep_poll2 = PreparedZnccTemplate::from_bgr(&two_ch_poll, &mask)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prep_poll2.active_channels.len(), 2);
+        let p2_g = prep_poll2
+            .active_channels
+            .iter()
+            .find(|(c, _, _)| *c == 1)
+            .unwrap()
+            .1;
+        let p2_r = prep_poll2
+            .active_channels
+            .iter()
+            .find(|(c, _, _)| *c == 2)
+            .unwrap()
+            .1;
+        assert!(p2_r <= 0.55 + 1e-5, "2ch polluted R weight={p2_r:.4}");
+        assert!(p2_g >= 0.45 - 1e-5, "2ch clean G weight={p2_g:.4}");
+        assert!((p2_g + p2_r - 1.0).abs() < 1e-5);
+
+        // D. 端到端防污染定位验证：地图另有一处仅匹配错误 R 亮带的诱饵区，
+        //    但截顶权重（w_r <= 0.55）阻止坏 R 通道垄断，正确地形坐标 (22, 31) 仍胜出。
+        let mut big = Mat::new_rows_cols_with_default(
+            140,
+            140,
+            core::CV_8UC3,
+            Scalar::new(110.0, 125.0, 100.0, 0.0),
+        )
+        .unwrap();
+        {
+            let data = big.data_bytes_mut().unwrap();
+            for y in 0..140usize {
+                for x in 0..140usize {
+                    let p = (y * 140 + x) * 3;
+                    // 非周期性多频地形纹理（干净 B/G 标准差 ~22），避免平移周期重合
+                    let fx = x as f32;
+                    let fy = y as f32;
+                    let t1 = (fx * 0.073 + fy * 0.031).sin() * 26.0
+                        + (fy * 0.089 - fx * 0.047).cos() * 26.0;
+                    let t2 = (((x * 17 + y * 31 + (x ^ y) * 5) % 29) as f32 - 14.0) * 1.4;
+                    data[p] = (115.0 + t1 + t2).clamp(15.0, 240.0) as u8;
+                    data[p + 1] = (130.0 - t1 * 0.9 + t2 * 1.1).clamp(15.0, 240.0) as u8;
+                    data[p + 2] = (105.0 + t1 * 0.8 - t2).clamp(15.0, 240.0) as u8;
+                }
+            }
+            // 在诱饵位置 (80, 75) 仅在 R 通道植入与污染亮带匹配的模式，而 B/G 为无关反相纹理
+            for dy in 0..52usize {
+                for dx in 0..52usize {
+                    let y = 75 + dy;
+                    let x = 80 + dx;
+                    let p = (y * 140 + x) * 3;
+                    let decoy = ((dx as f32 * 0.31).cos() - (dy as f32 * 0.27).sin()) * 16.0;
+                    data[p] = (115.0 + decoy).clamp(15.0, 240.0) as u8;
+                    data[p + 1] = (130.0 - decoy).clamp(15.0, 240.0) as u8;
+                    data[p + 2] = if (20..30).contains(&dy) {
+                        250
+                    } else {
+                        (90.0 + decoy * 0.3).clamp(15.0, 240.0) as u8
+                    };
+                }
+            }
+        }
+        let (tx, ty) = (22, 31);
+        let mut query = Mat::roi(&big, Rect::new(tx, ty, 52, 52))
+            .unwrap()
+            .try_clone()
+            .unwrap();
+        // 在查询图 R 通道施加局部高方差橙红污染亮带（占 10/52 行），
+        // R 方差远大于 B/G，但限幅后权重 <= 0.55，不会让诱饵区反超真实坐标。
+        {
+            let q = query.data_bytes_mut().unwrap();
+            for y in 0..52usize {
+                for x in 0..52usize {
+                    let p = (y * 52 + x) * 3;
+                    if (20..30).contains(&y) {
+                        q[p + 2] = 250;
+                    }
+                }
+            }
+        }
+        let prep_q = PreparedZnccTemplate::from_bgr(&query, &mask)
+            .unwrap()
+            .unwrap();
+        let qr_w = prep_q
+            .active_channels
+            .iter()
+            .find(|(c, _, _)| *c == 2)
+            .unwrap()
+            .1;
+        assert!(qr_w <= 0.55 + 1e-5);
+        let matcher = FastZnccMatcher::new(&big, Size::new(52, 52)).unwrap();
+        let (loc, score) = matcher.match_global(&prep_q).unwrap();
+        assert_eq!(
+            loc,
+            Point::new(tx, ty),
+            "polluted R channel decoy must not hijack match, got {loc:?} score={score:.4}"
+        );
+        let (_, decoy_score) = matcher
+            .match_roi(&prep_q, Rect::new(80, 75, 52, 52))
+            .unwrap();
+        assert!(
+            score > 0.55 && score > decoy_score + 0.15,
+            "expected clear margin at true pos over polluted-R decoy: true={score:.4} decoy={decoy_score:.4}"
+        );
+    }
+
+    #[test]
+    fn fast_zncc_avx2_matches_scalar_kernels() {
+        // 1. 精匹配融合内核：accumulate_zncc_slices vs accumulate_zncc_slices_avx2
+        let n = 137usize; // 非 8 的倍数，覆盖 SIMD 主循环 + 标量尾部
+        let mut num = vec![0.0f32; n];
+        let mut sq = vec![0.0f32; n];
+        let mut mean = vec![0.0f32; n];
+        for i in 0..n {
+            let fi = i as f32;
+            num[i] = (fi * 0.37).sin() * 120.0;
+            mean[i] = 400.0 + (fi * 0.13).cos() * 150.0;
+            // 故意让部分样本出现 sq - inv_n * mean^2 < 0，覆盖无分支零截断路径
+            let base_sq = (mean[i] * mean[i]) / 100.0;
+            sq[i] = if i % 7 == 0 {
+                base_sq - 12.5
+            } else {
+                base_sq + (fi * 17.0)
+            };
+        }
+        let inv_n = 1.0f32 / 100.0;
+        let var_floor = 3600.0f32;
+        let weight = 0.43f32;
+
+        for is_first in [true, false] {
+            let init_val = if is_first { 999.0f32 } else { 0.25f32 };
+            let mut acc_scalar = vec![init_val; n];
+            FastZnccMatcher::accumulate_zncc_slices(
+                &mut acc_scalar,
+                &num,
+                &sq,
+                &mean,
+                inv_n,
+                var_floor,
+                weight,
+                is_first,
+            );
+
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                let mut acc_avx2 = vec![init_val; n];
+                unsafe {
+                    FastZnccMatcher::accumulate_zncc_slices_avx2(
+                        &mut acc_avx2,
+                        &num,
+                        &sq,
+                        &mean,
+                        inv_n,
+                        var_floor,
+                        weight,
+                        is_first,
+                    );
+                }
+                for i in 0..n {
+                    let diff = (acc_scalar[i] - acc_avx2[i]).abs();
+                    assert!(
+                        diff < 1e-5,
+                        "accumulate_zncc mismatch at i={i} is_first={is_first}: scalar={} avx2={} diff={diff}",
+                        acc_scalar[i],
+                        acc_avx2[i]
+                    );
+                }
+            }
+        }
+
+        // 2. 粗匹配积分图内核：box_zncc_row_i32（标量）vs box_zncc_plane_i32_avx2 vs box_zncc_row_f64
+        let out_rows = 19usize;
+        let out_cols = 37usize;
+        let w_box = 12usize;
+        let h_box = 10usize;
+        let src_h = out_rows + h_box - 1;
+        let src_w = out_cols + w_box - 1;
+        let mut src =
+            Mat::new_rows_cols_with_default(src_h as i32, src_w as i32, CV_8UC1, Scalar::all(0.0))
+                .unwrap();
+        {
+            let d = src.data_typed_mut::<u8>().unwrap();
+            for y in 0..src_h {
+                for x in 0..src_w {
+                    d[y * src_w + x] = ((x * 13 + y * 29 + (x ^ y) * 7) % 251) as u8;
+                }
+            }
+        }
+        let mut isum_i32 = Mat::default();
+        let mut isq_i32 = Mat::default();
+        imgproc::integral2(&src, &mut isum_i32, &mut isq_i32, core::CV_32S, core::CV_64F).unwrap();
+        let mut isum_f64 = Mat::default();
+        let mut isq_f64 = Mat::default();
+        imgproc::integral2(&src, &mut isum_f64, &mut isq_f64, core::CV_64F, core::CV_64F).unwrap();
+
+        let istride = isum_i32.cols() as usize;
+        let sum_i32 = isum_i32.data_typed::<i32>().unwrap();
+        let sq_s = isq_i32.data_typed::<f64>().unwrap();
+        let sum_f64 = isum_f64.data_typed::<f64>().unwrap();
+        let sq_f64 = isq_f64.data_typed::<f64>().unwrap();
+
+        let num_plane: Vec<f32> = (0..(out_rows * out_cols))
+            .map(|i| ((i as f32) * 0.29).sin() * 80.0)
+            .collect();
+        let inv_box = 1.0f32 / ((w_box * h_box) as f32);
+        let scale_var = 0.78f32;
+        let vf = 1800.0f32;
+        let w = 0.51f32;
+
+        for is_first in [true, false] {
+            let init_val = if is_first { -7.0f32 } else { 0.17f32 };
+            let mut acc_scalar = vec![init_val; out_rows * out_cols];
+            let mut acc_f64 = vec![init_val; out_rows * out_cols];
+            for y in 0..out_rows {
+                let r0 = y * istride;
+                let r1 = (y + h_box) * istride;
+                let row_off = y * out_cols;
+                FastZnccMatcher::box_zncc_row_i32(
+                    &mut acc_scalar[row_off..row_off + out_cols],
+                    &num_plane[row_off..row_off + out_cols],
+                    &sum_i32[r0..r0 + out_cols],
+                    &sum_i32[r0 + w_box..r0 + w_box + out_cols],
+                    &sum_i32[r1..r1 + out_cols],
+                    &sum_i32[r1 + w_box..r1 + w_box + out_cols],
+                    &sq_s[r0..r0 + out_cols],
+                    &sq_s[r0 + w_box..r0 + w_box + out_cols],
+                    &sq_s[r1..r1 + out_cols],
+                    &sq_s[r1 + w_box..r1 + w_box + out_cols],
+                    inv_box,
+                    scale_var,
+                    vf,
+                    w,
+                    is_first,
+                );
+                FastZnccMatcher::box_zncc_row_f64(
+                    &mut acc_f64[row_off..row_off + out_cols],
+                    &num_plane[row_off..row_off + out_cols],
+                    &sum_f64[r0..r0 + out_cols],
+                    &sum_f64[r0 + w_box..r0 + w_box + out_cols],
+                    &sum_f64[r1..r1 + out_cols],
+                    &sum_f64[r1 + w_box..r1 + w_box + out_cols],
+                    &sq_f64[r0..r0 + out_cols],
+                    &sq_f64[r0 + w_box..r0 + w_box + out_cols],
+                    &sq_f64[r1..r1 + out_cols],
+                    &sq_f64[r1 + w_box..r1 + w_box + out_cols],
+                    inv_box,
+                    scale_var,
+                    vf,
+                    w,
+                    is_first,
+                );
+            }
+            for i in 0..acc_scalar.len() {
+                assert!(
+                    (acc_scalar[i] - acc_f64[i]).abs() < 1e-5,
+                    "i32 vs f64 mismatch at i={i}: i32={} f64={}",
+                    acc_scalar[i],
+                    acc_f64[i]
+                );
+            }
+
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                let mut acc_avx2 = vec![init_val; out_rows * out_cols];
+                unsafe {
+                    FastZnccMatcher::box_zncc_plane_i32_avx2(
+                        &mut acc_avx2,
+                        &num_plane,
+                        sum_i32,
+                        sq_s,
+                        out_rows,
+                        out_cols,
+                        istride,
+                        w_box,
+                        h_box,
+                        inv_box,
+                        scale_var,
+                        vf,
+                        w,
+                        is_first,
+                    );
+                }
+                for i in 0..acc_scalar.len() {
+                    let diff = (acc_scalar[i] - acc_avx2[i]).abs();
+                    assert!(
+                        diff < 1e-5,
+                        "box_zncc_plane_i32 mismatch at i={i} is_first={is_first}: scalar={} avx2={} diff={diff}",
+                        acc_scalar[i],
+                        acc_avx2[i]
+                    );
+                }
+            }
+        }
     }
 }

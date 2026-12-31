@@ -2,8 +2,24 @@
 use crate::core::*;
 use super::LoopCtx;
 
+fn view_covers_auto_pick_roi(view: &bgi_capture::FrameView) -> bool {
+    if view.is_full_frame() {
+        return true;
+    }
+    let (rx, ry, rw, rh) =
+        bgi_cv::auto_pick_templates::auto_pick_capture_roi(view.full_width, view.full_height);
+    rw > 0
+        && rh > 0
+        && view.covers(bgi_capture::RoiRect {
+            x: rx,
+            y: ry,
+            width: rw,
+            height: rh,
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_auto_pick_job(
+fn spawn_auto_pick_job(
     frame_id: u64,
     hwnd: isize,
     task_id: u64,
@@ -74,15 +90,10 @@ pub(super) fn spawn_auto_pick_job(
             if force {
                 Ok((obs.prompt, Vec::new()))
             } else if let Some(prompt) = obs.prompt {
-                let hits = if let Some(crop) = fast_crop {
-                    if let Ok(Some(rec_bgr)) = crop.rec_only_image_view() {
-                        cv.ocr_rec_only_auto_pick_step(rec_bgr, crop.center_x, crop.center_y)?
-                    } else {
-                        // rec-only 模式下连低阈值（125）都没有检测到白字前景，说明原神正处于
-                        // 「[F] 图标已出现、白字尚未渲染」的 1~2 帧过渡动画期；直接快速跳过，
-                        // 避免在空白条上空耗 8~11ms 跑 det+rec 甚至产生单字误识别。
-                        Vec::new()
-                    }
+                let hits = if let Some(crop) = fast_crop
+                    && let Ok(Some(rec_bgr)) = crop.rec_only_image_view()
+                {
+                    cv.ocr_rec_only_auto_pick_step(rec_bgr, crop.center_x, crop.center_y)?
                 } else if let Some(full_bytes) = view_for_pick.as_full_slice() {
                     let roi = prompt.text_roi;
                     cv.ocr_roi_step_with_level(
@@ -544,19 +555,15 @@ pub(super) async fn handle_recognition_tick(ctx: &mut LoopCtx<'_>) {
             });
         }
 
-        if trigger_runtime.take_auto_pick_request()
+        if let Some(force) = trigger_runtime.take_auto_pick_request()
             && pending_auto_pick.is_none()
-            && !ctx
-                .auto_pick_input_in_flight
-                .load(std::sync::atomic::Ordering::Acquire)
             && captured_at.elapsed() <= AUTO_PICK_MAX_OBSERVATION_AGE
+            && view_covers_auto_pick_roi(&view)
             && let (Some(task_id), Some(hwnd)) = (
                 captured_task_id,
                 snapshot.selected_window.as_ref().map(|window| window.hwnd),
             )
         {
-            let force = trigger_runtime.take_auto_pick_force();
-            *ctx.last_auto_pick_dispatch = std::time::Instant::now();
             *pending_auto_pick = Some(spawn_auto_pick_job(
                 ticket.frame_id,
                 hwnd,

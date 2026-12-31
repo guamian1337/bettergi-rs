@@ -1973,4 +1973,196 @@ fn orientation_rotation_timeout_warns_and_continues() {
     assert_eq!(host.progress, vec![(1, 3), (2, 3), (3, 3)]);
 }
 
+#[test]
+fn combat_script_executed_short_macro_resets_pos_and_waits_1s_while_noop_skips() {
+    struct CombatScriptHost {
+        pos: (f32, f32),
+        executed_count: usize,
+        after_script: bool,
+        resets_after_script: usize,
+        sleeps_after_script: Vec<u64>,
+        scripts_run: Vec<String>,
+    }
+    impl PathingHost for CombatScriptHost {
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+        fn dpi_scale(&self) -> f32 {
+            1.0
+        }
+        fn focus_game_window(&mut self) {}
+        fn capture_minimap(
+            &mut self,
+            _: Option<(f32, f32)>,
+        ) -> Result<Option<MinimapObservation>, String> {
+            Ok(Some(MinimapObservation {
+                game_x: self.pos.0,
+                game_y: self.pos.1,
+                confidence: 0.99,
+                camera_angle: 0.0,
+                camera_confidence: 0.95,
+                motion: MotionStatus::Normal,
+            }))
+        }
+        fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+            Ok(None)
+        }
+        fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> {
+            Ok(Vec::new())
+        }
+        fn set_minimap_prev_pos(&mut self, x: f32, y: f32) {
+            self.pos = (x, y);
+        }
+        fn reset_minimap_prev_pos(&mut self) {
+            if self.after_script {
+                self.resets_after_script += 1;
+            }
+        }
+        fn sleep_ms(&mut self, ms: u64) {
+            if self.after_script {
+                self.sleeps_after_script.push(ms);
+            }
+        }
+        fn key_down(&mut self, _: u16) {}
+        fn key_up(&mut self, _: u16) {}
+        fn key_tap(&mut self, _: u16, _: u64) {}
+        fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+        fn mouse_left_click(&mut self) {}
+        fn mouse_left_click_client(&mut self, _: i32, _: i32) {}
+        fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+        fn mouse_wheel(&mut self, _: i32) {}
+        fn run_combat_script(&mut self, script: &str) -> Result<usize, String> {
+            self.scripts_run.push(script.to_string());
+            self.after_script = true;
+            // 零耗时立即返回，验证不再受 <80ms 墙钟猜测误杀。
+            Ok(self.executed_count)
+        }
+        fn release_all_keys(&mut self) {}
+        fn on_progress(&mut self, _: usize, _: usize) {}
+        fn on_log(&mut self, _: LogLevel, _: String) {}
+    }
+
+    let make_wp = |script: &str| PlannedWaypoint {
+        index: 0,
+        waypoint: Waypoint {
+            x: 0.0,
+            y: 0.0,
+            waypoint_type: "path".into(),
+            move_mode: "walk".into(),
+            action: Some("combat_script".into()),
+            action_params: Some(script.into()),
+            ..Default::default()
+        },
+        basic_action_supported: true,
+    };
+
+    // Case A: 极短真实宏（例如 keypress(t)，耗时 <1ms 但 executed == 1）必须重置位置提示并等待 1000ms
+    let mut host_exec = CombatScriptHost {
+        pos: (0.0, 0.0),
+        executed_count: 1,
+        after_script: false,
+        resets_after_script: 0,
+        sleeps_after_script: Vec::new(),
+        scripts_run: Vec::new(),
+    };
+    let mut in_trap = 0usize;
+    PathExecutor::execute_waypoint(&mut host_exec, &make_wp("keypress(t)"), 1, &mut in_trap, None)
+        .unwrap();
+    assert_eq!(host_exec.scripts_run, vec!["keypress(t)"]);
+    assert_eq!(host_exec.resets_after_script, 1, "executed > 0 must reset minimap prev pos");
+    assert_eq!(host_exec.sleeps_after_script, vec![1000], "executed > 0 must wait 1000ms");
+
+    // Case B: 全跳过 / 空执行（executed == 0）必须跳过重置位置提示与 1000ms 等待
+    let mut host_noop = CombatScriptHost {
+        pos: (0.0, 0.0),
+        executed_count: 0,
+        after_script: false,
+        resets_after_script: 0,
+        sleeps_after_script: Vec::new(),
+        scripts_run: Vec::new(),
+    };
+    PathExecutor::execute_waypoint(&mut host_noop, &make_wp("万叶 e"), 1, &mut in_trap, None)
+        .unwrap();
+    assert_eq!(host_noop.scripts_run, vec!["万叶 e"]);
+    assert_eq!(host_noop.resets_after_script, 0, "executed == 0 must skip minimap prev pos reset");
+    assert!(host_noop.sleeps_after_script.is_empty(), "executed == 0 must skip 1000ms wait");
+}
+
+#[test]
+fn move_to_calls_wait_until_rotated_to_even_when_initial_angle_aligned() {
+    // 确认已撤销 e93659d 对 movement.rs 的 <5° 跳过改动：初始朝向已对准时仍正常进入 wait_until_rotated_to。
+    struct TurnCallCountHost {
+        turn_capture_calls: usize,
+    }
+    impl PathingHost for TurnCallCountHost {
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+        fn dpi_scale(&self) -> f32 {
+            1.0
+        }
+        fn focus_game_window(&mut self) {}
+        fn capture_minimap(
+            &mut self,
+            _: Option<(f32, f32)>,
+        ) -> Result<Option<MinimapObservation>, String> {
+            // 起点 (0,0) -> 目标 (-1.5,0) 距离 1.5 <= arrive_dist(2.0)，方向 0° 与 camera_angle=0° 差 0° (<5°)
+            Ok(Some(MinimapObservation {
+                game_x: 0.0,
+                game_y: 0.0,
+                confidence: 0.99,
+                camera_angle: 0.0,
+                camera_confidence: 0.95,
+                motion: MotionStatus::Normal,
+            }))
+        }
+        fn capture_minimap_for_turn(&mut self) -> Result<Option<MinimapObservation>, String> {
+            self.turn_capture_calls += 1;
+            self.capture_minimap(None)
+        }
+        fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
+            Ok(None)
+        }
+        fn capture_ocr_roi(&mut self, _: f32, _: f32, _: f32, _: f32) -> Result<Vec<OcrHit>, String> {
+            Ok(Vec::new())
+        }
+        fn set_minimap_prev_pos(&mut self, _: f32, _: f32) {}
+        fn reset_minimap_prev_pos(&mut self) {}
+        fn sleep_ms(&mut self, _: u64) {}
+        fn key_down(&mut self, _: u16) {}
+        fn key_up(&mut self, _: u16) {}
+        fn key_tap(&mut self, _: u16, _: u64) {}
+        fn mouse_move_rel(&mut self, _: i32, _: i32) {}
+        fn mouse_left_click(&mut self) {}
+        fn mouse_left_click_client(&mut self, _: i32, _: i32) {}
+        fn mouse_drag_client(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+        fn mouse_wheel(&mut self, _: i32) {}
+        fn release_all_keys(&mut self) {}
+        fn on_progress(&mut self, _: usize, _: usize) {}
+        fn on_log(&mut self, _: LogLevel, _: String) {}
+    }
+
+    let item = PlannedWaypoint {
+        index: 0,
+        waypoint: Waypoint {
+            x: -1.5,
+            y: 0.0,
+            waypoint_type: "path".into(),
+            move_mode: "walk".into(),
+            ..Default::default()
+        },
+        basic_action_supported: true,
+    };
+    let mut host = TurnCallCountHost {
+        turn_capture_calls: 0,
+    };
+    let mut in_trap = 0usize;
+    PathExecutor::move_to(&mut host, &item, 1, &mut in_trap).unwrap();
+    assert_eq!(
+        host.turn_capture_calls, 1,
+        "wait_until_rotated_to must still be invoked when initial angle diff < 5 deg"
+    );
+}
+
+
 

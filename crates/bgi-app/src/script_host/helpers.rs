@@ -157,6 +157,7 @@ pub(super) fn run_combat_task(
     bgi_input::focus_window(runtime.hwnd);
     let mut host = runtime.pathing_host(task_id, cancel);
     let result = crate::fight_host::run_combat_script_action(&mut host, &script, avatar.as_deref())
+        .map(|_| ())
         .map_err(|error| HostError::Runtime("combatScript".into(), error));
     bgi_input::release_all_keys();
     result

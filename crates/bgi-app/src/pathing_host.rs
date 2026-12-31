@@ -636,24 +636,17 @@ impl PathingHost for CorePathingHost {
         if view.seq > self.last_minimap_hub_seq {
             self.last_minimap_hub_seq = view.seq;
         }
-        // 转头闭环仅依赖小地图视角角，彻底与位置定位（模板/SIFT）解耦：
-        // ~0.2ms 纯视角计算 + Huber-RLS 在线标定，杜绝位置匹配偶发失配时角色原地不转头呆住 500ms。
+        let motion_rect =
+            crate::cv_service::motion_status_roi_rect(view.full_width, view.full_height);
+        let include_motion = motion_rect.is_some_and(|m| view.covers(m));
+        let hint = self.minimap_filter.last_pos();
+        let guard = &self.cv_ocr;
+        // 兼容边跑图边转头：纯视觉层只做局部匹配并禁用 761ms 全图回退。
         let obs_at = view.captured_at;
-        let Some((raw_angle, camera_confidence)) =
-            self.cv_ocr.detect_camera_orientation_view(&view)?
-        else {
-            return Ok(None);
-        };
-        let (gx, gy) = self.minimap_filter.last_pos().unwrap_or((0.0, 0.0));
-        let obs = MinimapObservation {
-            game_x: gx,
-            game_y: gy,
-            confidence: 1.0,
-            camera_angle: raw_angle,
-            camera_confidence,
-            motion: MotionStatus::Normal,
-        };
-        Ok(self.apply_minimap_filter(Some(obs), false, obs_at))
+        let angle_prior = self.minimap_filter.peek_predicted_angle(obs_at);
+        let obs =
+            guard.locate_minimap_step_view_ex(&view, hint, include_motion, false, angle_prior)?;
+        Ok(self.apply_minimap_filter(obs, true, obs_at))
     }
 
     fn capture_bigmap(&mut self) -> Result<Option<BigMapObservation>, String> {
@@ -1278,7 +1271,7 @@ impl PathingHost for CorePathingHost {
 
     /// 路径动作 `linnea_mining`：先自动识别队伍并切换至莉奈娅，再复用采矿任务的瞄准闭环。
     fn run_linnea_mining(&mut self, params: Option<&str>) -> Result<(), String> {
-        let mut team = match crate::fight_host::recognize_team_with_retry(self) {
+        let mut team = match crate::fight_host::recognize_team_cached(self, &["莉奈娅"]) {
             Ok(recognition) => crate::combat_vision::avatars_from_team(&recognition),
             Err(err) => {
                 self.on_log(
@@ -1372,7 +1365,7 @@ impl PathingHost for CorePathingHost {
         crate::pathing_actions::mouse_middle_click(self);
     }
 
-    fn run_combat_script(&mut self, script: &str) -> Result<(), String> {
+    fn run_combat_script(&mut self, script: &str) -> Result<usize, String> {
         crate::pathing_actions::run_combat_script(self, script)
     }
 

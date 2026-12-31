@@ -209,6 +209,7 @@ pub(crate) struct CvOcrServices {
     log_pub: LogPublisher,
     auto_pick_shared: Arc<Mutex<Option<AutoPickPromptMatcher>>>,
     last_failed_save: Mutex<Option<Instant>>,
+    team_cache: Mutex<crate::combat_vision::TeamRecognitionCache>,
     ocr: Mutex<OcrState>,
     map: Mutex<MapState>,
     infer: Mutex<HeavyInferState>,
@@ -218,6 +219,29 @@ pub(crate) struct CvOcrServices {
 impl CvOcrServices {
     pub(crate) fn log_publisher(&self) -> LogPublisher {
         self.log_pub.clone()
+    }
+
+    pub(crate) fn cached_team_for_script(
+        &self,
+        hwnd: isize,
+        required_names: &[&str],
+    ) -> Option<bgi_task::fight::io::TeamRecognition> {
+        self.team_cache
+            .lock()
+            .unwrap()
+            .get_for_script(hwnd, required_names)
+    }
+
+    pub(crate) fn update_team_cache(
+        &self,
+        hwnd: isize,
+        team: bgi_task::fight::io::TeamRecognition,
+    ) -> bgi_task::fight::io::TeamRecognition {
+        self.team_cache.lock().unwrap().store_merged(hwnd, team)
+    }
+
+    pub(crate) fn clear_team_cache(&self) {
+        self.team_cache.lock().unwrap().clear();
     }
 
     pub(crate) fn new(assets_dir: PathBuf, log_pub: LogPublisher) -> Self {
@@ -231,6 +255,7 @@ impl CvOcrServices {
             log_pub,
             auto_pick_shared: Arc::new(Mutex::new(None)),
             last_failed_save: Mutex::new(None),
+            team_cache: Mutex::new(crate::combat_vision::TeamRecognitionCache::default()),
             ocr: Mutex::new(OcrState {
                 ocr: None,
                 last_used: None,

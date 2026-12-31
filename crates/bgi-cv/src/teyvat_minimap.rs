@@ -29,12 +29,127 @@ const SPATIAL_CELL_SIZE: f32 = 1024.0;
 /// 精匹配（全色锐化逐通道独立掩膜 ZNCC）相关系数门限（`rank = 0 / 1 / 2`）。
 /// 实测分布：正常地形 0.88~0.95，强红雾/单通道饱和 0.80~0.91，全图最高误匹配 <= 0.48。
 const CONFIDENCE_THRESHOLDS: [f64; 3] = [0.76, 0.68, 0.60];
+/// 双证据 `0.5x` 灰度兜底所需的 Brovey 彩色分最低底线：彩色明显不匹配时直接拒绝灰度兜底。
+const DUAL_GRAY_COLOR_FLOOR: f64 = 0.45;
+/// 双证据 `0.5x` 灰度兜底允许的最大空间峰偏移（`0.5x` ROI 像素距离）。
+const DUAL_GRAY_MAX_LOC_DIFF_PX: f32 = 2.5;
+/// 双证据 `0.5x` 灰度兜底有效分封顶上限：严格低于 `CONFIDENCE_THRESHOLDS[0]`（`0.76`），
+/// 既绝不触发 Tier 0 早停，也绝不反超已达到 `>= 0.76` 的纯彩色命中。
+const DUAL_GRAY_SCORE_CAP: f64 = CONFIDENCE_THRESHOLDS[0] - 1e-3;
+/// 双证据 `0.5x` 灰度模板掩膜内最低标准差：防止极低对比度灰度图被 ZNCC 放大量化噪声。
+const DUAL_GRAY_MIN_STDDEV: f64 = 4.0;
+/// `0.1x`（`26×26`）金字塔掩膜二值化门限（`INTER_AREA` 下约 `74.5%` 有效占比即保留），
+/// 防止 `6×6` 严格全白 min-pooling（`254.0`）在掩膜内收与图标遮罩后过度侵蚀。
+const PYR_MASK_THRESHOLD: f64 = 190.0;
 /// 粗匹配（逐通道独立 ZNCC）触发早停精排的门限。
 const ROUGH_EARLY_EXACT_SCORE: f64 = 0.68;
 /// 粗匹配（逐通道独立 ZNCC）入围精排候选的最低相关系数。
 const ROUGH_MIN_SCORE: f64 = 0.50;
 
 type ScoredWorldPosition = ((f32, f32), f64);
+
+/// 惰性构造的 `0.5x` 灰度兜底模板：正常 `>= 0.76` 彩色命中热路径零开销，
+/// 仅当彩色精匹配落入 `[DUAL_GRAY_COLOR_FLOOR, CONFIDENCE_THRESHOLDS[0])` 边际区间时才构建。
+struct LazyGrayTemplate {
+    mini_exact_bgr: Mat,
+    mask_exact: Mat,
+    /// `None` 表示尚未尝试构建；`Some(None)` 表示已检查但掩膜内灰度标准差不足。
+    built: Option<Option<PreparedZnccTemplate>>,
+}
+
+impl LazyGrayTemplate {
+    fn new(mini_exact_bgr: Mat, mask_exact: Mat) -> Self {
+        Self {
+            mini_exact_bgr,
+            mask_exact,
+            built: None,
+        }
+    }
+
+    fn get_or_build(&mut self) -> Result<Option<&PreparedZnccTemplate>, CvError> {
+        if self.built.is_none() {
+            let mut mini_exact_gray = Mat::default();
+            imgproc::cvt_color(
+                &self.mini_exact_bgr,
+                &mut mini_exact_gray,
+                imgproc::COLOR_BGR2GRAY,
+                0,
+                core::AlgorithmHint::ALGO_HINT_DEFAULT,
+            )?;
+            let mut mean = Scalar::default();
+            let mut stddev = Scalar::default();
+            core::mean_std_dev(&mini_exact_gray, &mut mean, &mut stddev, &self.mask_exact)?;
+            let tpl = if stddev[0].is_finite() && stddev[0] >= DUAL_GRAY_MIN_STDDEV {
+                PreparedZnccTemplate::from_bgr(&mini_exact_gray, &self.mask_exact)?
+            } else {
+                None
+            };
+            self.built = Some(tpl);
+        }
+        Ok(self.built.as_ref().and_then(|opt| opt.as_ref()))
+    }
+}
+
+enum ExactGraySource<'a> {
+    #[cfg(test)]
+    None,
+    #[cfg(test)]
+    Prepared(&'a PreparedZnccTemplate),
+    Lazy(&'a mut LazyGrayTemplate),
+}
+
+impl ExactGraySource<'_> {
+    fn get(&mut self) -> Result<Option<&PreparedZnccTemplate>, CvError> {
+        match self {
+            #[cfg(test)]
+            Self::None => Ok(None),
+            #[cfg(test)]
+            Self::Prepared(tpl) => Ok(Some(tpl)),
+            Self::Lazy(lazy) => lazy.get_or_build(),
+        }
+    }
+}
+
+/// 裁除小地图模板外缘半透明世界透底晕影（156px 基准下 `r ∈ [70, 78]`）与顶部伸入圆内的
+/// 「N」指南针深蓝弧边（156px 基准下 `y < 10`）。外圈内收按掩膜尺寸等比例缩放，避免小尺寸下越界。
+fn trim_minimap_mask_edges(mask: &Mat) -> Result<Mat, CvError> {
+    let m_rows = mask.rows();
+    let m_cols = mask.cols();
+    let min_dim = m_cols.min(m_rows);
+    let half_dim = min_dim / 2;
+    if half_dim <= 0 {
+        return Ok(mask.try_clone()?);
+    }
+    let rim = (min_dim * 8 / 156).clamp(0, half_dim.saturating_sub(1));
+    let radius = (half_dim - rim).max(1);
+
+    let mut inner_circle =
+        Mat::new_rows_cols_with_default(m_rows, m_cols, core::CV_8UC1, Scalar::all(0.0))?;
+    imgproc::circle(
+        &mut inner_circle,
+        core::Point::new(m_cols / 2, m_rows / 2),
+        radius,
+        Scalar::all(255.0),
+        -1,
+        imgproc::LINE_8,
+        0,
+    )?;
+    // 额外裁掉顶部伸入圆内的指南针「N」深色弧边（156px 下约前 10 行）
+    let top_clip = (m_rows * 10 / 156).clamp(0, m_rows);
+    if top_clip > 0 {
+        imgproc::rectangle(
+            &mut inner_circle,
+            Rect::new(0, 0, m_cols, top_clip),
+            Scalar::all(0.0),
+            -1,
+            imgproc::LINE_8,
+            0,
+        )?;
+    }
+    let mut trimmed = Mat::default();
+    core::bitwise_and(mask, &inner_circle, &mut trimmed, &core::no_array())?;
+    Ok(trimmed)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -258,7 +373,7 @@ impl TemplateMapLayer {
         cache: &mut TileCache,
         roi_buf: &mut Mat,
         exact_tpl: &PreparedZnccTemplate,
-        exact_gray_tpl: Option<&PreparedZnccTemplate>,
+        exact_gray_source: &mut ExactGraySource<'_>,
         rough_world: (f32, f32),
         search_radius: i32,
     ) -> Result<Option<ScoredWorldPosition>, CvError> {
@@ -284,19 +399,32 @@ impl TemplateMapLayer {
         };
 
         let (mut loc, mut val) = FastZnccMatcher::match_f32_channels_subpix(&src_channels, exact_tpl)?;
-        // 边际双证据终审：当全色锐化 3 通道得分未达强置信（例如纳塔草地叠加局部橙红边界流光与外圈蓝边透底，
-        // 拖低单通道分值但 BT.601 亮度纹理依然高度吻合），直接对已解压的 0.5x 原生灰度 ROI 补测一次单通道 ZNCC，
-        // 零额外内存且跳过 Brovey 0.2x->0.5x 色度插值误差。
+        // 边际双证据终审：当全色锐化 3 通道得分落入 [DUAL_GRAY_COLOR_FLOOR, CONFIDENCE_THRESHOLDS[0])
+        // 边际区间时（例如草地叠加局部橙红边界流光或外圈透底色偏，拉低彩色分但亮度纹理依然吻合），
+        // 惰性构建并补测一次 0.5x 原生灰度单通道 ZNCC。
+        // 三重护栏防止假阳性与跨层非单调反超：
+        // 1. 彩色分底线 `val >= DUAL_GRAY_COLOR_FLOOR`（0.45）；
+        // 2. 空间一致性 `|gloc - loc| <= DUAL_GRAY_MAX_LOC_DIFF_PX`（2.5 px）；
+        // 3. 有效分封顶 `DUAL_GRAY_SCORE_CAP`（0.759 < 0.76），绝不触发 Tier 0 早停，
+        //    也绝不反超 >= 0.76 的纯彩色命中。
         if use_color
-            && (!val.is_finite() || val < CONFIDENCE_THRESHOLDS[0])
-            && let Some(gray_tpl) = exact_gray_tpl
+            && val.is_finite()
+            && val >= DUAL_GRAY_COLOR_FLOOR
+            && val < CONFIDENCE_THRESHOLDS[0]
+            && let Some(gray_tpl) = exact_gray_source.get()?
         {
             let mut gray_f = Mat::default();
             roi_buf.convert_to(&mut gray_f, CV_32F, 1.0, 0.0)?;
             let (gloc, gval) = FastZnccMatcher::match_f32_channels_subpix(&[gray_f], gray_tpl)?;
-            if gval.is_finite() && (!val.is_finite() || gval > val) {
-                loc = gloc;
-                val = gval;
+            if gval.is_finite() {
+                let dist = (gloc.x - loc.x).hypot(gloc.y - loc.y);
+                if dist <= DUAL_GRAY_MAX_LOC_DIFF_PX {
+                    let capped_gval = gval.min(DUAL_GRAY_SCORE_CAP);
+                    if capped_gval > val {
+                        loc = gloc;
+                        val = capped_gval;
+                    }
+                }
             }
         }
         if !val.is_finite() {
@@ -442,7 +570,7 @@ impl TeyvatMiniMapLocalizer {
         &mut self,
         layer_idx: usize,
         exact_tpl: &PreparedZnccTemplate,
-        exact_gray_tpl: Option<&PreparedZnccTemplate>,
+        exact_gray_source: &mut ExactGraySource<'_>,
         rough_world: (f32, f32),
         search_radius: i32,
     ) -> Result<Option<ScoredWorldPosition>, CvError> {
@@ -451,7 +579,7 @@ impl TeyvatMiniMapLocalizer {
             &mut self.tile_cache,
             &mut self.exact_roi_buf,
             exact_tpl,
-            exact_gray_tpl,
+            exact_gray_source,
             rough_world,
             search_radius,
         )
@@ -804,46 +932,10 @@ impl TeyvatMiniMapLocalizer {
         if raw_stddev[0].max(raw_stddev[1]).max(raw_stddev[2]) < 1.0 {
             return Ok(None);
         }
-        let (mini_bgr, mut mask, cam_angle, cam_conf, used_camera_prior) = self
+        let (mini_bgr, mask, cam_angle, cam_conf, used_camera_prior) = self
             .preprocessor
             .get_minimap_and_mask_with_prior(minimap_bgr, angle_prior)?;
-
-        // 裁除小地图模板外缘半透明世界透底晕影（r ∈ [70, 78]）与顶部伸入圆内的「N」指南针深蓝弧边（y < 10），
-        // 避免非地形边框在低方差草地/岩地地形上严重拉低 ZNCC 得分（保留 ~80% 核心圆域，零精度损失）。
-        {
-            let m_rows = mask.rows();
-            let m_cols = mask.cols();
-            let mut inner_circle = Mat::new_rows_cols_with_default(
-                m_rows,
-                m_cols,
-                core::CV_8UC1,
-                Scalar::all(0.0),
-            )?;
-            imgproc::circle(
-                &mut inner_circle,
-                core::Point::new(m_cols / 2, m_rows / 2),
-                ((m_cols.min(m_rows) / 2) - 8).max(16),
-                Scalar::all(255.0),
-                -1,
-                imgproc::LINE_8,
-                0,
-            )?;
-            // 额外裁掉顶部伸入圆内的指南针「N」深色弧边（156px 下约前 10 行）
-            let top_clip = (m_rows * 10 / 156).max(0).min(m_rows);
-            if top_clip > 0 {
-                imgproc::rectangle(
-                    &mut inner_circle,
-                    Rect::new(0, 0, m_cols, top_clip),
-                    Scalar::all(0.0),
-                    -1,
-                    imgproc::LINE_8,
-                    0,
-                )?;
-            }
-            let mut trimmed = Mat::default();
-            core::bitwise_and(&mask, &inner_circle, &mut trimmed, &core::no_array())?;
-            mask = trimmed;
-        }
+        let mask = trim_minimap_mask_edges(&mask)?;
 
         // Reject solid black/white/loading frames whose minimap circle lacks terrain contrast;
         // otherwise TM_SQDIFF can falsely match uniform ocean/cloud patches at high confidence.
@@ -892,10 +984,9 @@ impl TeyvatMiniMapLocalizer {
             }
         };
         let threshold = CONFIDENCE_THRESHOLDS[rank.min(CONFIDENCE_THRESHOLDS.len() - 1)];
-        let mut exact_tpl: Option<Option<(PreparedZnccTemplate, Option<PreparedZnccTemplate>)>> =
-            None;
+        let mut exact_tpl: Option<Option<(PreparedZnccTemplate, LazyGrayTemplate)>> = None;
         let build_exact_tpl =
-            || -> Result<Option<(PreparedZnccTemplate, Option<PreparedZnccTemplate>)>, CvError> {
+            || -> Result<Option<(PreparedZnccTemplate, LazyGrayTemplate)>, CvError> {
                 let mut mini_exact_bgr = Mat::default();
                 let mut mk_avg = Mat::default();
                 let mut mk = Mat::default();
@@ -919,16 +1010,7 @@ impl TeyvatMiniMapLocalizer {
                 let Some(color_tpl) = PreparedZnccTemplate::from_bgr(&mini_exact_bgr, &mk)? else {
                     return Ok(None);
                 };
-                let mut mini_exact_gray = Mat::default();
-                imgproc::cvt_color(
-                    &mini_exact_bgr,
-                    &mut mini_exact_gray,
-                    imgproc::COLOR_BGR2GRAY,
-                    0,
-                    core::AlgorithmHint::ALGO_HINT_DEFAULT,
-                )?;
-                let gray_tpl = PreparedZnccTemplate::from_bgr(&mini_exact_gray, &mk)?;
-                Ok(Some((color_tpl, gray_tpl)))
+                Ok(Some((color_tpl, LazyGrayTemplate::new(mini_exact_bgr, mk))))
             };
         let mut best_exact: Option<(usize, (f32, f32), f64)> = None;
         let mut tier0_used_pyramid = false;
@@ -1017,15 +1099,15 @@ impl TeyvatMiniMapLocalizer {
                     // Tracking-state fast path: if previous layer clears the rough floor,
                     // immediately run tight exact ZNCC verification (radius 5 @ 0.5x = 10u).
                     if best_layer_idx == Some(prev_idx) && best_rough_score >= ROUGH_MIN_SCORE {
-                        let tpl_opt = match &exact_tpl {
+                        let tpl_opt = match &mut exact_tpl {
                             Some(t) => t,
                             None => exact_tpl.insert(build_exact_tpl()?),
                         };
-                        if let Some((tpl, gray_tpl)) = tpl_opt
+                        if let Some((tpl, lazy_gray)) = tpl_opt
                             && let Some((exact_pos, exact_conf)) = self.run_exact_match_for_layer(
                                 prev_idx,
                                 tpl,
-                                gray_tpl.as_ref(),
+                                &mut ExactGraySource::Lazy(lazy_gray),
                                 best_pos,
                                 EXACT_TRACK_RADIUS,
                             )?
@@ -1084,7 +1166,13 @@ impl TeyvatMiniMapLocalizer {
                         0.0,
                         INTER_AREA,
                     )?;
-                    imgproc::threshold(&mk26_avg, &mut mk26, 254.0, 255.0, THRESH_BINARY)?;
+                    imgproc::threshold(
+                        &mk26_avg,
+                        &mut mk26,
+                        PYR_MASK_THRESHOLD,
+                        255.0,
+                        THRESH_BINARY,
+                    )?;
                     pyr_tpl = PreparedZnccTemplate::from_bgr(&m26, &mk26)?;
                 }
 
@@ -1117,15 +1205,15 @@ impl TeyvatMiniMapLocalizer {
                         && tested_exact != Some((top_idx, best_pos))
                     {
                         tested_exact = Some((top_idx, best_pos));
-                        let tpl_opt = match &exact_tpl {
+                        let tpl_opt = match &mut exact_tpl {
                             Some(t) => t,
                             None => exact_tpl.insert(build_exact_tpl()?),
                         };
-                        if let Some((tpl, gray_tpl)) = tpl_opt
+                        if let Some((tpl, lazy_gray)) = tpl_opt
                             && let Some((exact_pos, exact_conf)) = self.run_exact_match_for_layer(
                                 top_idx,
                                 tpl,
-                                gray_tpl.as_ref(),
+                                &mut ExactGraySource::Lazy(lazy_gray),
                                 best_pos,
                                 EXACT_SEARCH_RADIUS,
                             )?
@@ -1168,11 +1256,11 @@ impl TeyvatMiniMapLocalizer {
                         ordered_candidates.push((idx, pos));
                     }
                 }
-                let tpl_opt = match &exact_tpl {
+                let tpl_opt = match &mut exact_tpl {
                     Some(t) => t,
                     None => exact_tpl.insert(build_exact_tpl()?),
                 };
-                let Some((tpl, gray_tpl)) = tpl_opt else {
+                let Some((tpl, lazy_gray)) = tpl_opt else {
                     return Ok(None);
                 };
                 let mut found: Option<(usize, (f32, f32), f64)> = None;
@@ -1180,7 +1268,7 @@ impl TeyvatMiniMapLocalizer {
                     if let Some((exact_pos, exact_conf)) = localizer.run_exact_match_for_layer(
                         layer_idx,
                         tpl,
-                        gray_tpl.as_ref(),
+                        &mut ExactGraySource::Lazy(lazy_gray),
                         rough_pos,
                         EXACT_SEARCH_RADIUS,
                     )? && exact_conf >= threshold
@@ -1623,7 +1711,13 @@ mod tests {
             .unwrap()
             .unwrap();
         let out = localizer
-            .run_exact_match_for_layer(0, &exact_tpl, None, rough_world, EXACT_SEARCH_RADIUS)
+            .run_exact_match_for_layer(
+                0,
+                &exact_tpl,
+                &mut ExactGraySource::None,
+                rough_world,
+                EXACT_SEARCH_RADIUS,
+            )
             .unwrap()
             .expect("0.5x sparse exact_match should succeed");
 
@@ -1769,7 +1863,13 @@ mod tests {
             .unwrap();
         assert_eq!(tpl_red.active_channels.len(), 2);
         let (pos_red, score_red) = localizer
-            .run_exact_match_for_layer(0, &tpl_red, None, rough_world, EXACT_SEARCH_RADIUS)
+            .run_exact_match_for_layer(
+                0,
+                &tpl_red,
+                &mut ExactGraySource::None,
+                rough_world,
+                EXACT_SEARCH_RADIUS,
+            )
             .unwrap()
             .expect("R-saturated pansharpened exact match should succeed");
         assert!(
@@ -1797,7 +1897,13 @@ mod tests {
         assert_eq!(tpl_b.active_channels[0].0, 0);
         assert_eq!(tpl_b.source_channels, 3);
         let (pos_b, score_b) = localizer
-            .run_exact_match_for_layer(0, &tpl_b, None, rough_world, EXACT_SEARCH_RADIUS)
+            .run_exact_match_for_layer(
+                0,
+                &tpl_b,
+                &mut ExactGraySource::None,
+                rough_world,
+                EXACT_SEARCH_RADIUS,
+            )
             .unwrap()
             .expect("B-only pansharpened exact match should succeed");
         assert!(
@@ -1963,7 +2069,13 @@ mod tests {
         );
         let rough_world = (expected_world.0 + 4.0, expected_world.1 - 4.0);
         let (pos, score) = localizer
-            .run_exact_match_for_layer(0, &color_tpl, Some(&gray_tpl), rough_world, EXACT_SEARCH_RADIUS)
+            .run_exact_match_for_layer(
+                0,
+                &color_tpl,
+                &mut ExactGraySource::Prepared(&gray_tpl),
+                rough_world,
+                EXACT_SEARCH_RADIUS,
+            )
             .unwrap()
             .expect("energy-weighted + dual-gray exact match should succeed");
         assert!(
@@ -1971,6 +2083,751 @@ mod tests {
                 && (pos.0 - expected_world.0).abs() < 1.5
                 && (pos.1 - expected_world.1).abs() < 1.5,
             "expected high-confidence accurate match, got pos={pos:?} expected={expected_world:?} score={score:.4}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn build_synthetic_terrain_bgr(gw: i32, gh: i32, phase: f32) -> Mat {
+        let mut color_hi =
+            Mat::new_rows_cols_with_default(gh, gw, core::CV_8UC3, Scalar::all(0.0)).unwrap();
+        {
+            let data = color_hi.data_bytes_mut().unwrap();
+            for y in 0..gh as usize {
+                for x in 0..gw as usize {
+                    let fx = x as f32;
+                    let fy = y as f32;
+                    let ridge1 =
+                        ((fx * 0.065 + phase).sin() * 24.0 + (fy * 0.058 - phase).cos() * 22.0)
+                            + ((fx * 0.14 - fy * 0.11 + phase).sin() * 14.0);
+                    let ridge2 =
+                        ((fx * 0.032 + fy * 0.041 + phase * 1.7).cos() * 20.0)
+                            + ((((x * 13 + y * 29) % 31) as f32 - 15.0) * 1.1);
+                    let idx = (y * gw as usize + x) * 3;
+                    data[idx] = (122.0 + ridge1 * 0.75 + ridge2 * 0.55).clamp(25.0, 230.0) as u8;
+                    data[idx + 1] =
+                        (134.0 + ridge1 * 0.90 - ridge2 * 0.40).clamp(25.0, 230.0) as u8;
+                    data[idx + 2] =
+                        (118.0 - ridge1 * 0.50 + ridge2 * 0.85).clamp(25.0, 230.0) as u8;
+                }
+            }
+        }
+        color_hi
+    }
+
+    fn write_synthetic_layer_assets(
+        dir: &Path,
+        layer_id: &str,
+        color_hi: &Mat,
+    ) {
+        use opencv::imgcodecs::imwrite;
+
+        let mut gray_hi = Mat::default();
+        imgproc::cvt_color(
+            color_hi,
+            &mut gray_hi,
+            imgproc::COLOR_BGR2GRAY,
+            0,
+            core::AlgorithmHint::ALGO_HINT_DEFAULT,
+        )
+        .unwrap();
+        let mut color_coarse = Mat::default();
+        imgproc::resize(
+            color_hi,
+            &mut color_coarse,
+            Size::new(color_hi.cols() / 5, color_hi.rows() / 5),
+            0.0,
+            0.0,
+            INTER_AREA,
+        )
+        .unwrap();
+        let params = opencv::core::Vector::<i32>::new();
+        imwrite(
+            dir.join(format!("{layer_id}_color.webp")).as_os_str(),
+            &color_coarse,
+            &params,
+        )
+        .unwrap();
+        imwrite(
+            dir.join(format!("{layer_id}_gray.png")).as_os_str(),
+            &gray_hi,
+            &params,
+        )
+        .unwrap();
+    }
+
+    /// 对 BGR 图像施加近似等亮度色度扰动（`0.114*dB + 0.587*dG + 0.299*dR ≈ 0`）：
+    /// 保持 BT.601 灰度几乎不变的同时可控拉低彩色三通道 ZNCC 分数。
+    fn apply_isoluminant_chroma_noise(src: &Mat, amp: f32, freq: f32) -> Mat {
+        let mut out = src.try_clone().unwrap();
+        let rows = out.rows() as usize;
+        let cols = out.cols() as usize;
+        let data = out.data_bytes_mut().unwrap();
+        for y in 0..rows {
+            for x in 0..cols {
+                let p = (y * cols + x) * 3;
+                let wave = ((x as f32 * freq).sin() * (y as f32 * (freq * 1.13)).cos())
+                    + (((x as f32 * (freq * 0.71) + y as f32 * (freq * 0.89)).sin()) * 0.65);
+                let delta = wave * amp;
+                // dB = +delta, dR = +delta, dG = -(0.114 + 0.299) / 0.587 * delta
+                let db = delta;
+                let dr = delta;
+                let dg = -(0.413 / 0.587) * delta;
+                data[p] = (data[p] as f32 + db).clamp(0.0, 255.0) as u8;
+                data[p + 1] = (data[p + 1] as f32 + dg).clamp(0.0, 255.0) as u8;
+                data[p + 2] = (data[p + 2] as f32 + dr).clamp(0.0, 255.0) as u8;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn trim_minimap_mask_edges_scales_proportionally_and_pyramid_mask_not_over_eroded() {
+        use opencv::core::CV_8UC1;
+
+        // 1. 基准 156x156 掩膜：顶部 y < 10 与外圈 r > 70 被裁除，内部核心圆完整保留
+        let full_156 =
+            Mat::new_rows_cols_with_default(156, 156, CV_8UC1, Scalar::all(255.0)).unwrap();
+        let trimmed_156 = trim_minimap_mask_edges(&full_156).unwrap();
+        assert_eq!(*trimmed_156.at_2d::<u8>(5, 78).unwrap(), 0);
+        assert_eq!(*trimmed_156.at_2d::<u8>(9, 78).unwrap(), 0);
+        assert_eq!(*trimmed_156.at_2d::<u8>(78, 152).unwrap(), 0);
+        assert_eq!(*trimmed_156.at_2d::<u8>(152, 78).unwrap(), 0);
+        assert_eq!(*trimmed_156.at_2d::<u8>(78, 78).unwrap(), 255);
+        assert_eq!(*trimmed_156.at_2d::<u8>(15, 78).unwrap(), 255);
+        assert_eq!(*trimmed_156.at_2d::<u8>(140, 78).unwrap(), 255);
+
+        // 2. 小尺寸等比例内收：不发生硬编码 `- 8` / `.max(16)` 越界
+        for size in [4i32, 20, 32, 64] {
+            let m =
+                Mat::new_rows_cols_with_default(size, size, CV_8UC1, Scalar::all(255.0)).unwrap();
+            let t = trim_minimap_mask_edges(&m).unwrap();
+            assert_eq!(t.rows(), size);
+            assert_eq!(t.cols(), size);
+            assert_eq!(*t.at_2d::<u8>(size / 2, size / 2).unwrap(), 255);
+            assert_eq!(*t.at_2d::<u8>(0, 0).unwrap(), 0);
+        }
+        let m32 = Mat::new_rows_cols_with_default(32, 32, CV_8UC1, Scalar::all(255.0)).unwrap();
+        let t32 = trim_minimap_mask_edges(&m32).unwrap();
+        // 32px 下 rim = 32 * 8 / 156 = 1 -> radius = 15，边界 (16, 0) 被内收裁掉
+        assert_eq!(*t32.at_2d::<u8>(0, 16).unwrap(), 0);
+        assert_eq!(*t32.at_2d::<u8>(16, 0).unwrap(), 0);
+
+        // 3. 26x26 金字塔掩膜二值化门限 190.0 相比 254.0 显著减少 6x6 min-pooling 过度侵蚀
+        let mut realistic_mask = trimmed_156.try_clone().unwrap();
+        imgproc::circle(
+            &mut realistic_mask,
+            core::Point::new(78, 78),
+            16,
+            Scalar::all(0.0),
+            -1,
+            imgproc::LINE_8,
+            0,
+        )
+        .unwrap();
+        imgproc::circle(
+            &mut realistic_mask,
+            core::Point::new(105, 65),
+            7,
+            Scalar::all(0.0),
+            -1,
+            imgproc::LINE_8,
+            0,
+        )
+        .unwrap();
+
+        let mut mk26_avg = Mat::default();
+        imgproc::resize(
+            &realistic_mask,
+            &mut mk26_avg,
+            Size::new(PYR_ROUGH_SIZE, PYR_ROUGH_SIZE),
+            0.0,
+            0.0,
+            INTER_AREA,
+        )
+        .unwrap();
+        let mut mk26_strict = Mat::default();
+        let mut mk26_relaxed = Mat::default();
+        imgproc::threshold(&mk26_avg, &mut mk26_strict, 254.0, 255.0, THRESH_BINARY).unwrap();
+        imgproc::threshold(
+            &mk26_avg,
+            &mut mk26_relaxed,
+            PYR_MASK_THRESHOLD,
+            255.0,
+            THRESH_BINARY,
+        )
+        .unwrap();
+        let nz_strict = core::count_non_zero(&mk26_strict).unwrap();
+        let nz_relaxed = core::count_non_zero(&mk26_relaxed).unwrap();
+        assert!(
+            nz_relaxed > nz_strict && nz_relaxed >= 250,
+            "expected relaxed 26x26 mask ({nz_relaxed}) > strict ({nz_strict}) and >= 250 px"
+        );
+    }
+
+    /// 由 `260x260` 地图块合成逼真的 `212x212` 游戏小地图（含中心 `156x156` 区域内与
+    /// `MiniMapPreprocessor::process2` 互逆的半透明白色视角扇区，保证端到端测试准确模拟真实反混合路径）。
+    fn render_synthetic_minimap_212(patch_260: &Mat, cam_angle_deg: f32) -> Mat {
+        let mut mini_156 = Mat::default();
+        imgproc::resize(
+            patch_260,
+            &mut mini_156,
+            Size::new(156, 156),
+            0.0,
+            0.0,
+            INTER_AREA,
+        )
+        .unwrap();
+        {
+            let d = mini_156.data_bytes_mut().unwrap();
+            for y in 0..156usize {
+                for x in 0..156usize {
+                    let dx = x as f32 - 78.0;
+                    let dy = y as f32 - 78.0;
+                    let r = dx.hypot(dy);
+                    let ang = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+                    let diff = ((ang - cam_angle_deg + 540.0).rem_euclid(360.0) - 180.0).abs();
+                    if diff <= 45.5 {
+                        let a2 = ((137.0 + 1.43 * r).min(255.0)) / 255.0;
+                        let p = (y * 156 + x) * 3;
+                        for c in 0..3 {
+                            let v = (d[p + c] as f32) * a2 + 255.0 * (1.0 - a2);
+                            d[p + c] = v.clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        let mut minimap_212 = Mat::new_rows_cols_with_default(
+            212,
+            212,
+            core::CV_8UC3,
+            Scalar::new(20.0, 20.0, 20.0, 0.0),
+        )
+        .unwrap();
+        {
+            let mut center_roi =
+                Mat::roi_mut(&mut minimap_212, Rect::new(28, 28, 156, 156)).unwrap();
+            mini_156.copy_to(&mut center_roi).unwrap();
+        }
+        minimap_212
+    }
+
+    #[test]
+    fn locate_with_angle_prior_clips_top_compass_arc_and_outer_rim_artifacts() {
+        let (gw, gh) = (600i32, 600i32);
+        let color_hi = build_synthetic_terrain_bgr(gw, gh, 0.4);
+
+        let dir = std::env::temp_dir().join(format!(
+            "bgi_cv_rim_clip_e2e_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let manifest = r#"[{"LayerId":"MapBack_RimClip","Floor":0,"Scale":1.0,"Name":"RimClip","Left":300.0,"Top":300.0,"IsOverSize":true}]"#;
+        fs::write(dir.join("mapback_info.json"), manifest).unwrap();
+        write_synthetic_layer_assets(&dir, "MapBack_RimClip", &color_hi);
+
+        let mut localizer =
+            TeyvatMiniMapLocalizer::new(&dir, LayerLoadScope::SurfaceOnly).unwrap();
+        localizer.ensure_loaded().unwrap();
+
+        let (crop_x, crop_y) = (170i32, 170i32);
+        let expected_world = (
+            300.0 - (crop_x as f32 + 130.0),
+            300.0 - (crop_y as f32 + 130.0),
+        );
+        let patch_hi = Mat::roi(&color_hi, Rect::new(crop_x, crop_y, 260, 260))
+            .unwrap()
+            .try_clone()
+            .unwrap();
+        let mut minimap_212 = render_synthetic_minimap_212(&patch_hi, 0.0);
+
+        // 在中心 156x156 有效区内植入强烈的顶部指南针深蓝弧边（y < 10）与外圈晕影伪影（r >= 71），
+        // 验证端到端 locate_with_angle_prior 通过 trim_minimap_mask_edges 将其完整裁除。
+        {
+            let d = minimap_212.data_bytes_mut().unwrap();
+            for y in 0..156usize {
+                for x in 0..156usize {
+                    let dx = x as f32 - 78.0;
+                    let dy = y as f32 - 78.0;
+                    let r = dx.hypot(dy);
+                    let p = ((y + 28) * 212 + (x + 28)) * 3;
+                    if y < 10 {
+                        // 顶部深蓝「N」指南针弧边
+                        d[p] = 180;
+                        d[p + 1] = 20;
+                        d[p + 2] = 10;
+                    } else if r >= 71.0 {
+                        // 外圈亮青/高饱和透底伪影
+                        d[p] = 250;
+                        d[p + 1] = 245;
+                        d[p + 2] = 15;
+                    }
+                }
+            }
+        }
+
+        // 全局定位（含 0.1x 金字塔 + 0.5x 精匹配）
+        let global_out = localizer
+            .locate_with_angle_prior(&minimap_212, None, 2, Some(0.0))
+            .unwrap()
+            .expect("global locate_with_angle_prior should succeed despite top compass + rim artifacts");
+        assert!(
+            (global_out.game_x - expected_world.0).abs() < 3.0
+                && (global_out.game_y - expected_world.1).abs() < 3.0
+                && global_out.confidence >= CONFIDENCE_THRESHOLDS[0],
+            "global locate degraded: out={global_out:?} expected={expected_world:?}"
+        );
+
+        localizer.commit_last_layer();
+        let local_out = localizer
+            .locate_with_angle_prior(
+                &minimap_212,
+                Some((expected_world.0 + 4.0, expected_world.1 - 3.0)),
+                2,
+                Some(0.0),
+            )
+            .unwrap()
+            .expect("local locate_with_angle_prior should succeed");
+        assert!(
+            (local_out.game_x - expected_world.0).abs() < 3.0
+                && (local_out.game_y - expected_world.1).abs() < 3.0
+                && local_out.confidence >= CONFIDENCE_THRESHOLDS[0],
+            "local locate degraded: out={local_out:?} expected={expected_world:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_gray_fallback_recalls_marginal_color_hit_with_cap_and_lazy_build() {
+        use opencv::core::CV_8UC1;
+
+        let (gw, gh) = (600i32, 600i32);
+        let color_hi = build_synthetic_terrain_bgr(gw, gh, 1.1);
+
+        let dir = std::env::temp_dir().join(format!(
+            "bgi_cv_dual_gray_recall_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let manifest = r#"[{"LayerId":"MapBack_DualRecall","Floor":0,"Scale":1.0,"Name":"DualRecall","Left":300.0,"Top":300.0,"IsOverSize":true}]"#;
+        fs::write(dir.join("mapback_info.json"), manifest).unwrap();
+        write_synthetic_layer_assets(&dir, "MapBack_DualRecall", &color_hi);
+
+        let mut localizer =
+            TeyvatMiniMapLocalizer::new(&dir, LayerLoadScope::SurfaceOnly).unwrap();
+        localizer.ensure_loaded().unwrap();
+
+        let (crop_x, crop_y) = (170i32, 170i32);
+        let expected_world = (
+            300.0 - (crop_x as f32 + 130.0),
+            300.0 - (crop_y as f32 + 130.0),
+        );
+        let rough_world = (expected_world.0 + 3.0, expected_world.1 - 2.0);
+        let patch_hi = Mat::roi(&color_hi, Rect::new(crop_x, crop_y, 260, 260))
+            .unwrap()
+            .try_clone()
+            .unwrap();
+        let mut mini_clean = Mat::default();
+        imgproc::resize(
+            &patch_hi,
+            &mut mini_clean,
+            Size::new(EXACT_SIZE, EXACT_SIZE),
+            0.0,
+            0.0,
+            INTER_AREA,
+        )
+        .unwrap();
+        let mut mask =
+            Mat::new_rows_cols_with_default(EXACT_SIZE, EXACT_SIZE, CV_8UC1, Scalar::all(255.0))
+                .unwrap();
+        imgproc::circle(
+            &mut mask,
+            core::Point::new(EXACT_SIZE / 2, EXACT_SIZE / 2),
+            10,
+            Scalar::all(0.0),
+            -1,
+            imgproc::LINE_8,
+            0,
+        )
+        .unwrap();
+
+        // 1. >= 0.76 彩色热路径：LazyGrayTemplate 绝不构建，零额外开销
+        let clean_tpl = PreparedZnccTemplate::from_bgr(&mini_clean, &mask)
+            .unwrap()
+            .unwrap();
+        let mut lazy_hot = LazyGrayTemplate::new(mini_clean.try_clone().unwrap(), mask.try_clone().unwrap());
+        let (_, hot_score) = localizer
+            .run_exact_match_for_layer(
+                0,
+                &clean_tpl,
+                &mut ExactGraySource::Lazy(&mut lazy_hot),
+                rough_world,
+                EXACT_SEARCH_RADIUS,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(hot_score >= CONFIDENCE_THRESHOLDS[0], "hot_score={hot_score:.4}");
+        assert!(
+            lazy_hot.built.is_none(),
+            "hot path >= 0.76 must not construct gray_tpl"
+        );
+
+        // 2. 边际彩色正例（0.45 <= val < 0.76）+ 等亮度扰动：灰度兜底触发召回，且分值严格封顶 0.759
+        let mini_marginal = apply_isoluminant_chroma_noise(&mini_clean, 30.0, 0.27);
+        let marginal_tpl = PreparedZnccTemplate::from_bgr(&mini_marginal, &mask)
+            .unwrap()
+            .unwrap();
+        let (_, color_only_score) = localizer
+            .run_exact_match_for_layer(
+                0,
+                &marginal_tpl,
+                &mut ExactGraySource::None,
+                rough_world,
+                EXACT_SEARCH_RADIUS,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            color_only_score >= DUAL_GRAY_COLOR_FLOOR
+                && color_only_score < CONFIDENCE_THRESHOLDS[0],
+            "expected marginal color score in [0.45, 0.76), got {color_only_score:.4}"
+        );
+
+        let mut lazy_marginal =
+            LazyGrayTemplate::new(mini_marginal.try_clone().unwrap(), mask.try_clone().unwrap());
+        let (dual_pos, dual_score) = localizer
+            .run_exact_match_for_layer(
+                0,
+                &marginal_tpl,
+                &mut ExactGraySource::Lazy(&mut lazy_marginal),
+                rough_world,
+                EXACT_SEARCH_RADIUS,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            lazy_marginal.built.is_some(),
+            "marginal color score should lazily build gray_tpl"
+        );
+        assert!(
+            dual_score > color_only_score && dual_score <= DUAL_GRAY_SCORE_CAP + 1e-9,
+            "dual gray score must improve over {color_only_score:.4} and cap at {DUAL_GRAY_SCORE_CAP:.4}, got {dual_score:.4}"
+        );
+        assert!(
+            (dual_score - DUAL_GRAY_SCORE_CAP).abs() < 1e-5,
+            "expected strong gray evidence to hit cap 0.759, got {dual_score:.6}"
+        );
+        assert!(
+            (dual_pos.0 - expected_world.0).abs() < 1.5
+                && (dual_pos.1 - expected_world.1).abs() < 1.5,
+            "dual recall position inaccurate: got={dual_pos:?} expected={expected_world:?}"
+        );
+
+        // 3. 掩膜内灰度标准差 < 4.0（等亮度纯色度变化）：LazyGrayTemplate 拒绝构建以防放大量化噪声
+        let mut flat_base = Mat::new_rows_cols_with_default(
+            EXACT_SIZE,
+            EXACT_SIZE,
+            core::CV_8UC3,
+            Scalar::new(128.0, 128.0, 128.0, 0.0),
+        )
+        .unwrap();
+        flat_base = apply_isoluminant_chroma_noise(&flat_base, 35.0, 0.25);
+        let mut lazy_low_gray = LazyGrayTemplate::new(flat_base, mask);
+        assert!(
+            lazy_low_gray.get_or_build().unwrap().is_none(),
+            "low grayscale stddev (< 4.0) must refuse building gray_tpl"
+        );
+        assert!(matches!(lazy_low_gray.built, Some(None)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_gray_fallback_rejects_low_color_score_and_spatial_offset() {
+        use opencv::core::CV_8UC1;
+
+        let (gw, gh) = (600i32, 600i32);
+        let color_hi = build_synthetic_terrain_bgr(gw, gh, 2.3);
+
+        let dir = std::env::temp_dir().join(format!(
+            "bgi_cv_dual_gray_reject_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let manifest = r#"[{"LayerId":"MapBack_DualReject","Floor":0,"Scale":1.0,"Name":"DualReject","Left":300.0,"Top":300.0,"IsOverSize":true}]"#;
+        fs::write(dir.join("mapback_info.json"), manifest).unwrap();
+        write_synthetic_layer_assets(&dir, "MapBack_DualReject", &color_hi);
+
+        let mut localizer =
+            TeyvatMiniMapLocalizer::new(&dir, LayerLoadScope::SurfaceOnly).unwrap();
+        localizer.ensure_loaded().unwrap();
+
+        let (crop_x, crop_y) = (170i32, 170i32);
+        let expected_world = (
+            300.0 - (crop_x as f32 + 130.0),
+            300.0 - (crop_y as f32 + 130.0),
+        );
+        let rough_world = (expected_world.0 + 2.0, expected_world.1 - 2.0);
+        let patch_hi = Mat::roi(&color_hi, Rect::new(crop_x, crop_y, 260, 260))
+            .unwrap()
+            .try_clone()
+            .unwrap();
+        let mut mini_clean = Mat::default();
+        imgproc::resize(
+            &patch_hi,
+            &mut mini_clean,
+            Size::new(EXACT_SIZE, EXACT_SIZE),
+            0.0,
+            0.0,
+            INTER_AREA,
+        )
+        .unwrap();
+        let mut mask =
+            Mat::new_rows_cols_with_default(EXACT_SIZE, EXACT_SIZE, CV_8UC1, Scalar::all(255.0))
+                .unwrap();
+        imgproc::circle(
+            &mut mask,
+            core::Point::new(EXACT_SIZE / 2, EXACT_SIZE / 2),
+            10,
+            Scalar::all(0.0),
+            -1,
+            imgproc::LINE_8,
+            0,
+        )
+        .unwrap();
+
+        // 反例 1：Brovey 彩色分低于底线（< 0.45），即使灰度纹理完全一致也不得触发灰度兜底
+        let mini_bad_color = apply_isoluminant_chroma_noise(&mini_clean, 95.0, 0.29);
+        let bad_color_tpl = PreparedZnccTemplate::from_bgr(&mini_bad_color, &mask)
+            .unwrap()
+            .unwrap();
+        let mut lazy_bad =
+            LazyGrayTemplate::new(mini_bad_color.try_clone().unwrap(), mask.try_clone().unwrap());
+        let (_, bad_score) = localizer
+            .run_exact_match_for_layer(
+                0,
+                &bad_color_tpl,
+                &mut ExactGraySource::Lazy(&mut lazy_bad),
+                rough_world,
+                EXACT_SEARCH_RADIUS,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            bad_score < DUAL_GRAY_COLOR_FLOOR,
+            "expected low color score < 0.45, got {bad_score:.4}"
+        );
+        assert!(
+            lazy_bad.built.is_none(),
+            "color score below 0.45 must skip lazy gray fallback completely"
+        );
+
+        // 反例 2：彩色分在边际区间 [0.45, 0.76)，但灰度峰与彩色峰偏移 5 px（> 2.5 px），必须拒收
+        let mini_marginal = apply_isoluminant_chroma_noise(&mini_clean, 30.0, 0.27);
+        let marginal_tpl = PreparedZnccTemplate::from_bgr(&mini_marginal, &mask)
+            .unwrap()
+            .unwrap();
+        let (color_pos, color_score) = localizer
+            .run_exact_match_for_layer(
+                0,
+                &marginal_tpl,
+                &mut ExactGraySource::None,
+                rough_world,
+                EXACT_SEARCH_RADIUS,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            color_score >= DUAL_GRAY_COLOR_FLOOR && color_score < CONFIDENCE_THRESHOLDS[0],
+            "expected marginal color score, got {color_score:.4}"
+        );
+
+        // 构造偏移 5px@0.5x（10px@1.0x）的强匹配灰度模板
+        let shifted_patch = Mat::roi(&color_hi, Rect::new(crop_x + 10, crop_y, 260, 260))
+            .unwrap()
+            .try_clone()
+            .unwrap();
+        let mut shifted_small = Mat::default();
+        imgproc::resize(
+            &shifted_patch,
+            &mut shifted_small,
+            Size::new(EXACT_SIZE, EXACT_SIZE),
+            0.0,
+            0.0,
+            INTER_AREA,
+        )
+        .unwrap();
+        let mut shifted_gray = Mat::default();
+        imgproc::cvt_color(
+            &shifted_small,
+            &mut shifted_gray,
+            imgproc::COLOR_BGR2GRAY,
+            0,
+            core::AlgorithmHint::ALGO_HINT_DEFAULT,
+        )
+        .unwrap();
+        let shifted_gray_tpl = PreparedZnccTemplate::from_bgr(&shifted_gray, &mask)
+            .unwrap()
+            .unwrap();
+
+        let (offset_pos, offset_score) = localizer
+            .run_exact_match_for_layer(
+                0,
+                &marginal_tpl,
+                &mut ExactGraySource::Prepared(&shifted_gray_tpl),
+                rough_world,
+                EXACT_SEARCH_RADIUS,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            (offset_score - color_score).abs() < 1e-6
+                && (offset_pos.0 - color_pos.0).abs() < 1e-4
+                && (offset_pos.1 - color_pos.1).abs() < 1e-4,
+            "spatially shifted gray peak (> 2.5px) must be rejected: color=({color_pos:?}, {color_score:.4}) got=({offset_pos:?}, {offset_score:.4})"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_gray_fallback_never_overrides_pure_color_tier_or_hijacks_early_stop() {
+        let (gw, gh) = (600i32, 600i32);
+        // Tier 2 真实地下层：干净彩色地形，查询位置在 (210, 160) -> 世界坐标 (-40, 10)
+        let tier2_map = build_synthetic_terrain_bgr(gw, gh, 3.1);
+        let (true_x, true_y) = (210i32, 160i32);
+        let expected_tier2_world = (
+            300.0 - (true_x as f32 + 130.0),
+            300.0 - (true_y as f32 + 130.0),
+        );
+        let true_patch = Mat::roi(&tier2_map, Rect::new(true_x, true_y, 260, 260))
+            .unwrap()
+            .try_clone()
+            .unwrap();
+
+        // Tier 0 地表诱饵层：背景为另一地形，但在 (160, 180) 植入施加了高频等亮度色度扰动的同款块：
+        // - 0.1x/0.2x 粗匹配时高频色度噪声被平滑掉，粗匹配分 >= 0.68 触发 Tier 0 早停精排检查；
+        // - 0.5x 精匹配时 Brovey 彩色分落入边际区间 [0.45, 0.76)，灰度兜底给出封顶 0.759；
+        // - 因为 0.759 < 0.76，绝不能触发 Tier 0 早停，也绝不能反超 Tier 2 的纯彩色 >= 0.76 命中。
+        let mut tier0_map = build_synthetic_terrain_bgr(gw, gh, 0.2);
+        let perturbed_patch = apply_isoluminant_chroma_noise(&true_patch, 52.0, 0.26);
+        {
+            let mut dst = Mat::roi_mut(&mut tier0_map, Rect::new(160, 180, 260, 260)).unwrap();
+            perturbed_patch.copy_to(&mut dst).unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "bgi_cv_dual_gray_tier_inversion_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let manifest = r#"[
+            {"LayerId":"MapBack_00","Floor":0,"Scale":1.0,"Name":"SurfaceDecoy","Left":300.0,"Top":300.0,"IsOverSize":true},
+            {"LayerId":"LayeredMap_01_-1","Floor":-1,"Scale":1.0,"Name":"UndergroundTrue","Left":300.0,"Top":300.0,"IsOverSize":true}
+        ]"#;
+        fs::write(dir.join("mapback_info.json"), manifest).unwrap();
+        write_synthetic_layer_assets(&dir, "MapBack_00", &tier0_map);
+        write_synthetic_layer_assets(&dir, "LayeredMap_01_-1", &tier2_map);
+
+        let mut localizer =
+            TeyvatMiniMapLocalizer::new(&dir, LayerLoadScope::AllLayers).unwrap();
+        localizer.ensure_loaded().unwrap();
+        assert_eq!(localizer.loaded_layer_count(), 2);
+
+        // 构造逼真的 212x212 查询小地图（含视角扇区，中心 156x156 对应 true_patch）
+        let minimap_212 = render_synthetic_minimap_212(&true_patch, 0.0);
+
+        // 先验证 Tier 0 诱饵层在纯彩色下确实处于边际区间且灰度兜底封顶 0.759
+        let tier0_idx = localizer
+            .layers
+            .iter()
+            .position(|l| l.layer_id == "MapBack_00")
+            .unwrap();
+        let decoy_world = (300.0 - (160.0 + 130.0), 300.0 - (180.0 + 130.0));
+        let (mini_proc, mask_raw, _, _, _) = localizer
+            .preprocessor
+            .get_minimap_and_mask_with_prior(&minimap_212, Some(0.0))
+            .unwrap();
+        let mask_trim = trim_minimap_mask_edges(&mask_raw).unwrap();
+        let mut mini_ex = Mat::default();
+        let mut mk_avg = Mat::default();
+        let mut mk_ex = Mat::default();
+        imgproc::resize(
+            &mini_proc,
+            &mut mini_ex,
+            Size::new(EXACT_SIZE, EXACT_SIZE),
+            0.0,
+            0.0,
+            INTER_AREA,
+        )
+        .unwrap();
+        imgproc::resize(
+            &mask_trim,
+            &mut mk_avg,
+            Size::new(EXACT_SIZE, EXACT_SIZE),
+            0.0,
+            0.0,
+            INTER_AREA,
+        )
+        .unwrap();
+        imgproc::threshold(&mk_avg, &mut mk_ex, 254.0, 255.0, THRESH_BINARY).unwrap();
+        let color_tpl = PreparedZnccTemplate::from_bgr(&mini_ex, &mk_ex)
+            .unwrap()
+            .unwrap();
+        let (_, t0_color_score) = localizer
+            .run_exact_match_for_layer(
+                tier0_idx,
+                &color_tpl,
+                &mut ExactGraySource::None,
+                decoy_world,
+                EXACT_SEARCH_RADIUS,
+            )
+            .unwrap()
+            .unwrap();
+        let mut t0_lazy = LazyGrayTemplate::new(mini_ex, mk_ex);
+        let (_, t0_dual_score) = localizer
+            .run_exact_match_for_layer(
+                tier0_idx,
+                &color_tpl,
+                &mut ExactGraySource::Lazy(&mut t0_lazy),
+                decoy_world,
+                EXACT_SEARCH_RADIUS,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            t0_color_score >= DUAL_GRAY_COLOR_FLOOR && t0_color_score < CONFIDENCE_THRESHOLDS[0],
+            "Tier 0 decoy color score should be marginal [0.45, 0.76), got {t0_color_score:.4}"
+        );
+        assert!(
+            t0_dual_score > t0_color_score && t0_dual_score <= DUAL_GRAY_SCORE_CAP + 1e-9,
+            "Tier 0 decoy dual gray score should be capped at 0.759, got {t0_dual_score:.4}"
+        );
+
+        // 端到端全局定位：Tier 2 纯彩色命中（>= 0.76）必须胜出，绝不能被 Tier 0 的 0.759 灰度兜底截胡或反超
+        let out = localizer
+            .locate_with_angle_prior(&minimap_212, None, 2, Some(0.0))
+            .unwrap()
+            .expect("global locate should return Tier 2 pure-color match");
+        assert_eq!(
+            out.floor, -1,
+            "Tier 0 gray fallback must not hijack early-stop or override Tier 2 pure-color layer; got {out:?}"
+        );
+        assert!(
+            out.confidence >= CONFIDENCE_THRESHOLDS[0]
+                && (out.game_x - expected_tier2_world.0).abs() < 3.0
+                && (out.game_y - expected_tier2_world.1).abs() < 3.0,
+            "expected Tier 2 accurate high-conf match near {expected_tier2_world:?}, got {out:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);

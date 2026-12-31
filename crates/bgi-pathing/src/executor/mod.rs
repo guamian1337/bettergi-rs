@@ -269,8 +269,9 @@ pub trait PathingHost {
     // ---- 完整动作处理（C# AutoPathing/Handler 移植，实现在 bgi-app） ----
 
     /// combat_script：内联战斗脚本单遍执行（CombatScriptHandler）。
-    fn run_combat_script(&mut self, _script: &str) -> Result<(), String> {
-        Err("combat_script 需要战斗运行时，当前 host 未接入".into())
+    /// 返回实际执行的指令/动作条数（空脚本或全部跳过时返回 `Ok(0)`）。
+    fn run_combat_script(&mut self, _script: &str) -> Result<usize, String> {
+        Ok(0)
     }
     /// fight：完整自动战斗（AutoFightHandler / AutoFightTask）。
     fn run_fight(&mut self, _params: Option<&str>) -> Result<(), String> {
@@ -762,14 +763,12 @@ impl PathExecutor {
                     LogLevel::Info,
                     format!("[{idx1}/{total}] 执行战斗脚本 (combat_script)"),
                 );
-                let combat_started = Instant::now();
-                host.run_combat_script(wp.action_params.as_deref().unwrap_or(""))?;
-                // 若脚本几乎零耗时（如队伍中不存在对应角色全部跳过、未产生任何键鼠动作），
-                // 角色原地未移动且无需等待：
-                // 1. 不重置小地图坐标提示（避免下一点被迫触发 400~650ms 全图重搜发呆）；
-                // 2. 不叠加 1000ms 无效原地罚站。
-                let skipped_noop = combat_started.elapsed().as_millis() < 80;
-                if !skipped_noop {
+                let executed =
+                    host.run_combat_script(wp.action_params.as_deref().unwrap_or(""))?;
+                // 仅当脚本未实际执行任何指令/动作（空脚本或队伍中无匹配角色全部跳过）时，
+                // 跳过坐标提示重置与后置等待；只要执行了任意动作（含极短单键宏），
+                // 均对齐 C# AfterMoveToTarget 保留 1000ms 缓冲并重置小地图坐标提示。
+                if executed > 0 {
                     // 脚本内可能包含四叶印/角色位移技能，清空旧坐标提示。
                     host.reset_minimap_prev_pos();
                     host.sleep_ms(1000);

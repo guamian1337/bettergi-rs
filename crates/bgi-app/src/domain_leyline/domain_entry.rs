@@ -267,6 +267,7 @@ pub(super) fn try_switch_party_in_domain_lobby(host: &mut CorePathingHost, party
             host.sleep_ms(600);
         }
         span.record("matched", true);
+        host.cv_ocr.clear_team_cache();
         host.on_log(LogLevel::Info, format!("AutoDomain: 已切换队伍为「{target}」"));
     } else {
         span.record("matched", false);

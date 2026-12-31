@@ -8,7 +8,7 @@ use bgi_task::fight::mining::{PICK_UP_ACTIONS, pick_up_character_names};
 use bgi_task::fight::parser::parse_context;
 
 use crate::combat_vision::avatars_from_team;
-use crate::fight_host::recognize_team_with_retry;
+use crate::fight_host::recognize_team_cached;
 use crate::pathing_host::CorePathingHost;
 
 use super::{cancelled, log};
@@ -44,7 +44,7 @@ fn pick_up_collect(host: &mut CorePathingHost, params: Option<&str>) -> Result<(
         FightLogLevel::Info,
         "简易策略：执行聚集材料动作".to_string(),
     );
-    let mut team = match recognize_team_with_retry(host) {
+    let mut team = match recognize_team_cached(host, &[]) {
         Ok(recognition) => avatars_from_team(&recognition),
         Err(_) => {
             log(
@@ -149,7 +149,7 @@ fn nahida_collect(host: &mut CorePathingHost) -> Result<(), String> {
         FightLogLevel::Info,
         "执行纳西妲长按E转圈拾取".to_string(),
     );
-    let mut team = match recognize_team_with_retry(host) {
+    let mut team = match recognize_team_cached(host, &["纳西妲"]) {
         Ok(recognition) => avatars_from_team(&recognition),
         Err(_) => {
             log(
@@ -239,7 +239,7 @@ fn nahida_collect(host: &mut CorePathingHost) -> Result<(), String> {
 
 /// `ElementalCollectHandler`：按元素配置切人采集（普通攻击或战技）。
 fn element_collect(host: &mut CorePathingHost, element: &str) -> Result<(), String> {
-    let mut team = match recognize_team_with_retry(host) {
+    let mut team = match recognize_team_cached(host, &[]) {
         Ok(recognition) => avatars_from_team(&recognition),
         Err(_) => {
             log(

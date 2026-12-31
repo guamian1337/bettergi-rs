@@ -21,7 +21,7 @@ use bgi_task::fight::mining::MINING_ACTIONS;
 use bgi_task::fight::parser::parse_context;
 
 use crate::combat_vision::avatars_from_team;
-use crate::fight_host::{recognize_team_with_retry, run_combat_script_action, run_fight_action};
+use crate::fight_host::{recognize_team_cached, run_combat_script_action, run_fight_action};
 use crate::fishing_host::FishingHost;
 use crate::pathing_host::CorePathingHost;
 
@@ -81,7 +81,7 @@ pub(crate) fn mouse_middle_click(_host: &mut CorePathingHost) {
     input::mouse_middle_up();
 }
 
-pub(crate) fn run_combat_script(host: &mut CorePathingHost, script: &str) -> Result<(), String> {
+pub(crate) fn run_combat_script(host: &mut CorePathingHost, script: &str) -> Result<usize, String> {
     run_combat_script_action(host, script, None)
 }
 
@@ -91,7 +91,7 @@ pub(crate) fn run_fight(host: &mut CorePathingHost, params: Option<&str>) -> Res
 
 pub(crate) fn run_mining(host: &mut CorePathingHost, params: Option<&str>) -> Result<(), String> {
     // C# MiningHandler：按队伍命中执行第一条挖矿动作串
-    let mut team = match recognize_team_with_retry(host) {
+    let mut team = match recognize_team_cached(host, &[]) {
         Ok(recognition) => avatars_from_team(&recognition),
         Err(_) => Vec::new(),
     };

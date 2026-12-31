@@ -91,6 +91,95 @@ impl Drop for CombatMaskGuard {
     }
 }
 
+/// 队伍角色识别缓存（对齐 C# `RunnerContext._combatScenes`）：
+/// 按 `hwnd` 隔离，记录当前队伍已识别到的角色；
+/// - 全部可控槽位均识别完成（`identities_complete == true`）后，后续 `combat_script` / 路径采集直接复用缓存，零重复识图；
+/// - 仅部分槽位识别到时也缓存已知槽位，后续补识别按槽位无冲突合并，直至全部补齐；
+/// - 换队、重登/千星奇域、独立任务/配置组结束或窗口切换时清空。
+#[derive(Debug, Default)]
+pub(crate) struct TeamRecognitionCache {
+    hwnd: Option<isize>,
+    team: Option<TeamRecognition>,
+}
+
+impl TeamRecognitionCache {
+    /// 查询可供当前脚本复用的缓存队伍。
+    /// - 完整队伍直接命中（即使所需角色不在队伍中也直接复用，避免无意义重识）；
+    /// - 部分队伍仅当 `required_names` 非空且全部已在缓存中时命中。
+    pub(crate) fn get_for_script(
+        &self,
+        hwnd: isize,
+        required_names: &[&str],
+    ) -> Option<TeamRecognition> {
+        if self.hwnd != Some(hwnd) {
+            return None;
+        }
+        let team = self.team.as_ref()?;
+        if team.identities_complete {
+            return Some(team.clone());
+        }
+        if !required_names.is_empty()
+            && required_names.iter().all(|name| {
+                team.slots
+                    .iter()
+                    .any(|slot| slot.name.as_deref() == Some(*name))
+            })
+        {
+            return Some(team.clone());
+        }
+        None
+    }
+
+    /// 写入新识别的队伍并在同窗口、同槽位数且无角色冲突时合并补全缺失槽位。
+    pub(crate) fn store_merged(&mut self, hwnd: isize, fresh: TeamRecognition) -> TeamRecognition {
+        if self.hwnd != Some(hwnd) {
+            self.hwnd = Some(hwnd);
+            self.team = None;
+        }
+        let merged = if let Some(prev) = self.team.as_ref()
+            && !fresh.identities_complete
+            && prev.slots.len() == fresh.slots.len()
+            && prev.slots.iter().zip(&fresh.slots).all(|(p, f)| {
+                match (p.name.as_deref(), f.name.as_deref()) {
+                    (Some(pn), Some(fn_)) => pn == fn_,
+                    _ => true,
+                }
+            }) {
+            let slots: Vec<TeamSlot> = prev
+                .slots
+                .iter()
+                .zip(fresh.slots)
+                .map(|(p, f)| if f.name.is_some() { f } else { p.clone() })
+                .collect();
+            let identities_complete = !slots.is_empty()
+                && slots.iter().all(|slot| slot.name.is_some())
+                && slots
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, slot)| slot.position == idx + 1);
+            TeamRecognition {
+                slots,
+                player_count: fresh.player_count,
+                max_controllable_avatars: fresh.max_controllable_avatars,
+                is_host: fresh.is_host,
+                identities_complete,
+            }
+        } else {
+            fresh
+        };
+        if merged.slots.iter().any(|slot| slot.name.is_some()) {
+            self.team = Some(merged.clone());
+        }
+        merged
+    }
+
+    /// 清空队伍缓存（换队、任务/配置组结束、重登等场景调用）。
+    pub(crate) fn clear(&mut self) {
+        self.hwnd = None;
+        self.team = None;
+    }
+}
+
 /// Long-lived visual context owned by one `CorePathingHost` instance.
 #[derive(Debug)]
 pub(crate) struct CombatVisionState {
@@ -364,6 +453,30 @@ pub(crate) fn prepare_combat_vision(host: &mut CorePathingHost) -> Result<(), St
     Ok(())
 }
 
+/// 优先复用已缓存队伍（对齐 C# `RunnerContext.GetCombatScenes`），未命中再执行视觉识别并写入缓存。
+pub(crate) fn recognize_team_cached(
+    host: &mut CorePathingHost,
+    required_names: &[&str],
+) -> Result<TeamRecognition, String> {
+    if let Some(cached) = host
+        .cv_ocr
+        .cached_team_for_script(host.hwnd, required_names)
+    {
+        prepare_combat_vision(host)?;
+        host.combat_vision.last_team = Some(cached.clone());
+        FightIo::log(
+            host,
+            FightLogLevel::Debug,
+            format!(
+                "[队伍缓存] 复用已识别队伍: [{}]",
+                cached.names().join(", ")
+            ),
+        );
+        return Ok(cached);
+    }
+    recognize_team_with_retry(host)
+}
+
 /// Five captures at most, one second apart. Asset preparation errors are returned
 /// immediately, before the first capture.
 pub(crate) fn recognize_team_with_retry(
@@ -377,9 +490,10 @@ pub(crate) fn recognize_team_with_retry(
         }
         match recognize_team_once(host, attempt + 1) {
             Ok(team) => {
+                let merged = host.cv_ocr.update_team_cache(host.hwnd, team);
                 host.combat_vision.active_context.reset();
-                host.combat_vision.last_team = Some(team.clone());
-                return Ok(team);
+                host.combat_vision.last_team = Some(merged.clone());
+                return Ok(merged);
             }
             Err(error) => {
                 last_error = error;
@@ -1439,5 +1553,51 @@ mod tests {
             (SkillCdState::Cooldown, "classifier_energy_h_cd_0")
         );
         assert_eq!(q_state_from_label("unexpected").0, SkillCdState::Unknown);
+    }
+
+    #[test]
+    fn team_recognition_cache_reuses_complete_team_merges_partial_and_invalidates() {
+        let mut cache = TeamRecognitionCache::default();
+        assert!(cache.get_for_script(100, &["钟离"]).is_none());
+
+        // 首次仅识别出 3 个槽位（2 号位缺失）
+        let mut partial1 = TeamRecognition::from_names(&["钟离", "", "班尼特", "香菱"]);
+        assert!(!partial1.identities_complete);
+        let stored1 = cache.store_merged(100, partial1.clone());
+        assert!(!stored1.identities_complete);
+        // 已知角色可直接命中缓存，避免重复识图
+        assert!(cache.get_for_script(100, &["钟离"]).is_some());
+        // 未出现在部分缓存中的角色触发补识别
+        assert!(cache.get_for_script(100, &["枫原万叶"]).is_none());
+        // 空需求列表（如无前缀技能）在部分缓存下不命中，需继续补全
+        assert!(cache.get_for_script(100, &[]).is_none());
+
+        // 第二次识别出 2 号位（3 号位缺失），合并后自动补全为完整 4 人队
+        let partial2 = TeamRecognition::from_names(&["钟离", "枫原万叶", "", "香菱"]);
+        let merged = cache.store_merged(100, partial2);
+        assert!(merged.identities_complete);
+        assert_eq!(
+            merged.names(),
+            vec!["钟离", "枫原万叶", "班尼特", "香菱"]
+        );
+
+        // 全部 4 人识别完毕后，即使查询不在队内的角色也直接命中缓存（不再重复 OCR）
+        let hit = cache.get_for_script(100, &["玛薇卡"]).expect("complete team hits");
+        assert_eq!(hit.names(), vec!["钟离", "枫原万叶", "班尼特", "香菱"]);
+        assert!(cache.get_for_script(100, &[]).is_some());
+
+        // 不同窗口 hwnd 隔离
+        assert!(cache.get_for_script(200, &["钟离"]).is_none());
+
+        // 新识别结果出现槽位冲突（已换队）时直接覆盖，不混入旧队伍角色
+        partial1 = TeamRecognition::from_names(&["纳西妲", "", "久岐忍", "行秋"]);
+        let replaced = cache.store_merged(100, partial1);
+        assert!(!replaced.identities_complete);
+        assert_eq!(replaced.names(), vec!["纳西妲", "久岐忍", "行秋"]);
+        assert!(cache.get_for_script(100, &["钟离"]).is_none());
+
+        // 清空缓存后立即失效
+        cache.clear();
+        assert!(cache.get_for_script(100, &["纳西妲"]).is_none());
     }
 }
