@@ -23,8 +23,7 @@ use crate::script_group::{GroupRunner, Step};
 use crate::task_runtime::{ActiveTask, accepts_event};
 use crate::trigger_runtime::{AutoPickExecutionContext, TriggerRuntime};
 use bgi_task::{
-    AUTO_PICK_MAX_OBSERVATION_AGE, AutoPickGateState, FrameScheduler, PipelineMetrics,
-    PipelineStage, UiCategory,
+    AUTO_PICK_MAX_OBSERVATION_AGE, FrameScheduler, PipelineMetrics, PipelineStage, UiCategory,
 };
 
 

@@ -7,9 +7,9 @@ use bgi_capture::{CapturedFrame, FrameBufferPool, FrameRecorder, FrameReplay};
 use bgi_control::{CoreEndpoint, LogLevel, TriggerLeaseStatus, UiSnapshot};
 use bgi_pathing::{OcrHit, PathingTaskConfig};
 use bgi_task::{
-    AutoPickConfig, AutoPickGateState, AutoPickMatcher, AutoPickPrompt, AutoPickPromptGate,
-    Decision, DecisionAction, FrameContext, OcrCandidate, PauseController, RoiCenter, RuntimeError,
-    Trigger, TriggerDispatcher, TriggerLease, TriggerLeaseRegistry, TriggerMode, UiCategory,
+    AutoPickConfig, AutoPickMatcher, Decision, DecisionAction, FrameContext, OcrCandidate,
+    PauseController, RoiCenter, RuntimeError, Trigger, TriggerDispatcher, TriggerLease,
+    TriggerLeaseRegistry, TriggerMode, UiCategory,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -24,7 +24,6 @@ use builtin_triggers::{
 pub(crate) const STANDALONE_AUTO_PICK_TASK_ID: u64 = u64::MAX;
 
 pub(crate) struct AutoPickExecutionContext {
-    pub(crate) prompt: AutoPickPrompt,
     pub(crate) frame_id: u64,
     pub(crate) frame_size: (u32, u32),
     pub(crate) hwnd: isize,
@@ -43,12 +42,8 @@ pub(crate) struct TriggerRuntime {
     pending_auto_pick: Option<bool>,
     auto_pick_config: Option<AutoPickConfig>,
     auto_pick_matcher: AutoPickMatcher,
-    auto_pick_gate: AutoPickPromptGate,
     auto_pick_vk: u16,
     last_pick_log: Option<(String, u64)>,
-    last_serviced_item: Option<(String, Instant)>,
-    consecutive_same_item_picks: u32,
-    auto_pick_backoff_until: Option<Instant>,
     standalone_auto_pick: bool,
     auto_skip: bool,
     auto_eat: bool,
@@ -74,12 +69,8 @@ impl TriggerRuntime {
             pending_auto_pick: None,
             auto_pick_config: None,
             auto_pick_matcher: AutoPickMatcher::new(),
-            auto_pick_gate: AutoPickPromptGate::default(),
             auto_pick_vk: 0x46, // VK_F
             last_pick_log: None,
-            last_serviced_item: None,
-            consecutive_same_item_picks: 0,
-            auto_pick_backoff_until: None,
             standalone_auto_pick: false,
             auto_skip,
             auto_eat,
@@ -183,12 +174,8 @@ impl TriggerRuntime {
     pub(crate) fn set_auto_pick_config(&mut self, config: Option<AutoPickConfig>) {
         self.auto_pick_config = config;
         self.auto_pick_matcher = AutoPickMatcher::new();
-        self.auto_pick_gate.reset();
         self.pending_auto_pick = None;
         self.last_pick_log = None;
-        self.last_serviced_item = None;
-        self.consecutive_same_item_picks = 0;
-        self.auto_pick_backoff_until = None;
     }
 
     /// 对齐 C# `AutoPickTrigger.ShouldLogPick`：同一物品名 5 帧内只在 Info 日志输出一次，允许继续补按。
@@ -206,16 +193,6 @@ impl TriggerRuntime {
     /// 取出待处理的自动拾取请求及其强制交互标志（原子消费，彻底杜绝 `force` 标志泄漏）。
     pub(crate) fn take_auto_pick_request(&mut self) -> Option<bool> {
         self.pending_auto_pick.take()
-    }
-
-    pub(crate) fn observe_auto_pick_prompt(&mut self, identity: Option<u64>) -> AutoPickGateState {
-        if identity.is_none() {
-            // 提示消失后清除上一物品淡出保护与连续计数（保留满仓退避计时器），
-            // 让紧接着出现的同名下一物品立即响应且不误触发满仓退避。
-            self.last_serviced_item = None;
-            self.consecutive_same_item_picks = 0;
-        }
-        self.auto_pick_gate.observe(identity, Instant::now())
     }
 
     pub(crate) fn apply_auto_pick_hits(
@@ -297,7 +274,7 @@ impl TriggerRuntime {
     where
         F: FnOnce(isize, u16, u64, (u32, u32), &dyn Fn() -> bool) -> Result<(), &'static str>,
     {
-        use bgi_task::{AUTO_PICK_MAX_OBSERVATION_AGE, AutoPickGateState};
+        use bgi_task::AUTO_PICK_MAX_OBSERVATION_AGE;
 
         let valid_task = context.task_id != 0
             && (active_task_id == Some(context.task_id)
@@ -311,35 +288,19 @@ impl TriggerRuntime {
             || cancelled
             || self.dispatcher.pauses().is_paused()
             || context.observed_at.elapsed() > AUTO_PICK_MAX_OBSERVATION_AGE
-            || self.observe_auto_pick_prompt(Some(context.prompt.identity))
-                != AutoPickGateState::Ready(context.prompt.identity)
         {
             return 0;
         }
-        // 对齐 C# AutoPickTrigger：ForceInteraction 模式下直接交互，不依赖名单配置。
-        let config = if force {
-            self.auto_pick_config.as_ref()
+        // 对齐 C# AutoPickTrigger：ForceInteraction 模式下直接交互，不依赖名单配置；
+        // 普通模式校验白/黑名单后直接按键，不叠加额外防重/退避/门控锁。
+        let item_label = if force {
+            "强制交互".to_string()
         } else {
-            let Some(cfg) = self.auto_pick_config.as_ref() else {
+            let Some(config) = self.auto_pick_config.as_ref() else {
                 return 0;
             };
-            Some(cfg)
-        };
-        let now = Instant::now();
-        if self
-            .auto_pick_backoff_until
-            .is_some_and(|until| now < until)
-        {
-            return 0;
-        }
-        let mut matched_item: Option<String> = None;
-        let accepted = if force {
-            true
-        } else {
-            let Some(config) = config else {
-                return 0;
-            };
-            let mut hit_text = None;
+            let now = Instant::now();
+            let mut matched_item = None;
             for hit in hits {
                 let candidate_text = hit.text.clone();
                 let decision = self.auto_pick_matcher.decide(
@@ -355,48 +316,16 @@ impl TriggerRuntime {
                     now,
                 );
                 if decision.should_interact() {
-                    hit_text = Some(candidate_text);
+                    matched_item = Some(candidate_text);
                     break;
                 }
             }
-            matched_item = hit_text;
-            matched_item.is_some()
-        };
-        if !accepted {
-            return 0;
-        }
-        let item_label = if force {
-            "强制交互".to_string()
-        } else {
-            matched_item.unwrap_or_default()
-        };
-        // 同物品防双砸与圣遗物满仓防刷退避：
-        // 1. 同一物品在 85ms 内（游戏淡出 1~2 帧尚未完成）不重复砸 F；
-        // 2. 同一物品连续成功按 F 达到 5 次仍未消失（典型如圣遗物背包空间不足），退避 1.5s 防止持续弹窗卡死开图。
-        if !force
-            && let Some((prev_item, prev_at)) = &self.last_serviced_item
-            && prev_item == &item_label
-        {
-            let since_last = now.saturating_duration_since(*prev_at);
-            if since_last < Duration::from_millis(85) {
+            let Some(item) = matched_item else {
                 return 0;
-            }
-            if since_last <= Duration::from_secs(2) && self.consecutive_same_item_picks >= 5 {
-                self.auto_pick_backoff_until = Some(now + Duration::from_millis(1500));
-                self.consecutive_same_item_picks = 0;
-                core.emit_log(
-                    LogLevel::Warn,
-                    "AutoPick",
-                    format!(
-                        "自动拾取：连续多次拾取「{item_label}」未消失（疑似圣遗物背包空间不足或交互受阻），退避 1.5s 避免持续弹窗"
-                    ),
-                );
-                return 0;
-            }
-        }
-        let Ok(Some(_pause)) = self.dispatcher.pauses().try_pause() else {
-            return 0;
+            };
+            item
         };
+        let pauses = self.dispatcher.pauses();
         let standalone = self.standalone_auto_pick;
         let guard_check = || {
             let valid_now = active_task_id == Some(context.task_id)
@@ -406,8 +335,8 @@ impl TriggerRuntime {
             valid_now
                 && selected_hwnd == Some(context.hwnd)
                 && !cancelled
+                && !pauses.is_paused()
                 && context.observed_at.elapsed() <= AUTO_PICK_MAX_OBSERVATION_AGE
-                && _pause.is_active()
         };
         if tap_fn(
             context.hwnd,
@@ -418,22 +347,8 @@ impl TriggerRuntime {
         )
         .is_err()
         {
-            // 按键失败（如窗口失焦/被取消）不推进门控、不计入满仓退避，仅重置匹配器冷却。
             self.auto_pick_matcher.reset_cooldown();
             return 0;
-        }
-        self.auto_pick_gate.mark_serviced(context.prompt.identity);
-        if !force {
-            let same_within_window = self.last_serviced_item.as_ref().is_some_and(|(prev, at)| {
-                prev == &item_label && now.saturating_duration_since(*at) <= Duration::from_secs(2)
-            });
-            if same_within_window {
-                self.consecutive_same_item_picks =
-                    self.consecutive_same_item_picks.saturating_add(1);
-            } else {
-                self.consecutive_same_item_picks = 1;
-            }
-            self.last_serviced_item = Some((item_label.clone(), now));
         }
         let level = if self.should_log_pick(&item_label, context.frame_id) {
             LogLevel::Info
@@ -1208,15 +1123,6 @@ mod tests {
 
     fn auto_pick_context() -> AutoPickExecutionContext {
         AutoPickExecutionContext {
-            prompt: AutoPickPrompt {
-                identity: 7,
-                text_roi: bgi_task::AutoPickTextRoi {
-                    x0: 0.1,
-                    y0: 0.1,
-                    x1: 0.2,
-                    y1: 0.2,
-                },
-            },
             frame_id: 1,
             frame_size: (1920, 1080),
             hwnd: 0,
@@ -1227,7 +1133,7 @@ mod tests {
 
     fn auto_pick_hits() -> Vec<OcrHit> {
         vec![OcrHit {
-            text: "矿".into(),
+            text: "白铁块".into(),
             center_x: 200,
             center_y: 200,
             confidence: 0.99,
@@ -1237,16 +1143,17 @@ mod tests {
     fn auto_pick_runtime() -> TriggerRuntime {
         let mut runtime = TriggerRuntime::new(false, false);
         let mut config = AutoPickConfig::default();
-        config.whitelist.push("矿".into());
+        config.whitelist.push("白铁块".into());
         runtime.set_auto_pick_config(Some(config));
         runtime
     }
 
     #[test]
-    fn auto_pick_completion_rejects_invalid_or_unstable_context() {
+    fn auto_pick_completion_rejects_invalid_context() {
         for case in [
             "task",
             "window",
+            "frame-size",
             "cancelled",
             "stale",
             "paused",
@@ -1265,6 +1172,7 @@ mod tests {
             match case {
                 "task" => task_id = Some(context.task_id + 1),
                 "window" => selected_hwnd = Some(context.hwnd + 1),
+                "frame-size" => context.frame_size = (0, 1080),
                 "cancelled" => cancelled = true,
                 "stale" => {
                     context.observed_at -=
@@ -1278,66 +1186,156 @@ mod tests {
                 "rejected-hits" => hits[0].text = "聊天".into(),
                 _ => unreachable!(),
             }
-            for _ in 0..2 {
-                runtime.observe_auto_pick_prompt(Some(context.prompt.identity));
-            }
+            let mut tapped = false;
             assert_eq!(
-                runtime.apply_auto_pick_hits(
+                runtime.apply_auto_pick_hits_with_tap(
                     &context,
                     task_id,
                     selected_hwnd,
                     hits,
                     cancelled,
+                    false,
                     &core,
+                    |_, _, _, _, _| {
+                        tapped = true;
+                        Ok(())
+                    },
                 ),
                 0,
                 "case={case}"
             );
-            assert_eq!(
-                runtime.observe_auto_pick_prompt(Some(context.prompt.identity)),
-                AutoPickGateState::Ready(context.prompt.identity),
-                "case={case}"
-            );
+            assert!(!tapped, "case={case} should not invoke tap_fn");
         }
     }
 
     #[test]
-    fn failed_checked_input_does_not_service_auto_pick_prompt() {
-        let mut runtime = auto_pick_runtime();
+    fn failed_key_tap_returns_zero_and_resets_matcher_cooldown() {
+        let mut runtime = TriggerRuntime::new(false, false);
+        let mut config = AutoPickConfig::default();
+        config.whitelist.push("白铁块".into());
+        config.cooldown = Duration::from_secs(10);
+        runtime.set_auto_pick_config(Some(config));
         let context = auto_pick_context();
-        let (_, _, core) = create_control_bus(UiSnapshot::default());
-        for _ in 0..2 {
-            runtime.observe_auto_pick_prompt(Some(context.prompt.identity));
-        }
+        let (client, _, core) = create_control_bus(UiSnapshot::default());
+
         assert_eq!(
-            runtime.apply_auto_pick_hits(
+            runtime.apply_auto_pick_hits_with_tap(
                 &context,
                 Some(context.task_id),
                 Some(context.hwnd),
                 auto_pick_hits(),
                 false,
+                false,
                 &core,
+                |_, _, _, _, _| Err("window not foreground"),
             ),
             0
         );
+        assert!(client.recent_logs().is_empty());
+
+        // 失败后冷却已重置，下一次同物可立即再次尝试并成功。
         assert_eq!(
-            runtime.observe_auto_pick_prompt(Some(context.prompt.identity)),
-            AutoPickGateState::Ready(context.prompt.identity)
+            runtime.apply_auto_pick_hits_with_tap(
+                &context,
+                Some(context.task_id),
+                Some(context.hwnd),
+                auto_pick_hits(),
+                false,
+                false,
+                &core,
+                |_, _, _, _, guard| {
+                    assert!(guard());
+                    Ok(())
+                },
+            ),
+            1
         );
     }
 
     #[test]
-    fn auto_pick_prompt_stays_ready_after_mark_serviced_without_cooldown() {
+    fn auto_pick_consecutive_same_item_has_no_extra_locks_or_exclusive_pause() {
         let mut runtime = auto_pick_runtime();
-        let identity = 7;
-        assert_eq!(
-            runtime.observe_auto_pick_prompt(Some(identity)),
-            AutoPickGateState::Ready(identity)
+        let pauses = runtime.task_pauses();
+        let mut ctx = auto_pick_context();
+        let (client, _, core) = create_control_bus(UiSnapshot::default());
+
+        // 连续 10 次同名掉落物应全部立即返回 1（无 85ms 锁、无 5 次退避锁、无门控锁），
+        // 且按键过程中不持有排他 pause 锁，只读观察 PauseController 状态。
+        for i in 0..10 {
+            ctx.frame_id = i + 1;
+            let picked = runtime.apply_auto_pick_hits_with_tap(
+                &ctx,
+                Some(ctx.task_id),
+                Some(ctx.hwnd),
+                auto_pick_hits(),
+                false,
+                false,
+                &core,
+                |_, vk, _, _, guard| {
+                    assert_eq!(vk, 0x46);
+                    assert!(guard());
+                    // AutoPick 不应持有排他锁：外部 try_pause 必须可获取，且获取后 guard 立即变 false。
+                    let external_pause = pauses.try_pause().unwrap();
+                    assert!(external_pause.is_some());
+                    assert!(!guard());
+                    drop(external_pause);
+                    assert!(guard());
+                    Ok(())
+                },
+            );
+            assert_eq!(picked, 1, "consecutive pick #{i} should succeed immediately");
+        }
+        assert!(
+            client
+                .recent_logs()
+                .iter()
+                .all(|l| l.level != LogLevel::Warn)
         );
-        runtime.auto_pick_gate.mark_serviced(identity);
+    }
+
+    #[test]
+    fn auto_pick_force_mode_succeeds_without_config_and_respects_pause() {
+        let mut runtime = TriggerRuntime::new(false, false);
+        runtime.set_auto_pick_config(None);
+        let ctx = auto_pick_context();
+        let (client, _, core) = create_control_bus(UiSnapshot::default());
+
         assert_eq!(
-            runtime.observe_auto_pick_prompt(Some(identity)),
-            AutoPickGateState::Ready(identity)
+            runtime.apply_auto_pick_hits_with_tap(
+                &ctx,
+                Some(ctx.task_id),
+                Some(ctx.hwnd),
+                Vec::new(),
+                false,
+                true,
+                &core,
+                |_, _, _, _, guard| {
+                    assert!(guard());
+                    Ok(())
+                },
+            ),
+            1
+        );
+        assert!(
+            client
+                .recent_logs()
+                .iter()
+                .any(|l| l.level == LogLevel::Info && l.message.contains("强制交互"))
+        );
+
+        let _pause = runtime.task_pauses().pause().unwrap();
+        assert_eq!(
+            runtime.apply_auto_pick_hits_with_tap(
+                &ctx,
+                Some(ctx.task_id),
+                Some(ctx.hwnd),
+                Vec::new(),
+                false,
+                true,
+                &core,
+                |_, _, _, _, _| Ok(()),
+            ),
+            0
         );
     }
 
@@ -1479,186 +1477,6 @@ mod tests {
         assert!(!runtime.should_log_pick("日落果", 15));
         assert!(runtime.should_log_pick("日落果", 20));
         assert!(runtime.should_log_pick("树莓", 21));
-    }
-
-    #[test]
-    fn failed_key_tap_does_not_count_toward_bag_full_backoff() {
-        let mut runtime = TriggerRuntime::new(false, false);
-        let mut config = AutoPickConfig::default();
-        config.whitelist.push("白铁块".into());
-        runtime.set_auto_pick_config(Some(config));
-        let ctx = auto_pick_context();
-        let (client, _, core) = create_control_bus(UiSnapshot::default());
-        let ore_hits = vec![OcrHit {
-            text: "白铁块".into(),
-            center_x: 200,
-            center_y: 200,
-            confidence: 0.99,
-        }];
-
-        // 连续 8 次按键失败都不应累加计数或触发满仓退避
-        for _ in 0..8 {
-            let picked = runtime.apply_auto_pick_hits_with_tap(
-                &ctx,
-                Some(ctx.task_id),
-                Some(ctx.hwnd),
-                ore_hits.clone(),
-                false,
-                false,
-                &core,
-                |_, _, _, _, _| Err("window not foreground"),
-            );
-            assert_eq!(picked, 0);
-            assert_eq!(runtime.consecutive_same_item_picks, 0);
-            assert!(runtime.last_serviced_item.is_none());
-            assert!(runtime.auto_pick_backoff_until.is_none());
-        }
-        assert!(client.recent_logs().is_empty());
-        assert_eq!(
-            runtime.observe_auto_pick_prompt(Some(ctx.prompt.identity)),
-            AutoPickGateState::Ready(ctx.prompt.identity)
-        );
-    }
-
-    #[test]
-    fn auto_pick_same_item_guard_prompt_absence_and_bag_full_backoff() {
-        let mut runtime = TriggerRuntime::new(false, false);
-        let mut config = AutoPickConfig::default();
-        config.whitelist.push("白铁块".into());
-        config.whitelist.push("日落果".into());
-        runtime.set_auto_pick_config(Some(config));
-        let ctx = auto_pick_context();
-        let (client, _, core) = create_control_bus(UiSnapshot::default());
-        let ore_hits = vec![OcrHit {
-            text: "白铁块".into(),
-            center_x: 200,
-            center_y: 200,
-            confidence: 0.99,
-        }];
-        let fruit_hits = vec![OcrHit {
-            text: "日落果".into(),
-            center_x: 200,
-            center_y: 200,
-            confidence: 0.99,
-        }];
-
-        // 首次拾取「白铁块」立即放行；85ms 淡出保护期内同项不重复砸 F
-        assert_eq!(
-            runtime.apply_auto_pick_hits_with_tap(
-                &ctx,
-                Some(ctx.task_id),
-                Some(ctx.hwnd),
-                ore_hits.clone(),
-                false,
-                false,
-                &core,
-                |_, _, _, _, guard| {
-                    assert!(guard());
-                    Ok(())
-                },
-            ),
-            1
-        );
-        assert_eq!(
-            runtime.apply_auto_pick_hits_with_tap(
-                &ctx,
-                Some(ctx.task_id),
-                Some(ctx.hwnd),
-                ore_hits.clone(),
-                false,
-                false,
-                &core,
-                |_, _, _, _, _| Ok(()),
-            ),
-            0
-        );
-
-        // 切换不同物品「日落果」0ms 放行；提示短暂消失后第二个「日落果」也 0ms 放行
-        assert_eq!(
-            runtime.apply_auto_pick_hits_with_tap(
-                &ctx,
-                Some(ctx.task_id),
-                Some(ctx.hwnd),
-                fruit_hits.clone(),
-                false,
-                false,
-                &core,
-                |_, _, _, _, _| Ok(()),
-            ),
-            1
-        );
-        runtime.observe_auto_pick_prompt(None);
-        assert_eq!(
-            runtime.apply_auto_pick_hits_with_tap(
-                &ctx,
-                Some(ctx.task_id),
-                Some(ctx.hwnd),
-                fruit_hits,
-                false,
-                false,
-                &core,
-                |_, _, _, _, _| Ok(()),
-            ),
-            1
-        );
-
-        // 连续 5 次成功按 F 同项「白铁块」仍未消失 -> 第 6 次触发 1.5s 满仓退避
-        runtime.observe_auto_pick_prompt(None);
-        for i in 0..5 {
-            if let Some((_, prev_at)) = runtime.last_serviced_item.as_mut() {
-                *prev_at -= Duration::from_millis(100);
-            }
-            let picked = runtime.apply_auto_pick_hits_with_tap(
-                &ctx,
-                Some(ctx.task_id),
-                Some(ctx.hwnd),
-                ore_hits.clone(),
-                false,
-                false,
-                &core,
-                |_, _, _, _, _| Ok(()),
-            );
-            assert_eq!(picked, 1, "attempt {i} should succeed before backoff");
-        }
-        if let Some((_, prev_at)) = runtime.last_serviced_item.as_mut() {
-            *prev_at -= Duration::from_millis(100);
-        }
-        assert_eq!(
-            runtime.apply_auto_pick_hits_with_tap(
-                &ctx,
-                Some(ctx.task_id),
-                Some(ctx.hwnd),
-                ore_hits.clone(),
-                false,
-                false,
-                &core,
-                |_, _, _, _, _| Ok(()),
-            ),
-            0
-        );
-        assert!(runtime.auto_pick_backoff_until.is_some());
-        assert!(
-            client
-                .recent_logs()
-                .iter()
-                .any(|l| l.level == LogLevel::Warn && l.message.contains("退避 1.5s"))
-        );
-
-        // 退避期内即使提示短暂消失后重新出现，仍阻断按 F
-        runtime.observe_auto_pick_prompt(None);
-        assert_eq!(
-            runtime.apply_auto_pick_hits_with_tap(
-                &ctx,
-                Some(ctx.task_id),
-                Some(ctx.hwnd),
-                ore_hits,
-                false,
-                false,
-                &core,
-                |_, _, _, _, _| Ok(()),
-            ),
-            0
-        );
     }
 
     #[test]

@@ -64,41 +64,35 @@ pub(super) fn handle_auto_pick_result(result: AutoPickJoinResult, ctx: &mut Loop
                     && job.task_id
                         == crate::trigger_runtime::STANDALONE_AUTO_PICK_TASK_ID) =>
         {
-            match prompt_opt {
-                None => {
-                    trigger_runtime.observe_auto_pick_prompt(None);
-                }
-                Some(prompt) => {
-                    let context = AutoPickExecutionContext {
-                        prompt,
-                        frame_id: job.frame_id,
-                        frame_size: job.frame_size,
-                        hwnd: job.hwnd,
-                        task_id: job.task_id,
-                        observed_at: job.observed_at,
-                    };
-                    let cancelled = active_pathing.as_ref().is_some_and(|task| {
-                        task.cancel.load(std::sync::atomic::Ordering::Acquire)
-                    });
-                    let _picked = if job.force {
-                        trigger_runtime.apply_auto_pick_force(
-                            &context,
-                            active_pathing.as_ref().map(|task| task.id),
-                            snapshot.selected_window.as_ref().map(|window| window.hwnd),
-                            cancelled,
-                            core,
-                        )
-                    } else {
-                        trigger_runtime.apply_auto_pick_hits(
-                            &context,
-                            active_pathing.as_ref().map(|task| task.id),
-                            snapshot.selected_window.as_ref().map(|window| window.hwnd),
-                            hits,
-                            cancelled,
-                            core,
-                        )
-                    };
-                }
+            if prompt_opt.is_some() {
+                let context = AutoPickExecutionContext {
+                    frame_id: job.frame_id,
+                    frame_size: job.frame_size,
+                    hwnd: job.hwnd,
+                    task_id: job.task_id,
+                    observed_at: job.observed_at,
+                };
+                let cancelled = active_pathing.as_ref().is_some_and(|task| {
+                    task.cancel.load(std::sync::atomic::Ordering::Acquire)
+                });
+                let _picked = if job.force {
+                    trigger_runtime.apply_auto_pick_force(
+                        &context,
+                        active_pathing.as_ref().map(|task| task.id),
+                        snapshot.selected_window.as_ref().map(|window| window.hwnd),
+                        cancelled,
+                        core,
+                    )
+                } else {
+                    trigger_runtime.apply_auto_pick_hits(
+                        &context,
+                        active_pathing.as_ref().map(|task| task.id),
+                        snapshot.selected_window.as_ref().map(|window| window.hwnd),
+                        hits,
+                        cancelled,
+                        core,
+                    )
+                };
             }
         }
         Ok(Ok(_)) => core.emit_log(
