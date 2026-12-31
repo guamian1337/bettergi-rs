@@ -44,6 +44,7 @@ pub(super) struct FrameDemandInput<'a> {
     pub skill_cd_team_sync: bool,
     pub active_pathing: bool,
     pub lease_publish_hub: bool,
+    pub auto_pick_leased: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -128,7 +129,8 @@ impl FrameDemand {
                 || input.lease_publish_hub
                 || snapshot.task_state.is_task_active(),
             need_e_cooldown: snapshot.config.skill_cd.enabled,
-            need_auto_pick: snapshot.triggers_active && snapshot.config.pathing_auto_pick,
+            need_auto_pick: (snapshot.triggers_active && snapshot.config.pathing_auto_pick)
+                || input.auto_pick_leased,
         }
     }
 
@@ -202,5 +204,94 @@ impl FrameDemand {
 
         debug_assert!(rois.len() <= 4);
         rois
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bgi_control::TaskState;
+    use crate::trigger_runtime::TriggerRuntime;
+
+    fn script_gameplay_snapshot() -> UiSnapshot {
+        let mut snapshot = UiSnapshot::default();
+        snapshot.triggers_active = true;
+        snapshot.capturer_active = false;
+        snapshot.preview_enabled = false;
+        snapshot.config.pathing_auto_pick = false;
+        snapshot.config.auto_skip = false;
+        snapshot.config.auto_eat = false;
+        snapshot.config.quick_teleport = false;
+        snapshot.config.map_mask.enabled = false;
+        snapshot.config.skill_cd.enabled = false;
+        snapshot.task_state = TaskState::Script {
+            task_id: 1,
+            task_name: "JS: test".to_string(),
+        };
+        snapshot
+    }
+
+    #[test]
+    fn frame_demand_includes_auto_pick_roi_when_script_leases_auto_pick() {
+        let runtime = TriggerRuntime::new(false, false);
+        assert!(!runtime.has_auto_pick_lease());
+
+        let lease = runtime
+            .task_leases()
+            .lease("AutoPick", serde_json::json!({ "forceInteraction": true }))
+            .expect("lease AutoPick");
+        assert!(runtime.has_auto_pick_lease());
+
+        let snapshot = script_gameplay_snapshot();
+        let demand = FrameDemand::compute(FrameDemandInput {
+            snapshot: &snapshot,
+            last_ui: UiCategory::Gameplay,
+            is_replaying: false,
+            is_recording: false,
+            preview_consumer_active: false,
+            game_loading_active: false,
+            game_foreground: true,
+            ui_classify_elapsed: Duration::ZERO,
+            last_talk_seen_within_8s: false,
+            alt_pressed: false,
+            skill_cd_team_sync: false,
+            active_pathing: false,
+            lease_publish_hub: false,
+            auto_pick_leased: runtime.has_auto_pick_lease(),
+        });
+        assert!(!demand.need_full_frame);
+        assert!(demand.need_auto_pick);
+
+        let (rx, ry, rw, rh) = bgi_cv::auto_pick_templates::auto_pick_capture_roi(1920, 1080);
+        let expected_roi = RoiRect {
+            x: rx,
+            y: ry,
+            width: rw,
+            height: rh,
+        };
+        let rois = demand.capture_rois(1920, 1080);
+        assert!(rois.len() <= 4);
+        assert!(rois.contains(&expected_roi));
+
+        drop(lease);
+        assert!(!runtime.has_auto_pick_lease());
+        let demand_after = FrameDemand::compute(FrameDemandInput {
+            snapshot: &snapshot,
+            last_ui: UiCategory::Gameplay,
+            is_replaying: false,
+            is_recording: false,
+            preview_consumer_active: false,
+            game_loading_active: false,
+            game_foreground: true,
+            ui_classify_elapsed: Duration::ZERO,
+            last_talk_seen_within_8s: false,
+            alt_pressed: false,
+            skill_cd_team_sync: false,
+            active_pathing: false,
+            lease_publish_hub: false,
+            auto_pick_leased: runtime.has_auto_pick_lease(),
+        });
+        assert!(!demand_after.need_auto_pick);
+        assert!(!demand_after.capture_rois(1920, 1080).contains(&expected_roi));
     }
 }

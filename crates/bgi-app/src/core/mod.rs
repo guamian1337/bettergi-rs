@@ -41,6 +41,73 @@ struct ActiveScript {
     _capture_lease: Option<crate::capture_service::CaptureLease>,
 }
 
+/// 解析当前 AutoPick 所属任务 ID：`active_pathing` 优先，其次 `active_script`，
+/// 两者皆空且开启独立自动拾取时回退到 `STANDALONE_AUTO_PICK_TASK_ID`。
+fn resolve_auto_pick_task_id(
+    active_pathing: &Option<ActiveTask>,
+    active_script: &Option<ActiveScript>,
+    snapshot: &UiSnapshot,
+) -> Option<u64> {
+    active_pathing
+        .as_ref()
+        .map(|task| task.id)
+        .or_else(|| active_script.as_ref().map(|script| script.id))
+        .or_else(|| {
+            (snapshot.capturer_active && snapshot.config.pathing_auto_pick)
+                .then_some(crate::trigger_runtime::STANDALONE_AUTO_PICK_TASK_ID)
+        })
+}
+
+/// 判断异步 AutoPick OCR 结果是否归属于当前活跃任务（路径、脚本或独立拾取）。
+fn accepts_auto_pick_event(
+    active_pathing: &Option<ActiveTask>,
+    active_script: &Option<ActiveScript>,
+    snapshot: &UiSnapshot,
+    task_id: u64,
+) -> bool {
+    resolve_auto_pick_task_id(active_pathing, active_script, snapshot) == Some(task_id)
+}
+
+/// 返回当前活跃任务（路径优先，其次脚本）的 `(task_id, cancelled)`；独立拾取模式返回 `None`。
+fn active_auto_pick_task(
+    active_pathing: &Option<ActiveTask>,
+    active_script: &Option<ActiveScript>,
+) -> Option<(u64, bool)> {
+    active_pathing
+        .as_ref()
+        .map(|task| {
+            (
+                task.id,
+                task.cancel.load(std::sync::atomic::Ordering::Acquire),
+            )
+        })
+        .or_else(|| {
+            active_script.as_ref().map(|script| {
+                (
+                    script.id,
+                    script.cancel.load(std::sync::atomic::Ordering::Acquire),
+                )
+            })
+        })
+}
+
+/// 从候选窗口中优先匹配配置进程名，其次匹配国服/国际服原神进程。
+fn find_preferred_game_window(
+    windows: &[bgi_control::WindowCandidate],
+    preferred_process: &str,
+) -> Option<bgi_control::WindowCandidate> {
+    windows
+        .iter()
+        .find(|w| w.process_name.eq_ignore_ascii_case(preferred_process))
+        .or_else(|| {
+            windows.iter().find(|w| {
+                w.process_name.eq_ignore_ascii_case("YuanShen.exe")
+                    || w.process_name.eq_ignore_ascii_case("GenshinImpact.exe")
+            })
+        })
+        .cloned()
+}
+
 fn clear_script_task_state(snapshot: &mut UiSnapshot) {
     if matches!(snapshot.task_state, TaskState::Script { .. }) {
         snapshot.task_state = if snapshot.preview_enabled {
@@ -343,7 +410,129 @@ fn resolve_default_pathing_dir(user_dir: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_game_task_assets, is_complete_assets_dir};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use bgi_control::UiSnapshot;
+
+    use super::{
+        ActiveScript, accepts_auto_pick_event, active_auto_pick_task, has_game_task_assets,
+        is_complete_assets_dir, resolve_auto_pick_task_id,
+    };
+    use crate::task_runtime::ActiveTask;
+    use crate::trigger_runtime::STANDALONE_AUTO_PICK_TASK_ID;
+
+    #[test]
+    fn auto_pick_task_id_and_acceptance_support_active_script_without_capturer() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active_pathing: Option<ActiveTask> = None;
+        let active_script = Some(ActiveScript {
+            id: 42,
+            cancel: cancel.clone(),
+            _capture_lease: None,
+        });
+        let mut snapshot = UiSnapshot::default();
+        snapshot.capturer_active = false;
+        snapshot.config.pathing_auto_pick = false;
+
+        assert_eq!(
+            resolve_auto_pick_task_id(&active_pathing, &active_script, &snapshot),
+            Some(42)
+        );
+        assert!(accepts_auto_pick_event(
+            &active_pathing,
+            &active_script,
+            &snapshot,
+            42
+        ));
+        assert!(!accepts_auto_pick_event(
+            &active_pathing,
+            &active_script,
+            &snapshot,
+            41
+        ));
+        assert!(!accepts_auto_pick_event(
+            &active_pathing,
+            &active_script,
+            &snapshot,
+            STANDALONE_AUTO_PICK_TASK_ID
+        ));
+        assert_eq!(
+            active_auto_pick_task(&active_pathing, &active_script),
+            Some((42, false))
+        );
+
+        cancel.store(true, Ordering::Release);
+        assert_eq!(
+            active_auto_pick_task(&active_pathing, &active_script),
+            Some((42, true))
+        );
+    }
+
+    #[test]
+    fn auto_pick_task_id_prioritizes_pathing_and_falls_back_to_standalone() {
+        let pathing_cancel = Arc::new(AtomicBool::new(false));
+        let mut active_pathing = Some(ActiveTask::new(
+            10,
+            pathing_cancel,
+            std::thread::spawn(|| {}),
+        ));
+        let active_script = Some(ActiveScript {
+            id: 42,
+            cancel: Arc::new(AtomicBool::new(false)),
+            _capture_lease: None,
+        });
+        let mut snapshot = UiSnapshot::default();
+
+        assert_eq!(
+            resolve_auto_pick_task_id(&active_pathing, &active_script, &snapshot),
+            Some(10)
+        );
+        assert!(accepts_auto_pick_event(
+            &active_pathing,
+            &active_script,
+            &snapshot,
+            10
+        ));
+        assert!(!accepts_auto_pick_event(
+            &active_pathing,
+            &active_script,
+            &snapshot,
+            42
+        ));
+
+        if let Some(mut task) = active_pathing.take()
+            && let Some(join) = task.take_join()
+        {
+            join.join().unwrap();
+        }
+        let no_script: Option<ActiveScript> = None;
+        snapshot.capturer_active = false;
+        snapshot.config.pathing_auto_pick = true;
+        assert_eq!(
+            resolve_auto_pick_task_id(&active_pathing, &no_script, &snapshot),
+            None
+        );
+
+        snapshot.capturer_active = true;
+        assert_eq!(
+            resolve_auto_pick_task_id(&active_pathing, &no_script, &snapshot),
+            Some(STANDALONE_AUTO_PICK_TASK_ID)
+        );
+        assert!(accepts_auto_pick_event(
+            &active_pathing,
+            &no_script,
+            &snapshot,
+            STANDALONE_AUTO_PICK_TASK_ID
+        ));
+        assert!(!accepts_auto_pick_event(
+            &active_pathing,
+            &no_script,
+            &snapshot,
+            42
+        ));
+        assert_eq!(active_auto_pick_task(&active_pathing, &no_script), None);
+    }
 
     #[test]
     fn complete_assets_dir_requires_templates_and_all_nuget_subdirs() {

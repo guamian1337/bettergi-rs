@@ -113,6 +113,15 @@ impl TriggerRuntime {
         self.dispatcher.leases().clone()
     }
 
+    /// 检查当前是否存在活跃的 `AutoPick` 触发器租约（例如 JS 脚本租用自动拾取/强制交互）。
+    pub(crate) fn has_auto_pick_lease(&self) -> bool {
+        self.dispatcher
+            .leases()
+            .snapshot()
+            .iter()
+            .any(|lease| lease.name == builtin_triggers::AUTO_PICK_TRIGGER_NAME)
+    }
+
     pub(crate) fn create_pathing_trigger_leases(
         &self,
         config: &PathingTaskConfig,

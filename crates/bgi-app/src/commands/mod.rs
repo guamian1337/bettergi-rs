@@ -263,12 +263,6 @@ pub(crate) fn load_auto_pick_config_from_dirs(
     })
 }
 
-pub(crate) fn load_auto_pick_config(assets_dir: &str) -> Result<bgi_task::AutoPickConfig, String> {
-    let mut cfg = bgi_control::CoreConfig::default();
-    cfg.assets_dir = assets_dir.to_string();
-    load_auto_pick_config_with_options(&cfg)
-}
-
 #[cfg(test)]
 mod auto_pick_list_tests {
     use super::*;

@@ -57,12 +57,7 @@ pub(super) fn handle_auto_pick_result(result: AutoPickJoinResult, ctx: &mut Loop
     let input_started = std::time::Instant::now();
     match result {
         Ok(Ok((prompt_opt, hits)))
-            if accepts_event(&active_pathing, job.task_id)
-                || (active_pathing.is_none()
-                    && snapshot.capturer_active
-                    && snapshot.config.pathing_auto_pick
-                    && job.task_id
-                        == crate::trigger_runtime::STANDALONE_AUTO_PICK_TASK_ID) =>
+            if accepts_auto_pick_event(active_pathing, active_script, snapshot, job.task_id) =>
         {
             if prompt_opt.is_some() {
                 let context = AutoPickExecutionContext {
@@ -72,13 +67,15 @@ pub(super) fn handle_auto_pick_result(result: AutoPickJoinResult, ctx: &mut Loop
                     task_id: job.task_id,
                     observed_at: job.observed_at,
                 };
-                let cancelled = active_pathing.as_ref().is_some_and(|task| {
-                    task.cancel.load(std::sync::atomic::Ordering::Acquire)
-                });
+                let (active_task_id, cancelled) =
+                    match active_auto_pick_task(active_pathing, active_script) {
+                        Some((id, cancelled)) => (Some(id), cancelled),
+                        None => (None, false),
+                    };
                 let _picked = if job.force {
                     trigger_runtime.apply_auto_pick_force(
                         &context,
-                        active_pathing.as_ref().map(|task| task.id),
+                        active_task_id,
                         snapshot.selected_window.as_ref().map(|window| window.hwnd),
                         cancelled,
                         core,
@@ -86,7 +83,7 @@ pub(super) fn handle_auto_pick_result(result: AutoPickJoinResult, ctx: &mut Loop
                 } else {
                     trigger_runtime.apply_auto_pick_hits(
                         &context,
-                        active_pathing.as_ref().map(|task| task.id),
+                        active_task_id,
                         snapshot.selected_window.as_ref().map(|window| window.hwnd),
                         hits,
                         cancelled,

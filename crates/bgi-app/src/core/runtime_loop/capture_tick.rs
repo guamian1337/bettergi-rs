@@ -246,6 +246,7 @@ pub(super) fn handle_capture_tick(
         ),
         active_pathing: active_pathing.is_some(),
         lease_publish_hub: lease_summary.publish_to_hub,
+        auto_pick_leased: trigger_runtime.has_auto_pick_lease(),
     });
     // 防止 30fps 录制（capture_interval=33ms）与 50ms trigger_interval 错相导致跳过整拍变成 66~108ms 抖动：
     // 门限预留半个抓取周期（至少 6ms），确保每一帧到达稳定落在 33~55ms 均匀节拍上。
@@ -386,12 +387,7 @@ pub(super) fn handle_capture_tick(
                 } else {
                     *force_trigger_eval = false;
                     *last_trigger_enqueue = enqueued_at;
-                    let task_id = active_pathing.as_ref().map(|task| task.id).or_else(|| {
-                        (snapshot.capturer_active && snapshot.config.pathing_auto_pick)
-                            .then_some(
-                                crate::trigger_runtime::STANDALONE_AUTO_PICK_TASK_ID,
-                            )
-                    });
+                    let task_id = resolve_auto_pick_task_id(active_pathing, active_script, snapshot);
                     pending_frames.push_back((seq, task_id, view, reused, capture_started));
                 }
             }

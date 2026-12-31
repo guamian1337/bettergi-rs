@@ -1,6 +1,39 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// 启动需要游戏窗口的配置组/脚本步骤前，若当前未绑定或句柄已失效则自动重绑游戏窗口。
+async fn ensure_selected_window_bound(snapshot: &mut UiSnapshot, core: &CoreEndpoint) {
+    let needs_refresh = match snapshot.selected_window.as_ref() {
+        None => true,
+        Some(win) => {
+            win.hwnd == 0
+                || !unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(
+                        windows::Win32::Foundation::HWND(win.hwnd as *mut std::ffi::c_void),
+                    ))
+                    .as_bool()
+                }
+        }
+    };
+    if !needs_refresh {
+        return;
+    }
+    let pref = snapshot.config.preferred_process.clone();
+    let Ok(list) = tokio::task::spawn_blocking(move || enumerate_candidate_windows(&pref)).await
+    else {
+        return;
+    };
+    snapshot.selected_window = find_preferred_game_window(&list, &snapshot.config.preferred_process);
+    snapshot.available_windows = list;
+    if let Some(win) = &snapshot.selected_window {
+        core.emit_log(
+            LogLevel::Info,
+            "Capture",
+            format!("自动绑定游戏窗口 -> {} ({}x{})", win.title, win.width, win.height),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn advance_group_step(
     mut step: Step,
@@ -34,6 +67,7 @@ pub(super) async fn advance_group_step(
                 step = group_runner.on_finished(false).unwrap_or(Step::Done);
             }
             Step::RunKeyMouse { name, path } => {
+                ensure_selected_window_bound(snapshot, core).await;
                 let Some(window) = snapshot.selected_window.as_ref() else {
                     return Err("执行键鼠脚本前请先绑定游戏窗口".to_string());
                 };
@@ -220,6 +254,7 @@ pub(super) async fn advance_group_step(
                     cancel.clone(),
                 )
                 .with_notification_config(snapshot.config.notification.clone());
+                ensure_selected_window_bound(snapshot, core).await;
                 if let Some(window) = snapshot.selected_window.as_ref() {
                     script_kernel = script_kernel.with_runtime(
                         window.hwnd,
@@ -236,6 +271,12 @@ pub(super) async fn advance_group_step(
                         trigger_runtime.task_leases(),
                         crate::mining_host::MiningActionLimits::from(&snapshot.config.task_limits),
                         snapshot.config.enable_e_skill_classify,
+                    );
+                } else {
+                    core.emit_log(
+                        LogLevel::Warn,
+                        "ScriptGroup",
+                        "未找到目标游戏窗口，JS 脚本将以无窗口模式运行（无法识图或执行自动拾取）",
                     );
                 }
                 let kernel = std::sync::Arc::new(script_kernel);
@@ -266,7 +307,10 @@ pub(super) async fn advance_group_step(
                     task_name: task_label,
                 };
                 trigger_runtime.set_task_mode(true);
-                match crate::commands::load_auto_pick_config(&snapshot.config.assets_dir) {
+                trigger_runtime.set_auto_pick_vk(crate::commands::auto_pick_key_vk(
+                    &snapshot.config.auto_pick_key,
+                ));
+                match crate::commands::load_auto_pick_config_with_options(&snapshot.config) {
                     Ok(config) => trigger_runtime.set_auto_pick_config(Some(config)),
                     Err(error) => {
                         core.emit_log(
@@ -348,6 +392,7 @@ pub(super) async fn advance_group_step(
                 settings,
                 group_overrides,
             } => {
+                ensure_selected_window_bound(snapshot, core).await;
                 let requested_id = *next_task_id;
                 let assets_dir = PathBuf::from(&snapshot.config.assets_dir);
                 let active_ov = group_overrides.as_ref().filter(|o| o.use_custom_tasks);
@@ -426,6 +471,7 @@ pub(super) async fn advance_group_step(
                 return Ok(());
             }
             Step::RunPath(path) => {
+                ensure_selected_window_bound(snapshot, core).await;
                 // 记录即将启动的任务 id，供 Finished 分支识别。
                 let requested_id = *next_task_id;
                 let previous_file = snapshot.active_path_file.clone();

@@ -309,15 +309,10 @@ pub(super) async fn run_core_loop(
     };
 
     snapshot.available_windows = enumerate_candidate_windows(&snapshot.config.preferred_process);
-    if let Some(pref) = snapshot
-        .available_windows
-        .iter()
-        .find(|w| {
-            w.process_name
-                .eq_ignore_ascii_case(&snapshot.config.preferred_process)
-        })
-        .cloned()
-    {
+    if let Some(pref) = find_preferred_game_window(
+        &snapshot.available_windows,
+        &snapshot.config.preferred_process,
+    ) {
         snapshot.selected_window = Some(pref);
     }
 
