@@ -9,6 +9,7 @@ pub mod expedition;
 pub mod fishing_templates;
 pub mod image;
 pub mod matchers;
+pub mod math_loc;
 pub mod orientation;
 pub mod quick_triggers;
 pub mod reward_templates;

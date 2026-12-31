@@ -1,18 +1,27 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use opencv::core::{self, KeyPoint, Mat, MatTraitConst, MatTraitConstManual, Point2f, Rect, Size, Vector};
 use opencv::features2d::{Feature2DTrait, SIFT};
+use opencv::imgcodecs::{IMREAD_GRAYSCALE, imread};
 use opencv::imgproc::{self, CLAHE, INTER_AREA};
 use opencv::prelude::{CLAHETrait, KeyPointTraitConst, MatTrait};
 
 use crate::CvError;
+use crate::math_loc::fast_features::{
+    BinaryMatchScratch, FULL_ANGLE_TOL_U8, FeatureMatchPair,
+};
+use crate::math_loc::similarity::PreparedIciaTemplate;
+use crate::math_loc::{BigMapMatchSource, BigMapPoseOutput, Similarity2D, wrap_angle_deg_signed};
 use super::coord::{BIGMAP_256_SCALE_TO_2048, TeyvatCoordTransform};
 use super::hivf::{
     DEFAULT_ANGLE_TOL_U8, HIvfIndex, SIFT_DIM, angle_deg_to_u8, quantize_f32_rows_to_u7_into,
 };
 use super::{
-    fit_translation_scale_ransac, infer_teyvat_coord_transform, load_descriptors_png_u8,
-    load_keypoints_with_angle_bin,
+    DenseMapScratch, MapPyramid3, copy_gray_mat_to_tight_vec, extract_fast_features_2level,
+    fit_similarity_ransac, fit_translation_scale_ransac, hough_filter_binary_matches,
+    infer_teyvat_coord_transform, load_descriptors_png_u8, load_keypoints_with_angle_bin,
+    refine_pose_icia_on_level, rescue_dense_multiscale_on_pyramid, track_dense_pose_on_pyramid,
+    validate_rotated_bigmap_corners,
 };
 
 const BIGMAP_HIVF_K1: usize = 16;
@@ -26,8 +35,11 @@ const RATIO_SQ_DEN: u64 = 16;
 const DARK_BIGMAP_MEAN_THRESH: f64 = 60.0;
 /// 首轮内点数低于此值时触发 CLAHE 增强回退以救援海面/迷雾或暗层地图。
 const CLAHE_RESCUE_INLIER_THRESH: usize = 10;
+/// 零对比度退化帧标准差门限。
+const MIN_BIGMAP_STDDEV: f64 = 4.0;
 
 pub struct BigMapSiftMatcher {
+    map_dir: PathBuf,
     sift: opencv::core::Ptr<SIFT>,
     sift_clahe: opencv::core::Ptr<SIFT>,
     clahe: opencv::core::Ptr<CLAHE>,
@@ -37,6 +49,9 @@ pub struct BigMapSiftMatcher {
     #[cfg(test)]
     pub(super) train_desc: Mat,
     coord: TeyvatCoordTransform,
+    fast_index_attempted: bool,
+    fast_data: Option<MapPyramid3>,
+    prev_match: Option<BigMapPoseOutput>,
     gray_buf: Mat,
     resized_buf: Mat,
     scaled_mask_buf: Mat,
@@ -50,6 +65,12 @@ pub struct BigMapSiftMatcher {
     q_norms_buf: Vec<u32>,
     src_pts_buf: Vec<(f64, f64)>,
     dst_pts_buf: Vec<(f64, f64)>,
+    query_u8_buf: Vec<u8>,
+    clahe_u8_buf: Vec<u8>,
+    mask_u8_buf: Vec<u8>,
+    bin_scratch: BinaryMatchScratch,
+    bin_pairs_buf: Vec<FeatureMatchPair>,
+    dense_scratch: DenseMapScratch,
 }
 
 struct MatchScratch<'a> {
@@ -138,6 +159,7 @@ impl BigMapSiftMatcher {
         let ui_mask_480x270 = build_bigmap_ui_mask_480x270()?;
 
         Ok(Self {
+            map_dir: dir.to_path_buf(),
             sift,
             sift_clahe,
             clahe,
@@ -147,6 +169,9 @@ impl BigMapSiftMatcher {
             #[cfg(test)]
             train_desc: train_desc_u8,
             coord,
+            fast_index_attempted: false,
+            fast_data: None,
+            prev_match: None,
             gray_buf: Mat::default(),
             resized_buf: Mat::default(),
             scaled_mask_buf: Mat::default(),
@@ -160,7 +185,43 @@ impl BigMapSiftMatcher {
             q_norms_buf: Vec::new(),
             src_pts_buf: Vec::new(),
             dst_pts_buf: Vec::new(),
+            query_u8_buf: Vec::new(),
+            clahe_u8_buf: Vec::new(),
+            mask_u8_buf: Vec::new(),
+            bin_scratch: BinaryMatchScratch::default(),
+            bin_pairs_buf: Vec::new(),
+            dense_scratch: DenseMapScratch::default(),
         })
+    }
+
+    /// 重置时序追踪缓存（大地图关闭、切回主世界、切区或识别异常时调用）。
+    pub fn reset_tracking(&mut self) {
+        self.prev_match = None;
+    }
+
+    /// 按需从 `Teyvat_0_256.png` 构建 3 级金字塔（`1.0x/0.5x/0.25x`）、`BinaryFeatureIndex` 与 `L2` 缓存频谱 ZNCC。
+    pub fn ensure_fast_index_loaded(&mut self) -> Result<bool, CvError> {
+        if self.fast_data.is_some() {
+            return Ok(true);
+        }
+        if self.fast_index_attempted {
+            return Ok(false);
+        }
+        self.fast_index_attempted = true;
+
+        let map_256_path = self.map_dir.join("Teyvat_0_256.png");
+        if !map_256_path.is_file() {
+            return Ok(false);
+        }
+        let img = imread(&*map_256_path.to_string_lossy(), IMREAD_GRAYSCALE)?;
+        if img.empty() {
+            return Ok(false);
+        }
+        let mut buf = Vec::new();
+        let (w, h) = copy_gray_mat_to_tight_vec(&img, &mut buf)?;
+        let pyr = MapPyramid3::build_from_gray_u8(&buf, w, h, 11, 27_500)?;
+        self.fast_data = Some(pyr);
+        Ok(true)
     }
 
     pub fn keypoint_count(&self) -> usize {
@@ -436,29 +497,74 @@ impl BigMapSiftMatcher {
         })
     }
 
-    /// 零拷贝视图入口：执行大地图 SIFT 定位并返回视口范围。
+    /// 基线入口：保留原始 OpenCV SIFT + H-IVF + 3-DOF `fit_translation_scale_ransac` 路径供基准评测对比。
+    pub fn locate_big_map_rect_baseline_view(
+        &mut self,
+        frame: crate::ImageView<'_>,
+    ) -> Result<BigMapRectMatch, CvError> {
+        crate::with_mat_view(frame, |m| self.locate_big_map_rect_baseline(m))
+    }
+
+    /// 零拷贝视图入口：执行大地图定位（含时序追踪快路、纯 Rust 多尺度特征、SIFT 回退与全局稠密救援），返回完整位姿。
+    pub fn locate_big_map_pose_view(
+        &mut self,
+        frame: crate::ImageView<'_>,
+    ) -> Result<BigMapPoseOutput, CvError> {
+        let res = crate::with_mat_view(frame, |m| self.locate_big_map_pose_internal(m, true));
+        match res {
+            Ok(pose) => {
+                self.prev_match = Some(pose);
+                Ok(pose)
+            }
+            Err(e) => {
+                self.prev_match = None;
+                Err(e)
+            }
+        }
+    }
+
+    /// 无状态位姿定位入口：不读取也不写入 `prev_match`，确保多次调用结果可复现且与单次基准一致。
+    pub fn locate_big_map_pose_stateless_view(
+        &mut self,
+        frame: crate::ImageView<'_>,
+    ) -> Result<BigMapPoseOutput, CvError> {
+        crate::with_mat_view(frame, |m| self.locate_big_map_pose_internal(m, false))
+    }
+
+    /// 无状态视口定位入口：不读取也不写入 `prev_match`。
+    pub fn locate_big_map_rect_stateless_view(
+        &mut self,
+        frame: crate::ImageView<'_>,
+    ) -> Result<BigMapRectMatch, CvError> {
+        self.locate_big_map_pose_stateless_view(frame).map(|p| p.rect)
+    }
+
+    /// 零拷贝视图入口：执行大地图定位并返回视口范围（使用升级后的新引擎）。
     pub fn locate_big_map_rect_view(
         &mut self,
         frame: crate::ImageView<'_>,
     ) -> Result<BigMapRectMatch, CvError> {
-        crate::with_mat_view(frame, |m| self.locate_big_map_rect(m))
+        self.locate_big_map_pose_view(frame).map(|p| p.rect)
     }
 
-    /// 零拷贝视图入口：执行大地图 SIFT 定位并返回中心坐标与内点数。
+    /// 零拷贝视图入口：执行大地图定位并返回中心坐标与内点数（使用升级后的新引擎）。
     pub fn locate_big_map_view(
         &mut self,
         frame: crate::ImageView<'_>,
     ) -> Result<(f32, f32, usize), CvError> {
-        crate::with_mat_view(frame, |m| self.locate_big_map(m))
+        let m = self.locate_big_map_rect_view(frame)?;
+        Ok((m.game_center_x, m.game_center_y, m.inliers))
     }
 
-    /// Big-map SIFT match with projected viewport bounds in Genshin world coordinates.
-    pub(crate) fn locate_big_map_rect(
+    fn preprocess_bigmap_frame(
         &mut self,
         frame_bgr_or_gray: &Mat,
-    ) -> Result<BigMapRectMatch, CvError> {
-        let frame_width = frame_bgr_or_gray.cols().max(1) as u32;
-        let frame_height = frame_bgr_or_gray.rows().max(1) as u32;
+    ) -> Result<(u32, u32, i32, i32, bool, f64, f64), CvError> {
+        if frame_bgr_or_gray.empty() || frame_bgr_or_gray.cols() < 16 || frame_bgr_or_gray.rows() < 16 {
+            return Err(CvError::InvalidImage("大地图输入图像为空或尺寸过小".into()));
+        }
+        let frame_width = frame_bgr_or_gray.cols() as u32;
+        let frame_height = frame_bgr_or_gray.rows() as u32;
 
         let gray = to_gray_for_bigmap(frame_bgr_or_gray, &mut self.gray_buf)?;
 
@@ -478,10 +584,15 @@ impl BigMapSiftMatcher {
         )?;
         let res_w = self.resized_buf.cols();
         let res_h = self.resized_buf.rows();
+        if res_w < 16 || res_h < 12 {
+            return Err(CvError::InvalidImage(format!(
+                "大地图缩放后尺寸过小: {res_w}x{res_h}"
+            )));
+        }
 
         // 仅在 16:9 完整游戏视口启用静态 UI 掩膜（1080p 下为精确 480x270，零额外缩放分配）
-        let active_mask: Option<&Mat> = if res_w == 480 && res_h == 270 {
-            Some(&self.ui_mask_480x270)
+        let has_mask = if res_w == 480 && res_h == 270 {
+            true
         } else if res_w >= 320
             && res_h >= 180
             && ((res_w as f32 / res_h as f32) - 16.0 / 9.0).abs() <= 0.12
@@ -494,14 +605,627 @@ impl BigMapSiftMatcher {
                 0.0,
                 imgproc::INTER_NEAREST,
             )?;
-            Some(&self.scaled_mask_buf)
+            true
+        } else {
+            false
+        };
+
+        let mut mean_sc = core::Scalar::default();
+        let mut std_sc = core::Scalar::default();
+        if has_mask {
+            let mask_ref = if res_w == 480 && res_h == 270 {
+                &self.ui_mask_480x270
+            } else {
+                &self.scaled_mask_buf
+            };
+            core::mean_std_dev(&self.resized_buf, &mut mean_sc, &mut std_sc, mask_ref)?;
+        } else {
+            core::mean_std_dev(&self.resized_buf, &mut mean_sc, &mut std_sc, &core::no_array())?;
+        }
+        let mean_luma = mean_sc[0];
+        let stddev = std_sc[0];
+        if !mean_luma.is_finite() || !stddev.is_finite() {
+            return Err(CvError::InvalidImage("大地图图像像素均值/方差非有限值".into()));
+        }
+
+        Ok((frame_width, frame_height, res_w, res_h, has_mask, mean_luma, stddev))
+    }
+
+    fn run_sift_similarity_pass(
+        sift: &mut opencv::core::Ptr<SIFT>,
+        hivf: &HIvfIndex,
+        coord: TeyvatCoordTransform,
+        input_gray: &Mat,
+        mask: Option<&Mat>,
+        frame_width: u32,
+        frame_height: u32,
+        scratch: &mut MatchScratch<'_>,
+    ) -> Result<(Similarity2D, usize, usize), CvError> {
+        let res_w = input_gray.cols();
+        let res_h = input_gray.rows();
+        scratch.query_kps.clear();
+        if let Some(m) = mask {
+            sift.detect_and_compute(
+                input_gray,
+                m,
+                scratch.query_kps,
+                scratch.query_desc,
+                false,
+            )?;
+        } else {
+            sift.detect_and_compute(
+                input_gray,
+                &core::no_array(),
+                scratch.query_kps,
+                scratch.query_desc,
+                false,
+            )?;
+        }
+
+        let kp_count = scratch.query_kps.len();
+        if kp_count == 0 || scratch.query_desc.empty() {
+            return Err(CvError::MatchFailed(format!(
+                "大地图未提取到 SIFT 特征点 (src={frame_width}x{frame_height}, resized={res_w}x{res_h})"
+            )));
+        }
+
+        let desc_mat = if scratch.query_desc.is_continuous() {
+            &*scratch.query_desc
+        } else {
+            scratch.query_desc.copy_to(scratch.desc_contig)?;
+            &*scratch.desc_contig
+        };
+        let desc_f32 = desc_mat.data_typed::<f32>()?;
+        quantize_f32_rows_to_u7_into(desc_f32, scratch.q_u7, scratch.q_norms);
+        scratch.q_pts.clear();
+        scratch.q_ang.clear();
+        scratch.q_pts.reserve(kp_count);
+        scratch.q_ang.reserve(kp_count);
+        for kp in scratch.query_kps.iter() {
+            let p = kp.pt();
+            scratch.q_pts.push([p.x, p.y]);
+            scratch.q_ang.push(angle_deg_to_u8(kp.angle()));
+        }
+
+        hivf.match_ratio(
+            scratch.q_pts,
+            scratch.q_ang,
+            scratch.q_u7,
+            scratch.q_norms,
+            BIGMAP_HIVF_NPROBE1,
+            BIGMAP_HIVF_NPROBE2,
+            DEFAULT_ANGLE_TOL_U8,
+            RATIO_SQ_NUM,
+            RATIO_SQ_DEN,
+            scratch.src_pts,
+            scratch.dst_pts,
+        );
+        if scratch.src_pts.len() < 7 {
+            hivf.match_ratio(
+                scratch.q_pts,
+                scratch.q_ang,
+                scratch.q_u7,
+                scratch.q_norms,
+                BIGMAP_HIVF_NPROBE1,
+                BIGMAP_HIVF_NPROBE2,
+                128,
+                RATIO_SQ_NUM,
+                RATIO_SQ_DEN,
+                scratch.src_pts,
+                scratch.dst_pts,
+            );
+        }
+
+        let good_count = scratch.src_pts.len();
+        if good_count < 7 {
+            return Err(CvError::MatchFailed(format!(
+                "有效 SIFT 匹配点不足 ({good_count} < 7, query_kps={kp_count}, src={frame_width}x{frame_height}, resized={res_w}x{res_h})"
+            )));
+        }
+
+        let Some(fit) = fit_similarity_ransac(scratch.src_pts, scratch.dst_pts, 3.0, (0.12, 8.0), None) else {
+            return Err(CvError::MatchFailed(format!(
+                "4-DOF 相似变换 RANSAC 拟合失败 (good={good_count}, query_kps={kp_count}, src={frame_width}x{frame_height})"
+            )));
+        };
+        if fit.inliers < 4 {
+            return Err(CvError::MatchFailed(format!(
+                "RANSAC 内点数过少 ({} < 4, good={good_count}, query_kps={kp_count}, src={frame_width}x{frame_height})",
+                fit.inliers
+            )));
+        }
+
+        // 先校验视口几何避免无效假设浪费后续精修
+        validate_rotated_bigmap_corners(
+            fit,
+            res_w,
+            res_h,
+            frame_width,
+            frame_height,
+            coord,
+            BIGMAP_256_SCALE_TO_2048,
+            100.0,
+            60.0,
+        )?;
+        Ok((fit, kp_count, good_count))
+    }
+
+    fn build_pose_from_similarity(
+        &self,
+        fit: Similarity2D,
+        query_kps: usize,
+        good_matches: usize,
+        res_w: i32,
+        res_h: i32,
+        frame_width: u32,
+        frame_height: u32,
+        match_source: BigMapMatchSource,
+    ) -> Result<BigMapPoseOutput, CvError> {
+        let geom = validate_rotated_bigmap_corners(
+            fit,
+            res_w,
+            res_h,
+            frame_width,
+            frame_height,
+            self.coord,
+            BIGMAP_256_SCALE_TO_2048,
+            100.0,
+            60.0,
+        )?;
+        Ok(BigMapPoseOutput {
+            rect: BigMapRectMatch {
+                game_center_x: geom.game_center_x,
+                game_center_y: geom.game_center_y,
+                game_tl_x: geom.game_tl_x,
+                game_tl_y: geom.game_tl_y,
+                game_br_x: geom.game_br_x,
+                game_br_y: geom.game_br_y,
+                frame_width,
+                frame_height,
+                inliers: fit.inliers,
+                query_kps,
+                good_matches,
+            },
+            scale: geom.scale,
+            zoom: geom.zoom,
+            rotation_deg: wrap_angle_deg_signed(fit.rotation_rad.to_degrees() as f32),
+            match_source,
+        })
+    }
+
+    fn try_fast_features_stage(
+        query_u8: &[u8],
+        mask_u8: &[u8],
+        res_w: usize,
+        res_h: usize,
+        frame_width: u32,
+        frame_height: u32,
+        coord: TeyvatCoordTransform,
+        pyr: &MapPyramid3,
+        icia_tpl_opt: &mut Option<PreparedIciaTemplate>,
+        fast_thresh: u8,
+        max_kps: usize,
+        full_angle: bool,
+        max_hamming: u32,
+        bin_scratch: &mut BinaryMatchScratch,
+        bin_pairs: &mut Vec<FeatureMatchPair>,
+        src_pts: &mut Vec<(f64, f64)>,
+        dst_pts: &mut Vec<(f64, f64)>,
+        dense_scratch: &mut DenseMapScratch,
+    ) -> Option<(Similarity2D, usize, usize)> {
+        let q_kps = extract_fast_features_2level(
+            query_u8,
+            res_w,
+            res_h,
+            mask_u8,
+            fast_thresh,
+            max_kps,
+        )
+        .ok()?;
+        if q_kps.len() < 8 {
+            return None;
+        }
+        if full_angle {
+            pyr.fast_index.match_query(
+                &q_kps,
+                FULL_ANGLE_TOL_U8,
+                max_hamming,
+                0.88,
+                bin_scratch,
+                bin_pairs,
+            );
+        } else {
+            pyr.fast_index
+                .match_query_with_fallback(&q_kps, max_hamming, 0.88, bin_scratch, bin_pairs);
+        }
+        if bin_pairs.len() < 8 {
+            return None;
+        }
+
+        hough_filter_binary_matches(&q_kps, &pyr.fast_index, bin_pairs, 64.0, src_pts, dst_pts);
+        let fit = fit_similarity_ransac(src_pts, dst_pts, 4.0, (0.15, 6.0), None)?;
+        if fit.inliers < 8 {
+            return None;
+        }
+
+        let geom = validate_rotated_bigmap_corners(
+            fit,
+            res_w as i32,
+            res_h as i32,
+            frame_width,
+            frame_height,
+            coord,
+            BIGMAP_256_SCALE_TO_2048,
+            100.0,
+            60.0,
+        )
+        .ok()?;
+
+        // 仅在 RANSAC 通过后按需构建 ICIA 模板精修亚像素位姿
+        if icia_tpl_opt.is_none() {
+            *icia_tpl_opt = PreparedIciaTemplate::from_u8_channels(
+                &[query_u8],
+                res_w,
+                res_h,
+                res_w,
+                mask_u8,
+                res_w,
+                4,
+            )
+            .ok()
+            .flatten();
+        }
+
+        let mut final_fit = fit;
+        let mut verified_zncc = None;
+        if let Some(icia_tpl) = icia_tpl_opt.as_ref() {
+            let level = pyr.select_level_for_zoom(geom.zoom as f64);
+            if let Ok((refined, zncc)) =
+                refine_pose_icia_on_level(level, icia_tpl, fit, dense_scratch)
+                && validate_rotated_bigmap_corners(
+                    refined,
+                    res_w as i32,
+                    res_h as i32,
+                    frame_width,
+                    frame_height,
+                    coord,
+                    BIGMAP_256_SCALE_TO_2048,
+                    100.0,
+                    60.0,
+                )
+                .is_ok()
+            {
+                final_fit = refined;
+                verified_zncc = Some(zncc);
+            }
+        }
+
+        // 若内点数处于边缘区间且 ZNCC 过低，视为伪匹配继续回退 SIFT / 稠密救援
+        if final_fit.inliers < 12 && verified_zncc.is_some_and(|z| z < 0.35) {
+            return None;
+        }
+        Some((final_fit, q_kps.len(), bin_pairs.len()))
+    }
+
+    fn locate_big_map_pose_internal(
+        &mut self,
+        frame_bgr_or_gray: &Mat,
+        use_tracking: bool,
+    ) -> Result<BigMapPoseOutput, CvError> {
+        let (frame_width, frame_height, res_w_i32, res_h_i32, has_mask, mean_luma, stddev) =
+            self.preprocess_bigmap_frame(frame_bgr_or_gray)?;
+        if stddev < MIN_BIGMAP_STDDEV {
+            return Err(CvError::MatchFailed(format!(
+                "大地图画面对比度过低 (stddev={stddev:.2} < {MIN_BIGMAP_STDDEV})"
+            )));
+        }
+        let res_w = res_w_i32 as usize;
+        let res_h = res_h_i32 as usize;
+        let is_dark_frame = mean_luma < DARK_BIGMAP_MEAN_THRESH;
+
+        self.ensure_fast_index_loaded()?;
+        copy_gray_mat_to_tight_vec(&self.resized_buf, &mut self.query_u8_buf)?;
+        if has_mask {
+            let mask_ref = if res_w_i32 == 480 && res_h_i32 == 270 {
+                &self.ui_mask_480x270
+            } else {
+                &self.scaled_mask_buf
+            };
+            copy_gray_mat_to_tight_vec(mask_ref, &mut self.mask_u8_buf)?;
+        } else {
+            self.mask_u8_buf.clear();
+            self.mask_u8_buf.resize(res_w * res_h, 255);
+        }
+
+        // 惰性构造 ICIA 模板（step=3），仅在追踪/特征精修/稠密救援需要时分配一次
+        let mut icia_tpl_opt: Option<PreparedIciaTemplate> = None;
+
+        // Step 2: 时序追踪快路（仅在 use_tracking && prev_match 有效时触发，目标 < 2 ms）
+        if use_tracking
+            && let Some(prev) = self.prev_match
+            && let Some(pyr) = self.fast_data.as_ref()
+        {
+            icia_tpl_opt = PreparedIciaTemplate::from_u8_channels(
+                &[&self.query_u8_buf],
+                res_w,
+                res_h,
+                res_w,
+                &self.mask_u8_buf,
+                res_w,
+                4,
+            )?;
+            if let Some(icia_tpl) = icia_tpl_opt.as_ref()
+                && let Ok(Some(tracked)) = track_dense_pose_on_pyramid(
+                    pyr,
+                    prev,
+                    &self.query_u8_buf,
+                    &self.mask_u8_buf,
+                    res_w,
+                    res_h,
+                    frame_width,
+                    frame_height,
+                    self.coord,
+                    BIGMAP_256_SCALE_TO_2048,
+                    100.0,
+                    60.0,
+                    icia_tpl,
+                    &mut self.dense_scratch,
+                )
+            {
+                return Ok(tracked);
+            }
+            self.prev_match = None;
+        }
+
+        // Step 3A: 纯 Rust 多尺度 FastFeatures + BinaryFeatureIndex + 4-DOF 相似变换
+        if !is_dark_frame
+            && let Some(pyr) = self.fast_data.as_ref()
+        {
+            if let Some((fit, q_kps, good)) = Self::try_fast_features_stage(
+                &self.query_u8_buf,
+                &self.mask_u8_buf,
+                res_w,
+                res_h,
+                frame_width,
+                frame_height,
+                self.coord,
+                pyr,
+                &mut icia_tpl_opt,
+                14,
+                700,
+                false,
+                76,
+                &mut self.bin_scratch,
+                &mut self.bin_pairs_buf,
+                &mut self.src_pts_buf,
+                &mut self.dst_pts_buf,
+                &mut self.dense_scratch,
+            ) {
+                return self.build_pose_from_similarity(
+                    fit,
+                    q_kps,
+                    good,
+                    res_w_i32,
+                    res_h_i32,
+                    frame_width,
+                    frame_height,
+                    BigMapMatchSource::Features,
+                );
+            }
+        }
+
+        // Step 3B: CLAHE 增强 FastFeatures (±180°)
+        self.clahe.apply(&self.resized_buf, &mut self.clahe_buf)?;
+        copy_gray_mat_to_tight_vec(&self.clahe_buf, &mut self.clahe_u8_buf)?;
+        let mut clahe_icia_opt: Option<PreparedIciaTemplate> = None;
+
+        if let Some(pyr) = self.fast_data.as_ref() {
+            if let Some((fit, q_kps, good)) = Self::try_fast_features_stage(
+                &self.clahe_u8_buf,
+                &self.mask_u8_buf,
+                res_w,
+                res_h,
+                frame_width,
+                frame_height,
+                self.coord,
+                pyr,
+                &mut clahe_icia_opt,
+                10,
+                1000,
+                true,
+                78,
+                &mut self.bin_scratch,
+                &mut self.bin_pairs_buf,
+                &mut self.src_pts_buf,
+                &mut self.dst_pts_buf,
+                &mut self.dense_scratch,
+            ) {
+                return self.build_pose_from_similarity(
+                    fit,
+                    q_kps,
+                    good,
+                    res_w_i32,
+                    res_h_i32,
+                    frame_width,
+                    frame_height,
+                    BigMapMatchSource::Features,
+                );
+            }
+        }
+
+        // 惰性补全 ICIA 模板供稠密救援与 SIFT 精修使用
+        if icia_tpl_opt.is_none() && self.fast_data.is_some() {
+            icia_tpl_opt = PreparedIciaTemplate::from_u8_channels(
+                &[&self.query_u8_buf],
+                res_w,
+                res_h,
+                res_w,
+                &self.mask_u8_buf,
+                res_w,
+                4,
+            )?;
+        }
+        if icia_tpl_opt.is_none() && clahe_icia_opt.is_none() && self.fast_data.is_some() {
+            clahe_icia_opt = PreparedIciaTemplate::from_u8_channels(
+                &[&self.clahe_u8_buf],
+                res_w,
+                res_h,
+                res_w,
+                &self.mask_u8_buf,
+                res_w,
+                4,
+            )?;
+        }
+        let active_icia = icia_tpl_opt.as_ref().or(clahe_icia_opt.as_ref());
+
+        // Step 3C-0: 优先执行 0° L3 缓存频谱多尺度稠密救援（~5-8 ms，避免在暗图/zoom~1.0/低纹理帧白跑 SIFT）
+        const BIGMAP_RESCUE_ZOOMS: [f64; 3] = [1.20, 2.35, 3.60];
+        if let (Some(pyr), Some(icia_tpl)) = (self.fast_data.as_ref(), active_icia) {
+            let dense_query: &[u8] = if icia_tpl_opt.is_some() {
+                &self.query_u8_buf
+            } else {
+                &self.clahe_u8_buf
+            };
+            if let Ok(Some(rescued)) = rescue_dense_multiscale_on_pyramid(
+                pyr,
+                dense_query,
+                &self.mask_u8_buf,
+                res_w,
+                res_h,
+                frame_width,
+                frame_height,
+                self.coord,
+                BIGMAP_256_SCALE_TO_2048,
+                100.0,
+                60.0,
+                &BIGMAP_RESCUE_ZOOMS,
+                false,
+                icia_tpl,
+                &mut self.dense_scratch,
+            ) {
+                return Ok(rescued);
+            }
+        }
+
+        // Step 3D: OpenCV SIFT + H-IVF 4-DOF 兜底（仅当 FastFeatures 与 0° DenseRescue 均未命中时运行）
+        let active_mask: Option<&Mat> = if has_mask {
+            if res_w_i32 == 480 && res_h_i32 == 270 {
+                Some(&self.ui_mask_480x270)
+            } else {
+                Some(&self.scaled_mask_buf)
+            }
         } else {
             None
         };
+        let mut scratch = MatchScratch {
+            query_kps: &mut self.query_kps_buf,
+            query_desc: &mut self.query_desc_buf,
+            desc_contig: &mut self.desc_contig_buf,
+            q_pts: &mut self.q_pts_buf,
+            q_ang: &mut self.q_ang_buf,
+            q_u7: &mut self.q_u7_buf,
+            q_norms: &mut self.q_norms_buf,
+            src_pts: &mut self.src_pts_buf,
+            dst_pts: &mut self.dst_pts_buf,
+        };
+        let sift_best = if is_dark_frame {
+            Self::run_sift_similarity_pass(
+                &mut self.sift_clahe,
+                &self.hivf,
+                self.coord,
+                &self.clahe_buf,
+                active_mask,
+                frame_width,
+                frame_height,
+                &mut scratch,
+            )
+        } else {
+            Self::run_sift_similarity_pass(
+                &mut self.sift,
+                &self.hivf,
+                self.coord,
+                &self.resized_buf,
+                active_mask,
+                frame_width,
+                frame_height,
+                &mut scratch,
+            )
+        };
 
-        let mean_luma = core::mean(&self.resized_buf, &core::no_array())
-            .map(|s| s[0])
-            .unwrap_or(128.0);
+        let mut low_inlier_sift_fallback: Option<BigMapPoseOutput> = None;
+        if let Ok((mut fit, q_kps, good)) = sift_best {
+            if let (Some(pyr), Some(icia_tpl)) = (self.fast_data.as_ref(), active_icia)
+                && let Ok(geom) = validate_rotated_bigmap_corners(
+                    fit,
+                    res_w_i32,
+                    res_h_i32,
+                    frame_width,
+                    frame_height,
+                    self.coord,
+                    BIGMAP_256_SCALE_TO_2048,
+                    100.0,
+                    60.0,
+                )
+            {
+                let level = pyr.select_level_for_zoom(geom.zoom as f64);
+                if let Ok((refined, _)) =
+                    refine_pose_icia_on_level(level, icia_tpl, fit, &mut self.dense_scratch)
+                    && validate_rotated_bigmap_corners(
+                        refined,
+                        res_w_i32,
+                        res_h_i32,
+                        frame_width,
+                        frame_height,
+                        self.coord,
+                        BIGMAP_256_SCALE_TO_2048,
+                        100.0,
+                        60.0,
+                    )
+                    .is_ok()
+                {
+                    fit = refined;
+                }
+            }
+            let pose = self.build_pose_from_similarity(
+                fit,
+                q_kps,
+                good,
+                res_w_i32,
+                res_h_i32,
+                frame_width,
+                frame_height,
+                BigMapMatchSource::Features,
+            )?;
+            if fit.inliers >= 8 {
+                return Ok(pose);
+            }
+            low_inlier_sift_fallback = Some(pose);
+        }
+
+        if let Some(fallback) = low_inlier_sift_fallback {
+            return Ok(fallback);
+        }
+        Err(CvError::MatchFailed(format!(
+            "大地图多阶段定位全部失败 (src={frame_width}x{frame_height}, resized={res_w_i32}x{res_h_i32})"
+        )))
+    }
+
+    /// 原始基线大地图 SIFT 定位实现（供基准评测对比调用）。
+    fn locate_big_map_rect_baseline(
+        &mut self,
+        frame_bgr_or_gray: &Mat,
+    ) -> Result<BigMapRectMatch, CvError> {
+        let (frame_width, frame_height, res_w, res_h, has_mask, mean_luma, _) =
+            self.preprocess_bigmap_frame(frame_bgr_or_gray)?;
+        let active_mask: Option<&Mat> = if has_mask {
+            if res_w == 480 && res_h == 270 {
+                Some(&self.ui_mask_480x270)
+            } else {
+                Some(&self.scaled_mask_buf)
+            }
+        } else {
+            None
+        };
         let is_dark_frame = mean_luma < DARK_BIGMAP_MEAN_THRESH;
 
         let mut scratch = MatchScratch {
@@ -564,7 +1288,27 @@ impl BigMapSiftMatcher {
         }
     }
 
+    /// Big-map match with projected viewport bounds in Genshin world coordinates.
+    #[allow(dead_code)]
+    pub(crate) fn locate_big_map_rect(
+        &mut self,
+        frame_bgr_or_gray: &Mat,
+    ) -> Result<BigMapRectMatch, CvError> {
+        let res = self.locate_big_map_pose_internal(frame_bgr_or_gray, true);
+        match res {
+            Ok(pose) => {
+                self.prev_match = Some(pose);
+                Ok(pose.rect)
+            }
+            Err(e) => {
+                self.prev_match = None;
+                Err(e)
+            }
+        }
+    }
+
     /// Locates big-map screenshot (grayscale or BGR) and returns `(game_x, game_y)` plus `inliers`.
+    #[allow(dead_code)]
     pub(crate) fn locate_big_map(
         &mut self,
         frame_bgr_or_gray: &Mat,
@@ -575,7 +1319,7 @@ impl BigMapSiftMatcher {
 }
 
 /// 经真实 1080p 大地图失败帧校准的 `480×270` 静态 UI 掩膜（覆盖 16.4% 视口，砍掉 28%~91% HUD 废点）。
-fn build_bigmap_ui_mask_480x270() -> Result<Mat, CvError> {
+pub(super) fn build_bigmap_ui_mask_480x270() -> Result<Mat, CvError> {
     let mut mask = Mat::new_rows_cols_with_default(270, 480, core::CV_8UC1, core::Scalar::all(255.0))?;
     let rects = [
         Rect::new(0, 0, 106, 95),     // 左上活动横幅 + 任务/探索通知栏
@@ -707,5 +1451,185 @@ mod tests {
             banner_check.visible,
             "top anti-addiction banner must not break bigmap UI precheck: {banner_check:?}"
         );
+    }
+
+    #[test]
+    fn validate_rotated_bigmap_corners_handles_rotations_and_rejects_bad_aspect() {
+        let coord = TeyvatCoordTransform::default();
+        for &deg in &[0.0f64, 25.0, -30.0, 90.0, 180.0] {
+            let pose = Similarity2D {
+                tx: 2200.0,
+                ty: 1400.0,
+                scale: 1.0,
+                rotation_rad: deg.to_radians(),
+                inliers: 24,
+            };
+            let geom = validate_rotated_bigmap_corners(
+                pose,
+                480,
+                270,
+                1920,
+                1080,
+                coord,
+                BIGMAP_256_SCALE_TO_2048,
+                100.0,
+                60.0,
+            )
+            .unwrap_or_else(|e| panic!("failed for deg={deg}: {e}"));
+            assert!((geom.scale - 1.0).abs() < 1e-4, "deg={deg} scale={}", geom.scale);
+            assert!((geom.zoom - 2.361).abs() < 1e-3, "deg={deg} zoom={}", geom.zoom);
+        }
+
+        let tiny = Similarity2D {
+            tx: 2200.0,
+            ty: 1400.0,
+            scale: 0.02,
+            rotation_rad: 0.0,
+            inliers: 10,
+        };
+        assert!(
+            validate_rotated_bigmap_corners(
+                tiny,
+                480,
+                270,
+                1920,
+                1080,
+                coord,
+                BIGMAP_256_SCALE_TO_2048,
+                100.0,
+                60.0,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bigmap_pose_tracking_rotation_dark_rescue_and_reset_if_assets_present() {
+        let dir = crate::assets::teyvat_map_dir_override().unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("assets")
+                .join("Map")
+                .join("Teyvat")
+        });
+        if !dir.join("Teyvat_0_256_SIFT.kp.bin").is_file() || !dir.join("Teyvat_0_256.png").is_file() {
+            return;
+        }
+
+        let mut matcher = BigMapSiftMatcher::load_teyvat_256(&dir).unwrap();
+        assert!(matcher.ensure_fast_index_loaded().unwrap());
+
+        let full_256 = imread(&*dir.join("Teyvat_0_256.png").to_string_lossy(), IMREAD_GRAYSCALE).unwrap();
+        if full_256.rows() < 4864 {
+            return;
+        }
+        // 从蒙德区域裁取 1080p 缩放帧，测试正常全局、追踪快路、平移、旋转、暗图、缩放跳变回退及零对比度报错
+        let make_frame = |cx: f64, cy: f64, scale_256: f64, rot_deg: f64, luma_scale: f64| -> Mat {
+            let mut dst = Mat::default();
+            let rad = rot_deg.to_radians();
+            let (sin_t, cos_t) = rad.sin_cos();
+            let qcx = 959.5f64;
+            let qcy = 539.5f64;
+            let s = scale_256 * 0.25;
+            // warp_affine 逆映射: map = cx + s * R(rot) * (q - q_center)
+            // 即 dst(q) = src(a*qx - b*qy + tx, b*qx + a*qy + ty)
+            let a = s * cos_t;
+            let b = s * sin_t;
+            let tx = cx - (a * qcx - b * qcy);
+            let ty = cy - (b * qcx + a * qcy);
+            let m_arr = [a, -b, tx, b, a, ty];
+            let m_base = Mat::from_slice(&m_arr).unwrap();
+            let m = m_base.reshape(1, 2).unwrap();
+            imgproc::warp_affine(
+                &full_256,
+                &mut dst,
+                &m,
+                Size::new(1920, 1080),
+                imgproc::INTER_LINEAR | imgproc::WARP_INVERSE_MAP,
+                core::BORDER_CONSTANT,
+                core::Scalar::all(0.0),
+                core::AlgorithmHint::ALGO_HINT_DEFAULT,
+            )
+            .unwrap();
+            if (luma_scale - 1.0).abs() > 1e-3 {
+                let mut dark = Mat::default();
+                dst.convert_to(&mut dark, core::CV_8UC1, luma_scale, 0.0).unwrap();
+                dark
+            } else {
+                dst
+            }
+        };
+
+        fn wrap_view(m: &Mat) -> crate::ImageView<'_> {
+            crate::ImageView {
+                data: m.data_bytes().unwrap(),
+                width: m.cols() as u32,
+                height: m.rows() as u32,
+                stride: m.step1(0).unwrap(),
+                format: crate::ImageFormat::Gray8,
+            }
+        }
+
+        // 1. 全局定位 (zoom ≈ 2.361)
+        let f1 = make_frame(2520.0, 660.0, 1.0, 0.0, 1.0);
+        let p1 = matcher.locate_big_map_pose_view(wrap_view(&f1)).unwrap();
+        let (gt1_x, gt1_y) = matcher.coord_transform().image_to_game(2520.0 * 8.0, 660.0 * 8.0);
+        assert!((p1.rect.game_center_x - gt1_x).abs() < 4.0 && (p1.rect.game_center_y - gt1_y).abs() < 4.0);
+        assert!((p1.zoom - 2.361).abs() < 0.1);
+        assert!(p1.rotation_deg.abs() < 1.5);
+
+        // 2. 时序追踪（平移 + 轻微缩放）
+        let f2 = make_frame(2545.0, 680.0, 1.10, 0.0, 1.0);
+        let p2 = matcher.locate_big_map_pose_view(wrap_view(&f2)).unwrap();
+        let (gt2_x, gt2_y) = matcher.coord_transform().image_to_game(2545.0 * 8.0, 680.0 * 8.0);
+        assert_eq!(p2.match_source, BigMapMatchSource::DenseTracking);
+        assert!((p2.rect.game_center_x - gt2_x).abs() < 4.0 && (p2.rect.game_center_y - gt2_y).abs() < 4.0);
+        assert!(p2.rect.inliers >= 16);
+
+        // 3. 缩放跳变（> 1.6x）自动清追踪并全局重定位
+        let f3 = make_frame(2560.0, 690.0, 2.20, 0.0, 1.0);
+        let p3 = matcher.locate_big_map_pose_view(wrap_view(&f3)).unwrap();
+        assert_ne!(p3.match_source, BigMapMatchSource::DenseTracking);
+        let (gt3_x, gt3_y) = matcher.coord_transform().image_to_game(2560.0 * 8.0, 690.0 * 8.0);
+        assert!((p3.rect.game_center_x - gt3_x).abs() < 8.0 && (p3.rect.game_center_y - gt3_y).abs() < 8.0);
+
+        // 4. 无状态旋转定位（θ = 22°）
+        matcher.reset_tracking();
+        let f4 = make_frame(2520.0, 660.0, 1.0, 22.0, 1.0);
+        let p4 = matcher.locate_big_map_pose_stateless_view(wrap_view(&f4)).unwrap();
+        assert!((p4.rect.game_center_x - gt1_x).abs() < 6.0 && (p4.rect.game_center_y - gt1_y).abs() < 6.0);
+        assert!((p4.rotation_deg - 22.0).abs() < 2.0, "rot={}", p4.rotation_deg);
+
+        // 5. 暗图救援（mean_luma < 60）
+        let f5 = make_frame(2520.0, 660.0, 1.0, 0.0, 0.25);
+        let p5 = matcher.locate_big_map_pose_stateless_view(wrap_view(&f5)).unwrap();
+        assert!((p5.rect.game_center_x - gt1_x).abs() < 6.0 && (p5.rect.game_center_y - gt1_y).abs() < 6.0);
+
+        // 6. 零对比度退化帧必须返回 Err 且清空 prev_match
+        let _ = matcher.locate_big_map_pose_view(wrap_view(&f1)).unwrap();
+        assert!(matcher.prev_match.is_some());
+        let flat = Mat::new_rows_cols_with_default(1080, 1920, core::CV_8UC1, core::Scalar::all(128.0)).unwrap();
+        assert!(matcher.locate_big_map_pose_view(wrap_view(&flat)).is_err());
+        assert!(matcher.prev_match.is_none());
+
+        // 7. 模拟 teyvat_seq 10 帧连续平移+缩放序列，验证全部后续帧命中 DenseTracking
+        matcher.reset_tracking();
+        let mut sx = 2500.0f64;
+        let mut sy = 650.0f64;
+        let mut sz = 2.20f64;
+        for step in 0..10 {
+            let fs = make_frame(sx, sy, sz / 2.361, 0.0, 1.0);
+            let ps = matcher.locate_big_map_pose_view(wrap_view(&fs)).unwrap();
+            let (gx, gy) = matcher.coord_transform().image_to_game((sx as f32) * 8.0, (sy as f32) * 8.0);
+            let err = (ps.rect.game_center_x - gx).hypot(ps.rect.game_center_y - gy);
+            assert!(err < 4.0, "step={step} err={err:.2}");
+            if step > 0 {
+                assert_eq!(ps.match_source, BigMapMatchSource::DenseTracking, "step={step} missed DenseTracking");
+            }
+            sx += 18.0;
+            sy += 12.0;
+            sz += 0.10;
+        }
     }
 }

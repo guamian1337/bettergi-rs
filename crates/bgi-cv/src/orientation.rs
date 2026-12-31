@@ -175,12 +175,13 @@ impl MaskCalculator {
         &mut self,
         bgr: &Mat,
         co_calc: &CameraOrientationCalculator,
+        co_scratch: &mut CameraOrientationScratch,
     ) -> Result<(f32, f32), CvError> {
         let off = (bgr.cols() - MINIMAP_SIZE).max(0) / 2;
         let roi = Mat::roi(bgr, Rect::new(off, off, MINIMAP_SIZE, MINIMAP_SIZE))?;
-        let roi_mat = roi.try_clone()?;
-        self.create_icon_mask(&roi_mat)?;
-        co_calc.predict_rotation(&roi_mat, &self.out_mask)
+        let roi_hdr = roi.clone_pointee();
+        self.create_icon_mask(&roi_hdr)?;
+        co_calc.predict_rotation_with_scratch(&roi_hdr, &self.out_mask, co_scratch)
     }
 
     pub(crate) fn process1(&mut self, bgr: &Mat) -> Result<(Mat, Mat), CvError> {
@@ -437,8 +438,22 @@ struct RingSample {
     inv_one_minus_alpha_scaled: f32,
 }
 
+#[derive(Clone, Copy)]
+struct InnerVote {
+    theta_bin: u16,
+    b_out: u8,
+    b_in: u8,
+    inner_weight: f32,
+}
+
+/// 可复用的视角直方图投票工作区（消除 `thread_local! RefCell` 借用检查与全局锁开销）。
+#[derive(Default)]
+pub(crate) struct CameraOrientationScratch {
+    inner_votes: Vec<InnerVote>,
+}
+
 /// 小地图视角物理边界识别器（移植自 PR #4024 `PredictRotationCartesian`）。
-/// 纯 Rust 栈上计算：零 OpenCV 调用、零每帧堆分配，修复雪地/亮白区域视角识别失败。
+/// 纯 Rust 栈上/复用缓冲计算：零 OpenCV 调用、零每帧堆分配，修复雪地/亮白区域视角识别失败。
 pub struct CameraOrientationCalculator {
     samples: Vec<RingSample>,
     exp_lut: [f32; LUT_SIZE],
@@ -534,7 +549,18 @@ impl CameraOrientationCalculator {
         Ok(Self { samples, exp_lut })
     }
 
+    #[cfg(test)]
     pub(crate) fn predict_rotation(&self, src: &Mat, mask: &Mat) -> Result<(f32, f32), CvError> {
+        let mut scratch = CameraOrientationScratch::default();
+        self.predict_rotation_with_scratch(src, mask, &mut scratch)
+    }
+
+    pub(crate) fn predict_rotation_with_scratch(
+        &self,
+        src: &Mat,
+        mask: &Mat,
+        scratch: &mut CameraOrientationScratch,
+    ) -> Result<(f32, f32), CvError> {
         let channels = src.channels() as usize;
         if src.empty()
             || src.rows() < MINIMAP_SIZE
@@ -584,18 +610,6 @@ impl CameraOrientationCalculator {
 
         let lut = &self.exp_lut;
         let lut_scale_div3 = LUT_SCALE / 3.0;
-
-#[derive(Clone, Copy)]
-struct InnerVote {
-    theta_bin: u16,
-    b_out: u8,
-    b_in: u8,
-    inner_weight: f32,
-}
-
-thread_local! {
-    static INNER_VOTES_SCRATCH: std::cell::RefCell<Vec<InnerVote>> = const { std::cell::RefCell::new(Vec::new()) };
-}
 
         #[inline(always)]
         #[allow(clippy::too_many_arguments)]
@@ -762,70 +776,68 @@ thread_local! {
             }
         }
 
-        INNER_VOTES_SCRATCH.with(|cell| {
-            let mut inner_votes = cell.borrow_mut();
-            if channels == 3 {
-                accumulate_passes(
-                    &self.samples,
-                    lut,
-                    lut_scale_div3,
-                    src_bytes,
-                    src_stride,
-                    3,
-                    mask_bytes,
-                    mask_stride,
-                    has_mask,
-                    &mut score_l,
-                    &mut score_r,
-                    &mut valid_weights,
-                    &mut viol,
-                    &mut gen_ray,
-                    &mut hist_out,
-                    &mut hist_in,
-                    &mut inner_votes,
-                );
-            } else if channels == 4 {
-                accumulate_passes(
-                    &self.samples,
-                    lut,
-                    lut_scale_div3,
-                    src_bytes,
-                    src_stride,
-                    4,
-                    mask_bytes,
-                    mask_stride,
-                    has_mask,
-                    &mut score_l,
-                    &mut score_r,
-                    &mut valid_weights,
-                    &mut viol,
-                    &mut gen_ray,
-                    &mut hist_out,
-                    &mut hist_in,
-                    &mut inner_votes,
-                );
-            } else {
-                accumulate_passes(
-                    &self.samples,
-                    lut,
-                    lut_scale_div3,
-                    src_bytes,
-                    src_stride,
-                    channels,
-                    mask_bytes,
-                    mask_stride,
-                    has_mask,
-                    &mut score_l,
-                    &mut score_r,
-                    &mut valid_weights,
-                    &mut viol,
-                    &mut gen_ray,
-                    &mut hist_out,
-                    &mut hist_in,
-                    &mut inner_votes,
-                );
-            }
-        });
+        let inner_votes = &mut scratch.inner_votes;
+        if channels == 3 {
+            accumulate_passes(
+                &self.samples,
+                lut,
+                lut_scale_div3,
+                src_bytes,
+                src_stride,
+                3,
+                mask_bytes,
+                mask_stride,
+                has_mask,
+                &mut score_l,
+                &mut score_r,
+                &mut valid_weights,
+                &mut viol,
+                &mut gen_ray,
+                &mut hist_out,
+                &mut hist_in,
+                inner_votes,
+            );
+        } else if channels == 4 {
+            accumulate_passes(
+                &self.samples,
+                lut,
+                lut_scale_div3,
+                src_bytes,
+                src_stride,
+                4,
+                mask_bytes,
+                mask_stride,
+                has_mask,
+                &mut score_l,
+                &mut score_r,
+                &mut valid_weights,
+                &mut viol,
+                &mut gen_ray,
+                &mut hist_out,
+                &mut hist_in,
+                inner_votes,
+            );
+        } else {
+            accumulate_passes(
+                &self.samples,
+                lut,
+                lut_scale_div3,
+                src_bytes,
+                src_stride,
+                channels,
+                mask_bytes,
+                mask_stride,
+                has_mask,
+                &mut score_l,
+                &mut score_r,
+                &mut valid_weights,
+                &mut viol,
+                &mut gen_ray,
+                &mut hist_out,
+                &mut hist_in,
+                inner_votes,
+            );
+        }
 
         if has_mask {
             for t in 0..THETA_LENGTH {
@@ -905,32 +917,40 @@ thread_local! {
             }
         }
 
-        let left_idx = if max_idx == 0 {
+        // 5 点二次多项式亚像素峰值拟合（结合 3 点兜底），输出严格落于 [0.0, 360.0)
+        let idx_m2 = (max_idx + SCALED_LENGTH - 2) % SCALED_LENGTH;
+        let idx_m1 = if max_idx == 0 {
             SCALED_LENGTH - 1
         } else {
             max_idx - 1
         };
-        let right_idx = if max_idx + 1 == SCALED_LENGTH {
+        let idx_p1 = if max_idx + 1 == SCALED_LENGTH {
             0
         } else {
             max_idx + 1
         };
-        let ym = smoothed[left_idx];
+        let idx_p2 = (max_idx + 2) % SCALED_LENGTH;
+        let ym2 = smoothed[idx_m2];
+        let ym1 = smoothed[idx_m1];
         let y0 = max_val;
-        let yp = smoothed[right_idx];
-        let quad_denom = ym - 2.0 * y0 + yp;
-        let delta = if quad_denom.abs() > 1e-6 {
-            (0.5 * (ym - yp) / quad_denom).clamp(-0.5, 0.5)
+        let yp1 = smoothed[idx_p1];
+        let yp2 = smoothed[idx_p2];
+        let b_coef = (-2.0 * ym2 - ym1 + yp1 + 2.0 * yp2) * 0.1;
+        let a_coef = (2.0 * ym2 - ym1 - 2.0 * y0 - yp1 + 2.0 * yp2) / 14.0;
+        let delta = if a_coef < -1e-6 {
+            (-b_coef / (2.0 * a_coef)).clamp(-0.5, 0.5)
         } else {
-            0.0
+            let quad_denom = ym1 - 2.0 * y0 + yp1;
+            if quad_denom.abs() > 1e-6 {
+                (0.5 * (ym1 - yp1) / quad_denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            }
         };
 
-        let mut degree = ((max_idx as f32) + delta) / (ORIENT_SCALE as f32);
-        if degree < 0.0 {
-            degree += 360.0;
-        } else if degree >= 360.0 {
-            degree -= 360.0;
-        }
+        let degree = crate::math_loc::wrap_angle_deg_360(
+            ((max_idx as f32) + delta) / (ORIENT_SCALE as f32),
+        );
 
         let mean_smoothed = smoothed.iter().sum::<f32>() / (SCALED_LENGTH as f32);
         let dominance = if max_val > 0.06 {
@@ -988,75 +1008,533 @@ pub(crate) fn compute_camera_gia_fallback(minimap_bgr: &Mat) -> Result<f32, CvEr
     imgproc::scharr(&rot, &mut scharr, CV_32F, 1, 0, 1.0, 0.0, BORDER_CONSTANT)?;
     let arr = scharr.data_typed::<f32>()?;
 
-    let mut left = [0i32; 360];
-    let mut right = [0i32; 360];
-    for idx in find_peaks(arr, false) {
-        left[idx % 360] += 1;
-    }
-    for idx in find_peaks(arr, true) {
-        right[idx % 360] += 1;
-    }
-
-    let mut left2 = [0i32; 360];
-    let mut right2 = [0i32; 360];
-    for i in 0..360 {
-        left2[i] = (left[i] - right[i]).max(0);
-        right2[i] = (right[i] - left[i]).max(0);
-    }
-
-    let mut sum = [0i32; 360];
-    for shift in -2i32..=2 {
-        let w = 3 - shift.abs();
-        for i in 0..360 {
-            let ri = ((i as i32 - (-90 + shift)).rem_euclid(360)) as usize;
-            sum[i] += left2[i] * right2[ri] * w / 3;
-        }
-    }
-
     let mut result = [0i32; 360];
-    for shift in -2i32..=2 {
-        let w = 3 - shift.abs();
-        for (i, result_i) in result.iter_mut().enumerate() {
-            let si = ((i as i32 - shift).rem_euclid(360)) as usize;
-            *result_i += sum[si] * w / 3;
+    let run_peak_match = |thresh: f32, out: &mut [i32; 360]| {
+        out.fill(0);
+        let mut left = [0i32; 360];
+        let mut right = [0i32; 360];
+        for idx in find_peaks(arr, false, thresh) {
+            left[idx % 360] += 1;
         }
-    }
+        for idx in find_peaks(arr, true, thresh) {
+            right[idx % 360] += 1;
+        }
 
-    let max_index = result
+        let mut left2 = [0i32; 360];
+        let mut right2 = [0i32; 360];
+        for i in 0..360 {
+            left2[i] = (left[i] - right[i]).max(0);
+            right2[i] = (right[i] - left[i]).max(0);
+        }
+
+        let mut sum = [0i32; 360];
+        for shift in -2i32..=2 {
+            let w = 3 - shift.abs();
+            for i in 0..360 {
+                let ri = ((i as i32 - (-90 + shift)).rem_euclid(360)) as usize;
+                sum[i] += left2[i] * right2[ri] * w / 3;
+            }
+        }
+
+        for shift in -2i32..=2 {
+            let w = 3 - shift.abs();
+            for (i, result_i) in out.iter_mut().enumerate() {
+                let si = ((i as i32 - shift).rem_euclid(360)) as usize;
+                *result_i += sum[si] * w / 3;
+            }
+        }
+    };
+
+    run_peak_match(100.0, &mut result);
+    let mut max_index = result
         .iter()
         .enumerate()
         .max_by_key(|&(_, &v)| v)
         .map(|(i, _)| i)
         .unwrap_or(0);
-    let mut angle = (max_index + 45) as f32;
-    if angle > 360.0 {
-        angle -= 360.0;
+    if result[max_index] < 24 {
+        run_peak_match(35.0, &mut result);
+        max_index = result
+            .iter()
+            .enumerate()
+            .max_by_key(|&(_, &v)| v)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
     }
+
+    let ym1 = result[(max_index + 359) % 360] as f32;
+    let y0 = result[max_index] as f32;
+    let yp1 = result[(max_index + 1) % 360] as f32;
+    let denom = ym1 - 2.0 * y0 + yp1;
+    let delta = if denom.abs() > 1e-3 && y0 > 0.0 {
+        (0.5 * (ym1 - yp1) / denom).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    let angle = crate::math_loc::wrap_angle_deg_360((max_index as f32) + delta + 45.0);
     Ok(angle)
 }
 
-fn find_peaks(arr: &[f32], negate: bool) -> Vec<usize> {
+fn find_peaks(arr: &[f32], negate: bool, min_thresh: f32) -> Vec<usize> {
     let mut peaks = Vec::new();
     for i in 1..arr.len().saturating_sub(1) {
         let prev = if negate { -arr[i - 1] } else { arr[i - 1] };
         let cur = if negate { -arr[i] } else { arr[i] };
         let next = if negate { -arr[i + 1] } else { arr[i + 1] };
-        if cur > prev && cur > next && cur > 100.0 {
+        if cur > prev && cur > next && cur > min_thresh {
             peaks.push(i);
         }
     }
     peaks
 }
 
-/// 零拷贝视图入口：计算小地图角色三角箭头朝向（度）。
+/// 零拷贝视图入口：计算小地图角色三角箭头朝向（整数度，与 `compute_character_orientation_f32_view` 同一纯 Rust 算法）。
 pub fn compute_character_orientation_view(
     minimap: crate::ImageView<'_>,
 ) -> Result<Option<i32>, CvError> {
-    crate::with_mat_view(minimap, compute_character_orientation)
+    Ok(compute_character_orientation_f32_view(minimap)?.map(|deg| {
+        let rounded = deg.round() as i32;
+        if rounded <= -180 { 180 } else { rounded }
+    }))
+}
+
+/// 零拷贝视图入口：计算小地图角色三角箭头亚度朝向（`(-180.0, 180.0]`）。
+///
+/// 采用纯 Rust `48×48` 中心 ROI 蓝箭头顶点求解器（无需 OpenCV `split` / `find_contours` / `approx_poly_dp` / `cvt_color`）：
+/// 1. 扫描中心 `48×48` 区域收集蓝色前景像素（`B >= 240 && R <= 18 && G >= 140`），要求有效像素数在 `8..=900`；
+/// 2. 计算质心与径向顶四分位像素（`r >= 0.72 * r_max`），结合 72-bin 径向局部峰值与等腰/暗边凹口检验，
+///    确保钝角/宽底三角形与原神内凹箭头在任意旋转角下均不会发生 `±90°` 或 `180°` 翻转；
+/// 3. 对选定顶点扇区内的顶四分位像素做径向加权矢量平均，输出高精度 `atan2(dy, dx)`。
+pub fn compute_character_orientation_f32_view(
+    minimap: crate::ImageView<'_>,
+) -> Result<Option<f32>, CvError> {
+    minimap
+        .validate()
+        .map_err(|e| CvError::InvalidImage(e.to_string()))?;
+    let bpp = match minimap.format {
+        crate::ImageFormat::Bgr24 => 3usize,
+        crate::ImageFormat::Bgra32 => 4usize,
+        crate::ImageFormat::Gray8 => {
+            return Err(CvError::InvalidImage(
+                "角色朝向识别需要 Bgr24 或 Bgra32 图像".into(),
+            ));
+        }
+    };
+    if minimap.width < 16 || minimap.height < 16 {
+        return Ok(None);
+    }
+
+    let w = minimap.width as i32;
+    let h = minimap.height as i32;
+    let cx_roi = w / 2;
+    let cy_roi = h / 2;
+    let x0 = (cx_roi - 24).max(0) as usize;
+    let y0 = (cy_roi - 24).max(0) as usize;
+    let x1 = (cx_roi + 24).min(w) as usize;
+    let y1 = (cy_roi + 24).min(h) as usize;
+    let stride = minimap.stride;
+    let data = minimap.data;
+
+    let mut fg_pts: Vec<(f32, f32)> = Vec::with_capacity(256);
+    let mut sum_x = 0.0f32;
+    let mut sum_y = 0.0f32;
+    for y in y0..y1 {
+        let row = &data[y * stride..];
+        for x in x0..x1 {
+            let off = x * bpp;
+            let b = row[off];
+            let g = row[off + 1];
+            let r = row[off + 2];
+            if b >= 240 && r <= 18 && g >= 140 {
+                let fx = x as f32;
+                let fy = y as f32;
+                fg_pts.push((fx, fy));
+                sum_x += fx;
+                sum_y += fy;
+            }
+        }
+    }
+
+    if fg_pts.len() < 8 || fg_pts.len() > 900 {
+        return Ok(None);
+    }
+
+    let n_f = fg_pts.len() as f32;
+    let cx = sum_x / n_f;
+    let cy = sum_y / n_f;
+
+    let mut radial_pts: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(fg_pts.len());
+    let mut r_max = 0.0f32;
+    let mut bin_max_r = [0.0f32; 72];
+    let mut bin_sum_x = [0.0f32; 72];
+    let mut bin_sum_y = [0.0f32; 72];
+    let mut bin_cnt = [0u32; 72];
+
+    for &(px, py) in &fg_pts {
+        let dx = px - cx;
+        let dy = py - cy;
+        let r = dx.hypot(dy);
+        if r > r_max {
+            r_max = r;
+        }
+        let ang = dy.atan2(dx);
+        let bin = ((ang.rem_euclid(std::f32::consts::TAU) * (72.0 / std::f32::consts::TAU))
+            as usize)
+            % 72;
+        if r > bin_max_r[bin] {
+            bin_max_r[bin] = r;
+        }
+        bin_sum_x[bin] += dx * r;
+        bin_sum_y[bin] += dy * r;
+        bin_cnt[bin] += 1;
+        radial_pts.push((dx, dy, r, ang));
+    }
+
+    if !r_max.is_finite() || r_max < 2.0 {
+        return Ok(None);
+    }
+
+    // 1. 提取径向顶四分位像素（r >= 0.72 * r_max）并按环状角度聚类
+    let r_thresh = 0.72 * r_max;
+    let mut top_pts: Vec<(f32, f32, f32, f32)> = radial_pts
+        .iter()
+        .copied()
+        .filter(|&(_, _, r, _)| r >= r_thresh)
+        .collect();
+    top_pts.sort_by(|a, b| a.3.total_cmp(&b.3));
+
+    const CLUSTER_GAP_RAD: f32 = 0.488_692_2; // 28°
+    let mut clusters: Vec<Vec<(f32, f32, f32, f32)>> = Vec::new();
+    for pt in &top_pts {
+        if let Some(last_cluster) = clusters.last_mut()
+            && let Some(prev) = last_cluster.last()
+            && (pt.3 - prev.3) <= CLUSTER_GAP_RAD
+        {
+            last_cluster.push(*pt);
+        } else {
+            clusters.push(vec![*pt]);
+        }
+    }
+    if clusters.len() >= 2 {
+        let first_ang = clusters[0][0].3;
+        let last_ang = clusters.last().unwrap().last().unwrap().3;
+        if (first_ang + std::f32::consts::TAU) - last_ang <= CLUSTER_GAP_RAD {
+            let tail = clusters.pop().unwrap();
+            clusters[0].extend(tail);
+        }
+    }
+
+    // 2. 提取 72-bin 径向峰值（±25° 非极大抑制）以检测宽底/钝角或对称双底翼
+    let mut bin_peaks: Vec<(usize, f32)> = Vec::new();
+    for b in 0..72 {
+        let r = bin_max_r[b];
+        if r < 0.25 * r_max {
+            continue;
+        }
+        let mut is_local_max = true;
+        for d in -4isize..=4isize {
+            if d == 0 {
+                continue;
+            }
+            let nb = (b as isize + d).rem_euclid(72) as usize;
+            if bin_max_r[nb] > r || (bin_max_r[nb] == r && nb < b) {
+                is_local_max = false;
+                break;
+            }
+        }
+        if is_local_max {
+            bin_peaks.push((b, r));
+        }
+    }
+    bin_peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    // 检查是否存在单簇快路径：顶四分位仅 1 个紧凑角簇，且不存在其它 >= 0.72 * r_max 的远角峰
+    let single_sharp_cluster = if clusters.len() == 1 && !clusters[0].is_empty() {
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        for &(dx, dy, r, _) in &clusters[0] {
+            sx += dx * r;
+            sy += dy * r;
+        }
+        let norm = sx.hypot(sy);
+        if norm > 1e-4 {
+            let ux = sx / norm;
+            let uy = sy / norm;
+            // 验证簇内角展紧凑（所有像素与簇中心夹角 <= 40°），且没有未进入顶四分位的另一高半径底角（> 0.68 * r_max 且 > 65° 偏离）
+            let compact = clusters[0].iter().all(|&(dx, dy, r, _)| {
+                r > 1e-3 && (dx * ux + dy * uy) / r >= 0.766 // cos(40°)
+            });
+            let has_rival_base_corner = radial_pts.iter().any(|&(dx, dy, r, _)| {
+                r >= 0.68 * r_max && (dx * ux + dy * uy) / r < 0.422 // > 65°
+            });
+            if compact && !has_rival_base_corner {
+                Some((ux, uy))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let apex_dir = if let Some(dir) = single_sharp_cluster {
+        dir
+    } else {
+        // 多簇或宽底/钝角情形：收集最多 3 个主径向峰值顶点（补充对称反转方向以防钝角顶点过短未成bin峰）
+        let mut peaks: Vec<(f32, f32, f32)> = Vec::with_capacity(4);
+        for &(b, r) in &bin_peaks {
+            let mut sx = 0.0f32;
+            let mut sy = 0.0f32;
+            for d in -2isize..=2isize {
+                let nb = (b as isize + d).rem_euclid(72) as usize;
+                sx += bin_sum_x[nb];
+                sy += bin_sum_y[nb];
+            }
+            let len = sx.hypot(sy);
+            let (ux, uy) = if len > 1e-4 {
+                (sx / len, sy / len)
+            } else {
+                let ang = (b as f32 + 0.5) * (std::f32::consts::TAU / 72.0);
+                (ang.cos(), ang.sin())
+            };
+            // 确保与已有峰值间隔 > 40°
+            if peaks
+                .iter()
+                .all(|&(px, py, _)| px * ux + py * uy < 0.766)
+            {
+                peaks.push((ux, uy, r));
+                if peaks.len() >= 3 {
+                    break;
+                }
+            }
+        }
+
+        // 若仅检测到 2 个高半径峰值（典型钝角宽底三角的两底角），显式补入其中点的反向候选方向
+        if peaks.len() == 2 {
+            let mx = -(peaks[0].0 + peaks[1].0);
+            let my = -(peaks[0].1 + peaks[1].1);
+            let mlen = mx.hypot(my);
+            if mlen > 1e-4 {
+                let ux = mx / mlen;
+                let uy = my / mlen;
+                let r_est = radial_pts
+                    .iter()
+                    .filter(|&&(dx, dy, r, _)| r > 1e-3 && (dx * ux + dy * uy) / r >= 0.766)
+                    .map(|&(_, _, r, _)| r)
+                    .fold(0.0f32, f32::max);
+                if r_est > 1.0 {
+                    peaks.push((ux, uy, r_est));
+                }
+            }
+        }
+
+        if peaks.len() < 2 {
+            if let Some(&(ux, uy, _)) = peaks.first() {
+                (ux, uy)
+            } else {
+                return Ok(None);
+            }
+        } else if peaks.len() == 2 {
+            let (ux0, uy0, r0) = peaks[0];
+            let (ux1, uy1, r1) = peaks[1];
+            if r0 >= r1 { (ux0, uy0) } else { (ux1, uy1) }
+        } else {
+            // 3 顶点假设打分：对每个候选顶点 k，其余两顶点 {a, b} 作为底边两端
+            let is_blue_fg = |ix: i32, iy: i32| -> bool {
+                if ix < x0 as i32 || ix >= x1 as i32 || iy < y0 as i32 || iy >= y1 as i32 {
+                    return false;
+                }
+                let off = (iy as usize) * stride + (ix as usize) * bpp;
+                let b = data[off];
+                let g = data[off + 1];
+                let r = data[off + 2];
+                b >= 240 && r <= 18 && g >= 140
+            };
+            let is_dark_border = |ix: i32, iy: i32| -> bool {
+                if ix < x0 as i32 || ix >= x1 as i32 || iy < y0 as i32 || iy >= y1 as i32 {
+                    return false;
+                }
+                let off = (iy as usize) * stride + (ix as usize) * bpp;
+                data[off].max(data[off + 1]).max(data[off + 2]) < 120
+            };
+
+            let mut best_score = f32::NEG_INFINITY;
+            let mut best_dir = (peaks[0].0, peaks[0].1);
+
+            for k in 0..3 {
+                let (ux, uy, rk) = peaks[k];
+                let (ax, ay, ra) = peaks[(k + 1) % 3];
+                let (bx, by, rb) = peaks[(k + 2) % 3];
+
+                // 1) 底边双翼对称性与反向一致性（钝角/锐角等腰三角核心判据）
+                let rad_sim = 1.0 - (ra - rb).abs() / (ra + rb + 1e-3);
+                let mx = -(ax + bx);
+                let my = -(ay + by);
+                let mlen = mx.hypot(my);
+                let opp_align = if mlen > 1e-4 {
+                    ((mx * ux + my * uy) / mlen).max(0.0)
+                } else {
+                    0.0
+                };
+                let sym_score = rad_sim * opp_align;
+
+                // 2) 前向收缩度与质心 2:1 延展比（顶点端窄且远于底边垂距）
+                let mut fwd_max = 0.0f32;
+                let mut back_max = 0.0f32;
+                let mut fwd_perp_sum = 0.0f32;
+                let mut fwd_cnt = 0.0f32;
+                let mut back_perp_sum = 0.0f32;
+                let mut back_cnt = 0.0f32;
+                for &(dx, dy, _, _) in &radial_pts {
+                    let proj = dx * ux + dy * uy;
+                    let perp = (-dx * uy + dy * ux).abs();
+                    if proj >= 0.0 {
+                        if proj > fwd_max {
+                            fwd_max = proj;
+                        }
+                        fwd_perp_sum += perp;
+                        fwd_cnt += 1.0;
+                    } else {
+                        if -proj > back_max {
+                            back_max = -proj;
+                        }
+                        back_perp_sum += perp;
+                        back_cnt += 1.0;
+                    }
+                }
+                let mean_fwd_perp = fwd_perp_sum / fwd_cnt.max(1.0);
+                let mean_back_perp = back_perp_sum / back_cnt.max(1.0);
+                let taper_ratio = (mean_back_perp / mean_fwd_perp.max(0.5)).clamp(0.0, 3.0);
+                let extent_ratio = (fwd_max / back_max.max(0.5)).clamp(0.0, 3.0);
+
+                // 3) 暗边/凹口检验（原神箭头底边中点位于内凹暗边处，朝向顶点连线先经暗像素再入蓝区）
+                let mid_x = cx + 0.5 * (ax * ra + bx * rb);
+                let mid_y = cy + 0.5 * (ay * ra + by * rb);
+                let tip_x = cx + ux * rk;
+                let tip_y = cy + uy * rk;
+                let steps = ((tip_x - mid_x).abs().max((tip_y - mid_y).abs()).ceil() as i32).max(1);
+                let mut notch_dark = 0i32;
+                for s in 0..=steps {
+                    let t = s as f32 / steps as f32;
+                    let ix = (mid_x + (tip_x - mid_x) * t).round() as i32;
+                    let iy = (mid_y + (tip_y - mid_y) * t).round() as i32;
+                    if is_blue_fg(ix, iy) {
+                        break;
+                    }
+                    notch_dark += if is_dark_border(ix, iy) { 2 } else { 1 };
+                }
+
+                // 4) 锐角尖峰微偏置（当 sym_score 相近时优先尖锐长顶点）
+                let r_bonus = (rk / r_max).clamp(0.0, 1.0);
+
+                let score = 3.0 * sym_score
+                    + 0.75 * taper_ratio
+                    + 0.65 * extent_ratio
+                    + 0.35 * (notch_dark as f32).min(8.0)
+                    + 0.45 * r_bonus;
+                if score > best_score {
+                    best_score = score;
+                    // 若为宽底钝角三角（两底角显著长于顶点），底边弦的法向比钝角顶弧更精准
+                    if rk < 0.85 * ra.min(rb) && rad_sim > 0.72 {
+                        let ex = bx * rb - ax * ra;
+                        let ey = by * rb - ay * ra;
+                        let (mut nx, mut ny) = (-ey, ex);
+                        if nx * ux + ny * uy < 0.0 {
+                            nx = -nx;
+                            ny = -ny;
+                        }
+                        let nlen = nx.hypot(ny);
+                        if nlen > 1e-4 {
+                            best_dir = (nx / nlen, ny / nlen);
+                        } else {
+                            best_dir = (ux, uy);
+                        }
+                    } else {
+                        best_dir = (ux, uy);
+                    }
+                }
+            }
+            best_dir
+        }
+    };
+
+    // 3. 若来自单簇尖锐顶点，在 ±24° 锥形扇区内取顶四分位像素做径向加权矢量平均；
+    //    若来自钝角底边法向（单簇之外分支且无窄尖峰），直接使用高精度法向向量。
+    let (vx, vy) = if single_sharp_cluster.is_some() {
+        let mut sector_r_max = 0.0f32;
+        for &(dx, dy, r, _) in &radial_pts {
+            if r > 1e-3 && (dx * apex_dir.0 + dy * apex_dir.1) / r >= 0.9135 {
+                if r > sector_r_max {
+                    sector_r_max = r;
+                }
+            }
+        }
+        let sector_r_min = (0.72 * sector_r_max).max(0.5);
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        for &(dx, dy, r, _) in &radial_pts {
+            if r >= sector_r_min && (dx * apex_dir.0 + dy * apex_dir.1) / r >= 0.9135 {
+                sx += dx * r;
+                sy += dy * r;
+            }
+        }
+        if sx.hypot(sy) < 1e-4 {
+            apex_dir
+        } else {
+            (sx, sy)
+        }
+    } else {
+        apex_dir
+    };
+    let deg = crate::math_loc::wrap_angle_deg_signed(vy.atan2(vx).to_degrees());
+    Ok(Some(deg))
+}
+
+/// 基线版零拷贝视图入口（保留原始 OpenCV `split + find_contours + approx_poly_dp + BGR2HSV` 实现用于基准对比）。
+pub fn compute_character_orientation_baseline_view(
+    minimap: crate::ImageView<'_>,
+) -> Result<Option<i32>, CvError> {
+    crate::with_mat_view(minimap, compute_character_orientation_baseline)
+}
+
+#[allow(dead_code)]
+pub(crate) fn compute_character_orientation(minimap_bgr: &Mat) -> Result<Option<i32>, CvError> {
+    if minimap_bgr.empty() || minimap_bgr.depth() != core::CV_8U {
+        return Err(CvError::InvalidImage("角色朝向输入图像无效".into()));
+    }
+    let ch = minimap_bgr.channels();
+    let format = match ch {
+        3 => crate::ImageFormat::Bgr24,
+        4 => crate::ImageFormat::Bgra32,
+        _ => {
+            return Err(CvError::InvalidImage(format!(
+                "角色朝向识别需要 3/4 通道图像，实际 {ch}"
+            )));
+        }
+    };
+    let rows = minimap_bgr.rows() as usize;
+    let cols = minimap_bgr.cols() as usize;
+    let stride = minimap_bgr.mat_step()[0];
+    let row_bytes = cols * (ch as usize);
+    if rows == 0 || cols == 0 || stride < row_bytes {
+        return Ok(None);
+    }
+    let ptr = minimap_bgr.data();
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    let data = unsafe { std::slice::from_raw_parts(ptr, (rows - 1) * stride + row_bytes) };
+    let view = crate::ImageView::try_new(data, cols as u32, rows as u32, stride, format)
+        .map_err(|e| CvError::InvalidImage(e.to_string()))?;
+    compute_character_orientation_view(view)
 }
 
 /// Computes player character triangle arrow direction in degrees (mirroring `CharacterOrientation.cs`).
-pub(crate) fn compute_character_orientation(minimap_bgr: &Mat) -> Result<Option<i32>, CvError> {
+pub(crate) fn compute_character_orientation_baseline(
+    minimap_bgr: &Mat,
+) -> Result<Option<i32>, CvError> {
     let mut ch = Vector::<Mat>::new();
     core::split(minimap_bgr, &mut ch)?;
     let b = ch.get(0)?;
@@ -1161,6 +1639,7 @@ fn count_dark_pixels_on_line(thresh_u8: &Mat, p0: Point, p1: Point) -> Result<i3
 pub struct MiniMapPreprocessor {
     mask_calc: MaskCalculator,
     co_calc: CameraOrientationCalculator,
+    co_scratch: CameraOrientationScratch,
 }
 
 impl MiniMapPreprocessor {
@@ -1168,6 +1647,7 @@ impl MiniMapPreprocessor {
         Ok(Self {
             mask_calc: MaskCalculator::new()?,
             co_calc: CameraOrientationCalculator::new()?,
+            co_scratch: CameraOrientationScratch::default(),
         })
     }
 
@@ -1176,7 +1656,7 @@ impl MiniMapPreprocessor {
         minimap_bgr: &Mat,
     ) -> Result<(f32, f32), CvError> {
         self.mask_calc
-            .process1_and_predict(minimap_bgr, &self.co_calc)
+            .process1_and_predict(minimap_bgr, &self.co_calc, &mut self.co_scratch)
     }
 
     /// 零拷贝视图入口：计算小地图镜头朝向及置信度。
@@ -1222,7 +1702,9 @@ impl MiniMapPreprocessor {
         angle_prior: Option<f32>,
     ) -> Result<(Mat, Mat, f32, f32, bool), CvError> {
         let (src, mask) = self.mask_calc.process1(minimap_bgr)?;
-        let (raw_angle, conf) = self.co_calc.predict_rotation(&src, &mask)?;
+        let (raw_angle, conf) =
+            self.co_calc
+                .predict_rotation_with_scratch(&src, &mask, &mut self.co_scratch)?;
         let (effective_angle, used_prior) = if let Some(prior) = angle_prior
             && conf < 0.25
         {
@@ -1280,5 +1762,211 @@ mod tests {
         let (angle, conf) = calc.predict_rotation(&src_roi, &mask_roi).unwrap();
         assert!(angle.is_finite());
         assert!(conf.is_finite());
+    }
+
+    fn draw_synthetic_arrow_bgr(
+        size: usize,
+        angle_deg: f32,
+        base_half: f32,
+        tip_len: f32,
+        base_back: f32,
+        notch_depth: f32,
+        dark_border: bool,
+    ) -> Vec<u8> {
+        let mut buf = vec![90u8; size * size * 3];
+        let cx = size as f32 * 0.5;
+        let cy = size as f32 * 0.5;
+        let rad = angle_deg.to_radians();
+        let (sin_a, cos_a) = rad.sin_cos();
+
+        for y in 0..size {
+            for x in 0..size {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                // 转换到箭头局部坐标系：u 沿朝向，v 垂直朝向
+                let u = cos_a * dx + sin_a * dy;
+                let v = (-sin_a * dx + cos_a * dy).abs();
+
+                let in_outer = if u >= -base_back && u <= tip_len {
+                    let frac = (tip_len - u) / (tip_len + base_back);
+                    let half_w = base_half * frac;
+                    let notch_u = -base_back + notch_depth * (1.0 - (v / base_half.max(1.0)).min(1.0));
+                    v <= half_w && u >= notch_u
+                } else {
+                    false
+                };
+
+                let off = (y * size + x) * 3;
+                if in_outer {
+                    buf[off] = 255;
+                    buf[off + 1] = 225;
+                    buf[off + 2] = 4;
+                } else if dark_border {
+                    // 轮廓外 1.5px 暗边
+                    let near = if u >= -base_back - 1.5 && u <= tip_len + 1.5 {
+                        let frac = ((tip_len + 1.5) - u) / (tip_len + base_back + 3.0);
+                        let half_w = (base_half + 1.5) * frac;
+                        let notch_u =
+                            -base_back - 1.5 + notch_depth * (1.0 - (v / (base_half + 1.5)).min(1.0));
+                        v <= half_w && u >= notch_u
+                    } else {
+                        false
+                    };
+                    if near {
+                        buf[off] = 15;
+                        buf[off + 1] = 18;
+                        buf[off + 2] = 20;
+                    }
+                }
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn character_orientation_f32_handles_acute_obtuse_and_chevron_arrows() {
+        let test_angles = [-165.0f32, -90.0, -37.5, 0.0, 28.4, 90.0, 142.3, 180.0];
+        for &gt_deg in &test_angles {
+            // 1. 锐角原神带暗边内凹箭头
+            let chevron = draw_synthetic_arrow_bgr(156, gt_deg, 8.0, 14.0, 6.0, 4.0, true);
+            let view1 = crate::ImageView::try_new(
+                &chevron,
+                156,
+                156,
+                156 * 3,
+                crate::ImageFormat::Bgr24,
+            )
+            .unwrap();
+            let est1 = compute_character_orientation_f32_view(view1)
+                .unwrap()
+                .expect("expected chevron orientation");
+            let err1 = crate::math_loc::shortest_angle_diff_deg(est1, gt_deg).abs();
+            assert!(
+                err1 < 3.5,
+                "chevron gt={gt_deg} est={est1} err={err1}"
+            );
+
+            // 2. 宽底钝角三角形（base=32, height=11, 顶角 > 110°，无凹口）绝不翻转 ±90°/180°
+            let obtuse = draw_synthetic_arrow_bgr(156, gt_deg, 16.0, 7.5, 3.5, 0.0, true);
+            let view2 = crate::ImageView::try_new(
+                &obtuse,
+                156,
+                156,
+                156 * 3,
+                crate::ImageFormat::Bgr24,
+            )
+            .unwrap();
+            let est2 = compute_character_orientation_f32_view(view2)
+                .unwrap()
+                .expect("expected obtuse orientation");
+            let err2 = crate::math_loc::shortest_angle_diff_deg(est2, gt_deg).abs();
+            assert!(
+                err2 < 4.5,
+                "obtuse gt={gt_deg} est={est2} err={err2}"
+            );
+        }
+
+        // 退化空图与全蓝图（> 900 px）返回 Ok(None)
+        let solid_blue = vec![255u8; 64 * 64 * 3];
+        let mut solid_bgr = solid_blue.clone();
+        for px in solid_bgr.chunks_exact_mut(3) {
+            px[0] = 255;
+            px[1] = 200;
+            px[2] = 0;
+        }
+        let view_big =
+            crate::ImageView::try_new(&solid_bgr, 64, 64, 64 * 3, crate::ImageFormat::Bgr24)
+                .unwrap();
+        assert!(compute_character_orientation_f32_view(view_big).unwrap().is_none());
+
+        let blank = vec![100u8; 64 * 64 * 3];
+        let view_blank =
+            crate::ImageView::try_new(&blank, 64, 64, 64 * 3, crate::ImageFormat::Bgr24)
+                .unwrap();
+        assert!(compute_character_orientation_f32_view(view_blank).unwrap().is_none());
+    }
+
+    #[test]
+    fn camera_orientation_handles_bright_snow_and_high_contrast_texture() {
+        let mut preproc = MiniMapPreprocessor::new().unwrap();
+        let mut errs = Vec::with_capacity(48);
+        for i in 0..48usize {
+            let gt_cam = ((i as f32) * 7.5 + 5.0).rem_euclid(360.0);
+            let bg_luma = if i % 4 == 0 { 205u8 } else { 88u8 };
+            let mut buf = vec![0u8; 156 * 156 * 3];
+            for y in 0..156usize {
+                for x in 0..156usize {
+                    let tex = (((x * 13 + y * 29 + i * 7) % 37) as i32 - 18) as f32;
+                    let base = (bg_luma as f32 + tex).clamp(20.0, 230.0);
+                    let dx = x as f32 - 78.0;
+                    let dy = y as f32 - 78.0;
+                    let r = dx.hypot(dy);
+                    let ang = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+                    let diff = ((ang - gt_cam + 540.0).rem_euclid(360.0) - 180.0).abs();
+                    let a2 = if diff <= 45.5 {
+                        ((137.0 + 1.43 * r).min(255.0)) / 255.0
+                    } else {
+                        1.0
+                    };
+                    let v = (base * a2 + 255.0 * (1.0 - a2)).clamp(0.0, 255.0) as u8;
+                    let p = (y * 156 + x) * 3;
+                    buf[p] = v;
+                    buf[p + 1] = v;
+                    buf[p + 2] = v;
+                }
+            }
+            let obtuse = i % 3 == 2;
+            let gt_char = ((i as f32) * 7.5 - 175.0).clamp(-178.0, 178.0);
+            let crad = gt_char.to_radians();
+            let (sin_a, cos_a) = crad.sin_cos();
+            let (base_half, tip_len, base_back, notch_depth) = if obtuse {
+                (15.5f32, 7.5f32, 3.5f32, 0.0f32)
+            } else {
+                (8.0f32, 14.0f32, 6.0f32, 4.0f32)
+            };
+            for y in 56..101usize {
+                for x in 56..101usize {
+                    let dx = x as f32 - 78.0;
+                    let dy = y as f32 - 78.0;
+                    let u = cos_a * dx + sin_a * dy;
+                    let v = (-sin_a * dx + cos_a * dy).abs();
+                    let in_arrow = if u >= -base_back && u <= tip_len {
+                        let frac = (tip_len - u) / (tip_len + base_back);
+                        let hw = base_half * frac;
+                        let notch_u = -base_back + notch_depth * (1.0 - (v / base_half.max(1.0)).min(1.0));
+                        v <= hw && u >= notch_u
+                    } else {
+                        false
+                    };
+                    let off = (y * 156 + x) * 3;
+                    if in_arrow {
+                        buf[off] = 255;
+                        buf[off + 1] = 225;
+                        buf[off + 2] = 4;
+                    } else {
+                        let near = if u >= -base_back - 1.5 && u <= tip_len + 1.5 {
+                            let frac = ((tip_len + 1.5) - u) / (tip_len + base_back + 3.0);
+                            let hw = (base_half + 1.5) * frac;
+                            let notch_u = -base_back - 1.5 + notch_depth * (1.0 - (v / (base_half + 1.5)).min(1.0));
+                            v <= hw && u >= notch_u
+                        } else {
+                            false
+                        };
+                        if near {
+                            buf[off] = 16;
+                            buf[off + 1] = 18;
+                            buf[off + 2] = 22;
+                        }
+                    }
+                }
+            }
+            let view = crate::ImageView::try_new(&buf, 156, 156, 156 * 3, crate::ImageFormat::Bgr24)
+                .unwrap();
+            let (est, _) = preproc.compute_camera_orientation_view(view).unwrap();
+            let err = crate::math_loc::shortest_angle_diff_deg(est, gt_cam).abs();
+            errs.push(err as f64);
+        }
+        let mae = errs.iter().sum::<f64>() / (errs.len() as f64);
+        assert!(mae < 1.5, "camera_orientation snow/texture MAE={mae:.3}");
     }
 }
