@@ -53,7 +53,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, GetSystemMetrics, KillTimer, MB_ICONINFORMATION, MB_OK, MSG,
     MessageBoxW, PM_REMOVE, PeekMessageW, PostThreadMessageW, SM_REMOTESESSION, SetTimer,
-    TranslateMessage, WM_QUIT, WM_TIMER,
+    TranslateMessage, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_QUIT, WM_TIMER,
 };
 use windows::core::{PCWSTR, w};
 
@@ -528,10 +528,14 @@ fn main() {
                 }
             };
 
+            let mut hud_cache = MaskHudCache::default();
             let mut msg = MSG::default();
             let mut quit_loop = false;
             while !quit_loop && unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
                 let mut batch_msg = msg;
+                let mut need_overlay_sync = false;
+                let mut need_dpi_refresh = false;
+                let mut need_tooltip_update = false;
                 loop {
                     match batch_msg.message {
                         WM_QUIT => {
@@ -547,14 +551,20 @@ fn main() {
                         WM_APP_EMERGENCY_STOP => {
                             let _ = dispatcher_bg.try_send(CoreCommand::EmergencyStop);
                         }
-                        crate::mask_overlay::WM_MASK_REPAINT | WM_TIMER => {
-                            if let Some(overlay) = mask_overlay.as_mut() {
-                                sync_mask_overlay(overlay, &mut overlay_reader);
-                                overlay.render_if_needed();
+                        crate::mask_overlay::WM_MASK_REPAINT => {
+                            need_overlay_sync = true;
+                        }
+                        WM_TIMER => {
+                            need_overlay_sync = true;
+                            if batch_msg.hwnd == tray.hwnd
+                                && batch_msg.wParam.0 == OVERLAY_SYNC_TIMER_ID
+                            {
+                                need_tooltip_update = true;
                             }
-                            if batch_msg.message == WM_TIMER {
-                                tray.update_tooltip();
-                            }
+                        }
+                        WM_DPICHANGED | WM_DISPLAYCHANGE => {
+                            need_overlay_sync = true;
+                            need_dpi_refresh = true;
                         }
                         _ => {}
                     }
@@ -573,8 +583,15 @@ fn main() {
                     break;
                 }
 
-                if let Some(overlay) = mask_overlay.as_mut() {
-                    sync_mask_overlay(overlay, &mut overlay_reader);
+                if need_tooltip_update {
+                    tray.update_tooltip();
+                }
+
+                if need_overlay_sync && let Some(overlay) = mask_overlay.as_mut() {
+                    if need_dpi_refresh {
+                        overlay.refresh_dpi_if_changed();
+                    }
+                    sync_mask_overlay(overlay, &mut overlay_reader, &mut hud_cache);
                     overlay.render_if_needed();
                 }
             }
@@ -633,9 +650,63 @@ fn main() {
     core_handle.join();
 }
 
+const MASK_HUD_MAX_LOGS: usize = 5;
+
+/// `sync_mask_overlay` 的轻量 HUD 脏检查缓存：
+/// 持有上一次同步的 `Arc<UiSnapshot>`（避免释放复用导致的指针 ABA 问题）、最新日志序号、
+/// 遮罩尺寸及捕获状态；输入未变化时跳过 `recent_non_debug_logs`、`build_mask_hud_shapes`
+/// 与 `MaskDrawingBoard::set`。
+#[derive(Default)]
+struct MaskHudCache {
+    last_snapshot: Option<Arc<UiSnapshot>>,
+    last_log_seq: Option<u64>,
+    last_size: (u32, u32),
+    last_capturing: bool,
+    last_idle_cleared_version: Option<u64>,
+}
+
+impl MaskHudCache {
+    fn is_hud_unchanged(
+        &self,
+        snap: &Arc<UiSnapshot>,
+        latest_log_seq: u64,
+        size: (u32, u32),
+        is_capturing: bool,
+    ) -> bool {
+        self.last_capturing == is_capturing
+            && self.last_size == size
+            && self.last_log_seq == Some(latest_log_seq)
+            && self
+                .last_snapshot
+                .as_ref()
+                .is_some_and(|prev| Arc::ptr_eq(prev, snap))
+    }
+
+    fn record_hud(&mut self, snap: Arc<UiSnapshot>, log_seq: u64, size: (u32, u32)) {
+        self.last_snapshot = Some(snap);
+        self.last_log_seq = Some(log_seq);
+        self.last_size = size;
+        self.last_capturing = true;
+        self.last_idle_cleared_version = None;
+    }
+
+    fn needs_idle_clear(&self, board_version: u64) -> bool {
+        self.last_capturing || self.last_idle_cleared_version != Some(board_version)
+    }
+
+    fn mark_idle_cleared(&mut self, board_version: u64) {
+        self.last_snapshot = None;
+        self.last_log_seq = None;
+        self.last_size = (0, 0);
+        self.last_capturing = false;
+        self.last_idle_cleared_version = Some(board_version);
+    }
+}
+
 fn sync_mask_overlay(
     overlay: &mut crate::mask_overlay::MaskOverlay,
     reader: &mut bgi_control::OverlayReader,
+    hud_cache: &mut MaskHudCache,
 ) {
     use bgi_mask::MaskSink as _;
 
@@ -651,11 +722,14 @@ fn sync_mask_overlay(
     let hud_group = bgi_mask::MaskGroup::feature("hud.overlay")
         .with_z_index(crate::overlay_features::Z_HUD_OVERLAY);
     if !is_capturing {
-        overlay.board().clear(&hud_group);
-        crate::overlay_features::clear_map_mask();
-        crate::overlay_features::clear_script_recognition_masks();
-        crate::overlay_features::js_mask_clear_all();
-        crate::combat_vision::clear_combat_vision_masks();
+        if hud_cache.needs_idle_clear(overlay.board().version()) {
+            overlay.board().clear(&hud_group);
+            crate::overlay_features::clear_map_mask();
+            crate::overlay_features::clear_script_recognition_masks();
+            crate::overlay_features::js_mask_clear_all();
+            crate::combat_vision::clear_combat_vision_masks();
+            hud_cache.mark_idle_cleared(overlay.board().version());
+        }
         return;
     }
 
@@ -663,9 +737,14 @@ fn sync_mask_overlay(
     if w < 64 || h < 64 {
         return;
     }
-    let logs = reader.recent_logs();
+    let latest_log_seq = reader.latest_log_seq();
+    if hud_cache.is_hud_unchanged(&snap, latest_log_seq, (w, h), is_capturing) {
+        return;
+    }
+    let (fetched_log_seq, logs) = reader.recent_non_debug_logs(MASK_HUD_MAX_LOGS);
     let shapes = build_mask_hud_shapes(&snap, &logs, w, h);
     overlay.board().set(hud_group, shapes);
+    hud_cache.record_hud(snap, fetched_log_seq, (w, h));
 }
 
 pub(crate) fn format_task_status_suffix(task_state: &bgi_control::TaskState) -> Option<String> {
@@ -1044,6 +1123,67 @@ mod mask_hud_tests {
             }
             other => panic!("expected log text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mask_hud_cache_dirty_check_tracks_snapshot_logs_size_and_capturing() {
+        let mut cache = MaskHudCache::default();
+        let snap1 = Arc::new(UiSnapshot::default());
+        let snap2 = Arc::new(UiSnapshot::default());
+
+        // 初始状态未缓存，需要重建与空闲清理
+        assert!(!cache.is_hud_unchanged(&snap1, 0, (1920, 1080), true));
+        assert!(cache.needs_idle_clear(0));
+
+        // 记录后：相同 Arc、相同 seq、相同尺寸、相同捕获态命中缓存
+        cache.record_hud(snap1.clone(), 42, (1920, 1080));
+        assert!(cache.is_hud_unchanged(&snap1, 42, (1920, 1080), true));
+
+        // 任一维度变化均失效
+        assert!(!cache.is_hud_unchanged(&snap2, 42, (1920, 1080), true));
+        assert!(!cache.is_hud_unchanged(&snap1, 43, (1920, 1080), true));
+        assert!(!cache.is_hud_unchanged(&snap1, 42, (1280, 720), true));
+        assert!(!cache.is_hud_unchanged(&snap1, 42, (1920, 1080), false));
+
+        // 捕获中切回空闲时必须触发一次清理；清理后同版本不再重复清理，版本变化后再次清理
+        assert!(cache.needs_idle_clear(7));
+        cache.mark_idle_cleared(7);
+        assert!(!cache.needs_idle_clear(7));
+        assert!(cache.needs_idle_clear(8));
+        assert!(!cache.is_hud_unchanged(&snap1, 42, (1920, 1080), true));
+    }
+
+    #[test]
+    fn build_mask_hud_shapes_uses_overlay_reader_tail_non_debug_logs() {
+        let (client, _dispatcher, core_endpoint) = create_control_bus(UiSnapshot::default());
+        let mut reader = client.overlay_reader();
+        assert_eq!(reader.latest_log_seq(), 0);
+
+        for i in 1..=7 {
+            core_endpoint.emit_log(bgi_control::LogLevel::Info, "Core", format!("info-{i}"));
+        }
+        core_endpoint.emit_log(bgi_control::LogLevel::Debug, "CV", "tail-debug-ignored");
+
+        let latest_seq = reader.latest_log_seq();
+        assert_eq!(latest_seq, 8);
+        let (fetched_seq, logs) = reader.recent_non_debug_logs(MASK_HUD_MAX_LOGS);
+        assert_eq!(fetched_seq, latest_seq);
+        assert_eq!(logs.len(), MASK_HUD_MAX_LOGS);
+
+        let snap = reader.snapshot();
+        let shapes = build_mask_hud_shapes(&snap, &logs, 1920, 1080);
+        let texts: Vec<&str> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                bgi_mask::MaskShape::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        // 标题 + 最近 5 条非 Debug 日志（info-3 .. info-7）
+        assert_eq!(texts.len(), 6);
+        assert!(texts[1].contains("info-3"));
+        assert!(texts[5].contains("info-7"));
+        assert!(!texts.iter().any(|t| t.contains("tail-debug-ignored")));
     }
 
     #[test]

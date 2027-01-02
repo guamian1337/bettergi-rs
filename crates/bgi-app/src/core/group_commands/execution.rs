@@ -123,7 +123,7 @@ pub(super) async fn handle_execution(
         CoreCommand::RenameKeyMouseScript { old_name, new_name } => {
             let final_name =
                 crate::script_group::rename_key_mouse_script(user_dir, old_name, new_name)?;
-            snapshot.key_mouse_scripts = crate::script_group::list_key_mouse_scripts(user_dir);
+            snapshot.key_mouse_scripts = Arc::new(crate::script_group::list_key_mouse_scripts(user_dir));
             core.emit_log(
                 LogLevel::Info,
                 "KeyMouseRecord",
@@ -133,7 +133,7 @@ pub(super) async fn handle_execution(
         }
         CoreCommand::DeleteKeyMouseScript { name } => {
             crate::script_group::delete_key_mouse_script(user_dir, name)?;
-            snapshot.key_mouse_scripts = crate::script_group::list_key_mouse_scripts(user_dir);
+            snapshot.key_mouse_scripts = Arc::new(crate::script_group::list_key_mouse_scripts(user_dir));
             core.emit_log(
                 LogLevel::Info,
                 "KeyMouseRecord",
@@ -168,7 +168,7 @@ pub(super) async fn handle_execution(
                     Ok(saved) => {
                         snapshot.key_mouse_recording = false;
                         snapshot.key_mouse_scripts =
-                            crate::script_group::list_key_mouse_scripts(&user_dir);
+                            Arc::new(crate::script_group::list_key_mouse_scripts(&user_dir));
                         core.emit_log(
                             LogLevel::Info,
                             "KeyMouseRecord",

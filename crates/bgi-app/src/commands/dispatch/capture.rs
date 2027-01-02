@@ -41,7 +41,7 @@ pub(super) async fn try_handle(
                     })
                     .cloned();
             }
-            snapshot.available_windows = list;
+            snapshot.available_windows = Arc::new(list);
             core.emit_log(
                 LogLevel::Info,
                 "Capture",
@@ -87,7 +87,7 @@ pub(super) async fn try_handle(
                                 || w.process_name.eq_ignore_ascii_case("GenshinImpact.exe")
                         })
                         .cloned();
-                    snapshot.available_windows = list;
+                    snapshot.available_windows = Arc::new(list);
                 }
                 if snapshot.selected_window.is_none()
                     && snapshot.config.genshin_start.linked_start_enabled
@@ -121,7 +121,7 @@ pub(super) async fn try_handle(
                         snapshot.config.genshin_start.install_path =
                             exe_path.to_string_lossy().into_owned();
                     }
-                    snapshot.available_windows = list;
+                    snapshot.available_windows = Arc::new(list);
                     snapshot.selected_window = found_win;
                 }
                 let Some(win) = &snapshot.selected_window else {

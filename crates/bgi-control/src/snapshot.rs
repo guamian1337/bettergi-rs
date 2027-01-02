@@ -167,13 +167,15 @@ pub struct ScriptGroupProgress {
 pub struct UiSnapshot {
     pub task_state: TaskState,
     pub selected_window: Option<WindowCandidate>,
-    pub available_windows: Vec<WindowCandidate>,
+    #[serde(default)]
+    pub available_windows: Arc<Vec<WindowCandidate>>,
     pub raw_input_active: bool,
     pub raw_input_error: Option<String>,
     pub last_raw_key: Option<String>,
     pub capturing_hotkey_for: Option<HotkeyAction>,
     pub active_path_file: Option<String>,
-    pub paths: Vec<PathSummary>,
+    #[serde(default)]
+    pub paths: Arc<Vec<PathSummary>>,
     pub config: CoreConfig,
     pub preview_enabled: bool,
     #[serde(default)]
@@ -192,17 +194,17 @@ pub struct UiSnapshot {
     #[serde(default)]
     pub last_salvage_preview_report: Option<SalvagePreviewReport>,
     #[serde(default)]
-    pub script_groups: Vec<ScriptGroupSummary>,
+    pub script_groups: Arc<Vec<ScriptGroupSummary>>,
     #[serde(default)]
     pub script_group_progress: Option<ScriptGroupProgress>,
     #[serde(default)]
-    pub fight_strategies: Vec<String>,
+    pub fight_strategies: Arc<Vec<String>>,
     #[serde(default)]
-    pub js_scripts: Vec<JsScriptSummary>,
+    pub js_scripts: Arc<Vec<JsScriptSummary>>,
     #[serde(default)]
-    pub invalid_js_scripts: Vec<InvalidJsScriptSummary>,
+    pub invalid_js_scripts: Arc<Vec<InvalidJsScriptSummary>>,
     #[serde(default)]
-    pub key_mouse_scripts: Vec<String>,
+    pub key_mouse_scripts: Arc<Vec<String>>,
     #[serde(default)]
     pub key_mouse_recording: bool,
     #[serde(default)]
@@ -212,9 +214,9 @@ pub struct UiSnapshot {
     #[serde(default)]
     pub active_script_name: Option<String>,
     #[serde(default)]
-    pub domain_names: Vec<String>,
+    pub domain_names: Arc<Vec<String>>,
     #[serde(default)]
-    pub domain_catalog: Vec<DomainCatalogEntry>,
+    pub domain_catalog: Arc<Vec<DomainCatalogEntry>>,
     #[serde(default)]
     pub last_character_profile: Option<CharacterProfileSnapshot>,
     #[serde(default)]

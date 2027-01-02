@@ -8,9 +8,17 @@
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke as SkiaStroke, Transform};
 
-use crate::{MaskError, MaskKind, MaskShape, MaskSnapshot, MaskStyle, OffscreenImage, PxFormat, PxSize, Rgba, Stroke, TextStyle};
+use crate::{MaskError, MaskKind, MaskMetrics, MaskShape, MaskSnapshot, MaskStyle, OffscreenImage, PxFormat, PxSize, Rgba, Stroke, TextStyle};
 
 const DEFAULT_FONT_BYTES: &[u8] = include_bytes!("../../../assets/MiSans-Regular.ttf");
+
+/// 返回快照中是否存在至少一个会被渲染的可见图元。
+pub fn has_visible_shapes(snap: &MaskSnapshot) -> bool {
+    snap.entries.iter().any(|entry| {
+        (entry.group.kind != MaskKind::Recognition || snap.show_recognition)
+            && !entry.shapes.is_empty()
+    })
+}
 
 /// `C# MaskWindowDrawingLayer.ResolveStroke(own ?? default, OverrideRecognitionStroke, Recognition/Feature)`.
 pub fn resolve_stroke<'a>(
@@ -111,8 +119,21 @@ impl SoftwareMaskRenderer {
 
     /// 渲染并清空已有 `Pixmap`（premultiplied RGBA8）。
     pub fn render_into_pixmap(&self, snap: &MaskSnapshot, pixmap: &mut Pixmap) {
+        self.render_into_pixmap_with_metrics(snap, snap.metrics, pixmap);
+    }
+
+    /// 使用指定 `metrics` 渲染并清空已有 `Pixmap`（避免调用方为覆盖 DPI/缩放而克隆整个 `MaskSnapshot`）。
+    pub fn render_into_pixmap_with_metrics(
+        &self,
+        snap: &MaskSnapshot,
+        metrics: MaskMetrics,
+        pixmap: &mut Pixmap,
+    ) {
         pixmap.fill(Color::TRANSPARENT);
-        let m = snap.metrics;
+        if !has_visible_shapes(snap) {
+            return;
+        }
+        let m = metrics;
         let ppp = m.pixels_per_point.max(0.0001);
         let sx = m.pixel_to_unit_x * ppp;
         let sy = m.pixel_to_unit_y * ppp;
@@ -331,8 +352,36 @@ impl SoftwareMaskRenderer {
         cache: &mut ReusablePixmap,
         dst: &mut [u8],
     ) -> Result<(), MaskError> {
+        self.render_premultiplied_bgra_with_metrics(snap, snap.metrics, size, cache, dst)
+    }
+
+    /// 使用指定 `metrics` 渲染为 premultiplied BGRA8 缓冲；无可见图元时直接清零目标缓冲，
+    /// 跳过整画布 `Pixmap::fill` 与 RGBA→BGRA 拷贝。
+    pub fn render_premultiplied_bgra_with_metrics(
+        &self,
+        snap: &MaskSnapshot,
+        metrics: MaskMetrics,
+        size: PxSize,
+        cache: &mut ReusablePixmap,
+        dst: &mut [u8],
+    ) -> Result<(), MaskError> {
         let w = size.w.max(1);
         let h = size.h.max(1);
+        let expected_len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| MaskError::Render(format!("buffer size overflow for {w}x{h}")))?;
+        if dst.len() < expected_len {
+            return Err(MaskError::Render(format!(
+                "dst buffer too small: {} < {}",
+                dst.len(),
+                expected_len
+            )));
+        }
+        if !has_visible_shapes(snap) {
+            dst[..expected_len].fill(0);
+            return Ok(());
+        }
         let need_new = cache
             .inner
             .as_ref()
@@ -343,15 +392,8 @@ impl SoftwareMaskRenderer {
             cache.inner = Some(p);
         }
         let pixmap = cache.inner.as_mut().expect("just initialized");
-        self.render_into_pixmap(snap, pixmap);
+        self.render_into_pixmap_with_metrics(snap, metrics, pixmap);
         let src = pixmap.data();
-        if dst.len() < src.len() {
-            return Err(MaskError::Render(format!(
-                "dst buffer too small: {} < {}",
-                dst.len(),
-                src.len()
-            )));
-        }
         for (s, d) in src.chunks_exact(4).zip(dst[..src.len()].chunks_exact_mut(4)) {
             let a = s[3];
             d[0] = s[2].min(a); // B

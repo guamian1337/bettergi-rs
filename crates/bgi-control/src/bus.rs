@@ -32,6 +32,7 @@ pub struct LogPublisher {
     event_tx: mpsc::Sender<CoreEvent>,
     waker_slot: UiWakerSlot,
     log_seq: Arc<AtomicU64>,
+    published_log_seq: Arc<AtomicU64>,
     dropped_events: Arc<AtomicU64>,
     start_instant: std::time::Instant,
     history: Arc<Mutex<VecDeque<LogEntry>>>,
@@ -101,6 +102,30 @@ impl LogPublisher {
             .collect()
     }
 
+    /// Returns the sequence number of the latest log entry retained in history (`0` if empty).
+    pub fn latest_log_seq(&self) -> u64 {
+        self.published_log_seq.load(Ordering::Acquire)
+    }
+
+    /// Returns `(latest_seq, entries)` with up to `limit` most recent non-Debug log entries
+    /// in chronological order, cloning only the returned entries.
+    pub fn recent_non_debug_logs(&self, limit: usize) -> (u64, Vec<LogEntry>) {
+        if limit == 0 {
+            return (self.latest_log_seq(), Vec::new());
+        }
+        let guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let latest_seq = guard.back().map(|e| e.seq).unwrap_or(0);
+        let mut entries: Vec<LogEntry> = guard
+            .iter()
+            .rev()
+            .filter(|e| e.level != LogLevel::Debug)
+            .take(limit)
+            .cloned()
+            .collect();
+        entries.reverse();
+        (latest_seq, entries)
+    }
+
     pub fn emit(&self, level: LogLevel, target: impl Into<String>, message: impl Into<String>) {
         self.emit_with_context(level, target, message, None, None);
     }
@@ -113,7 +138,6 @@ impl LogPublisher {
         task_id: Option<u64>,
         trace_id: Option<u64>,
     ) {
-        let seq = self.log_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
         let unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -126,8 +150,8 @@ impl LogPublisher {
             .as_ref()
             .map(|cb| cb())
             .unwrap_or_else(|| format!("{:>7}ms", elapsed_ms));
-        let entry = LogEntry {
-            seq,
+        let mut entry = LogEntry {
+            seq: 0,
             elapsed_ms,
             timestamp,
             level,
@@ -140,10 +164,15 @@ impl LogPublisher {
 
         {
             let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
+            // Assign seq under the history lock so history stays strictly ordered by seq
+            // and `published_log_seq` never advances ahead of what is readable in history.
+            let seq = self.log_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            entry.seq = seq;
             if guard.len() >= MAX_LOG_HISTORY {
                 guard.pop_front();
             }
             guard.push_back(entry.clone());
+            self.published_log_seq.store(seq, Ordering::Release);
         }
 
         if let Some(mirror) = self.mirror_slot.load().as_ref() {
@@ -161,18 +190,52 @@ impl LogPublisher {
 }
 
 /// Thread-safe UI repaint hook registered only while the UI window is open.
-#[derive(Clone, Default)]
+///
+/// Built-in wakeup coalescing (`pending`) ensures bursts of `wake()` calls invoke
+/// the registered callback only on `false -> true` transitions. The UI consumer
+/// **must** call [`UiWakerSlot::clear_pending`] *before* draining snapshot/events
+/// so concurrent updates can never lose a wakeup.
+#[derive(Clone)]
 pub struct UiWakerSlot {
     inner: Arc<ArcSwap<Option<UiWakeCallback>>>,
+    pending: Arc<AtomicBool>,
+}
+
+impl Default for UiWakerSlot {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(ArcSwap::from_pointee(None)),
+            pending: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 impl UiWakerSlot {
     pub fn set(&self, waker: Option<UiWakeCallback>) {
         self.inner.store(Arc::new(waker));
+        // Reset pending after storing the new callback so any prior suppressed
+        // wake or unset window cannot stall future wakeups.
+        self.pending.swap(false, Ordering::AcqRel);
+    }
+
+    /// Clears the coalesced pending flag using an `AcqRel` RMW so it synchronizes
+    /// with any prior `wake()` release sequence and cannot reorder past subsequent
+    /// snapshot/event reads. Must be called **before** draining UI state.
+    pub fn clear_pending(&self) {
+        self.pending.swap(false, Ordering::AcqRel);
+    }
+
+    /// Returns whether a coalesced wakeup is currently pending.
+    pub fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
     }
 
     pub fn wake(&self) {
-        if let Some(cb) = self.inner.load().as_ref() {
+        let guard = self.inner.load();
+        let Some(cb) = guard.as_ref() else {
+            return;
+        };
+        if !self.pending.swap(true, Ordering::AcqRel) {
             cb();
         }
     }
@@ -186,6 +249,7 @@ pub struct ControlClient {
     preview_consumer_active: Arc<AtomicBool>,
     waker_slot: UiWakerSlot,
     log_history: Arc<Mutex<VecDeque<LogEntry>>>,
+    published_log_seq: Arc<AtomicU64>,
     dropped_events: Arc<AtomicU64>,
 }
 
@@ -238,6 +302,30 @@ impl ControlClient {
             .collect()
     }
 
+    /// Returns the sequence number of the latest log entry retained in history (`0` if empty).
+    pub fn latest_log_seq(&self) -> u64 {
+        self.published_log_seq.load(Ordering::Acquire)
+    }
+
+    /// Returns `(latest_seq, entries)` with up to `limit` most recent non-Debug log entries
+    /// in chronological order, cloning only the returned entries.
+    pub fn recent_non_debug_logs(&self, limit: usize) -> (u64, Vec<LogEntry>) {
+        if limit == 0 {
+            return (self.latest_log_seq(), Vec::new());
+        }
+        let guard = self.log_history.lock().unwrap_or_else(|e| e.into_inner());
+        let latest_seq = guard.back().map(|e| e.seq).unwrap_or(0);
+        let mut entries: Vec<LogEntry> = guard
+            .iter()
+            .rev()
+            .filter(|e| e.level != LogLevel::Debug)
+            .take(limit)
+            .cloned()
+            .collect();
+        entries.reverse();
+        (latest_seq, entries)
+    }
+
     /// Returns total number of events dropped due to bounded event channel overflow.
     pub fn dropped_event_count(&self) -> u64 {
         self.dropped_events.load(Ordering::Relaxed)
@@ -260,6 +348,7 @@ impl ControlClient {
         OverlayReader {
             snapshot_rx: self.snapshot_rx.clone(),
             log_history: self.log_history.clone(),
+            published_log_seq: self.published_log_seq.clone(),
             preview_consumer_active: self.preview_consumer_active.clone(),
         }
     }
@@ -270,12 +359,38 @@ impl ControlClient {
 pub struct OverlayReader {
     snapshot_rx: watch::Receiver<Arc<UiSnapshot>>,
     log_history: Arc<Mutex<VecDeque<LogEntry>>>,
+    published_log_seq: Arc<AtomicU64>,
     preview_consumer_active: Arc<AtomicBool>,
 }
 
 impl OverlayReader {
     pub fn snapshot(&mut self) -> Arc<UiSnapshot> {
         self.snapshot_rx.borrow_and_update().clone()
+    }
+
+    /// Returns the sequence number of the latest log entry retained in history (`0` if empty),
+    /// without locking or cloning.
+    pub fn latest_log_seq(&self) -> u64 {
+        self.published_log_seq.load(Ordering::Acquire)
+    }
+
+    /// Returns `(latest_seq, entries)` with up to `limit` most recent non-Debug log entries
+    /// in chronological order, cloning only the returned entries.
+    pub fn recent_non_debug_logs(&self, limit: usize) -> (u64, Vec<LogEntry>) {
+        if limit == 0 {
+            return (self.latest_log_seq(), Vec::new());
+        }
+        let guard = self.log_history.lock().unwrap_or_else(|e| e.into_inner());
+        let latest_seq = guard.back().map(|e| e.seq).unwrap_or(0);
+        let mut entries: Vec<LogEntry> = guard
+            .iter()
+            .rev()
+            .filter(|e| e.level != LogLevel::Debug)
+            .take(limit)
+            .cloned()
+            .collect();
+        entries.reverse();
+        (latest_seq, entries)
     }
 
     pub fn recent_logs(&self) -> Vec<LogEntry> {
@@ -387,10 +502,12 @@ pub fn create_control_bus(
     let dropped_events = Arc::new(AtomicU64::new(0));
     let sinks = Arc::new(ArcSwap::from_pointee(Vec::new()));
     let log_history = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_HISTORY)));
+    let published_log_seq = Arc::new(AtomicU64::new(0));
     let log_publisher = LogPublisher {
         event_tx: event_tx.clone(),
         waker_slot: waker_slot.clone(),
         log_seq: Arc::new(AtomicU64::new(0)),
+        published_log_seq: published_log_seq.clone(),
         dropped_events: dropped_events.clone(),
         start_instant: std::time::Instant::now(),
         history: log_history.clone(),
@@ -410,6 +527,7 @@ pub fn create_control_bus(
         preview_consumer_active: preview_consumer_active.clone(),
         waker_slot: waker_slot.clone(),
         log_history,
+        published_log_seq,
         dropped_events,
     };
     let core = CoreEndpoint {

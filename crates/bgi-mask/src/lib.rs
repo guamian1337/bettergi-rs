@@ -19,6 +19,7 @@
 //! `version+1`，UI 合并重绘）。渲染后端见 `software` feature 的 `software` 模块。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -338,10 +339,11 @@ impl std::fmt::Debug for MaskDrawingBoard {
     }
 }
 ///
-/// 业务线程写不可变 `Arc<MaskSnapshot>`；`version+1`；`Set` 拷贝一份；空=clear；内容相同 no-op；
-/// 变化后 `wake()` 合并重绘（C# `Changed` + waker / `WM_APP_REPAINT`）。`snapshot()` `Volatile.Read`。
+/// 业务线程写不可变 `Arc<MaskSnapshot>`；`version+1`；`Set` 接管所有权（内容相同零拷贝 no-op）；
+/// 变化后 `wake()` 合并重绘（C# `Changed` + waker / `WM_APP_REPAINT`）。`version()` 无锁原子读。
 pub struct MaskDrawingBoard {
     inner: std::sync::Mutex<Arc<MaskSnapshot>>,
+    version: AtomicU64,
     waker: std::sync::Mutex<Option<Waker>>,
 }
 impl Default for MaskDrawingBoard {
@@ -353,6 +355,7 @@ impl MaskDrawingBoard {
     pub fn new() -> Self {
         Self {
             inner: std::sync::Mutex::new(Arc::new(MaskSnapshot::empty())),
+            version: AtomicU64::new(0),
             waker: std::sync::Mutex::new(None),
         }
     }
@@ -360,8 +363,9 @@ impl MaskDrawingBoard {
     pub fn snapshot(&self) -> Arc<MaskSnapshot> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+    /// 无锁读取当前版本号，避免渲染线程在版本未变化时加锁或克隆 `Arc<MaskSnapshot>`。
     pub fn version(&self) -> u64 {
-        self.snapshot().version
+        self.version.load(Ordering::Acquire)
     }
     /// 设置 `waker`（UI 线程 `PostMessageW(WM_APP_REPAINT)` / `egui::request_repaint`）。
     pub fn set_waker(&self, waker: Option<Waker>) {
@@ -372,29 +376,34 @@ impl MaskDrawingBoard {
             w();
         }
     }
-    /// `f` 返回 `true` 表示实际变化；`version+1`；`waker`。返回是否 published。
-    fn publish(&self, f: impl FnOnce(&mut MaskSnapshot) -> bool) -> bool {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let cur = guard.clone();
-        let mut next = (*cur).clone();
-        let changed = f(&mut next);
-        if !changed {
-            return false;
-        }
-        next.version = cur.version.wrapping_add(1);
+    /// 提交已修改的快照：`version+1`、同步原子版本号、释放锁后触发 `waker`。
+    fn commit_locked(
+        &self,
+        mut guard: std::sync::MutexGuard<'_, Arc<MaskSnapshot>>,
+        mut next: MaskSnapshot,
+    ) {
+        next.version = guard.version.wrapping_add(1);
+        let next_version = next.version;
         *guard = Arc::new(next);
+        self.version.store(next_version, Ordering::Release);
         drop(guard);
         self.wake();
-        true
     }
     /// 按 `(kind, prefix)` 原子清理同前缀的遮罩组（如 `combat.`、`script.`、`JsMask_`）。
     pub fn clear_prefix(&self, kind: MaskKind, prefix: &str) -> bool {
-        self.publish(|s| {
-            let before = s.entries.len();
-            s.entries
-                .retain(|e| !(e.group.kind == kind && e.group.name.starts_with(prefix)));
-            s.entries.len() != before
-        })
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard
+            .entries
+            .iter()
+            .any(|e| e.group.kind == kind && e.group.name.starts_with(prefix))
+        {
+            return false;
+        }
+        let mut next = (**guard).clone();
+        next.entries
+            .retain(|e| !(e.group.kind == kind && e.group.name.starts_with(prefix)));
+        self.commit_locked(guard, next);
+        true
     }
 }
 
@@ -404,52 +413,59 @@ impl MaskSink for MaskDrawingBoard {
             self.clear(&group);
             return;
         }
-        // C# 拷贝一份，调用方之后再修改原列表也不会影响已存的内容
-        let copy = shapes.clone();
-        self.publish(|s| {
-            if let Some(existing) = s
-                .entries
-                .iter()
-                .find(|e| e.group.kind == group.kind && e.group.name == group.name)
-            {
-                if existing.group == group && existing.shapes == copy {
-                    return false; // no-op：内容相同，C# SequenceEqual
-                }
+        // Rust 按值接管 `shapes` 所有权（等价 C# 拷贝一份，调用方无法再修改已存列表），
+        // 且先在只读视图上比对，内容相同时零拷贝直接返回 no-op。
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard
+            .entries
+            .iter()
+            .find(|e| e.group.kind == group.kind && e.group.name == group.name)
+        {
+            if existing.group == group && existing.shapes == shapes {
+                return; // no-op：内容相同，C# SequenceEqual
             }
-            s.entries
-                .retain(|e| !(e.group.kind == group.kind && e.group.name == group.name));
-            s.entries.push(MaskEntry {
-                group: group.clone(),
-                shapes: copy.clone(),
-            });
-            s.entries.sort_by(|a, b| {
-                (a.group.z_index, a.group.kind as u8, a.group.name.as_str()).cmp(&(
-                    b.group.z_index,
-                    b.group.kind as u8,
-                    b.group.name.as_str(),
-                ))
-            });
-            true
+        }
+        let mut next = (**guard).clone();
+        next.entries
+            .retain(|e| !(e.group.kind == group.kind && e.group.name == group.name));
+        next.entries.push(MaskEntry { group, shapes });
+        next.entries.sort_by(|a, b| {
+            (a.group.z_index, a.group.kind as u8, a.group.name.as_str()).cmp(&(
+                b.group.z_index,
+                b.group.kind as u8,
+                b.group.name.as_str(),
+            ))
         });
+        self.commit_locked(guard, next);
     }
     fn clear(&self, group: &MaskGroup) {
-        let kind = group.kind;
-        let name = group.name.clone();
-        self.publish(|s| {
-            let before = s.entries.len();
-            s.entries
-                .retain(|e| !(e.group.kind == kind && e.group.name == name));
-            s.entries.len() != before
-        });
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard
+            .entries
+            .iter()
+            .any(|e| e.group.kind == group.kind && e.group.name == group.name)
+        {
+            return;
+        }
+        let mut next = (**guard).clone();
+        next.entries
+            .retain(|e| !(e.group.kind == group.kind && e.group.name == group.name));
+        self.commit_locked(guard, next);
     }
     fn clear_all(&self) {
-        self.publish(|s| {
-            if s.entries.is_empty() {
-                return false;
-            }
-            s.entries.clear();
-            true
-        });
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.entries.is_empty() {
+            return;
+        }
+        let next = MaskSnapshot {
+            version: guard.version,
+            entries: Vec::new(),
+            style: guard.style,
+            show_recognition: guard.show_recognition,
+            metrics: guard.metrics,
+            target: guard.target,
+        };
+        self.commit_locked(guard, next);
     }
 }
 

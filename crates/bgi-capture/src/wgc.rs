@@ -1077,7 +1077,16 @@ impl WgcCapturer {
         Ok(guard.peek())
     }
 
+    fn clear_srv_caches(&mut self) {
+        self.packer.clear_srv_cache();
+        if let Some(rp) = self.roi_packer.as_mut() {
+            rp.clear_srv_cache();
+        }
+    }
+
     fn recreate_pool_for_size(&mut self, new_size: SizeInt32) -> Result<(), CaptureError> {
+        // 在调用 FramePool::Recreate 之前先释放所有缓存的 SRV，避免旧帧池纹理因 SRV 强引用滞留。
+        self.clear_srv_caches();
         self.shared
             .telemetry
             .recreates
@@ -1188,6 +1197,8 @@ impl WgcCapturer {
 
 impl Drop for WgcCapturer {
     fn drop(&mut self) {
+        // 先清空 SRV 缓存，再关闭 WGC 会话与帧池，确保帧池纹理无外部 SRV 引用残留。
+        self.clear_srv_caches();
         self.shutting_down.store(true, Ordering::Release);
         let old = {
             let mut guard = self.shared.mailbox.lock().unwrap();

@@ -142,7 +142,8 @@ pub struct MaskOverlay {
     pixmap_cache: ReusablePixmap,
     dib_cache: CachedDib,
     board: Arc<MaskDrawingBoard>,
-    last_version: u64,
+    last_version: Option<u64>,
+    last_rendered_empty: bool,
     width_px: u32,
     height_px: u32,
     dpi_scale: f32,
@@ -231,7 +232,8 @@ impl MaskOverlay {
             pixmap_cache: ReusablePixmap::new(),
             dib_cache: CachedDib::default(),
             board,
-            last_version: u64::MAX,
+            last_version: None,
+            last_rendered_empty: false,
             width_px: 1,
             height_px: 1,
             dpi_scale,
@@ -277,19 +279,27 @@ impl MaskOverlay {
         }
     }
 
-    fn prepare_snapshot(&self, snap: &bgi_mask::MaskSnapshot) -> (bgi_mask::MaskSnapshot, PxSize) {
+    /// 响应 `WM_DPICHANGED` / `WM_DISPLAYCHANGE`：若 DPI 变化则标记需要重新渲染。
+    pub fn refresh_dpi_if_changed(&mut self) {
+        let old_dpi = self.dpi_scale;
+        self.refresh_dpi();
+        if (old_dpi - self.dpi_scale).abs() > f32::EPSILON {
+            self.last_version = None;
+            self.last_rendered_empty = false;
+        }
+    }
+
+    fn resolve_render_params(&self, snap: &bgi_mask::MaskSnapshot) -> (bgi_mask::MaskMetrics, PxSize) {
         let w = self.width_px.max(1);
         let h = self.height_px.max(1);
         let ppp = self.ppp();
-        let mut snap2 = snap.clone();
-        snap2.metrics.pixels_per_point = ppp;
+        let mut metrics = snap.metrics;
+        metrics.pixels_per_point = ppp;
         if snap.metrics == bgi_mask::MaskMetrics::default() {
-            snap2.metrics.pixel_to_unit_x = 1.0 / ppp;
-            snap2.metrics.pixel_to_unit_y = 1.0 / ppp;
+            metrics.pixel_to_unit_x = 1.0 / ppp;
+            metrics.pixel_to_unit_y = 1.0 / ppp;
         }
-        let size = PxSize::new(w, h);
-        snap2.target = size;
-        (snap2, size)
+        (metrics, PxSize::new(w, h))
     }
 
     /// **version gating** + render。业务已 `set` → `waker` → `WM_MASK_REPAINT`。
@@ -297,12 +307,22 @@ impl MaskOverlay {
         if !self.visible {
             return;
         }
+        let current_version = self.board.version();
+        if self.last_version == Some(current_version) {
+            return;
+        }
         let snap = self.board.snapshot();
-        if snap.version == self.last_version && snap.version != u64::MAX {
+        if self.last_version == Some(snap.version) {
+            return;
+        }
+        let has_visible = bgi_mask::software::has_visible_shapes(&snap);
+        if !has_visible && self.last_rendered_empty && self.last_version.is_some() {
+            self.last_version = Some(snap.version);
             return;
         }
         if self.render_update_layered_window(&snap) {
-            self.last_version = snap.version;
+            self.last_version = Some(snap.version);
+            self.last_rendered_empty = !has_visible;
         }
     }
 
@@ -315,7 +335,7 @@ impl MaskOverlay {
     }
 
     fn render_update_layered_window(&mut self, snap: &bgi_mask::MaskSnapshot) -> bool {
-        let (snap2, size) = self.prepare_snapshot(snap);
+        let (metrics, size) = self.resolve_render_params(snap);
         let w = size.w.max(1);
         let h = size.h.max(1);
         unsafe {
@@ -323,8 +343,9 @@ impl MaskOverlay {
             let ok = if self.dib_cache.ensure(hdc_screen, w, h) {
                 let len = (w as usize) * (h as usize) * 4;
                 let dst = std::slice::from_raw_parts_mut(self.dib_cache.bits, len);
-                match self.renderer.render_premultiplied_bgra_cached(
-                    &snap2,
+                match self.renderer.render_premultiplied_bgra_with_metrics(
+                    snap,
+                    metrics,
                     size,
                     &mut self.pixmap_cache,
                     dst,
@@ -406,7 +427,8 @@ impl MaskOverlay {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNA);
         }
-        self.last_version = u64::MAX;
+        self.last_version = None;
+        self.last_rendered_empty = false;
     }
     pub fn hide(&mut self) {
         self.visible = false;
@@ -418,6 +440,10 @@ impl MaskOverlay {
 
     /// `IMaskWindowHost::report_game_window`. 每帧可调、去重、立即返回。
     pub fn report_game_window(&mut self, st: GameWindowState) {
+        self.report_game_window_inner(st, true);
+    }
+
+    fn report_game_window_inner(&mut self, st: GameWindowState, render_on_show: bool) {
         if st.is_minimized || !st.is_capturing || !st.has_bounds {
             if self.visible && (st.is_minimized || !st.is_capturing) {
                 self.hide();
@@ -429,6 +455,9 @@ impl MaskOverlay {
         if st.has_bounds {
             let b = st.bounds;
             if self.game_bounds != Some(b) {
+                let old_w = self.width_px;
+                let old_h = self.height_px;
+                let old_dpi = self.dpi_scale;
                 self.game_bounds = Some(b);
                 let (w, h) = (b.w.max(1) as u32, b.h.max(1) as u32);
                 unsafe {
@@ -444,12 +473,18 @@ impl MaskOverlay {
                 }
                 self.refresh_dpi();
                 self.sync_size_and_pos(w, h);
-                self.last_version = u64::MAX;
+                // 仅在尺寸或 DPI 发生变化时失效重绘；纯位置平移已由 SetWindowPos 更新分层窗口位置
+                if old_w != w || old_h != h || (old_dpi - self.dpi_scale).abs() > f32::EPSILON {
+                    self.last_version = None;
+                    self.last_rendered_empty = false;
+                }
             }
         }
         if !self.visible && !st.is_minimized && st.is_capturing {
             self.show();
-            self.render_if_needed();
+            if render_on_show {
+                self.render_if_needed();
+            }
         } else if self.visible
             && !st.is_minimized
             && st.is_capturing
@@ -471,31 +506,40 @@ impl MaskOverlay {
         self.was_game_active = st.is_active;
     }
 
-    /// 根据当前目标游戏窗口与捕获状态同步遮罩位置与显隐。
+    /// 根据当前目标游戏窗口与捕获状态同步遮罩位置与显隐（调用方随后统一执行 `render_if_needed`）。
     pub fn sync_with_game_window(&mut self, game_hwnd: Option<isize>, is_capturing: bool) {
         let Some(raw_hwnd) = game_hwnd.filter(|_| is_capturing) else {
-            self.report_game_window(GameWindowState {
-                is_capturing: false,
-                ..Default::default()
-            });
+            self.report_game_window_inner(
+                GameWindowState {
+                    is_capturing: false,
+                    ..Default::default()
+                },
+                false,
+            );
             return;
         };
 
         let hwnd = HWND(raw_hwnd as *mut _);
         if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
-            self.report_game_window(GameWindowState {
-                is_capturing: false,
-                ..Default::default()
-            });
+            self.report_game_window_inner(
+                GameWindowState {
+                    is_capturing: false,
+                    ..Default::default()
+                },
+                false,
+            );
             return;
         }
 
         if unsafe { IsIconic(hwnd).as_bool() } {
-            self.report_game_window(GameWindowState {
-                is_capturing: true,
-                is_minimized: true,
-                ..Default::default()
-            });
+            self.report_game_window_inner(
+                GameWindowState {
+                    is_capturing: true,
+                    is_minimized: true,
+                    ..Default::default()
+                },
+                false,
+            );
             return;
         }
 
@@ -521,14 +565,17 @@ impl MaskOverlay {
         };
 
         let is_active = unsafe { GetForegroundWindow() } == hwnd;
-        self.report_game_window(GameWindowState {
-            is_capturing: true,
-            is_active,
-            is_minimized: false,
-            is_foreground_owned_by_bettergi_or_game: is_active,
-            bounds,
-            has_bounds,
-        });
+        self.report_game_window_inner(
+            GameWindowState {
+                is_capturing: true,
+                is_active,
+                is_minimized: false,
+                is_foreground_owned_by_bettergi_or_game: is_active,
+                bounds,
+                has_bounds,
+            },
+            false,
+        );
     }
 
     pub fn state(&self) -> MaskWindowState {

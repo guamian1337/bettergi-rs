@@ -24,6 +24,11 @@ use super::{
     sync_repo_entries_to_window, sync_script_groups_to_window, ProjectKind, BUILTIN_DAILY_ITEMS,
 };
 
+#[inline]
+fn arc_vec_changed<T: PartialEq>(a: &Arc<Vec<T>>, b: &Arc<Vec<T>>) -> bool {
+    !Arc::ptr_eq(a, b) && a != b
+}
+
 fn format_window_title(selected: Option<&WindowCandidate>) -> String {
     match selected {
         Some(win) => format!(
@@ -148,7 +153,8 @@ fn apply_shell_and_window_snapshot(
 
     // Window selector options (only rebuild when list or selection changes so open dropdowns aren't dismissed)
     let windows_changed = prev.is_none_or(|p| {
-        p.available_windows != snap.available_windows || p.selected_window != snap.selected_window
+        arc_vec_changed(&p.available_windows, &snap.available_windows)
+            || p.selected_window != snap.selected_window
     });
     if windows_changed {
         let win_label = format_selected_window_label(snap);
@@ -225,7 +231,7 @@ fn apply_task_options_snapshot(
     // Fight strategies & domains (rebuild options ONLY when changed so open ComboBoxes aren't dismissed)
     let strat_changed = prev.is_none_or(|p| {
         p.config.auto_fight.strategy_name != cfg.auto_fight.strategy_name
-            || p.fight_strategies != snap.fight_strategies
+            || arc_vec_changed(&p.fight_strategies, &snap.fight_strategies)
     });
     if strat_changed {
         let mut strat_opts = vec![SharedString::from("自动按队伍选择")];
@@ -242,7 +248,7 @@ fn apply_task_options_snapshot(
 
     let dom_changed = prev.is_none_or(|p| {
         p.config.auto_domain.domain_name != cfg.auto_domain.domain_name
-            || p.domain_names != snap.domain_names
+            || arc_vec_changed(&p.domain_names, &snap.domain_names)
     });
     if dom_changed {
         let dom_opts: Vec<SharedString> = snap
@@ -369,8 +375,8 @@ fn apply_groups_paths_and_scripts_snapshot(
 ) {
     // Script groups (skip O(N) re-hash on idle ticks when snapshot slices are unchanged)
     let script_groups_or_js_changed = prev.is_none_or(|p| {
-        p.script_groups != snap.script_groups
-            || p.js_scripts != snap.js_scripts
+        arc_vec_changed(&p.script_groups, &snap.script_groups)
+            || arc_vec_changed(&p.js_scripts, &snap.js_scripts)
             || p.script_group_progress != snap.script_group_progress
     });
     if script_groups_or_js_changed {
@@ -385,8 +391,8 @@ fn apply_groups_paths_and_scripts_snapshot(
     let active_script = snap.active_script_name.as_deref().unwrap_or("");
     set_str_if_changed!(&w.global::<ScriptsStore>(), get_active_script_name, set_active_script_name, active_script);
     if prev.is_none_or(|p| {
-        p.js_scripts != snap.js_scripts
-            || p.script_groups != snap.script_groups
+        arc_vec_changed(&p.js_scripts, &snap.js_scripts)
+            || arc_vec_changed(&p.script_groups, &snap.script_groups)
             || p.active_script_name != snap.active_script_name
     }) {
         sync_js_scripts_to_window(w, st, snap, prev.is_none());
@@ -403,8 +409,8 @@ fn apply_groups_paths_and_scripts_snapshot(
         )
     );
     if prev.is_none_or(|p| {
-        p.paths != snap.paths
-            || p.script_groups != snap.script_groups
+        arc_vec_changed(&p.paths, &snap.paths)
+            || arc_vec_changed(&p.script_groups, &snap.script_groups)
             || p.active_path_file != snap.active_path_file
             || p.config.pathing_dir != snap.config.pathing_dir
     }) {
@@ -413,9 +419,9 @@ fn apply_groups_paths_and_scripts_snapshot(
 
     if w.global::<ModalStore>().get_add_project_modal_open()
         && prev.is_none_or(|p| {
-            p.paths != snap.paths
-                || p.js_scripts != snap.js_scripts
-                || p.script_groups != snap.script_groups
+            arc_vec_changed(&p.paths, &snap.paths)
+                || arc_vec_changed(&p.js_scripts, &snap.js_scripts)
+                || arc_vec_changed(&p.script_groups, &snap.script_groups)
                 || p.config.pathing_dir != snap.config.pathing_dir
         })
     {
@@ -616,7 +622,7 @@ fn build_add_project_path_tree(
     let total = snap.paths.len();
     let mut shown = 0usize;
     let pathing_dir = snap.config.pathing_dir.as_str();
-    for p in &snap.paths {
+    for p in snap.paths.iter() {
         let rel_dir = strip_pathing_root(path_parent_dir(&p.file_path), pathing_dir);
         let display_name = format_repo_display_name(p.name.as_str());
         let already = index.is_path_added(&p.file_path, &p.name, pathing_dir);
@@ -792,7 +798,7 @@ pub(crate) fn build_add_project_candidate_items(
     let result_text = match tab {
         1 => {
             let total = snap.js_scripts.len();
-            for s in &snap.js_scripts {
+            for s in snap.js_scripts.iter() {
                 let (display_name, clean_desc) =
                     format_js_display_and_desc(s.name.as_str(), s.description.as_str());
                 let already = index.is_js_added(s.folder_name.as_str(), s.name.as_str());
@@ -1305,7 +1311,7 @@ mod tests {
 
         let win1 = mk_window(0x1010, "窗口一", "proc_a.exe");
         let win2 = mk_window(0x20A0, "原神", "YuanShen.exe");
-        snap.available_windows = vec![win1, win2.clone()];
+        snap.available_windows = Arc::new(vec![win1, win2.clone()]);
         snap.selected_window = Some(win2);
 
         assert_eq!(

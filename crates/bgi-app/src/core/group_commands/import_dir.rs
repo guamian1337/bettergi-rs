@@ -41,15 +41,15 @@ pub(super) async fn handle_import_dir(
         CoreCommand::RefreshScriptGroups => group_runner
             .reload()
             .map(|_| {
-                snapshot.script_groups = group_runner.summaries();
+                snapshot.script_groups = Arc::new(group_runner.summaries());
                 let (js_valid, js_invalid) =
                     crate::script_group::list_js_scripts_with_diagnostics(
                         &user_dir,
                     );
-                snapshot.js_scripts = js_valid;
-                snapshot.invalid_js_scripts = js_invalid;
+                snapshot.js_scripts = Arc::new(js_valid);
+                snapshot.invalid_js_scripts = Arc::new(js_invalid);
                 snapshot.key_mouse_scripts =
-                    crate::script_group::list_key_mouse_scripts(&user_dir);
+                    Arc::new(crate::script_group::list_key_mouse_scripts(&user_dir));
                 core.emit_log(
                     LogLevel::Info,
                     "ScriptGroup",
@@ -65,10 +65,10 @@ pub(super) async fn handle_import_dir(
         CoreCommand::RefreshJsScripts => {
             let (js_valid, js_invalid) =
                 crate::script_group::list_js_scripts_with_diagnostics(&user_dir);
-            snapshot.js_scripts = js_valid;
-            snapshot.invalid_js_scripts = js_invalid;
+            snapshot.js_scripts = Arc::new(js_valid);
+            snapshot.invalid_js_scripts = Arc::new(js_invalid);
             snapshot.key_mouse_scripts =
-                crate::script_group::list_key_mouse_scripts(&user_dir);
+                Arc::new(crate::script_group::list_key_mouse_scripts(&user_dir));
             core.emit_log(
                 LogLevel::Info,
                 "Script",
@@ -131,8 +131,8 @@ pub(super) async fn handle_import_dir(
                         crate::script_group::list_js_scripts_with_diagnostics(
                             &user_dir,
                         );
-                    snapshot.js_scripts = js_valid;
-                    snapshot.invalid_js_scripts = js_invalid;
+                    snapshot.js_scripts = Arc::new(js_valid);
+                    snapshot.invalid_js_scripts = Arc::new(js_invalid);
                     core.emit_log(
                         LogLevel::Info,
                         "Script",
@@ -154,8 +154,8 @@ pub(super) async fn handle_import_dir(
         .map(|_| {
             let (js_valid, js_invalid) =
                 crate::script_group::list_js_scripts_with_diagnostics(&user_dir);
-            snapshot.js_scripts = js_valid;
-            snapshot.invalid_js_scripts = js_invalid;
+            snapshot.js_scripts = Arc::new(js_valid);
+            snapshot.invalid_js_scripts = Arc::new(js_invalid);
             core.emit_log(
                 LogLevel::Info,
                 "Script",
@@ -261,7 +261,7 @@ pub(super) async fn handle_import_dir(
                     })
                     .await
                     .unwrap_or_default();
-                    snapshot.paths = scanned;
+                    snapshot.paths = Arc::new(scanned);
                     if snapshot.active_path_file.is_none() {
                         snapshot.active_path_file =
                             snapshot.paths.first().map(|p| p.file_path.clone());

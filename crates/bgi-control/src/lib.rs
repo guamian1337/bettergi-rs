@@ -345,4 +345,196 @@ mod tests {
         let fallback = cfg.find_one_dragon_profile("默认日常").unwrap();
         assert_eq!(fallback.profile_name, "默认日常");
     }
+
+    #[test]
+    fn overlay_reader_tail_logs_filters_debug_and_tracks_latest_seq() {
+        let (client, _disp, core) = create_control_bus(UiSnapshot::default());
+        let reader = client.overlay_reader();
+
+        assert_eq!(reader.latest_log_seq(), 0);
+        assert_eq!(reader.recent_non_debug_logs(5), (0, Vec::new()));
+
+        core.emit_log(LogLevel::Debug, "test", "d1");
+        core.emit_log(LogLevel::Info, "test", "i1");
+        core.emit_log(LogLevel::Warn, "test", "w1");
+        core.emit_log(LogLevel::Debug, "test", "d2");
+        core.emit_log(LogLevel::Error, "test", "e1");
+        core.emit_log(LogLevel::Info, "test", "i2");
+        core.emit_log(LogLevel::Debug, "test", "d3");
+
+        assert_eq!(reader.latest_log_seq(), 7);
+        assert_eq!(client.latest_log_seq(), 7);
+
+        // Tail is Debug (seq 7), so latest_seq must still be 7 to match latest_log_seq().
+        let (latest_seq, tail) = reader.recent_non_debug_logs(3);
+        assert_eq!(latest_seq, 7);
+        assert_eq!(
+            tail.iter().map(|e| (e.seq, e.message.as_str())).collect::<Vec<_>>(),
+            vec![(3, "w1"), (5, "e1"), (6, "i2")]
+        );
+
+        let (latest_seq_all, all_non_debug) = reader.recent_non_debug_logs(10);
+        assert_eq!(latest_seq_all, 7);
+        assert_eq!(
+            all_non_debug.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![2, 3, 5, 6]
+        );
+
+        assert_eq!(reader.recent_non_debug_logs(0), (7, Vec::new()));
+
+        // Overflow MAX_LOG_HISTORY and verify tail filtering still works accurately.
+        for i in 0..(MAX_LOG_HISTORY + 20) {
+            let level = if i % 10 == 0 {
+                LogLevel::Info
+            } else {
+                LogLevel::Debug
+            };
+            core.emit_log(level, "burst", format!("m{i}"));
+        }
+        let expected_latest = 7 + (MAX_LOG_HISTORY + 20) as u64;
+        assert_eq!(reader.latest_log_seq(), expected_latest);
+        let (seq_after, last5) = reader.recent_non_debug_logs(5);
+        assert_eq!(seq_after, expected_latest);
+        assert_eq!(last5.len(), 5);
+        assert!(last5.iter().all(|e| e.level != LogLevel::Debug));
+        assert!(last5.windows(2).all(|w| w[0].seq < w[1].seq));
+    }
+
+    #[test]
+    fn ui_waker_slot_coalesces_and_never_loses_concurrent_wakeups() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let slot = UiWakerSlot::default();
+        // Waking before a callback is installed must not poison pending.
+        slot.wake();
+        assert!(!slot.is_pending());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = calls.clone();
+        slot.set(Some(Arc::new(move || {
+            calls_cb.fetch_add(1, Ordering::Relaxed);
+        })));
+
+        for _ in 0..100 {
+            slot.wake();
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(slot.is_pending());
+
+        slot.clear_pending();
+        assert!(!slot.is_pending());
+        slot.wake();
+        slot.wake();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Concurrent producer/consumer stress test: clear_pending BEFORE draining value.
+        let slot = UiWakerSlot::default();
+        let value = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        slot.set(Some(Arc::new(move || {
+            let _ = tx.send(());
+        })));
+
+        const TARGET: usize = 5_000;
+        let prod_slot = slot.clone();
+        let prod_val = value.clone();
+        let producer = std::thread::spawn(move || {
+            for i in 1..=TARGET {
+                prod_val.store(i, Ordering::Release);
+                prod_slot.wake();
+            }
+        });
+
+        let mut observed = 0usize;
+        while observed < TARGET {
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("lost wakeup detected in UiWakerSlot");
+            slot.clear_pending();
+            observed = value.load(Ordering::Acquire);
+        }
+        producer.join().unwrap();
+        assert_eq!(observed, TARGET);
+    }
+
+    #[test]
+    fn ui_snapshot_arc_vecs_share_on_clone_and_serde_round_trip() {
+        use std::sync::Arc;
+
+        let mut snap = UiSnapshot::default();
+        snap.available_windows = Arc::new(vec![WindowCandidate {
+            hwnd: 0x1234,
+            title: "原神".into(),
+            process_name: "YuanShen.exe".into(),
+            width: 1920,
+            height: 1080,
+        }]);
+        snap.paths = Arc::new(vec![PathSummary {
+            name: "route".into(),
+            file_path: "a/route.json".into(),
+            waypoint_count: 3,
+            supported_count: 3,
+            skipped_actions: vec![],
+        }]);
+        snap.script_groups = Arc::new(vec![ScriptGroupSummary {
+            name: "日常".into(),
+            index: 0,
+            project_count: 1,
+            enabled_count: 1,
+            ..Default::default()
+        }]);
+        snap.fight_strategies = Arc::new(vec!["万达.txt".into()]);
+        snap.js_scripts = Arc::new(vec![JsScriptSummary {
+            folder_name: "Demo".into(),
+            name: "Demo".into(),
+            ..Default::default()
+        }]);
+        snap.invalid_js_scripts = Arc::new(vec![InvalidJsScriptSummary {
+            folder_name: "Bad".into(),
+            error: "broken".into(),
+        }]);
+        snap.key_mouse_scripts = Arc::new(vec!["km.json".into()]);
+        snap.domain_names = Arc::new(vec!["椛染之庭".into()]);
+        snap.domain_catalog = Arc::new(vec![DomainCatalogEntry {
+            name: "椛染之庭".into(),
+            category: DomainCategory::Bless,
+            country: "稻妻".into(),
+            rewards: vec!["绝缘".into()],
+        }]);
+
+        let cloned = snap.clone();
+        assert!(Arc::ptr_eq(&snap.available_windows, &cloned.available_windows));
+        assert!(Arc::ptr_eq(&snap.paths, &cloned.paths));
+        assert!(Arc::ptr_eq(&snap.script_groups, &cloned.script_groups));
+        assert!(Arc::ptr_eq(&snap.fight_strategies, &cloned.fight_strategies));
+        assert!(Arc::ptr_eq(&snap.js_scripts, &cloned.js_scripts));
+        assert!(Arc::ptr_eq(&snap.invalid_js_scripts, &cloned.invalid_js_scripts));
+        assert!(Arc::ptr_eq(&snap.key_mouse_scripts, &cloned.key_mouse_scripts));
+        assert!(Arc::ptr_eq(&snap.domain_names, &cloned.domain_names));
+        assert!(Arc::ptr_eq(&snap.domain_catalog, &cloned.domain_catalog));
+
+        let json = serde_json::to_value(&snap).unwrap();
+        let restored: UiSnapshot = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(restored, snap);
+
+        // Missing Arc<Vec> fields in legacy JSON deserialize to empty Arc<Vec>.
+        let mut legacy = json;
+        for key in [
+            "available_windows",
+            "paths",
+            "script_groups",
+            "fight_strategies",
+            "js_scripts",
+            "invalid_js_scripts",
+            "key_mouse_scripts",
+            "domain_names",
+            "domain_catalog",
+        ] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        let legacy_restored: UiSnapshot = serde_json::from_value(legacy).unwrap();
+        assert!(legacy_restored.paths.is_empty());
+        assert!(legacy_restored.available_windows.is_empty());
+        assert!(legacy_restored.script_groups.is_empty());
+    }
 }

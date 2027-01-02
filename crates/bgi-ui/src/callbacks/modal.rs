@@ -1017,7 +1017,7 @@ mod tests {
     fn sample_snapshot() -> UiSnapshot {
         let mut snap = UiSnapshot::default();
         snap.config.pathing_dir = r"D:\bgiprro\bettergi-rs\User\AutoPathing".to_string();
-        snap.paths = vec![
+        snap.paths = std::sync::Arc::new(vec![
             PathSummary {
                 name: "01.json".to_string(),
                 file_path: r"D:\bgiprro\bettergi-rs\User\AutoPathing\蒙德\铁矿\01.json".to_string(),
@@ -1039,8 +1039,8 @@ mod tests {
                 supported_count: 5,
                 skipped_actions: vec![],
             },
-        ];
-        snap.js_scripts = vec![JsScriptSummary {
+        ]);
+        snap.js_scripts = std::sync::Arc::new(vec![JsScriptSummary {
             folder_name: "AutoDemo".to_string(),
             name: "AutoDemo".to_string(),
             version: "1.2.3".to_string(),
@@ -1048,8 +1048,8 @@ mod tests {
             has_settings: false,
             controls: vec![],
             user_settings: serde_json::Value::Null,
-        }];
-        snap.script_groups = vec![
+        }]);
+        snap.script_groups = std::sync::Arc::new(vec![
             ScriptGroupSummary {
                 name: "日常合集".to_string(),
                 index: 1,
@@ -1087,7 +1087,7 @@ mod tests {
                 task_overrides: Default::default(),
                 projects: vec![],
             },
-        ];
+        ]);
         snap
     }
 

@@ -81,7 +81,7 @@ pub(crate) fn sync_group_task_overrides_to_store(
 
 pub(crate) fn sync_script_groups_to_window(w: &AppWindow, st: &mut UiState, snap: &UiSnapshot) {
     let mut sg_hasher = DefaultHasher::new();
-    for g in &snap.script_groups {
+    for g in snap.script_groups.iter() {
         g.name.hash(&mut sg_hasher);
         g.project_count.hash(&mut sg_hasher);
         g.enabled_count.hash(&mut sg_hasher);
@@ -98,7 +98,7 @@ pub(crate) fn sync_script_groups_to_window(w: &AppWindow, st: &mut UiState, snap
     }
     snap.domain_names.hash(&mut sg_hasher);
     snap.fight_strategies.hash(&mut sg_hasher);
-    for js in &snap.js_scripts {
+    for js in snap.js_scripts.iter() {
         js.folder_name.hash(&mut sg_hasher);
         js.name.hash(&mut sg_hasher);
         js.description.hash(&mut sg_hasher);
@@ -275,7 +275,7 @@ pub(crate) fn sync_js_scripts_to_window(
             p.name.hash(&mut hasher);
         }
     }
-    for s in &snap.js_scripts {
+    for s in snap.js_scripts.iter() {
         s.folder_name.hash(&mut hasher);
         s.name.hash(&mut hasher);
         s.description.hash(&mut hasher);
@@ -538,7 +538,7 @@ pub(crate) fn sync_paths_to_window(
     let group_hash = group_hasher.finish();
 
     let mut paths_hasher = DefaultHasher::new();
-    for p in &snap.paths {
+    for p in snap.paths.iter() {
         p.file_path.hash(&mut paths_hasher);
         p.name.hash(&mut paths_hasher);
         p.skipped_actions.hash(&mut paths_hasher);

@@ -65,18 +65,17 @@ impl UiHost {
         let window = AppWindow::new().map_err(|e| format!("创建 Slint 主窗口失败: {e}"))?;
         let preview_gate = client.overlay_reader();
 
-        let scheduled = Arc::new(AtomicBool::new(false));
-        let scheduled_waker = scheduled.clone();
-        client.waker_slot().set(Some(Arc::new(move || {
-            if !scheduled_waker.swap(true, Ordering::AcqRel) {
-                let flag = scheduled_waker.clone();
-                if let Err(err) = slint::invoke_from_event_loop(move || {
-                    flag.store(false, Ordering::Release);
-                    sync_on_main_thread(false);
-                }) {
-                    scheduled_waker.store(false, Ordering::Release);
-                    tracing::warn!("Slint waker invoke_from_event_loop 失败: {err}");
-                }
+        let waker_slot = client.waker_slot().clone();
+        let waker_for_cb = waker_slot.clone();
+        waker_slot.set(Some(Arc::new(move || {
+            let slot = waker_for_cb.clone();
+            if let Err(err) = slint::invoke_from_event_loop(move || {
+                // 必须在拉取快照/事件之前清除 pending 标志，防止并发更新丢失唤醒。
+                slot.clear_pending();
+                sync_on_main_thread(false);
+            }) {
+                waker_for_cb.clear_pending();
+                tracing::warn!("Slint waker invoke_from_event_loop 失败: {err}");
             }
         })));
 

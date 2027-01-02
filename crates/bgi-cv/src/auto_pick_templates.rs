@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use bgi_task::{AutoPickPrompt, AutoPickTextRoi};
 use opencv::core::{
@@ -22,6 +23,31 @@ const BASE_HEIGHT: i32 = 1080;
 const MATCH_THRESHOLD: f64 = 0.80;
 const MAX_ASPECT_ERROR: f64 = 0.01;
 const PICK_ROI: (i32, i32, i32, i32) = (1090, 330, 60, 420);
+const MAX_SCALED_CACHE_ENTRIES: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TemplateKind {
+    Pick,
+    L,
+    Settings,
+    Chat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScaledTemplateKey {
+    kind: TemplateKind,
+    width: i32,
+    height: i32,
+    downscale: bool,
+}
+
+/// 按 `(模板类型, 目标尺寸, 降采样/升采样方向)` 缓存缩放后的模板，避免非 1080p 分辨率下每帧重复 `imgproc::resize`。
+#[derive(Debug, Default)]
+struct ScaledTemplateCache {
+    entries: Vec<(ScaledTemplateKey, Arc<Mat>)>,
+    #[cfg(test)]
+    resize_count: usize,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct AutoPickObservation {
@@ -51,19 +77,21 @@ impl AutoPickFastOcrCrop {
 
 #[derive(Debug, Clone)]
 pub struct AutoPickPromptMatcher {
-    pick: Mat,
-    l: Mat,
-    settings: Mat,
-    chat: Mat,
+    pick: Arc<Mat>,
+    l: Arc<Mat>,
+    settings: Arc<Mat>,
+    chat: Arc<Mat>,
+    scaled_cache: Arc<Mutex<ScaledTemplateCache>>,
 }
 
 impl AutoPickPromptMatcher {
     pub fn new() -> Result<Self, CvError> {
         Ok(Self {
-            pick: decode_png(PICK_PNG)?,
-            l: decode_png(L_PNG)?,
-            settings: decode_png(SETTINGS_PNG)?,
-            chat: decode_png(CHAT_PNG)?,
+            pick: Arc::new(decode_png(PICK_PNG)?),
+            l: Arc::new(decode_png(L_PNG)?),
+            settings: Arc::new(decode_png(SETTINGS_PNG)?),
+            chat: Arc::new(decode_png(CHAT_PNG)?),
+            scaled_cache: Arc::new(Mutex::new(ScaledTemplateCache::default())),
         })
     }
 
@@ -74,11 +102,78 @@ impl AutoPickPromptMatcher {
         chat: impl AsRef<Path>,
     ) -> Result<Self, CvError> {
         Ok(Self {
-            pick: decode_file(pick.as_ref())?,
-            l: decode_file(l.as_ref())?,
-            settings: decode_file(settings.as_ref())?,
-            chat: decode_file(chat.as_ref())?,
+            pick: Arc::new(decode_file(pick.as_ref())?),
+            l: Arc::new(decode_file(l.as_ref())?),
+            settings: Arc::new(decode_file(settings.as_ref())?),
+            chat: Arc::new(decode_file(chat.as_ref())?),
+            scaled_cache: Arc::new(Mutex::new(ScaledTemplateCache::default())),
         })
+    }
+
+    /// 获取指定缩放比例下的模板（与 `imgproc::resize` 逐像素位等价）。
+    /// - `(scale - 1.0).abs() <= 0.02` 时零锁返回原始模板引用；
+    /// - 其它比例命中实例内有界 LRU 缓存时零拷贝返回 `Arc<Mat>`，消除每帧重复缩放。
+    fn scaled_template(
+        &self,
+        kind: TemplateKind,
+        base: &Arc<Mat>,
+        scale: f64,
+    ) -> Result<Arc<Mat>, CvError> {
+        if (scale - 1.0).abs() <= 0.02 {
+            return Ok(Arc::clone(base));
+        }
+        let width = (f64::from(base.cols()) * scale).round().max(4.0) as i32;
+        let height = (f64::from(base.rows()) * scale).round().max(4.0) as i32;
+        let downscale = scale < 1.0;
+        let key = ScaledTemplateKey {
+            kind,
+            width,
+            height,
+            downscale,
+        };
+        {
+            let mut cache = self
+                .scaled_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(pos) = cache.entries.iter().position(|(k, _)| *k == key) {
+                let last = cache.entries.len() - 1;
+                if pos != last {
+                    let item = cache.entries.remove(pos);
+                    let hit = Arc::clone(&item.1);
+                    cache.entries.push(item);
+                    return Ok(hit);
+                }
+                return Ok(Arc::clone(&cache.entries[pos].1));
+            }
+        }
+        let interpolation = if downscale { INTER_AREA } else { INTER_CUBIC };
+        let mut resized = Mat::default();
+        imgproc::resize(
+            &**base,
+            &mut resized,
+            Size::new(width, height),
+            0.0,
+            0.0,
+            interpolation,
+        )?;
+        let arc = Arc::new(resized);
+        let mut cache = self
+            .scaled_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = cache.entries.iter().find(|(k, _)| *k == key) {
+            return Ok(Arc::clone(&existing.1));
+        }
+        #[cfg(test)]
+        {
+            cache.resize_count += 1;
+        }
+        if cache.entries.len() >= MAX_SCALED_CACHE_ENTRIES {
+            cache.entries.remove(0);
+        }
+        cache.entries.push((key, Arc::clone(&arc)));
+        Ok(arc)
     }
 
     pub(crate) fn observe(&self, full_bgr: &Mat) -> Result<AutoPickObservation, CvError> {
@@ -145,8 +240,19 @@ impl AutoPickPromptMatcher {
         let Some(pick_roi) = scaled_roi(PICK_ROI, scale, w, h) else {
             return Ok(false);
         };
-        let pick_gray = roi_to_gray(&view, pick_roi, is_bgr24)?;
-        Ok(match_scaled_template(&pick_gray, &self.pick, scale, pick_roi, MATCH_THRESHOLD)?.is_some())
+        let pick_tpl = self.scaled_template(TemplateKind::Pick, &self.pick, scale)?;
+        AUTO_PICK_SCRATCH.with(|cell| {
+            let scratch = &mut *cell.borrow_mut();
+            roi_to_gray_into(&view, pick_roi, is_bgr24, &mut scratch.pick_gray)?;
+            Ok(match_template_into(
+                &scratch.pick_gray,
+                &pick_tpl,
+                pick_roi,
+                MATCH_THRESHOLD,
+                &mut scratch.pick_match_res,
+            )?
+            .is_some())
+        })
     }
 
     /// Observes packed frame bytes and, when a pickup prompt is active (not fading out), extracts
@@ -355,93 +461,124 @@ impl AutoPickPromptMatcher {
         let Some(pick_local) = full_to_local(pick_roi, origin_x, origin_y, view_w, view_h) else {
             return Ok((observation, None));
         };
-        let pick_gray = roi_to_gray(frame, pick_local, is_bgr24)?;
-        let Some(pick) = match_scaled_template_tiled(
-            &pick_gray,
-            &self.pick,
-            scale,
-            pick_roi,
-            MATCH_THRESHOLD,
-            64,
-            160,
-        )?
-        else {
-            return Ok((observation, None));
-        };
-
-        let l_roi = scaled_roi((BASE_WIDTH - 110, 550, 70, 100), scale, width, height);
-        if let Some(roi) = l_roi
-            && let Some(l_local) = full_to_local(roi, origin_x, origin_y, view_w, view_h)
-        {
-            let l_gray = roi_to_gray(frame, l_local, is_bgr24)?;
-            if match_scaled_template(&l_gray, &self.l, scale, roi, MATCH_THRESHOLD)?.is_some() {
-                observation.blocked = true;
+        let pick_tpl = self.scaled_template(TemplateKind::Pick, &self.pick, scale)?;
+        AUTO_PICK_SCRATCH.with(|cell| {
+            let scratch = &mut *cell.borrow_mut();
+            roi_to_gray_into(frame, pick_local, is_bgr24, &mut scratch.pick_gray)?;
+            let Some(pick) = match_template_tiled_into(
+                &scratch.pick_gray,
+                &pick_tpl,
+                pick_roi,
+                MATCH_THRESHOLD,
+                64,
+                160,
+                &mut scratch.pick_match_res,
+                &mut scratch.pick_match_res_edge,
+            )?
+            else {
                 return Ok((observation, None));
-            }
-        }
+            };
 
-        let icon_roi = relative_roi(
-            pick.rect,
-            (60, 0),
-            (55, self.pick.rows()),
-            scale,
-            (width, height),
-        );
-        let Some(icon_roi) = icon_roi else {
-            observation.blocked = true;
-            return Ok((observation, None));
-        };
-        let Some(icon_local) = full_to_local(icon_roi, origin_x, origin_y, view_w, view_h) else {
-            observation.blocked = true;
-            return Ok((observation, None));
-        };
-        let icon_gray = roi_to_gray(frame, icon_local, is_bgr24)?;
-        for template in [&self.chat, &self.settings] {
-            if match_scaled_template(&icon_gray, template, scale, icon_roi, MATCH_THRESHOLD)?
-                .is_some()
+            let l_roi = scaled_roi((BASE_WIDTH - 110, 550, 70, 100), scale, width, height);
+            if let Some(roi) = l_roi
+                && let Some(l_local) = full_to_local(roi, origin_x, origin_y, view_w, view_h)
             {
+                let l_tpl = self.scaled_template(TemplateKind::L, &self.l, scale)?;
+                roi_to_gray_into(frame, l_local, is_bgr24, &mut scratch.l_gray)?;
+                if match_template_into(
+                    &scratch.l_gray,
+                    &l_tpl,
+                    roi,
+                    MATCH_THRESHOLD,
+                    &mut scratch.l_match_res,
+                )?
+                .is_some()
+                {
+                    observation.blocked = true;
+                    return Ok((observation, None));
+                }
+            }
+
+            let icon_roi = relative_roi(
+                pick.rect,
+                (60, 0),
+                (55, self.pick.rows()),
+                scale,
+                (width, height),
+            );
+            let Some(icon_roi) = icon_roi else {
+                observation.blocked = true;
+                return Ok((observation, None));
+            };
+            let Some(icon_local) = full_to_local(icon_roi, origin_x, origin_y, view_w, view_h)
+            else {
+                observation.blocked = true;
+                return Ok((observation, None));
+            };
+            roi_to_gray_into(frame, icon_local, is_bgr24, &mut scratch.icon_gray)?;
+            for (kind, base) in [
+                (TemplateKind::Chat, &self.chat),
+                (TemplateKind::Settings, &self.settings),
+            ] {
+                let tpl = self.scaled_template(kind, base, scale)?;
+                if match_template_into(
+                    &scratch.icon_gray,
+                    &tpl,
+                    icon_roi,
+                    MATCH_THRESHOLD,
+                    &mut scratch.icon_match_res,
+                )?
+                .is_some()
+                {
+                    observation.blocked = true;
+                    return Ok((observation, None));
+                }
+            }
+
+            let Some(text_rect) = relative_roi(
+                pick.rect,
+                (115, 0),
+                (285, self.pick.rows()),
+                scale,
+                (width, height),
+            ) else {
+                observation.blocked = true;
+                return Ok((observation, None));
+            };
+            let Some(text_local) = full_to_local(text_rect, origin_x, origin_y, view_w, view_h)
+            else {
+                observation.blocked = true;
+                return Ok((observation, None));
+            };
+            roi_to_gray_into(frame, text_local, is_bgr24, &mut scratch.text_gray)?;
+            if is_picking_fade(&scratch.text_gray, &mut scratch.sobel)? {
                 observation.blocked = true;
                 return Ok((observation, None));
             }
-        }
 
-        let Some(text_rect) = relative_roi(
-            pick.rect,
-            (115, 0),
-            (285, self.pick.rows()),
-            scale,
-            (width, height),
-        ) else {
-            observation.blocked = true;
-            return Ok((observation, None));
-        };
-        let Some(text_local) = full_to_local(text_rect, origin_x, origin_y, view_w, view_h) else {
-            observation.blocked = true;
-            return Ok((observation, None));
-        };
-        let text_gray = roi_to_gray(frame, text_local, is_bgr24)?;
-        if is_picking_fade(&text_gray)? {
-            observation.blocked = true;
-            return Ok((observation, None));
-        }
-
-        let fast_crop = if extract_ocr_crop {
-            Some(extract_text_crop_bgr(
-                frame, origin_x, origin_y, text_rect, &text_gray, is_bgr24,
-            )?)
-        } else {
-            None
-        };
-        observation.prompt = Some(AutoPickPrompt {
-            identity: prompt_identity(width, height, text_rect, &text_gray),
-            text_roi: AutoPickTextRoi {
-                x0: normalized_lower(text_rect.x, width),
-                y0: normalized_lower(text_rect.y, height),
-                x1: normalized_upper(text_rect.x + text_rect.width, width),
-                y1: normalized_upper(text_rect.y + text_rect.height, height),
-            },
-        });
-        Ok((observation, fast_crop))
+            let fast_crop = if extract_ocr_crop {
+                Some(extract_text_crop_bgr(
+                    frame,
+                    origin_x,
+                    origin_y,
+                    text_rect,
+                    is_bgr24,
+                    scratch,
+                )?)
+            } else {
+                None
+            };
+            observation.prompt = Some(AutoPickPrompt {
+                identity: prompt_identity(width, height, text_rect, &scratch.text_gray),
+                text_roi: AutoPickTextRoi {
+                    x0: normalized_lower(text_rect.x, width),
+                    y0: normalized_lower(text_rect.y, height),
+                    x1: normalized_upper(text_rect.x + text_rect.width, width),
+                    y1: normalized_upper(text_rect.y + text_rect.height, height),
+                },
+            });
+            Ok((observation, fast_crop))
+        })
     }
 }
 
@@ -535,55 +672,81 @@ fn rect(
     (width > 0 && height > 0).then_some(Rect::new(x, y, width, height))
 }
 
-thread_local! {
-    static AUTO_PICK_MATCH_RES: std::cell::RefCell<Mat> = std::cell::RefCell::new(Mat::default());
+/// 每线程复用的自动拾取临时矩阵与形态学结构元缓存，避免高频调用反复申请/释放 OpenCV `Mat`。
+struct AutoPickScratch {
+    pick_gray: Mat,
+    l_gray: Mat,
+    icon_gray: Mat,
+    text_gray: Mat,
+    pick_match_res: Mat,
+    pick_match_res_edge: Mat,
+    l_match_res: Mat,
+    icon_match_res: Mat,
+    sobel: Mat,
+    bin: Mat,
+    eroded: Mat,
+    dilated: Mat,
+    projection: Mat,
+    erode_kernel: Option<Mat>,
+    dilate_kernel: Option<Mat>,
+    v_kernel: Option<Mat>,
 }
 
-fn match_scaled_template(
+impl Default for AutoPickScratch {
+    fn default() -> Self {
+        Self {
+            pick_gray: Mat::default(),
+            l_gray: Mat::default(),
+            icon_gray: Mat::default(),
+            text_gray: Mat::default(),
+            pick_match_res: Mat::default(),
+            pick_match_res_edge: Mat::default(),
+            l_match_res: Mat::default(),
+            icon_match_res: Mat::default(),
+            sobel: Mat::default(),
+            bin: Mat::default(),
+            eroded: Mat::default(),
+            dilated: Mat::default(),
+            projection: Mat::default(),
+            erode_kernel: None,
+            dilate_kernel: None,
+            v_kernel: None,
+        }
+    }
+}
+
+thread_local! {
+    static AUTO_PICK_SCRATCH: std::cell::RefCell<AutoPickScratch> =
+        std::cell::RefCell::new(AutoPickScratch::default());
+}
+
+fn match_template_into(
     image: &impl core::ToInputArray,
     template: &Mat,
-    scale: f64,
     roi: Rect,
     threshold: f64,
+    result: &mut Mat,
 ) -> Result<Option<TemplateMatch>, CvError> {
-    let scaled_storage: Mat;
-    let template = if (scale - 1.0).abs() > 0.02 {
-        let size = Size::new(
-            (f64::from(template.cols()) * scale).round().max(4.0) as i32,
-            (f64::from(template.rows()) * scale).round().max(4.0) as i32,
-        );
-        let interpolation = if scale < 1.0 { INTER_AREA } else { INTER_CUBIC };
-        let mut resized = Mat::default();
-        imgproc::resize(template, &mut resized, size, 0.0, 0.0, interpolation)?;
-        scaled_storage = resized;
-        &scaled_storage
-    } else {
-        template
-    };
     if template.cols() > roi.width || template.rows() > roi.height {
         return Ok(None);
     }
-    let (score, location) = AUTO_PICK_MATCH_RES.with(|cell| -> Result<(f64, Point), CvError> {
-        let mut result = cell.borrow_mut();
-        imgproc::match_template(
-            image,
-            template,
-            &mut *result,
-            TM_CCOEFF_NORMED,
-            &core::no_array(),
-        )?;
-        let mut score = 0.0;
-        let mut location = Point::default();
-        core::min_max_loc(
-            &*result,
-            None,
-            Some(&mut score),
-            None,
-            Some(&mut location),
-            &core::no_array(),
-        )?;
-        Ok((score, location))
-    })?;
+    imgproc::match_template(
+        image,
+        template,
+        result,
+        TM_CCOEFF_NORMED,
+        &core::no_array(),
+    )?;
+    let mut score = 0.0;
+    let mut location = Point::default();
+    core::min_max_loc(
+        result,
+        None,
+        Some(&mut score),
+        None,
+        Some(&mut location),
+        &core::no_array(),
+    )?;
     Ok(
         (score.is_finite() && score >= threshold).then_some(TemplateMatch {
             rect: Rect::new(
@@ -596,33 +759,20 @@ fn match_scaled_template(
     )
 }
 
-/// Tiled variant of `match_scaled_template` keeping each OpenCV `matchTemplate` call inside
+/// Tiled variant of `match_template_into` keeping each OpenCV `matchTemplate` call inside
 /// `max_tile_w x max_tile_h` so internal work buffers stay well below Windows Heap's 512 KB
 /// `VirtualAlloc` threshold while finding the exact global peak above `threshold`.
 #[allow(clippy::too_many_arguments)]
-fn match_scaled_template_tiled(
+fn match_template_tiled_into(
     image: &Mat,
     template: &Mat,
-    scale: f64,
     roi: Rect,
     threshold: f64,
     max_tile_w: i32,
     max_tile_h: i32,
+    main_res: &mut Mat,
+    edge_res: &mut Mat,
 ) -> Result<Option<TemplateMatch>, CvError> {
-    let scaled_storage: Mat;
-    let template = if (scale - 1.0).abs() > 0.02 {
-        let size = Size::new(
-            (f64::from(template.cols()) * scale).round().max(4.0) as i32,
-            (f64::from(template.rows()) * scale).round().max(4.0) as i32,
-        );
-        let interpolation = if scale < 1.0 { INTER_AREA } else { INTER_CUBIC };
-        let mut resized = Mat::default();
-        imgproc::resize(template, &mut resized, size, 0.0, 0.0, interpolation)?;
-        scaled_storage = resized;
-        &scaled_storage
-    } else {
-        template
-    };
     let tw = template.cols();
     let th = template.rows();
     if tw <= 0 || th <= 0 || tw > roi.width || th > roi.height {
@@ -635,58 +785,60 @@ fn match_scaled_template_tiled(
     let step_y = (tile_h - th + 1).max(1);
 
     let mut best: Option<(f64, Rect)> = None;
-    AUTO_PICK_MATCH_RES.with(|cell| -> Result<(), CvError> {
-        let mut result = cell.borrow_mut();
-        let mut ty = 0;
+    let mut ty = 0;
+    loop {
+        let cur_h = (roi.height - ty).min(tile_h);
+        let mut tx = 0;
         loop {
-            let cur_h = (roi.height - ty).min(tile_h);
-            let mut tx = 0;
-            loop {
-                let cur_w = (roi.width - tx).min(tile_w);
-                let sub = Mat::roi(image, Rect::new(tx, ty, cur_w, cur_h))?;
-                imgproc::match_template(
-                    &sub,
-                    template,
-                    &mut *result,
-                    TM_CCOEFF_NORMED,
-                    &core::no_array(),
-                )?;
-                let mut score = 0.0;
-                let mut location = Point::default();
-                core::min_max_loc(
-                    &*result,
-                    None,
-                    Some(&mut score),
-                    None,
-                    Some(&mut location),
-                    &core::no_array(),
-                )?;
-                if score.is_finite()
-                    && score >= threshold
-                    && best.is_none_or(|(prev, _)| score > prev)
-                {
-                    best = Some((
-                        score,
-                        Rect::new(
-                            roi.x + tx + location.x,
-                            roi.y + ty + location.y,
-                            tw,
-                            th,
-                        ),
-                    ));
-                }
-                if tx + cur_w >= roi.width {
-                    break;
-                }
-                tx += step_x;
+            let cur_w = (roi.width - tx).min(tile_w);
+            let sub = Mat::roi(image, Rect::new(tx, ty, cur_w, cur_h))?;
+            // 主分块与边缘余量分块分槽复用结果矩阵，避免每次遍历末块时触发 Mat::create 重分配。
+            let result = if cur_w == tile_w && cur_h == tile_h {
+                &mut *main_res
+            } else {
+                &mut *edge_res
+            };
+            imgproc::match_template(
+                &sub,
+                template,
+                result,
+                TM_CCOEFF_NORMED,
+                &core::no_array(),
+            )?;
+            let mut score = 0.0;
+            let mut location = Point::default();
+            core::min_max_loc(
+                result,
+                None,
+                Some(&mut score),
+                None,
+                Some(&mut location),
+                &core::no_array(),
+            )?;
+            if score.is_finite()
+                && score >= threshold
+                && best.is_none_or(|(prev, _)| score > prev)
+            {
+                best = Some((
+                    score,
+                    Rect::new(
+                        roi.x + tx + location.x,
+                        roi.y + ty + location.y,
+                        tw,
+                        th,
+                    ),
+                ));
             }
-            if ty + cur_h >= roi.height {
+            if tx + cur_w >= roi.width {
                 break;
             }
-            ty += step_y;
+            tx += step_x;
         }
-        Ok(())
-    })?;
+        if ty + cur_h >= roi.height {
+            break;
+        }
+        ty += step_y;
+    }
     Ok(best.map(|(_, r)| TemplateMatch { rect: r }))
 }
 
@@ -712,9 +864,13 @@ fn normalized_upper(value: i32, size: i32) -> f32 {
     normalized
 }
 
-fn roi_to_gray(frame: &Mat, roi: Rect, is_bgr24: bool) -> Result<Mat, CvError> {
+fn roi_to_gray_into(
+    frame: &Mat,
+    roi: Rect,
+    is_bgr24: bool,
+    dst: &mut Mat,
+) -> Result<(), CvError> {
     let sub = Mat::roi(frame, roi)?;
-    let mut gray = Mat::default();
     let code = if is_bgr24 {
         COLOR_BGR2GRAY
     } else {
@@ -722,16 +878,16 @@ fn roi_to_gray(frame: &Mat, roi: Rect, is_bgr24: bool) -> Result<Mat, CvError> {
     };
     imgproc::cvt_color(
         &sub,
-        &mut gray,
+        dst,
         code,
         0,
         core::AlgorithmHint::ALGO_HINT_DEFAULT,
     )?;
-    Ok(gray)
+    Ok(())
 }
 
 /// 匹配 C# `AutoPickTrigger` 的“已在拾取中”渐变检测：文字区顶部 3 行水平 Sobel 均值 < -3 时跳过。
-fn is_picking_fade(text_gray: &Mat) -> Result<bool, CvError> {
+fn is_picking_fade(text_gray: &Mat, sobel: &mut Mat) -> Result<bool, CvError> {
     if text_gray.cols() < 3 || text_gray.rows() <= 0 {
         return Ok(false);
     }
@@ -739,10 +895,9 @@ fn is_picking_fade(text_gray: &Mat) -> Result<bool, CvError> {
         text_gray,
         Rect::new(0, 0, text_gray.cols(), text_gray.rows().min(3)),
     )?;
-    let mut sobel = Mat::default();
     imgproc::sobel(
         &band,
-        &mut sobel,
+        sobel,
         CV_32F,
         1,
         0,
@@ -751,7 +906,7 @@ fn is_picking_fade(text_gray: &Mat) -> Result<bool, CvError> {
         0.0,
         BORDER_DEFAULT,
     )?;
-    let avg_grad = core::mean(&sobel, &core::no_array())?[0];
+    let avg_grad = core::mean(sobel, &core::no_array())?[0];
     Ok(avg_grad.is_finite() && avg_grad < -3.0)
 }
 
@@ -763,12 +918,11 @@ fn extract_text_crop_bgr(
     origin_x: i32,
     origin_y: i32,
     text_rect: Rect,
-    text_gray: &Mat,
     is_bgr24: bool,
+    scratch: &mut AutoPickScratch,
 ) -> Result<AutoPickFastOcrCrop, CvError> {
-    let find_last_non_empty = |mask: &Mat| -> Result<i32, CvError> {
-        let mut projection = Mat::default();
-        core::reduce(mask, &mut projection, 0, REDUCE_SUM, CV_32S)?;
+    let find_last_non_empty = |mask: &Mat, projection: &mut Mat| -> Result<i32, CvError> {
+        core::reduce(mask, projection, 0, REDUCE_SUM, CV_32S)?;
         let col_sums = projection.at_row::<i32>(0)?;
         let mut gap_count = 0usize;
         let mut last = -1i32;
@@ -786,61 +940,87 @@ fn extract_text_crop_bgr(
         Ok(last)
     };
 
-    let mut bin = Mat::default();
-    imgproc::threshold(text_gray, &mut bin, 150.0, 255.0, THRESH_BINARY)?;
-    let erode_kernel =
-        imgproc::get_structuring_element(MORPH_RECT, Size::new(2, 2), Point::new(-1, -1))?;
-    let dilate_kernel =
-        imgproc::get_structuring_element(MORPH_RECT, Size::new(3, 3), Point::new(-1, -1))?;
-    let mut eroded = Mat::default();
+    if scratch.erode_kernel.is_none() {
+        scratch.erode_kernel = Some(imgproc::get_structuring_element(
+            MORPH_RECT,
+            Size::new(2, 2),
+            Point::new(-1, -1),
+        )?);
+    }
+    if scratch.dilate_kernel.is_none() {
+        scratch.dilate_kernel = Some(imgproc::get_structuring_element(
+            MORPH_RECT,
+            Size::new(3, 3),
+            Point::new(-1, -1),
+        )?);
+    }
+    let erode_kernel = scratch.erode_kernel.as_ref().unwrap();
+    let dilate_kernel = scratch.dilate_kernel.as_ref().unwrap();
+
+    imgproc::threshold(
+        &scratch.text_gray,
+        &mut scratch.bin,
+        150.0,
+        255.0,
+        THRESH_BINARY,
+    )?;
     imgproc::erode(
-        &bin,
-        &mut eroded,
-        &erode_kernel,
+        &scratch.bin,
+        &mut scratch.eroded,
+        erode_kernel,
         Point::new(-1, -1),
         1,
         BORDER_CONSTANT,
         Scalar::default(),
     )?;
-    let mut dilated = Mat::default();
     imgproc::dilate(
-        &eroded,
-        &mut dilated,
-        &dilate_kernel,
+        &scratch.eroded,
+        &mut scratch.dilated,
+        dilate_kernel,
         Point::new(-1, -1),
         2,
         BORDER_CONSTANT,
         Scalar::default(),
     )?;
 
-    let mut last_non_empty = find_last_non_empty(&dilated)?;
+    let mut last_non_empty = find_last_non_empty(&scratch.dilated, &mut scratch.projection)?;
     if last_non_empty <= 5 {
         // 淡入首帧或细笔画白字：跳过腐蚀，改用 125 阈值 + 垂直 2px 连通要求过滤孤立噪点。
-        let mut soft_bin = Mat::default();
-        imgproc::threshold(text_gray, &mut soft_bin, 125.0, 255.0, THRESH_BINARY)?;
-        let v_kernel =
-            imgproc::get_structuring_element(MORPH_RECT, Size::new(1, 2), Point::new(-1, -1))?;
-        let mut v_eroded = Mat::default();
+        if scratch.v_kernel.is_none() {
+            scratch.v_kernel = Some(imgproc::get_structuring_element(
+                MORPH_RECT,
+                Size::new(1, 2),
+                Point::new(-1, -1),
+            )?);
+        }
+        let v_kernel = scratch.v_kernel.as_ref().unwrap();
+        let dilate_kernel = scratch.dilate_kernel.as_ref().unwrap();
+        imgproc::threshold(
+            &scratch.text_gray,
+            &mut scratch.bin,
+            125.0,
+            255.0,
+            THRESH_BINARY,
+        )?;
         imgproc::erode(
-            &soft_bin,
-            &mut v_eroded,
-            &v_kernel,
+            &scratch.bin,
+            &mut scratch.eroded,
+            v_kernel,
             Point::new(-1, -1),
             1,
             BORDER_CONSTANT,
             Scalar::default(),
         )?;
-        let mut v_dilated = Mat::default();
         imgproc::dilate(
-            &v_eroded,
-            &mut v_dilated,
-            &dilate_kernel,
+            &scratch.eroded,
+            &mut scratch.dilated,
+            dilate_kernel,
             Point::new(-1, -1),
             1,
             BORDER_CONSTANT,
             Scalar::default(),
         )?;
-        last_non_empty = find_last_non_empty(&v_dilated)?;
+        last_non_empty = find_last_non_empty(&scratch.dilated, &mut scratch.projection)?;
     }
 
     let center_y = text_rect.y + text_rect.height / 2;
@@ -1202,6 +1382,93 @@ mod tests {
         let rec_bgr = crop.rec_only_bgr.expect("tight white text box extracted");
         assert!(rec_bgr.cols() > 5 && rec_bgr.cols() < 120);
         assert_eq!(rec_bgr.rows(), 32);
+        Ok(())
+    }
+
+    #[test]
+    fn scaled_templates_are_cached_across_frames_and_clones() -> Result<(), CvError> {
+        let matcher = AutoPickPromptMatcher::new()?;
+
+        // 1. 1080p (scale = 1.0) 零缩放
+        let frame_1080 = screen(1.0, true, false, None);
+        assert!(matcher.observe(&frame_1080)?.prompt.is_some());
+        assert_eq!(matcher.scaled_cache.lock().unwrap().resize_count, 0);
+
+        // 2. 720p (scale = 2/3) 首次匹配缩放 pick + l + chat + settings 共 4 次，后续帧与克隆实例全部命中缓存
+        let frame_720 = screen(2.0 / 3.0, true, false, None);
+        let first_obs = matcher.observe(&frame_720)?;
+        assert!(first_obs.prompt.is_some());
+        let after_first = matcher.scaled_cache.lock().unwrap().resize_count;
+        assert_eq!(after_first, 4, "expected 4 template resizes on first 720p prompt match");
+
+        for _ in 0..8 {
+            let obs = matcher.observe(&frame_720)?;
+            assert_eq!(obs, first_obs);
+        }
+        let cloned = matcher.clone();
+        assert_eq!(cloned.observe(&frame_720)?, first_obs);
+        assert!(cloned.has_raw_f_key(
+            frame_720.data_bytes()?,
+            frame_720.cols() as u32,
+            frame_720.rows() as u32,
+            true,
+        )?);
+        assert_eq!(
+            matcher.scaled_cache.lock().unwrap().resize_count,
+            after_first,
+            "subsequent 720p calls and clones must hit cache with 0 extra resizes"
+        );
+
+        // 3. 1440p (scale = 4/3, INTER_CUBIC 上采样路径) 独立键缓存，且结果与全新未预热实例一致
+        let frame_1440 = screen(4.0 / 3.0, true, false, None);
+        let obs_1440 = matcher.observe(&frame_1440)?;
+        assert!(obs_1440.prompt.is_some());
+        let after_1440 = matcher.scaled_cache.lock().unwrap().resize_count;
+        assert_eq!(after_1440, 8);
+        assert_eq!(matcher.observe(&frame_1440)?, obs_1440);
+        assert_eq!(matcher.scaled_cache.lock().unwrap().resize_count, after_1440);
+
+        let fresh = AutoPickPromptMatcher::new()?;
+        assert_eq!(fresh.observe(&frame_1440)?, obs_1440);
+
+        // 4. 超过缓存上限 MAX_SCALED_CACHE_ENTRIES 时正确淘汰旧项、保持有界
+        for i in 0..24 {
+            let s = 0.50 + (i as f64) * 0.06;
+            let _ = matcher.scaled_template(TemplateKind::Pick, &matcher.pick, s)?;
+        }
+        assert!(matcher.scaled_cache.lock().unwrap().entries.len() <= MAX_SCALED_CACHE_ENTRIES);
+        Ok(())
+    }
+
+    #[test]
+    fn scratch_reuse_preserves_consistency_across_mixed_resolutions_and_crops() -> Result<(), CvError> {
+        let matcher = AutoPickPromptMatcher::new()?;
+        for scale in [2.0 / 3.0, 1.0, 4.0 / 3.0, 1.0, 2.0 / 3.0] {
+            let mut mat = screen(scale, true, false, None);
+            let x0 = (1225.0 * scale).round() as i32;
+            let x1 = (1290.0 * scale).round() as i32;
+            let y0 = (508.0 * scale).round() as i32;
+            let y1 = (524.0 * scale).round() as i32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    *mat.at_2d_mut::<opencv::core::Vec3b>(y, x)? =
+                        opencv::core::Vec3b::from([255, 255, 255]);
+                }
+            }
+            let bytes = mat.data_bytes()?;
+            let (obs, crop) = matcher.observe_frame_with_ocr_crop(
+                bytes,
+                mat.cols() as u32,
+                mat.rows() as u32,
+                true,
+            )?;
+            assert!(obs.prompt.is_some(), "scale={scale}");
+            let rec_bgr = crop
+                .expect("ocr crop")
+                .rec_only_bgr
+                .expect("rec_only_bgr present");
+            assert!(rec_bgr.cols() > 5 && rec_bgr.rows() > 5, "scale={scale}");
+        }
         Ok(())
     }
 }

@@ -205,3 +205,107 @@ fn mask_board_isolates_kind_sorts_by_z_index_and_clears_prefix() {
         .iter()
         .any(|e| e.group.kind == MaskKind::Feature && e.group.name == "script.keep"));
 }
+
+#[test]
+fn board_noop_operations_do_not_bump_version_or_wake() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let b = MaskDrawingBoard::new();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = wakes.clone();
+    b.set_waker(Some(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::Relaxed);
+    })));
+
+    let g = MaskGroup::feature("hud.overlay");
+    let shape = MaskShape::Text {
+        text: "HUD".into(),
+        origin: Pt::new(10.0, 20.0),
+        style: None,
+    };
+
+    // 空板上的 clear / clear_prefix / clear_all 不应递增版本或触发 waker
+    b.clear(&g);
+    assert!(!b.clear_prefix(MaskKind::Feature, "hud."));
+    b.clear_all();
+    assert_eq!(b.version(), 0);
+    assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+    // 首次写入触发版本 +1 与 1 次 wake
+    b.set(g.clone(), vec![shape.clone()]);
+    assert_eq!(b.version(), 1);
+    assert_eq!(b.snapshot().version, 1);
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+    // 重复写入相同内容不触发版本变更与 wake
+    b.set(g.clone(), vec![shape]);
+    assert_eq!(b.version(), 1);
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+    // 清理后版本 +1 与 1 次 wake，再次清理为 no-op
+    b.clear_all();
+    assert_eq!(b.version(), 2);
+    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    b.clear_all();
+    assert_eq!(b.version(), 2);
+    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+}
+
+#[cfg(feature = "software")]
+#[test]
+fn software_has_visible_shapes_and_empty_fast_path_clears_dst() {
+    use crate::software::{ReusablePixmap, SoftwareMaskRenderer, has_visible_shapes};
+
+    let mut snap = MaskSnapshot::empty();
+    assert!(!has_visible_shapes(&snap));
+
+    snap.entries.push(MaskEntry {
+        group: MaskGroup::recognition("rec"),
+        shapes: vec![MaskShape::Rect {
+            bounds: RectPx::new(4.0, 4.0, 12.0, 12.0),
+            stroke: Some(Stroke::DEFAULT),
+        }],
+    });
+    assert!(has_visible_shapes(&snap));
+    snap.show_recognition = false;
+    assert!(!has_visible_shapes(&snap));
+
+    // 空快照快速路径应直接把脏目标缓冲清零
+    let renderer = SoftwareMaskRenderer::new();
+    let mut cache = ReusablePixmap::new();
+    let mut dst = vec![0xAAu8; 16 * 16 * 4];
+    renderer
+        .render_premultiplied_bgra_with_metrics(
+            &snap,
+            snap.metrics,
+            PxSize::new(16, 16),
+            &mut cache,
+            &mut dst,
+        )
+        .expect("empty fast path");
+    assert!(dst.iter().all(|&b| b == 0));
+
+    // 加入 Feature 图元后即使 show_recognition=false 也会正常渲染
+    snap.entries.push(MaskEntry {
+        group: MaskGroup::feature("hud"),
+        shapes: vec![MaskShape::FilledRect {
+            bounds: RectPx::new(2.0, 2.0, 8.0, 8.0),
+            fill: Some(Rgba::new(255, 0, 0, 255)),
+            stroke: None,
+            corner_radius_dip: 0.0,
+        }],
+    });
+    assert!(has_visible_shapes(&snap));
+    renderer
+        .render_premultiplied_bgra_with_metrics(
+            &snap,
+            snap.metrics,
+            PxSize::new(16, 16),
+            &mut cache,
+            &mut dst,
+        )
+        .expect("feature render");
+    // Premultiplied BGRA for opaque red at (4, 4) -> [0, 0, 255, 255]
+    let px_idx = (4 * 16 + 4) * 4;
+    assert_eq!(&dst[px_idx..px_idx + 4], &[0, 0, 255, 255]);
+}

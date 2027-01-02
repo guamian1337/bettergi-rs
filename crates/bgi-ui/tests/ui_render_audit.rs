@@ -455,7 +455,7 @@ fn build_real_snapshot() -> UiSnapshot {
         width: 2560,
         height: 1440,
     });
-    snap.available_windows = vec![snap.selected_window.clone().unwrap()];
+    snap.available_windows = std::sync::Arc::new(vec![snap.selected_window.clone().unwrap()]);
     snap.capturer_active = true;
     snap.triggers_active = true;
     snap.raw_input_active = true;
@@ -463,28 +463,30 @@ fn build_real_snapshot() -> UiSnapshot {
     let mut paths = Vec::new();
     walk_json_files(&user_dir.join("AutoPathing"), &user_dir.join("AutoPathing"), &mut paths);
     paths.sort_by(|a, b| a.file_path.cmp(&b.file_path));
-    snap.paths = paths;
+    snap.paths = std::sync::Arc::new(paths);
     snap.active_path_file = snap.paths.first().map(|p| p.file_path.clone());
 
-    snap.script_groups = load_real_script_groups(&user_dir.join("ScriptGroup"));
-    snap.js_scripts = load_real_js_scripts(&user_dir.join("JsScript"));
+    snap.script_groups = std::sync::Arc::new(load_real_script_groups(&user_dir.join("ScriptGroup")));
+    snap.js_scripts = std::sync::Arc::new(load_real_js_scripts(&user_dir.join("JsScript")));
 
+    let mut fight_strategies = Vec::new();
     if let Ok(entries) = fs::read_dir(user_dir.join("AutoFight")) {
         for e in entries.flatten() {
             if let Some(name) = e.file_name().to_str() {
-                snap.fight_strategies.push(name.to_string());
+                fight_strategies.push(name.to_string());
             }
         }
     }
+    snap.fight_strategies = std::sync::Arc::new(fight_strategies);
 
-    snap.domain_names = vec![
+    snap.domain_names = std::sync::Arc::new(vec![
         "椛染之庭".to_string(),
         "罪祸的终末".to_string(),
         "褪色的剧场".to_string(),
         "深潮的余响".to_string(),
         "祝圣秘境：虹灵的净土".to_string(),
-    ];
-    snap.domain_catalog = vec![
+    ]);
+    snap.domain_catalog = std::sync::Arc::new(vec![
         DomainCatalogEntry {
             name: "椛染之庭".to_string(),
             category: DomainCategory::Bless,
@@ -503,7 +505,7 @@ fn build_real_snapshot() -> UiSnapshot {
             country: "枫丹".to_string(),
             rewards: vec!["谐律异想断章".to_string(), "未竟的遐思".to_string()],
         },
-    ];
+    ]);
 
     snap.repo_catalog = load_real_repo(
         &dist_dir.join("Repos").join("bettergi-scripts-list").join("repo.json"),

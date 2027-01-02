@@ -91,7 +91,7 @@ fn sample_snapshot() -> UiSnapshot {
         width: 2560,
         height: 1440,
     });
-    snap.available_windows = vec![
+    snap.available_windows = std::sync::Arc::new(vec![
         snap.selected_window.clone().unwrap(),
         WindowCandidate {
             hwnd: 0x1A2B3D,
@@ -100,7 +100,7 @@ fn sample_snapshot() -> UiSnapshot {
             width: 1920,
             height: 1080,
         },
-    ];
+    ]);
     snap.capturer_active = true;
     snap.triggers_active = true;
     snap.raw_input_active = true;
@@ -111,12 +111,12 @@ fn sample_snapshot() -> UiSnapshot {
     snap.config.quick_teleport = true;
     snap.config.pathing_auto_pick = true;
 
-    snap.fight_strategies = vec![
+    snap.fight_strategies = std::sync::Arc::new(vec![
         "万达国际.txt".to_string(),
         "那芙万白.txt".to_string(),
         "雷九万班.json".to_string(),
-    ];
-    snap.paths = vec![
+    ]);
+    snap.paths = std::sync::Arc::new(vec![
         PathSummary {
             name: "202璃月-渌华池3".to_string(),
             file_path: "璃月/渌华池/202璃月-渌华池3.json".to_string(),
@@ -145,9 +145,9 @@ fn sample_snapshot() -> UiSnapshot {
             supported_count: 3,
             skipped_actions: vec![],
         },
-    ];
+    ]);
 
-    snap.script_groups = vec![
+    snap.script_groups = std::sync::Arc::new(vec![
         ScriptGroupSummary {
             index: 0,
             name: "日常一条龙".to_string(),
@@ -202,7 +202,7 @@ fn sample_snapshot() -> UiSnapshot {
                 js_script_settings: None,
             }],
         },
-    ];
+    ]);
     snap.script_group_progress = Some(bgi_control::ScriptGroupProgress {
         group_name: "日常一条龙".to_string(),
         project_name: "202璃月-渌华池3.json".to_string(),
@@ -256,63 +256,66 @@ fn sample_snapshot() -> UiSnapshot {
         ]),
     };
 
-    snap.js_scripts = vec![bgi_control::JsScriptSummary {
-        folder_name: "AutoClaimMail".to_string(),
-        name: "自动领取邮件".to_string(),
-        version: "2.0.1".to_string(),
-        description: "登录后自动领取邮件附件".to_string(),
-        has_settings: true,
-        controls: vec![bgi_control::JsSettingControlSummary {
-            name: "mode".to_string(),
-            control_type: "select".to_string(),
-            label: "领取模式".to_string(),
-            default: Some(serde_json::json!("all")),
-            options: vec!["all".to_string(), "unread".to_string()],
-        }],
-        user_settings: serde_json::json!({ "mode": "all" }),
-    }];
-    // 多几条数据才能看出列表的列对齐与行距（只有一行时任何布局都"看着没问题"）。
-    snap.js_scripts.push(bgi_control::JsScriptSummary {
-        folder_name: "AutoDomain".to_string(),
-        name: "自动秘境".to_string(),
-        version: "1.4.0".to_string(),
-        description: "按配置的顺序循环刷取秘境，支持原粹树脂不足时自动停止".to_string(),
-        has_settings: true,
-        controls: vec![],
-        user_settings: serde_json::Value::Null,
-    });
-    snap.js_scripts.push(bgi_control::JsScriptSummary {
-        folder_name: "AutoLeyLine".to_string(),
-        name: "自动地脉花".to_string(),
-        version: "0.9.2".to_string(),
-        description: "自动寻路到地脉花并领取奖励".to_string(),
-        has_settings: false,
-        controls: vec![],
-        user_settings: serde_json::Value::Null,
-    });
-    snap.js_scripts.push(bgi_control::JsScriptSummary {
-        folder_name: "WoodGather".to_string(),
-        name: "自动砍树".to_string(),
-        version: "3.11.0".to_string(),
-        description: "沿路线采集木材与食材，背包满时自动清理".to_string(),
-        has_settings: true,
-        controls: vec![],
-        user_settings: serde_json::Value::Null,
-    });
-    snap.js_scripts.push(bgi_control::JsScriptSummary {
-        folder_name: "FishSteady".to_string(),
-        name: "稳定钓鱼".to_string(),
-        version: "1.0.0".to_string(),
-        description: "按张力条节奏提竿".to_string(),
-        has_settings: false,
-        controls: vec![],
-        user_settings: serde_json::Value::Null,
-    });
-    snap.key_mouse_scripts = vec![
+    let js_scripts = vec![
+        bgi_control::JsScriptSummary {
+            folder_name: "AutoClaimMail".to_string(),
+            name: "自动领取邮件".to_string(),
+            version: "2.0.1".to_string(),
+            description: "登录后自动领取邮件附件".to_string(),
+            has_settings: true,
+            controls: vec![bgi_control::JsSettingControlSummary {
+                name: "mode".to_string(),
+                control_type: "select".to_string(),
+                label: "领取模式".to_string(),
+                default: Some(serde_json::json!("all")),
+                options: vec!["all".to_string(), "unread".to_string()],
+            }],
+            user_settings: serde_json::json!({ "mode": "all" }),
+        },
+        // 多几条数据才能看出列表的列对齐与行距（只有一行时任何布局都"看着没问题"）。
+        bgi_control::JsScriptSummary {
+            folder_name: "AutoDomain".to_string(),
+            name: "自动秘境".to_string(),
+            version: "1.4.0".to_string(),
+            description: "按配置的顺序循环刷取秘境，支持原粹树脂不足时自动停止".to_string(),
+            has_settings: true,
+            controls: vec![],
+            user_settings: serde_json::Value::Null,
+        },
+        bgi_control::JsScriptSummary {
+            folder_name: "AutoLeyLine".to_string(),
+            name: "自动地脉花".to_string(),
+            version: "0.9.2".to_string(),
+            description: "自动寻路到地脉花并领取奖励".to_string(),
+            has_settings: false,
+            controls: vec![],
+            user_settings: serde_json::Value::Null,
+        },
+        bgi_control::JsScriptSummary {
+            folder_name: "WoodGather".to_string(),
+            name: "自动砍树".to_string(),
+            version: "3.11.0".to_string(),
+            description: "沿路线采集木材与食材，背包满时自动清理".to_string(),
+            has_settings: true,
+            controls: vec![],
+            user_settings: serde_json::Value::Null,
+        },
+        bgi_control::JsScriptSummary {
+            folder_name: "FishSteady".to_string(),
+            name: "稳定钓鱼".to_string(),
+            version: "1.0.0".to_string(),
+            description: "按张力条节奏提竿".to_string(),
+            has_settings: false,
+            controls: vec![],
+            user_settings: serde_json::Value::Null,
+        },
+    ];
+    snap.js_scripts = std::sync::Arc::new(js_scripts);
+    snap.key_mouse_scripts = std::sync::Arc::new(vec![
         "每日委托连点".to_string(),
         "钓鱼循环".to_string(),
         "尘歌壶收菜".to_string(),
-    ];
+    ]);
 
     snap.task_state = TaskState::Pathing {
         task_id: 42,
@@ -332,7 +335,7 @@ fn sample_snapshot() -> UiSnapshot {
         stage: "完成".to_string(),
         elapsed_ms: 486_000,
     });
-    snap.domain_names = vec!["椛染之庭".to_string(), "铭记之谷".to_string()];
+    snap.domain_names = std::sync::Arc::new(vec!["椛染之庭".to_string(), "铭记之谷".to_string()]);
     snap.capture_stats = bgi_control::CaptureStats {
         captured_frames: 18_442,
         source_width: 2560,

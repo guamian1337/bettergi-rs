@@ -766,13 +766,13 @@ mod tests {
 
     fn path_snapshot() -> UiSnapshot {
         UiSnapshot {
-            paths: vec![PathSummary {
+            paths: Arc::new(vec![PathSummary {
                 name: "Daily route".into(),
                 file_path: r"D:\paths\daily.json".into(),
                 waypoint_count: 2,
                 supported_count: 2,
                 skipped_actions: Vec::new(),
-            }],
+            }]),
             ..UiSnapshot::default()
         }
     }
@@ -1364,7 +1364,7 @@ mod tests {
         assert!(runtime.request_pathing("missing", &snapshot).is_err());
 
         let mut empty_file = snapshot.clone();
-        empty_file.paths[0].file_path.clear();
+        Arc::make_mut(&mut empty_file.paths)[0].file_path.clear();
         assert!(runtime.request_pathing("Daily route", &empty_file).is_err());
     }
 

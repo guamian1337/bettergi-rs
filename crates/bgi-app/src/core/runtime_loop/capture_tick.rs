@@ -67,6 +67,8 @@ pub(super) async fn process_raw_signal(sig: RawInputSignal, ctx: &mut LoopCtx<'_
     }
     let was_preview = snapshot.preview_enabled;
     let was_capturing = snapshot.capturer_active;
+    let is_key_observed = matches!(&sig, RawInputSignal::KeyObserved { .. });
+    let prev_last_raw_key = is_key_observed.then(|| snapshot.last_raw_key.clone());
     if matches!(
         &sig,
         RawInputSignal::HotkeyTriggered {
@@ -89,7 +91,7 @@ pub(super) async fn process_raw_signal(sig: RawInputSignal, ctx: &mut LoopCtx<'_
             crate::html_mask_host::close_window(&id);
         }
     }
-    let previous_config = snapshot.config.clone();
+    let previous_config = (!is_key_observed).then(|| snapshot.config.clone());
     handle_raw_signal(
         sig,
         snapshot,
@@ -103,15 +105,19 @@ pub(super) async fn process_raw_signal(sig: RawInputSignal, ctx: &mut LoopCtx<'_
         pathing_tx,
         core,
     );
-    let _ = persist_config(
-        &persisted_config_path,
-        &previous_config,
-        &snapshot.config,
-        &core,
-    );
+    if let Some(ref previous_config) = previous_config {
+        let _ = persist_config(
+            &persisted_config_path,
+            previous_config,
+            &snapshot.config,
+            &core,
+        );
+    }
     if (!was_preview && snapshot.preview_enabled)
         || (!was_capturing && snapshot.capturer_active)
-        || previous_config.preview_fps != snapshot.config.preview_fps
+        || previous_config
+            .as_ref()
+            .is_some_and(|prev| prev.preview_fps != snapshot.config.preview_fps)
     {
         pace.reset();
         *next_capture_at = tokio::time::Instant::now();
@@ -131,7 +137,27 @@ pub(super) async fn process_raw_signal(sig: RawInputSignal, ctx: &mut LoopCtx<'_
     } else if was_capturing && !snapshot.capturer_active {
         game_loading.stop();
     }
-    core.publish_snapshot(Arc::new(snapshot.clone()));
+    // `KeyObserved` fires on every raw key press/release and only mutates `last_raw_key`
+    // on press. Skip redundant snapshot publishes on key release / repeated same key, and
+    // throttle rapid key-diagnostic updates while always publishing immediately for hotkeys
+    // or any real state transition.
+    let should_publish = if !is_key_observed {
+        true
+    } else if snapshot.last_raw_key != prev_last_raw_key.flatten() {
+        if snapshot.capturing_hotkey_for.is_some()
+            || ctx.last_raw_key_publish.elapsed() >= Duration::from_millis(120)
+        {
+            *ctx.last_raw_key_publish = std::time::Instant::now();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if should_publish {
+        core.publish_snapshot(Arc::new(snapshot.clone()));
+    }
 }
 
 #[allow(unused_variables)]
@@ -342,8 +368,10 @@ pub(super) fn handle_capture_tick(
             }
             if snapshot.preview_enabled
                 && pace.last_stats_publish.elapsed() >= Duration::from_millis(500)
+                && ctx.last_published_capture_stats.as_ref() != Some(&snapshot.capture_stats)
             {
                 pace.last_stats_publish = std::time::Instant::now();
+                *ctx.last_published_capture_stats = Some(snapshot.capture_stats.clone());
                 core.publish_snapshot(Arc::new(snapshot.clone()));
             }
             if snapshot.capturer_active

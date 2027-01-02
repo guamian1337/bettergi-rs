@@ -30,7 +30,7 @@ async fn try_auto_enable_capturer_for_trigger(snapshot: &mut UiSnapshot, core: &
                     || w.process_name.eq_ignore_ascii_case("GenshinImpact.exe")
             })
             .cloned();
-        snapshot.available_windows = list;
+        snapshot.available_windows = Arc::new(list);
     }
     if let Some(win) = &snapshot.selected_window {
         snapshot.capturer_active = true;
@@ -79,7 +79,7 @@ pub(super) async fn try_handle(
             })
             .await
             .map_err(|e| e.to_string())?;
-            snapshot.paths = paths;
+            snapshot.paths = Arc::new(paths);
             snapshot.active_path_file = snapshot.paths.first().map(|p| p.file_path.clone());
             core.emit_log(
                 LogLevel::Info,
@@ -201,7 +201,7 @@ pub(super) async fn try_handle(
             Ok(())
         }
         CoreCommand::RefreshFightStrategies => {
-            snapshot.fight_strategies = crate::fight_host::list_fight_strategies();
+            snapshot.fight_strategies = Arc::new(crate::fight_host::list_fight_strategies());
             Ok(())
         }
         CoreCommand::SetAutoCookIntervalMs(interval_ms) => {
@@ -415,7 +415,7 @@ pub(super) async fn try_handle(
             })
             .await
             .map_err(|e| e.to_string())?;
-            snapshot.paths = paths;
+            snapshot.paths = Arc::new(paths);
             Ok(())
         }
         CoreCommand::SelectPath { file_path } => {
@@ -728,7 +728,7 @@ pub(super) async fn try_handle(
                 snapshot.config.genshin_start.install_path =
                     exe_path.to_string_lossy().into_owned();
             }
-            snapshot.available_windows = list;
+            snapshot.available_windows = Arc::new(list);
             if let Some(win) = found_win {
                 snapshot.selected_window = Some(win.clone());
                 snapshot.capturer_active = true;

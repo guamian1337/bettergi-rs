@@ -7,7 +7,7 @@ use opencv::imgproc::{
     INTER_LINEAR, MORPH_CLOSE, MORPH_ELLIPSE, MORPH_OPEN,
     RETR_EXTERNAL, THRESH_BINARY, WARP_FILL_OUTLIERS, WARP_POLAR_LINEAR,
 };
-use opencv::prelude::{MatExprTraitConst, MatTrait};
+use opencv::prelude::{MatExprTraitConst, MatTrait, MatTraitManual};
 
 use crate::CvError;
 
@@ -68,6 +68,191 @@ fn apply_mask_inplace_buf(
     Ok(())
 }
 
+const MINIMAP_WORDS_PER_ROW: usize = (MINIMAP_SIZE as usize).div_ceil(64);
+const MINIMAP_LAST_WORD_MASK: u64 = (1u64 << ((MINIMAP_SIZE as usize) % 64)) - 1;
+
+/// `create_icon_mask` 二值阈值精确查找表（下标为 `cmax = max(b, g, r)`，值为满足 `ratio > 200` 的最小 `cmin`）。
+///
+/// 与原 13 步 OpenCV 逐像素算术流（`split -> max/min -> compare/in_range -> subtract/divide2/add -> set_to -> divide2 -> threshold(200)`）
+/// 在全部 16,777,216 种 `(b, g, r)` 组合上严格位等价：
+/// - `cmax <= 49` 或 `128..=200`：永不为真（返回 255 > cmax >= cmin）；
+/// - `50..=127`：仅当 `cmin == cmax`（`eq_mask & range_mask` 将 `cmax` 置为 255）；
+/// - `201..=220`：仅当 `cmin == cmax`（`denom == 10`）；
+/// - `221..=240`：仅当 `cmax - cmin <= 1`（`denom <= 11`）；
+/// - `241..=255`：恒为真（`inv_div <= 2 => denom <= 12 => cmax*10/12 > 200.8`）。
+const ICON_THRESH_MIN_CMIN_LUT: [u8; 256] = {
+    let mut lut = [255u8; 256];
+    let mut cmax = 50usize;
+    while cmax <= 127 {
+        lut[cmax] = cmax as u8;
+        cmax += 1;
+    }
+    cmax = 201;
+    while cmax <= 220 {
+        lut[cmax] = cmax as u8;
+        cmax += 1;
+    }
+    cmax = 221;
+    while cmax <= 240 {
+        lut[cmax] = (cmax - 1) as u8;
+        cmax += 1;
+    }
+    cmax = 241;
+    while cmax <= 255 {
+        lut[cmax] = 0;
+        cmax += 1;
+    }
+    lut
+};
+
+type MiniMapBitRows = [[u64; MINIMAP_WORDS_PER_ROW]; MINIMAP_SIZE as usize];
+
+/// 对 156px 宽位压缩行执行 5 像素水平 OR 膨胀（越界像素为 0）。
+#[inline(always)]
+fn h5_or_156(row: [u64; MINIMAP_WORDS_PER_ROW]) -> [u64; MINIMAP_WORDS_PER_ROW] {
+    let w0 = row[0];
+    let w1 = row[1];
+    let w2 = row[2];
+    let o0 = (w0 << 2) | (w0 << 1) | w0 | ((w0 >> 1) | (w1 << 63)) | ((w0 >> 2) | (w1 << 62));
+    let o1 = ((w1 << 2) | (w0 >> 62))
+        | ((w1 << 1) | (w0 >> 63))
+        | w1
+        | ((w1 >> 1) | (w2 << 63))
+        | ((w1 >> 2) | (w2 << 62));
+    let o2 = (((w2 << 2) | (w1 >> 62)) | ((w2 << 1) | (w1 >> 63)) | w2 | (w2 >> 1) | (w2 >> 2))
+        & MINIMAP_LAST_WORD_MASK;
+    [o0, o1, o2]
+}
+
+/// 对 156px 宽位压缩行执行 5 像素水平 AND 腐蚀（越界像素为 0，匹配 `BORDER_CONSTANT, Scalar::default()`）。
+#[inline(always)]
+fn h5_and_156(row: [u64; MINIMAP_WORDS_PER_ROW]) -> [u64; MINIMAP_WORDS_PER_ROW] {
+    let w0 = row[0];
+    let w1 = row[1];
+    let w2 = row[2];
+    let a0 = (w0 << 2) & (w0 << 1) & w0 & ((w0 >> 1) | (w1 << 63)) & ((w0 >> 2) | (w1 << 62));
+    let a1 = ((w1 << 2) | (w0 >> 62))
+        & ((w1 << 1) | (w0 >> 63))
+        & w1
+        & ((w1 >> 1) | (w2 << 63))
+        & ((w1 >> 2) | (w2 << 62));
+    let a2 = ((w2 << 2) | (w1 >> 62)) & ((w2 << 1) | (w1 >> 63)) & w2 & (w2 >> 1) & (w2 >> 2);
+    [a0, a1, a2]
+}
+
+/// 156×156 位压缩 5×5 `MORPH_ELLIPSE` 膨胀（等价于 `cv::dilate(..., kernel5, (-1,-1), 1, BORDER_CONSTANT, 0)`）。
+/// 5×5 `MORPH_ELLIPSE` 掩膜为：`[0,0,1,0,0] / [1,1,1,1,1] × 3 / [0,0,1,0,0]`。
+fn dilate_ellipse5_156(src: &MiniMapBitRows, h5: &mut MiniMapBitRows, dst: &mut MiniMapBitRows) {
+    let n = MINIMAP_SIZE as usize;
+    for y in 0..n {
+        h5[y] = h5_or_156(src[y]);
+    }
+    for y in 0..n {
+        let mut out = h5[y];
+        if y >= 1 {
+            let r = h5[y - 1];
+            out[0] |= r[0];
+            out[1] |= r[1];
+            out[2] |= r[2];
+        }
+        if y + 1 < n {
+            let r = h5[y + 1];
+            out[0] |= r[0];
+            out[1] |= r[1];
+            out[2] |= r[2];
+        }
+        if y >= 2 {
+            let r = src[y - 2];
+            out[0] |= r[0];
+            out[1] |= r[1];
+            out[2] |= r[2];
+        }
+        if y + 2 < n {
+            let r = src[y + 2];
+            out[0] |= r[0];
+            out[1] |= r[1];
+            out[2] |= r[2];
+        }
+        dst[y] = out;
+    }
+}
+
+/// 156×156 位压缩 5×5 `MORPH_ELLIPSE` 腐蚀（等价于 `cv::erode(..., kernel5, (-1,-1), 1, BORDER_CONSTANT, 0)`）。
+fn erode_ellipse5_156(src: &MiniMapBitRows, h5: &mut MiniMapBitRows, dst: &mut MiniMapBitRows) {
+    let n = MINIMAP_SIZE as usize;
+    for y in 0..n {
+        h5[y] = h5_and_156(src[y]);
+    }
+    dst[0] = [0; MINIMAP_WORDS_PER_ROW];
+    dst[1] = [0; MINIMAP_WORDS_PER_ROW];
+    for y in 2..(n - 2) {
+        let m2 = src[y - 2];
+        let m1 = h5[y - 1];
+        let c0 = h5[y];
+        let p1 = h5[y + 1];
+        let p2 = src[y + 2];
+        dst[y] = [
+            m2[0] & m1[0] & c0[0] & p1[0] & p2[0],
+            m2[1] & m1[1] & c0[1] & p1[1] & p2[1],
+            m2[2] & m1[2] & c0[2] & p1[2] & p2[2],
+        ];
+    }
+    dst[n - 2] = [0; MINIMAP_WORDS_PER_ROW];
+    dst[n - 1] = [0; MINIMAP_WORDS_PER_ROW];
+}
+
+/// 156×156 位压缩 2×2 全 1 核 `MORPH_OPEN`（锚点 `(-1,-1)` 归一为 `(1,1)`，`BORDER_CONSTANT, Scalar::default() = 0`）。
+///
+/// 对应 OpenCV `morphologyEx(MORPH_OPEN, ones(2,2), anchor=(-1,-1), BORDER_CONSTANT, 0)`：
+/// OpenCV 对偶数尺寸核 `erode` 与 `dilate` 均直接采用归一化锚点 `(1, 1)`（采样 `{-1, 0} × {-1, 0}`）：
+/// 1. `erode`: `E[y, x] = src[y-1, x-1] & src[y-1, x] & src[y, x-1] & src[y, x]`；
+/// 2. `dilate`: `D[y, x] = E[y-1, x-1] | E[y-1, x] | E[y, x-1] | E[y, x]`。
+fn morph_open_rect2_156(src: &MiniMapBitRows, tmp: &mut MiniMapBitRows, dst: &mut MiniMapBitRows) -> bool {
+    let n = MINIMAP_SIZE as usize;
+    // Pass 1: 2x2 erode with anchor (1, 1), out-of-bounds = 0
+    tmp[0] = [0; MINIMAP_WORDS_PER_ROW];
+    let mut prev_h2 = [0u64; MINIMAP_WORDS_PER_ROW];
+    let mut any_eroded = false;
+    for y in 0..n {
+        let w0 = src[y][0];
+        let w1 = src[y][1];
+        let w2 = src[y][2];
+        let h2 = [
+            w0 & (w0 << 1),
+            w1 & ((w1 << 1) | (w0 >> 63)),
+            w2 & ((w2 << 1) | (w1 >> 63)),
+        ];
+        if y >= 1 {
+            let e = [
+                prev_h2[0] & h2[0],
+                prev_h2[1] & h2[1],
+                prev_h2[2] & h2[2],
+            ];
+            tmp[y] = e;
+            any_eroded |= (e[0] | e[1] | e[2]) != 0;
+        }
+        prev_h2 = h2;
+    }
+    if !any_eroded {
+        return false;
+    }
+    // Pass 2: 2x2 dilate with anchor (1, 1), out-of-bounds = 0
+    for y in 0..n {
+        let c = tmp[y];
+        let v = if y >= 1 {
+            let prev = tmp[y - 1];
+            [c[0] | prev[0], c[1] | prev[1], c[2] | prev[2]]
+        } else {
+            c
+        };
+        let d0 = v[0] | (v[0] << 1);
+        let d1 = v[1] | ((v[1] << 1) | (v[0] >> 63));
+        let d2 = (v[2] | ((v[2] << 1) | (v[1] >> 63))) & MINIMAP_LAST_WORD_MASK;
+        dst[y] = [d0, d1, d2];
+    }
+    true
+}
+
 pub struct MaskCalculator {
     alpha_mask1: Mat,
     alpha_mask2: Mat,
@@ -78,6 +263,7 @@ pub struct MaskCalculator {
     kernel5: Mat,
     out_mat_f: Mat,
     out_mask: Mat,
+    sector_mask_buf: Mat,
     mask_sub_buf: Mat,
     mask_div_buf: Mat,
 }
@@ -154,6 +340,7 @@ impl MaskCalculator {
             imgproc::get_structuring_element(MORPH_ELLIPSE, Size::new(5, 5), Point::new(-1, -1))?;
         let out_mat_f = Mat::zeros(MINIMAP_SIZE, MINIMAP_SIZE, core::CV_32FC3)?.to_mat()?;
         let out_mask = Mat::zeros(MINIMAP_SIZE, MINIMAP_SIZE, CV_8UC1)?.to_mat()?;
+        let sector_mask_buf = alpha_mask2.try_clone()?;
 
         Ok(Self {
             alpha_mask1,
@@ -165,6 +352,7 @@ impl MaskCalculator {
             kernel5,
             out_mat_f,
             out_mask,
+            sector_mask_buf,
             mask_sub_buf: Mat::default(),
             mask_div_buf: Mat::default(),
         })
@@ -179,11 +367,26 @@ impl MaskCalculator {
     ) -> Result<(f32, f32), CvError> {
         let off = (bgr.cols() - MINIMAP_SIZE).max(0) / 2;
         let roi = Mat::roi(bgr, Rect::new(off, off, MINIMAP_SIZE, MINIMAP_SIZE))?;
-        let roi_hdr = roi.clone_pointee();
-        self.create_icon_mask(&roi_hdr)?;
-        co_calc.predict_rotation_with_scratch(&roi_hdr, &self.out_mask, co_scratch)
+        self.create_icon_mask(&roi)?;
+        co_calc.predict_rotation_with_scratch(&roi, &self.out_mask, co_scratch)
     }
 
+    /// 零克隆反混合前置路径：直接从 ROI 写入 `out_mat_f` 并计算图标掩膜及视角角，
+    /// 省去 `process1` 的 73 KB `src` 与 24 KB `out_mask` 堆克隆（供 `get_minimap_and_mask_with_prior` 调用）。
+    fn process1_for_process2_and_predict(
+        &mut self,
+        bgr: &Mat,
+        co_calc: &CameraOrientationCalculator,
+        co_scratch: &mut CameraOrientationScratch,
+    ) -> Result<(f32, f32), CvError> {
+        let off = (bgr.cols() - MINIMAP_SIZE).max(0) / 2;
+        let roi = Mat::roi(bgr, Rect::new(off, off, MINIMAP_SIZE, MINIMAP_SIZE))?;
+        roi.convert_to(&mut self.out_mat_f, core::CV_32FC3, 1.0, 0.0)?;
+        self.create_icon_mask(&roi)?;
+        co_calc.predict_rotation_with_scratch(&roi, &self.out_mask, co_scratch)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn process1(&mut self, bgr: &Mat) -> Result<(Mat, Mat), CvError> {
         let off = (bgr.cols() - MINIMAP_SIZE).max(0) / 2;
         let roi = Mat::roi(bgr, Rect::new(off, off, MINIMAP_SIZE, MINIMAP_SIZE))?;
@@ -194,11 +397,11 @@ impl MaskCalculator {
     }
 
     pub(crate) fn process2(&mut self, angle: f32) -> Result<(Mat, Mat), CvError> {
-        let mut sector_mask = self.alpha_mask2.try_clone()?;
+        self.alpha_mask2.copy_to(&mut self.sector_mask_buf)?;
         // 保留浮点精度，避免 angle.round() 平白吃掉 ±0.5°（约 1/3 接缝预算）。
         let a = angle as f64;
         imgproc::ellipse(
-            &mut sector_mask,
+            &mut self.sector_mask_buf,
             Point::new(MINIMAP_SIZE / 2, MINIMAP_SIZE / 2),
             Size::new(MINIMAP_SIZE, MINIMAP_SIZE),
             0.0,
@@ -212,7 +415,7 @@ impl MaskCalculator {
 
         apply_mask_inplace_buf(
             &mut self.out_mat_f,
-            &sector_mask,
+            &self.sector_mask_buf,
             Scalar::all(255.0),
             &mut self.mask_sub_buf,
             &mut self.mask_div_buf,
@@ -228,9 +431,19 @@ impl MaskCalculator {
         let mut out_mat = Mat::default();
         self.out_mat_f.convert_to(&mut out_mat, CV_8UC3, 1.0, 0.0)?;
 
-        let mut inv_mask = Mat::default();
-        core::bitwise_not(&self.out_mask, &mut inv_mask, &core::no_array())?;
-        self.out_mask = inv_mask;
+        if self.out_mask.rows() == MINIMAP_SIZE
+            && self.out_mask.cols() == MINIMAP_SIZE
+            && self.out_mask.typ() == CV_8UC1
+            && self.out_mask.is_continuous()
+        {
+            for byte in self.out_mask.data_bytes_mut()? {
+                *byte = !*byte;
+            }
+        } else {
+            let mut inv_mask = Mat::default();
+            core::bitwise_not(&self.out_mask, &mut inv_mask, &core::no_array())?;
+            self.out_mask = inv_mask;
+        }
 
         self.create_bg_mask(&out_mat)?;
 
@@ -283,11 +496,168 @@ impl MaskCalculator {
                 0,
             )?;
         }
-        self.out_mask = final_mask.try_clone()?;
         Ok((out_mat, final_mask))
     }
 
-    fn create_icon_mask(&mut self, bgr: &Mat) -> Result<(), CvError> {
+    fn create_icon_mask(&mut self, bgr: &(impl MatTraitConst + core::ToInputArray)) -> Result<(), CvError> {
+        let channels = bgr.channels();
+        if bgr.rows() == MINIMAP_SIZE
+            && bgr.cols() == MINIMAP_SIZE
+            && bgr.depth() == core::CV_8U
+            && (channels == 3 || channels == 4)
+        {
+            return self.create_icon_mask_fast_156(bgr, channels as usize);
+        }
+        self.create_icon_mask_opencv(bgr)
+    }
+
+    /// 156×156 纯 Rust 零分配位压缩实现：与 `create_icon_mask_opencv` 严格逐像素位等价，
+    /// 消除每帧 15 次 OpenCV FFI、临时 `Mat` 堆分配与 3 次 `cv::createMorphologyFilter` 构造。
+    fn create_icon_mask_fast_156(
+        &mut self,
+        bgr: &(impl MatTraitConst + core::ToInputArray),
+        channels: usize,
+    ) -> Result<(), CvError> {
+        let n = MINIMAP_SIZE as usize;
+        let stride = bgr.mat_step()[0];
+        let min_row_bytes = n * channels;
+        let ptr = bgr.data();
+        if ptr.is_null() || stride < min_row_bytes {
+            return self.create_icon_mask_opencv(bgr);
+        }
+        let valid_len = (n - 1) * stride + min_row_bytes;
+        let src_bytes = unsafe { std::slice::from_raw_parts(ptr, valid_len) };
+
+        let mut bits: MiniMapBitRows = [[0; MINIMAP_WORDS_PER_ROW]; MINIMAP_SIZE as usize];
+        let mut any_set = false;
+
+        if channels == 3 {
+            for y in 0..n {
+                let row = &src_bytes[y * stride..y * stride + min_row_bytes];
+                let mut w0 = 0u64;
+                let mut w1 = 0u64;
+                let mut w2 = 0u64;
+                for x in 0..64 {
+                    let off = x * 3;
+                    let b = row[off];
+                    let g = row[off + 1];
+                    let r = row[off + 2];
+                    let cmax = b.max(g).max(r);
+                    let cmin = b.min(g).min(r);
+                    if cmin >= ICON_THRESH_MIN_CMIN_LUT[cmax as usize] {
+                        w0 |= 1u64 << x;
+                    }
+                }
+                for x in 0..64 {
+                    let off = (64 + x) * 3;
+                    let b = row[off];
+                    let g = row[off + 1];
+                    let r = row[off + 2];
+                    let cmax = b.max(g).max(r);
+                    let cmin = b.min(g).min(r);
+                    if cmin >= ICON_THRESH_MIN_CMIN_LUT[cmax as usize] {
+                        w1 |= 1u64 << x;
+                    }
+                }
+                for x in 0..(n - 128) {
+                    let off = (128 + x) * 3;
+                    let b = row[off];
+                    let g = row[off + 1];
+                    let r = row[off + 2];
+                    let cmax = b.max(g).max(r);
+                    let cmin = b.min(g).min(r);
+                    if cmin >= ICON_THRESH_MIN_CMIN_LUT[cmax as usize] {
+                        w2 |= 1u64 << x;
+                    }
+                }
+                bits[y] = [w0, w1, w2];
+                any_set |= (w0 | w1 | w2) != 0;
+            }
+        } else {
+            for y in 0..n {
+                let row = &src_bytes[y * stride..y * stride + min_row_bytes];
+                let mut w0 = 0u64;
+                let mut w1 = 0u64;
+                let mut w2 = 0u64;
+                for x in 0..64 {
+                    let off = x * 4;
+                    let b = row[off];
+                    let g = row[off + 1];
+                    let r = row[off + 2];
+                    let cmax = b.max(g).max(r);
+                    let cmin = b.min(g).min(r);
+                    if cmin >= ICON_THRESH_MIN_CMIN_LUT[cmax as usize] {
+                        w0 |= 1u64 << x;
+                    }
+                }
+                for x in 0..64 {
+                    let off = (64 + x) * 4;
+                    let b = row[off];
+                    let g = row[off + 1];
+                    let r = row[off + 2];
+                    let cmax = b.max(g).max(r);
+                    let cmin = b.min(g).min(r);
+                    if cmin >= ICON_THRESH_MIN_CMIN_LUT[cmax as usize] {
+                        w1 |= 1u64 << x;
+                    }
+                }
+                for x in 0..(n - 128) {
+                    let off = (128 + x) * 4;
+                    let b = row[off];
+                    let g = row[off + 1];
+                    let r = row[off + 2];
+                    let cmax = b.max(g).max(r);
+                    let cmin = b.min(g).min(r);
+                    if cmin >= ICON_THRESH_MIN_CMIN_LUT[cmax as usize] {
+                        w2 |= 1u64 << x;
+                    }
+                }
+                bits[y] = [w0, w1, w2];
+                any_set |= (w0 | w1 | w2) != 0;
+            }
+        }
+
+        if self.out_mask.rows() != MINIMAP_SIZE
+            || self.out_mask.cols() != MINIMAP_SIZE
+            || self.out_mask.typ() != CV_8UC1
+            || !self.out_mask.is_continuous()
+        {
+            self.out_mask = Mat::zeros(MINIMAP_SIZE, MINIMAP_SIZE, CV_8UC1)?.to_mat()?;
+        }
+        let out_bytes = self.out_mask.data_bytes_mut()?;
+        if !any_set {
+            out_bytes.fill(0);
+            return Ok(());
+        }
+
+        let mut h5: MiniMapBitRows = [[0; MINIMAP_WORDS_PER_ROW]; MINIMAP_SIZE as usize];
+        let mut buf_a: MiniMapBitRows = [[0; MINIMAP_WORDS_PER_ROW]; MINIMAP_SIZE as usize];
+        // 等价于：dilate(thresh, K5) -> MORPH_CLOSE(K5) = dilate(K5) -> erode(K5)
+        dilate_ellipse5_156(&bits, &mut h5, &mut buf_a);
+        dilate_ellipse5_156(&buf_a, &mut h5, &mut bits);
+        erode_ellipse5_156(&bits, &mut h5, &mut buf_a);
+
+        for y in 0..n {
+            let dst_row = &mut out_bytes[y * n..(y + 1) * n];
+            let [w0, w1, w2] = buf_a[y];
+            if (w0 | w1 | w2) == 0 {
+                dst_row.fill(0);
+                continue;
+            }
+            for (x, slot) in dst_row[..64].iter_mut().enumerate() {
+                *slot = if (w0 >> x) & 1 != 0 { 255 } else { 0 };
+            }
+            for (x, slot) in dst_row[64..128].iter_mut().enumerate() {
+                *slot = if (w1 >> x) & 1 != 0 { 255 } else { 0 };
+            }
+            for (x, slot) in dst_row[128..n].iter_mut().enumerate() {
+                *slot = if (w2 >> x) & 1 != 0 { 255 } else { 0 };
+            }
+        }
+        Ok(())
+    }
+
+    fn create_icon_mask_opencv(&mut self, bgr: &impl core::ToInputArray) -> Result<(), CvError> {
         let mut ch = Vector::<Mat>::new();
         core::split(bgr, &mut ch)?;
         let (b, g, r) = (ch.get(0)?, ch.get(1)?, ch.get(2)?);
@@ -366,6 +736,112 @@ impl MaskCalculator {
     }
 
     fn create_bg_mask(&mut self, bgr: &Mat) -> Result<(), CvError> {
+        if bgr.rows() == MINIMAP_SIZE
+            && bgr.cols() == MINIMAP_SIZE
+            && bgr.typ() == CV_8UC3
+            && bgr.is_continuous()
+            && self.out_mask.rows() == MINIMAP_SIZE
+            && self.out_mask.cols() == MINIMAP_SIZE
+            && self.out_mask.typ() == CV_8UC1
+            && self.out_mask.is_continuous()
+        {
+            return self.create_bg_mask_fast_156(bgr);
+        }
+        self.create_bg_mask_opencv(bgr)
+    }
+
+    /// 156×156 纯 Rust 零分配背景未探索区掩膜计算：与 `create_bg_mask_opencv` 严格逐像素位等价，
+    /// 在无未探索像素的常规帧上单遍无分支扫描即可提前返回；命中时全程无分支位运算更新掩膜，
+    /// 消除 `in_range` + `MORPH_OPEN` + `compare` 开销及高噪声像素上的分支预测失误。
+    fn create_bg_mask_fast_156(&mut self, bgr: &Mat) -> Result<(), CvError> {
+        let n = MINIMAP_SIZE as usize;
+        let total = n * n;
+        let bgr_bytes = bgr.data_bytes()?;
+        let bgr_pixels = bgr_bytes[..total * 3].as_chunks::<3>().0;
+        let mut bits: MiniMapBitRows = [[0; MINIMAP_WORDS_PER_ROW]; MINIMAP_SIZE as usize];
+        let mut any_hit = 0u64;
+
+        for (y, bit_row) in bits.iter_mut().enumerate() {
+            let row = &bgr_bytes[y * n * 3..(y + 1) * n * 3];
+            let mut w0 = 0u64;
+            for x in 0..64 {
+                let off = x * 3;
+                let b = row[off];
+                if (165..=180).contains(&b) {
+                    let g = row[off + 1];
+                    let r = row[off + 2];
+                    if (165..=180).contains(&g) && (55..=75).contains(&r) {
+                        w0 |= 1u64 << x;
+                    }
+                }
+            }
+            let mut w1 = 0u64;
+            for x in 0..64 {
+                let off = (64 + x) * 3;
+                let b = row[off];
+                if (165..=180).contains(&b) {
+                    let g = row[off + 1];
+                    let r = row[off + 2];
+                    if (165..=180).contains(&g) && (55..=75).contains(&r) {
+                        w1 |= 1u64 << x;
+                    }
+                }
+            }
+            let mut w2 = 0u64;
+            for x in 0..(n - 128) {
+                let off = (128 + x) * 3;
+                let b = row[off];
+                if (165..=180).contains(&b) {
+                    let g = row[off + 1];
+                    let r = row[off + 2];
+                    if (165..=180).contains(&g) && (55..=75).contains(&r) {
+                        w2 |= 1u64 << x;
+                    }
+                }
+            }
+            *bit_row = [w0, w1, w2];
+            any_hit |= w0 | w1 | w2;
+        }
+        if any_hit == 0 {
+            return Ok(());
+        }
+
+        let mut tmp: MiniMapBitRows = [[0; MINIMAP_WORDS_PER_ROW]; MINIMAP_SIZE as usize];
+        let mut opened: MiniMapBitRows = [[0; MINIMAP_WORDS_PER_ROW]; MINIMAP_SIZE as usize];
+        if !morph_open_rect2_156(&bits, &mut tmp, &mut opened) {
+            return Ok(());
+        }
+
+        let mut min_dist = [255u8; 256];
+        let angle_bytes = &self.angle_u8.data_bytes()?[..total];
+        let radius_bytes = &self.radius_u8.data_bytes()?[..total];
+        for (y, words) in opened.iter().enumerate() {
+            let row_base = y * n;
+            for (word_idx, &word_val) in words.iter().enumerate() {
+                let mut w = word_val;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let idx = row_base + word_idx * 64 + bit;
+                    let a = angle_bytes[idx] as usize;
+                    min_dist[a] = min_dist[a].min(radius_bytes[idx]);
+                }
+            }
+        }
+
+        // 全程无分支更新掩膜：out != 0 时写 (min(b,g,r) >= 100 || r < min_dist[a]) ? 255 : 0，否则保持 0
+        let out_bytes = &mut self.out_mask.data_bytes_mut()?[..total];
+        for i in 0..total {
+            let [b, g, r] = bgr_pixels[i];
+            let in_100 = b.min(g).min(r) >= 100;
+            let r_lt = radius_bytes[i] < min_dist[angle_bytes[i] as usize];
+            let keep = (out_bytes[i] != 0) & (in_100 | r_lt);
+            out_bytes[i] = 0u8.wrapping_sub(keep as u8);
+        }
+        Ok(())
+    }
+
+    fn create_bg_mask_opencv(&mut self, bgr: &Mat) -> Result<(), CvError> {
         let mut temp = Mat::default();
         core::in_range(
             bgr,
@@ -557,8 +1033,8 @@ impl CameraOrientationCalculator {
 
     pub(crate) fn predict_rotation_with_scratch(
         &self,
-        src: &Mat,
-        mask: &Mat,
+        src: &impl MatTraitConst,
+        mask: &impl MatTraitConst,
         scratch: &mut CameraOrientationScratch,
     ) -> Result<(f32, f32), CvError> {
         let channels = src.channels() as usize;
@@ -1702,10 +2178,11 @@ impl MiniMapPreprocessor {
         minimap_bgr: &Mat,
         angle_prior: Option<f32>,
     ) -> Result<(Mat, Mat, f32, f32, bool), CvError> {
-        let (src, mask) = self.mask_calc.process1(minimap_bgr)?;
-        let (raw_angle, conf) =
-            self.co_calc
-                .predict_rotation_with_scratch(&src, &mask, &mut self.co_scratch)?;
+        let (raw_angle, conf) = self.mask_calc.process1_for_process2_and_predict(
+            minimap_bgr,
+            &self.co_calc,
+            &mut self.co_scratch,
+        )?;
         let (effective_angle, used_prior) = if let Some(prior) = angle_prior
             && conf < 0.25
         {
@@ -2053,6 +2530,367 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn icon_thresh_lut_matches_opencv_exhaustively_over_all_cmax_cmin_pairs() {
+        // 构造 256x256 BGR 图像，像素 (y, x) = (cmin, cmin, cmax) 覆盖全部 cmin <= cmax 组合。
+        let mut buf = vec![0u8; 256 * 256 * 3];
+        for cmax in 0..256usize {
+            for cmin in 0..=cmax {
+                let off = (cmax * 256 + cmin) * 3;
+                buf[off] = cmin as u8;
+                buf[off + 1] = ((cmin + cmax) / 2) as u8;
+                buf[off + 2] = cmax as u8;
+            }
+        }
+        let mat = unsafe {
+            Mat::new_rows_cols_with_data_unsafe(
+                256,
+                256,
+                CV_8UC3,
+                buf.as_ptr() as *mut std::ffi::c_void,
+                256 * 3,
+            )
+            .unwrap()
+        };
+
+        // 按原始 create_icon_mask_opencv 逐像素公式计算 OpenCV 参考阈值图
+        let mut ch = Vector::<Mat>::new();
+        core::split(&mat, &mut ch).unwrap();
+        let (b, g, r) = (ch.get(0).unwrap(), ch.get(1).unwrap(), ch.get(2).unwrap());
+        let mut rg_max = Mat::default();
+        let mut cmax_m = Mat::default();
+        core::max(&r, &g, &mut rg_max).unwrap();
+        core::max(&rg_max, &b, &mut cmax_m).unwrap();
+        let mut rg_min = Mat::default();
+        let mut cmin_m = Mat::default();
+        core::min(&r, &g, &mut rg_min).unwrap();
+        core::min(&rg_min, &b, &mut cmin_m).unwrap();
+        let mut eq_mask = Mat::default();
+        core::compare(&cmax_m, &cmin_m, &mut eq_mask, CMP_EQ).unwrap();
+        let mut range_mask = Mat::default();
+        core::in_range(&cmax_m, &Scalar::all(50.0), &Scalar::all(127.0), &mut range_mask).unwrap();
+        let mut out_mask = Mat::default();
+        core::bitwise_and(&range_mask, &eq_mask, &mut out_mask, &core::no_array()).unwrap();
+        let mut diff = Mat::default();
+        core::subtract(&cmax_m, &cmin_m, &mut diff, &core::no_array(), -1).unwrap();
+        let mut inv_cmax = Mat::default();
+        core::subtract(&Scalar::all(255.0), &cmax_m, &mut inv_cmax, &core::no_array(), -1).unwrap();
+        let mut inv_div = Mat::default();
+        core::divide2(&inv_cmax, &Scalar::all(6.0), &mut inv_div, 1.0, -1).unwrap();
+        let mut min_diff = Mat::default();
+        core::min(&inv_div, &diff, &mut min_diff).unwrap();
+        let mut denom = Mat::default();
+        core::add(&min_diff, &Scalar::all(10.0), &mut denom, &core::no_array(), -1).unwrap();
+        cmax_m.set_to(&Scalar::all(255.0), &out_mask).unwrap();
+        let mut ratio = Mat::default();
+        core::divide2(&cmax_m, &denom, &mut ratio, 10.0, -1).unwrap();
+        let mut thresh = Mat::default();
+        imgproc::threshold(&ratio, &mut thresh, 200.0, 255.0, THRESH_BINARY).unwrap();
+
+        let ref_bytes = thresh.data_bytes().unwrap();
+        for cmax in 0..256usize {
+            for cmin in 0..=cmax {
+                let expected = ref_bytes[cmax * 256 + cmin];
+                let actual = if (cmin as u8) >= ICON_THRESH_MIN_CMIN_LUT[cmax] {
+                    255u8
+                } else {
+                    0u8
+                };
+                assert_eq!(
+                    actual, expected,
+                    "LUT mismatch at cmax={cmax}, cmin={cmin}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn create_icon_mask_fast_is_bit_exact_with_opencv() {
+        let mut calc_fast = MaskCalculator::new().unwrap();
+        let mut calc_ref = MaskCalculator::new().unwrap();
+
+        // 1. 验证 OpenCV 5x5 MORPH_ELLIPSE 核形状与位压缩实现假设完全一致
+        let k5 = calc_ref.kernel5.data_bytes().unwrap();
+        assert_eq!(
+            k5,
+            &[
+                0, 0, 1, 0, 0,
+                1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1,
+                0, 0, 1, 0, 0,
+            ]
+        );
+
+        // 2. 构造多种边界/稀疏/稠密/全零/全白/BGRA/非连续 212x212 ROI 样本逐像素断言
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 56) as u8
+        };
+
+        let patterns: Vec<Vec<u8>> = vec![
+            // 全黑（无命中快路径）
+            vec![0u8; 156 * 156 * 3],
+            // 全灰 80（全部命中 + 四周边框腐蚀验证）
+            vec![80u8; 156 * 156 * 3],
+            // 全白 255
+            vec![255u8; 156 * 156 * 3],
+            // 随机噪声 + 边角与 64-bit 跨字边界（x = 0,1,62,63,64,65,126,127,128,129,154,155）单像素点
+            {
+                let mut buf = vec![40u8; 156 * 156 * 3];
+                for y in [0usize, 1, 2, 3, 77, 152, 153, 154, 155] {
+                    for x in [0usize, 1, 2, 62, 63, 64, 65, 126, 127, 128, 129, 153, 154, 155] {
+                        let off = (y * 156 + x) * 3;
+                        buf[off] = 250;
+                        buf[off + 1] = 250;
+                        buf[off + 2] = 250;
+                    }
+                }
+                buf
+            },
+            // 高密度伪随机 BGR
+            (0..156 * 156 * 3).map(|_| next_u8()).collect(),
+            // 仅高亮度临界色（200..255）密集随机，重点压测 cmax/cmin 边界与 MORPH_CLOSE 桥接
+            {
+                let mut buf = vec![0u8; 156 * 156 * 3];
+                for px in buf.as_chunks_mut::<3>().0 {
+                    let base = 200 + (next_u8() % 56);
+                    let d1 = next_u8() % 5;
+                    let d2 = next_u8() % 5;
+                    px[0] = base.saturating_sub(d1);
+                    px[1] = base.saturating_sub(d2);
+                    px[2] = base;
+                }
+                buf
+            },
+        ];
+
+        for (case_idx, buf) in patterns.iter().enumerate() {
+            let mat = unsafe {
+                Mat::new_rows_cols_with_data_unsafe(
+                    156,
+                    156,
+                    CV_8UC3,
+                    buf.as_ptr() as *mut std::ffi::c_void,
+                    156 * 3,
+                )
+                .unwrap()
+            };
+            calc_fast.create_icon_mask(&mat).unwrap();
+            calc_ref.create_icon_mask_opencv(&mat).unwrap();
+            assert_eq!(
+                calc_fast.out_mask.data_bytes().unwrap(),
+                calc_ref.out_mask.data_bytes().unwrap(),
+                "create_icon_mask BGR mismatch on case {case_idx}"
+            );
+        }
+
+        // 3. 验证非连续 212x212 ROI（BGRA 4 通道 + 非紧缩行步长）
+        let mut bgra_212 = vec![0u8; 212 * 212 * 4];
+        for px in bgra_212.as_chunks_mut::<4>().0 {
+            let v = next_u8();
+            if v > 220 {
+                px[0] = v;
+                px[1] = v;
+                px[2] = v;
+            } else {
+                px[0] = next_u8();
+                px[1] = next_u8();
+                px[2] = next_u8();
+            }
+            px[3] = 255;
+        }
+        let mat_212 = unsafe {
+            Mat::new_rows_cols_with_data_unsafe(
+                212,
+                212,
+                core::CV_8UC4,
+                bgra_212.as_ptr() as *mut std::ffi::c_void,
+                212 * 4,
+            )
+            .unwrap()
+        };
+        let off = (212 - MINIMAP_SIZE) / 2;
+        let roi = Mat::roi(&mat_212, Rect::new(off, off, MINIMAP_SIZE, MINIMAP_SIZE)).unwrap();
+        assert!(!roi.is_continuous());
+        calc_fast.create_icon_mask(&roi).unwrap();
+        calc_ref.create_icon_mask_opencv(&roi).unwrap();
+        assert_eq!(
+            calc_fast.out_mask.data_bytes().unwrap(),
+            calc_ref.out_mask.data_bytes().unwrap(),
+            "create_icon_mask non-continuous BGRA ROI mismatch"
+        );
+    }
+
+    #[test]
+    fn create_bg_mask_fast_is_bit_exact_with_opencv() {
+        let mut calc_fast = MaskCalculator::new().unwrap();
+        let mut calc_ref = MaskCalculator::new().unwrap();
+
+        let mut seed = 0xfeed_face_cafe_babeu64;
+        let mut next_u8 = || -> u8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 56) as u8
+        };
+
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        // Case 0: 无未探索像素（早退路径）
+        cases.push(vec![80u8; 156 * 156 * 3]);
+        // Case 1: 仅孤立 1x1 未探索像素（MORPH_OPEN 2x2 后全消退）
+        {
+            let mut buf = vec![80u8; 156 * 156 * 3];
+            for y in (0..156).step_by(3) {
+                for x in (0..156).step_by(3) {
+                    let off = (y * 156 + x) * 3;
+                    buf[off] = 172;
+                    buf[off + 1] = 172;
+                    buf[off + 2] = 65;
+                }
+            }
+            cases.push(buf);
+        }
+        // Case 2: 含 2x2 / 3x3 未探索块（覆盖边角、64-bit 跨字边界 x=63/64, 127/128, 154/155）+ 混合亮暗背景
+        {
+            let mut buf = vec![0u8; 156 * 156 * 3];
+            for px in buf.as_chunks_mut::<3>().0 {
+                let v = next_u8();
+                px[0] = v;
+                px[1] = v.wrapping_add(15);
+                px[2] = v.wrapping_add(30);
+            }
+            for &(by, bx) in &[
+                (0usize, 0usize),
+                (0, 63),
+                (0, 127),
+                (0, 154),
+                (10, 10),
+                (50, 63),
+                (90, 127),
+                (154, 0),
+                (154, 154),
+            ] {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let off = ((by + dy) * 156 + (bx + dx)) * 3;
+                        buf[off] = 170;
+                        buf[off + 1] = 175;
+                        buf[off + 2] = 60;
+                    }
+                }
+            }
+            cases.push(buf);
+        }
+
+        for (case_idx, buf) in cases.iter().enumerate() {
+            // 伪随机初始 out_mask（仅 0 / 255，模拟 process2 中取反后的图标掩膜）
+            let mut init_mask = vec![0u8; 156 * 156];
+            for m in &mut init_mask {
+                *m = if next_u8() & 1 == 0 { 255 } else { 0 };
+            }
+            calc_fast
+                .out_mask
+                .data_bytes_mut()
+                .unwrap()
+                .copy_from_slice(&init_mask);
+            calc_ref
+                .out_mask
+                .data_bytes_mut()
+                .unwrap()
+                .copy_from_slice(&init_mask);
+
+            let mat = unsafe {
+                Mat::new_rows_cols_with_data_unsafe(
+                    156,
+                    156,
+                    CV_8UC3,
+                    buf.as_ptr() as *mut std::ffi::c_void,
+                    156 * 3,
+                )
+                .unwrap()
+            };
+            calc_fast.create_bg_mask(&mat).unwrap();
+            calc_ref.create_bg_mask_opencv(&mat).unwrap();
+            assert_eq!(
+                calc_fast.out_mask.data_bytes().unwrap(),
+                calc_ref.out_mask.data_bytes().unwrap(),
+                "create_bg_mask mismatch on case {case_idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn minimap_preprocessor_zero_clone_pipeline_matches_process1_reference() {
+        let mut preproc_fast = MiniMapPreprocessor::new().unwrap();
+        let mut preproc_ref = MiniMapPreprocessor::new().unwrap();
+
+        let mut seed = 0xabcd_ef01_2345_6789u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 56) as u8
+        };
+
+        // 连续多帧（含 212x212 与 156x156、含图标高光与未探索色块）验证零克隆路径与复用缓冲无跨帧污染
+        for frame_idx in 0..4usize {
+            let side = if frame_idx % 2 == 0 { 212usize } else { 156usize };
+            let mut buf = vec![0u8; side * side * 3];
+            for y in 0..side {
+                for x in 0..side {
+                    let off = (y * side + x) * 3;
+                    if frame_idx == 2 && (20..30).contains(&y) && (20..30).contains(&x) {
+                        // 未探索区域颜色（触发 create_bg_mask 分支）
+                        buf[off] = 172;
+                        buf[off + 1] = 172;
+                        buf[off + 2] = 65;
+                    } else if (40..48).contains(&y) && (60..68).contains(&x) {
+                        // 白色图标像素（触发 create_icon_mask 分支）
+                        buf[off] = 250;
+                        buf[off + 1] = 250;
+                        buf[off + 2] = 250;
+                    } else {
+                        buf[off] = next_u8();
+                        buf[off + 1] = next_u8();
+                        buf[off + 2] = next_u8();
+                    }
+                }
+            }
+            let mat = unsafe {
+                Mat::new_rows_cols_with_data_unsafe(
+                    side as i32,
+                    side as i32,
+                    CV_8UC3,
+                    buf.as_ptr() as *mut std::ffi::c_void,
+                    side * 3,
+                )
+                .unwrap()
+            };
+
+            let (fast_mat, fast_mask, fast_ang, fast_conf) =
+                preproc_fast.get_minimap_and_mask(&mat).unwrap();
+
+            // 参考路径：使用原始 process1（克隆 src/mask）+ predict_rotation_with_scratch + process2
+            let (ref_src, ref_icon_mask) = preproc_ref.mask_calc.process1(&mat).unwrap();
+            let (ref_ang, ref_conf) = preproc_ref
+                .co_calc
+                .predict_rotation_with_scratch(&ref_src, &ref_icon_mask, &mut preproc_ref.co_scratch)
+                .unwrap();
+            let (ref_mat, ref_mask) = preproc_ref.mask_calc.process2(ref_ang).unwrap();
+
+            assert_eq!(fast_ang.to_bits(), ref_ang.to_bits(), "frame {frame_idx} angle");
+            assert_eq!(fast_conf.to_bits(), ref_conf.to_bits(), "frame {frame_idx} conf");
+            assert_eq!(
+                fast_mat.data_bytes().unwrap(),
+                ref_mat.data_bytes().unwrap(),
+                "frame {frame_idx} out_mat"
+            );
+            assert_eq!(
+                fast_mask.data_bytes().unwrap(),
+                ref_mask.data_bytes().unwrap(),
+                "frame {frame_idx} out_mask"
+            );
         }
     }
 }

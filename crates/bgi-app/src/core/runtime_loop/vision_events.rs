@@ -109,7 +109,8 @@ pub(super) fn handle_auto_pick_result(result: AutoPickJoinResult, ctx: &mut Loop
         ),
     }
     pipeline.observe(PipelineStage::Input, input_started.elapsed());
-    core.publish_snapshot(Arc::new(snapshot.clone()));
+    // Note: `handle_auto_pick_result` does not mutate `snapshot`; trigger lease/state
+    // changes are detected and published by the main runtime_loop header.
 }
 
 #[allow(unused_variables)]
@@ -205,7 +206,9 @@ pub(super) async fn handle_vision_result(
                         )
                     };
                     core.emit_log(LogLevel::Info, "AutoSkip", summary);
-                    core.publish_snapshot(Arc::new(snapshot.clone()));
+                    if !ocr_texts.is_empty() {
+                        core.publish_snapshot(Arc::new(snapshot.clone()));
+                    }
                 }
             } else if out.skip_option_checked {
                 trigger_runtime.set_auto_skip_option_present(false);

@@ -463,7 +463,7 @@ fn build_command_palette_items(st: &UiState, query: &str) -> Vec<CommandPaletteI
         PaletteEntrySpec { id: "act:start_auto_fight".into(), title: "启动自动战斗".into(), subtitle: "按当前战斗策略自动战斗".into(), category: "快捷任务", keywords: "战斗 fight" },
     ];
 
-    for g in &st.last_snapshot.script_groups {
+    for g in st.last_snapshot.script_groups.iter() {
         entries.push(PaletteEntrySpec {
             id: format!("group:{}", g.name),
             title: format!("运行自由清单：{}", g.name),
@@ -473,7 +473,7 @@ fn build_command_palette_items(st: &UiState, query: &str) -> Vec<CommandPaletteI
         });
     }
 
-    for s in &st.last_snapshot.js_scripts {
+    for s in st.last_snapshot.js_scripts.iter() {
         let (display_name, _) =
             crate::state_sync::format_js_display_and_desc(s.name.as_str(), s.description.as_str());
         entries.push(PaletteEntrySpec {

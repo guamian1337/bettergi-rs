@@ -1,3 +1,4 @@
+use std::mem::MaybeUninit;
 use std::ptr::copy_nonoverlapping;
 use std::sync::OnceLock;
 
@@ -18,11 +19,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_WAIT_TIMEOUT, DXGI_ERROR_WAS_STILL_DRAWING};
-use windows::core::s;
+use windows::core::{Interface, s};
 
 use crate::{CaptureError, RoiPatch, RoiRect};
 
 pub(crate) const MAX_MULTI_ROI: usize = 4;
+const MAX_SRV_CACHE_ENTRIES: usize = 8;
 
 /// Compute Shader packing cropped BGRA8 pixels directly into tightly packed BGR24 (12 bytes / 4 pixels).
 /// Reduces PCIe readback traffic by 25% and eliminates CPU `COLOR_BGRA2BGR` conversion.
@@ -193,6 +195,63 @@ pub(crate) struct Bgr24Crop {
     pub height: u32,
 }
 
+/// 固定上限的 LRU SRV 缓存，按 `(ID3D11Texture2D raw ptr, DXGI_FORMAT)` 索引。
+///
+/// 安全性说明：
+/// - 每个缓存的 `ID3D11ShaderResourceView` 对底层 `ID3D11Texture2D` 持有 COM 强引用，
+///   因此在条目被淘汰或显式清空前，该纹理对象不会被释放，也不存在原始指针 ABA 复用问题，
+///   且 D3D11 纹理的尺寸与格式在生命周期内不可变。
+/// - WGC `Direct3D11CaptureFramePool` 依据 `Direct3D11CaptureFrame::Close()` 回收槽位，
+///   而非依据纹理 COM 引用计数；且本模块在 `Dispatch` 后立即解绑 SRV 并 `Flush`，
+///   再关闭帧对象，不会阻塞帧池回收。
+/// - 在帧池 `Recreate`、缓冲区 `reset_buffers` 以及 `WgcCapturer::drop` 销毁前均会显式清空缓存，
+///   确保旧帧池纹理及时释放、无显存滞留。
+struct BoundedSrvCache<V> {
+    entries: Vec<((usize, i32), V)>,
+    max_entries: usize,
+}
+
+impl<V> BoundedSrvCache<V> {
+    fn new(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            entries: Vec::with_capacity(cap),
+            max_entries: cap,
+        }
+    }
+
+    fn get(&mut self, key: (usize, i32)) -> Option<&V> {
+        let idx = self.entries.iter().position(|(k, _)| *k == key)?;
+        if idx + 1 != self.entries.len() {
+            self.entries[idx..].rotate_left(1);
+        }
+        self.entries.last().map(|(_, v)| v)
+    }
+
+    fn insert(&mut self, key: (usize, i32), value: V) {
+        if let Some(idx) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries[idx].1 = value;
+            if idx + 1 != self.entries.len() {
+                self.entries[idx..].rotate_left(1);
+            }
+            return;
+        }
+        if self.entries.len() >= self.max_entries {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, value));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 pub(crate) struct GpuBgr24Packer {
     cs: Option<(ID3D11ComputeShader, ID3D11Buffer)>,
     cs_2d: Option<(ID3D11ComputeShader, ID3D11Buffer)>,
@@ -204,6 +263,7 @@ pub(crate) struct GpuBgr24Packer {
     fallback_staging: [Option<(u32, u32, ID3D11Texture2D)>; 2],
     multi_fallback_staging: [Option<(u32, u32, ID3D11Texture2D)>; MAX_MULTI_ROI],
     last_multi_patches: Vec<RoiPatch>,
+    srv_cache: BoundedSrvCache<ID3D11ShaderResourceView>,
 }
 
 impl GpuBgr24Packer {
@@ -255,6 +315,7 @@ impl GpuBgr24Packer {
             fallback_staging: [None, None],
             multi_fallback_staging: [None, None, None, None],
             last_multi_patches: Vec::new(),
+            srv_cache: BoundedSrvCache::new(MAX_SRV_CACHE_ENTRIES),
         }
     }
 
@@ -262,7 +323,13 @@ impl GpuBgr24Packer {
         self.cs.is_some()
     }
 
+    /// 清空已缓存的输入纹理 SRV，立即释放对外部纹理（如 WGC 帧池纹理）的 COM 引用。
+    pub fn clear_srv_cache(&mut self) {
+        self.srv_cache.clear();
+    }
+
     pub fn reset_buffers(&mut self) {
+        self.srv_cache.clear();
         self.pack_uav = None;
         self.pack_gpu = None;
         self.pack_staging = [None, None];
@@ -270,6 +337,40 @@ impl GpuBgr24Packer {
         self.fallback_staging = [None, None];
         self.multi_fallback_staging = [None, None, None, None];
         self.last_multi_patches.clear();
+    }
+
+    fn get_or_create_srv(
+        &mut self,
+        device: &ID3D11Device,
+        src_tex: &ID3D11Texture2D,
+        src_format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        label: &str,
+    ) -> Result<ID3D11ShaderResourceView, CaptureError> {
+        let key = (src_tex.as_raw() as usize, src_format.0);
+        if let Some(cached) = self.srv_cache.get(key) {
+            return Ok(cached.clone());
+        }
+        let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: src_format,
+            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
+        };
+        let mut srv: Option<ID3D11ShaderResourceView> = None;
+        unsafe {
+            device
+                .CreateShaderResourceView(src_tex, Some(&srv_desc as *const _), Some(&mut srv))
+                .map_err(|e| {
+                    CaptureError::Api(format!("CreateShaderResourceView({label}) 失败: {e}"))
+                })?;
+        }
+        let srv = srv.ok_or_else(|| CaptureError::Api(format!("{label} SRV 为空")))?;
+        self.srv_cache.insert(key, srv.clone());
+        Ok(srv)
     }
 
     /// Stage 1 (GPU side): encodes `(crop_x, crop_y, out_w, out_h)` into staging slot 0.
@@ -311,29 +412,7 @@ impl GpuBgr24Packer {
             let aligned_bytes = align_pack_bytes(total_pixels);
             self.ensure_pack_buffers(device, aligned_bytes, slot_idx)?;
 
-            let mut srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                Format: src_format,
-                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: 1,
-                    },
-                },
-            };
-            let mut srv: Option<ID3D11ShaderResourceView> = None;
-            unsafe {
-                device
-                    .CreateShaderResourceView(
-                        src_tex,
-                        Some(&mut srv_desc as *mut _),
-                        Some(&mut srv),
-                    )
-                    .map_err(|e| {
-                        CaptureError::Api(format!("CreateShaderResourceView(BGR24) 失败: {e}"))
-                    })?;
-            }
-            let srv = srv.ok_or_else(|| CaptureError::Api("BGR24 SRV 为空".into()))?;
+            let srv = self.get_or_create_srv(device, src_tex, src_format, "BGR24")?;
 
             let use_2d = (out_w & 3) == 0 && self.cs_2d.is_some();
             let (active_cs, active_cb, params, gx, gy) = if use_2d
@@ -467,7 +546,10 @@ impl GpuBgr24Packer {
         dst: &mut Vec<u8>,
     ) -> Result<bool, CaptureError> {
         let slot_idx = slot & 1;
-        let exact_bytes = (out_w as usize) * (out_h as usize) * 3;
+        let exact_bytes = (out_w as usize)
+            .checked_mul(out_h as usize)
+            .and_then(|p| p.checked_mul(3))
+            .ok_or_else(|| CaptureError::Api("BGR24 输出字节数溢出".into()))?;
         let map_flags = if wait {
             0
         } else {
@@ -484,7 +566,7 @@ impl GpuBgr24Packer {
                     self.pack_bytes
                 )));
             }
-            dst.resize(exact_bytes, 0);
+            // 先执行 Map，避免 DO_NOT_WAIT 返回 Ok(false) 或失败路径上触碰目标缓冲区。
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             let map_res = unsafe {
                 context.Map(staging_buf, 0, D3D11_MAP_READ, map_flags, Some(&mut mapped))
@@ -497,8 +579,10 @@ impl GpuBgr24Packer {
             }
             let _guard = MapGuard::buffer(context, staging_buf);
             let src_ptr = verify_mapped_ptr(mapped.pData, "BGR24 staging")?;
+            // SAFETY: `staging_buf` 至少包含 `self.pack_bytes >= exact_bytes` 字节，
+            // 且 D3D11 映射内存与 `dst` 堆缓冲区互不重叠。
             unsafe {
-                copy_nonoverlapping(src_ptr, dst.as_mut_ptr(), exact_bytes);
+                copy_raw_to_vec(src_ptr, exact_bytes, dst);
             }
             return Ok(true);
         }
@@ -507,7 +591,7 @@ impl GpuBgr24Packer {
             .as_ref()
             .ok_or_else(|| CaptureError::Api("BGRA fallback staging 未初始化".into()))?
             .2;
-        dst.resize(exact_bytes, 0);
+        // 先执行 Map，再校验指针与 RowPitch，避免无意义的 6MB 清零填充。
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         let map_res =
             unsafe { context.Map(staging_tex, 0, D3D11_MAP_READ, map_flags, Some(&mut mapped)) };
@@ -518,26 +602,16 @@ impl GpuBgr24Packer {
             return Err(map_err_to_capture(e));
         }
         let _guard = MapGuard::texture(context, staging_tex);
-        let src_pitch = mapped.RowPitch as usize;
-        let min_row_src = (out_w as usize) * 4;
-        if src_pitch < min_row_src {
-            return Err(CaptureError::Api(format!(
-                "BGRA staging RowPitch 异常: pitch={src_pitch}, min={min_row_src}"
-            )));
-        }
         let src_base = verify_mapped_ptr(mapped.pData, "BGRA fallback staging")?;
-        let row_bgr_bytes = (out_w as usize) * 3;
-        for y in 0..(out_h as usize) {
-            let src_row =
-                unsafe { std::slice::from_raw_parts(src_base.add(y * src_pitch), min_row_src) };
-            let dst_row = &mut dst[y * row_bgr_bytes..(y + 1) * row_bgr_bytes];
-            for x in 0..(out_w as usize) {
-                let s = x * 4;
-                let d = x * 3;
-                dst_row[d] = src_row[s];
-                dst_row[d + 1] = src_row[s + 1];
-                dst_row[d + 2] = src_row[s + 2];
-            }
+        // SAFETY: `staging_tex` 尺寸覆盖 `out_w x out_h` BGRA32 像素，且已由 D3D11 映射可读。
+        unsafe {
+            pack_bgra_rows_to_bgr24_vec(
+                src_base,
+                mapped.RowPitch as usize,
+                out_w as usize,
+                out_h as usize,
+                dst,
+            )?;
         }
         Ok(true)
     }
@@ -595,29 +669,7 @@ impl GpuBgr24Packer {
         if let Some((cs, cb)) = self.multi_cs.clone() {
             self.ensure_pack_buffers(device, aligned_bytes, 0)?;
 
-            let mut srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                Format: src_format,
-                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: 1,
-                    },
-                },
-            };
-            let mut srv: Option<ID3D11ShaderResourceView> = None;
-            unsafe {
-                device
-                    .CreateShaderResourceView(
-                        src_tex,
-                        Some(&mut srv_desc as *mut _),
-                        Some(&mut srv),
-                    )
-                    .map_err(|e| {
-                        CaptureError::Api(format!("CreateShaderResourceView(Multi-ROI) 失败: {e}"))
-                    })?;
-            }
-            let srv = srv.ok_or_else(|| CaptureError::Api("Multi-ROI SRV 为空".into()))?;
+            let srv = self.get_or_create_srv(device, src_tex, src_format, "Multi-ROI")?;
 
             #[repr(C)]
             #[derive(Clone, Copy)]
@@ -743,7 +795,6 @@ impl GpuBgr24Packer {
                     self.pack_bytes
                 )));
             }
-            dst.resize(exact_bytes, 0);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             unsafe {
                 context
@@ -752,14 +803,35 @@ impl GpuBgr24Packer {
             }
             let _guard = MapGuard::buffer(context, staging_buf);
             let src_ptr = verify_mapped_ptr(mapped.pData, "Multi-ROI staging")?;
+            // SAFETY: `staging_buf` 至少包含 `self.pack_bytes >= exact_bytes` 字节，
+            // 且 D3D11 映射内存与 `dst` 堆缓冲区互不重叠。
             unsafe {
-                copy_nonoverlapping(src_ptr, dst.as_mut_ptr(), exact_bytes);
+                copy_raw_to_vec(src_ptr, exact_bytes, dst);
             }
             return Ok(());
         }
 
         // Fallback: read each BGRA staging texture and pack BGR24 at its aligned offset.
-        dst.resize(exact_bytes, 0);
+        // 写入未初始化空闲容量，仅清零各 ROI 之间/尾部的 4 像素对齐填充间隙（<= 9 字节/ROI）。
+        if self.last_multi_patches.len() > MAX_MULTI_ROI {
+            return Err(CaptureError::Api(format!(
+                "Multi-ROI fallback patch 数量超限: {}",
+                self.last_multi_patches.len()
+            )));
+        }
+        if self
+            .multi_fallback_staging
+            .iter()
+            .take(self.last_multi_patches.len())
+            .any(Option::is_none)
+        {
+            return Err(CaptureError::Api("Multi-ROI fallback staging 未初始化".into()));
+        }
+
+        dst.clear();
+        dst.reserve(exact_bytes);
+        let spare = &mut dst.spare_capacity_mut()[..exact_bytes];
+        let mut cursor = 0usize;
         for (i, patch) in self.last_multi_patches.iter().enumerate() {
             let staging_tex = &self.multi_fallback_staging[i]
                 .as_ref()
@@ -772,39 +844,26 @@ impl GpuBgr24Packer {
                     .map_err(map_err_to_capture)?;
             }
             let _guard = MapGuard::texture(context, staging_tex);
-            let src_pitch = mapped.RowPitch as usize;
-            let out_w = patch.rect.width as usize;
-            let out_h = patch.rect.height as usize;
-            let min_row_src = out_w * 4;
-            if src_pitch < min_row_src {
-                return Err(CaptureError::Api(format!(
-                    "Multi-ROI fallback staging RowPitch 异常: pitch={src_pitch}, min={min_row_src}"
-                )));
-            }
             let src_base = verify_mapped_ptr(mapped.pData, "Multi-ROI fallback staging")?;
-            let row_bgr_bytes = patch.stride;
-            for y in 0..out_h {
-                let src_row =
-                    unsafe { std::slice::from_raw_parts(src_base.add(y * src_pitch), min_row_src) };
-                let d_base = patch.offset + y * row_bgr_bytes;
-                let end = d_base.checked_add(row_bgr_bytes).ok_or_else(|| {
-                    CaptureError::Api("Multi-ROI fallback 输出偏移溢出".into())
-                })?;
-                if end > dst.len() {
-                    return Err(CaptureError::Api(format!(
-                        "Multi-ROI fallback 输出越界: end={end}, len={}",
-                        dst.len()
-                    )));
-                }
-                let dst_row = &mut dst[d_base..end];
-                for x in 0..out_w {
-                    let s = x * 4;
-                    let d = x * 3;
-                    dst_row[d] = src_row[s];
-                    dst_row[d + 1] = src_row[s + 1];
-                    dst_row[d + 2] = src_row[s + 2];
-                }
-            }
+            // SAFETY: `staging_tex` 覆盖 `patch.rect` 对应的 BGRA32 像素区域，且已由 D3D11 映射可读。
+            cursor = unsafe {
+                pack_multi_roi_patch_into_spare(
+                    src_base,
+                    mapped.RowPitch as usize,
+                    patch,
+                    cursor,
+                    spare,
+                )?
+            };
+        }
+        // 显式清零最后一个 patch 尾部的对齐填充字节，保证 `0..exact_bytes` 全部初始化。
+        for b in &mut spare[cursor..exact_bytes] {
+            b.write(0);
+        }
+        // SAFETY: 各 patch 打包与间隙/尾部清零单调推进 `cursor`，已初始化 `spare[0..exact_bytes]`
+        // 的全部字节；若中途任意 Map 或校验失败，函数已提前返回 Err 且 `dst.len()` 保持为 0。
+        unsafe {
+            dst.set_len(exact_bytes);
         }
         Ok(())
     }
@@ -977,6 +1036,164 @@ fn verify_mapped_ptr_mut(ptr: *mut std::ffi::c_void, label: &str) -> Result<*mut
         return Err(CaptureError::Api(format!("Map({label}) 返回空指针")));
     }
     Ok(ptr as *mut u8)
+}
+
+/// 将连续原始字节流直接拷贝写入 `dst`，跳过 `dst.resize(len, 0)` 的全量清零。
+///
+/// # Safety
+/// `src` 必须指向至少 `len` 字节的有效可读连续内存，且与 `dst` 内部缓冲区不重叠。
+unsafe fn copy_raw_to_vec(src: *const u8, len: usize, dst: &mut Vec<u8>) {
+    dst.clear();
+    dst.reserve(len);
+    if len > 0 {
+        let dst_ptr = dst.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+        // SAFETY: `dst.reserve(len)` 保证空闲容量 >= `len`；调用方保证 `src` 可读且不重叠；
+        // `copy_nonoverlapping` 后 `[0..len]` 全部字节均已初始化。
+        unsafe {
+            copy_nonoverlapping(src, dst_ptr, len);
+            dst.set_len(len);
+        }
+    }
+}
+
+/// 将按行步长 `src_pitch` 排布的 BGRA32 图像直接打包为紧凑 BGR24 写入 `dst`，跳过全量预清零。
+///
+/// 全部参数校验通过后才修改 `dst`，保证错误路径不触碰缓冲区。
+///
+/// # Safety
+/// 当 `width > 0 && height > 0` 时，`src_base` 必须指向至少
+/// `(height - 1) * src_pitch + width * 4` 字节的有效可读内存。
+unsafe fn pack_bgra_rows_to_bgr24_vec(
+    src_base: *const u8,
+    src_pitch: usize,
+    width: usize,
+    height: usize,
+    dst: &mut Vec<u8>,
+) -> Result<(), CaptureError> {
+    let min_row_src = width
+        .checked_mul(4)
+        .ok_or_else(|| CaptureError::Api("BGRA fallback 行字节数溢出".into()))?;
+    if height > 0 && src_pitch < min_row_src {
+        return Err(CaptureError::Api(format!(
+            "BGRA staging RowPitch 异常: pitch={src_pitch}, min={min_row_src}"
+        )));
+    }
+    let row_bgr_bytes = width
+        .checked_mul(3)
+        .ok_or_else(|| CaptureError::Api("BGR24 行字节数溢出".into()))?;
+    let exact_bytes = row_bgr_bytes
+        .checked_mul(height)
+        .ok_or_else(|| CaptureError::Api("BGR24 总字节数溢出".into()))?;
+
+    dst.clear();
+    dst.reserve(exact_bytes);
+    let spare = &mut dst.spare_capacity_mut()[..exact_bytes];
+    for y in 0..height {
+        // SAFETY: 调用方保证第 `y` 行 `[y * src_pitch .. y * src_pitch + min_row_src]` 可读。
+        let src_row =
+            unsafe { std::slice::from_raw_parts(src_base.add(y * src_pitch), min_row_src) };
+        let dst_row = &mut spare[y * row_bgr_bytes..(y + 1) * row_bgr_bytes];
+        for (src_px, dst_px) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<3>().0)
+        {
+            dst_px[0].write(src_px[0]);
+            dst_px[1].write(src_px[1]);
+            dst_px[2].write(src_px[2]);
+        }
+    }
+    // SAFETY: 循环已对 `0..height` 每行写入全部 `width * 3` 字节，
+    // `spare[0..exact_bytes]` 的每一个字节均已初始化。
+    unsafe {
+        dst.set_len(exact_bytes);
+    }
+    Ok(())
+}
+
+/// 将单个 Multi-ROI 的 BGRA32 映射数据打包写入 `spare` 对应区间，并仅清零前置对齐间隙。
+///
+/// 返回本次写入终点游标（`patch.offset + height * patch.stride`），保证 `spare[cursor..end]`
+/// 范围内的每个字节均已初始化。
+///
+/// # Safety
+/// 当 `patch.rect.width > 0 && patch.rect.height > 0` 时，`src_base` 必须指向至少
+/// `(height - 1) * src_pitch + width * 4` 字节的有效可读内存。
+unsafe fn pack_multi_roi_patch_into_spare(
+    src_base: *const u8,
+    src_pitch: usize,
+    patch: &RoiPatch,
+    cursor: usize,
+    spare: &mut [MaybeUninit<u8>],
+) -> Result<usize, CaptureError> {
+    let out_w = patch.rect.width as usize;
+    let out_h = patch.rect.height as usize;
+    let min_row_src = out_w
+        .checked_mul(4)
+        .ok_or_else(|| CaptureError::Api("Multi-ROI fallback 行字节数溢出".into()))?;
+    if out_h > 0 && src_pitch < min_row_src {
+        return Err(CaptureError::Api(format!(
+            "Multi-ROI fallback staging RowPitch 异常: pitch={src_pitch}, min={min_row_src}"
+        )));
+    }
+    let min_row_dst = out_w
+        .checked_mul(3)
+        .ok_or_else(|| CaptureError::Api("Multi-ROI fallback BGR 行字节数溢出".into()))?;
+    let row_bgr_bytes = patch.stride;
+    if row_bgr_bytes < min_row_dst {
+        return Err(CaptureError::Api(format!(
+            "Multi-ROI fallback stride 异常: stride={row_bgr_bytes}, min={min_row_dst}"
+        )));
+    }
+    if patch.offset < cursor {
+        return Err(CaptureError::Api(format!(
+            "Multi-ROI fallback patch 偏移重叠或乱序: offset={}, cursor={cursor}",
+            patch.offset
+        )));
+    }
+    let patch_bytes = out_h
+        .checked_mul(row_bgr_bytes)
+        .ok_or_else(|| CaptureError::Api("Multi-ROI fallback patch 大小溢出".into()))?;
+    let patch_end = patch
+        .offset
+        .checked_add(patch_bytes)
+        .ok_or_else(|| CaptureError::Api("Multi-ROI fallback 输出偏移溢出".into()))?;
+    if patch_end > spare.len() {
+        return Err(CaptureError::Api(format!(
+            "Multi-ROI fallback 输出越界: end={patch_end}, len={}",
+            spare.len()
+        )));
+    }
+
+    // 仅清零上一 patch 尾部的 4 像素对齐填充间隙（通常 0..=9 字节）。
+    for b in &mut spare[cursor..patch.offset] {
+        b.write(0);
+    }
+
+    for y in 0..out_h {
+        // SAFETY: 调用方保证第 `y` 行 `[y * src_pitch .. y * src_pitch + min_row_src]` 可读。
+        let src_row =
+            unsafe { std::slice::from_raw_parts(src_base.add(y * src_pitch), min_row_src) };
+        let d_base = patch.offset + y * row_bgr_bytes;
+        let dst_row = &mut spare[d_base..d_base + min_row_dst];
+        for (src_px, dst_px) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<3>().0)
+        {
+            dst_px[0].write(src_px[0]);
+            dst_px[1].write(src_px[1]);
+            dst_px[2].write(src_px[2]);
+        }
+        // 若 stride 大于紧凑行宽，显式清零行尾填充字节，确保整段内存完全初始化。
+        for b in &mut spare[d_base + min_row_dst..d_base + row_bgr_bytes] {
+            b.write(0);
+        }
+    }
+
+    Ok(patch_end)
 }
 
 fn compile_pack_cs(
@@ -1194,13 +1411,46 @@ fn map_err_to_capture(e: windows::core::Error) -> CaptureError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use windows::Win32::Foundation::HMODULE;
-    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_1};
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_11_1,
+    };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
         D3D11_SUBRESOURCE_DATA, D3D11CreateDevice,
     };
+
+    fn create_test_d3d11_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+        let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        for driver_type in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+            let mut dev = None;
+            let mut ctx = None;
+            if unsafe {
+                D3D11CreateDevice(
+                    None,
+                    driver_type,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    Some(&mut ctx),
+                )
+            }
+            .is_ok()
+                && let (Some(d), Some(c)) = (dev, ctx)
+            {
+                return Some((d, c));
+            }
+        }
+        None
+    }
 
     #[test]
     fn pack_bytes_are_256_aligned_and_cover_exact_output() {
@@ -1212,28 +1462,189 @@ mod tests {
     }
 
     #[test]
-    fn gpu_cs_packs_bgra_texture_crop_to_tight_bgr24() {
-        let mut dev = None;
-        let mut ctx = None;
-        if unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_1]),
-                D3D11_SDK_VERSION,
-                Some(&mut dev),
-                None,
-                Some(&mut ctx),
-            )
+    fn copy_raw_to_vec_overwrites_dirty_capacity_without_realloc_or_leak() {
+        let src: Vec<u8> = (1u8..=45).collect();
+        // 模拟 FrameBufferPool::checkout_empty：容量内残留非零脏字节，len == 0。
+        let mut dst = vec![0xEEu8; 64];
+        dst.clear();
+        let orig_ptr = dst.as_ptr();
+
+        unsafe {
+            copy_raw_to_vec(src.as_ptr(), src.len(), &mut dst);
         }
-        .is_err()
+        assert_eq!(dst.len(), src.len());
+        assert_eq!(dst, src);
+        assert_eq!(dst.as_ptr(), orig_ptr, "应复用已有容量，不触发重分配");
+
+        // 零长度拷贝应清空且保持合法状态。
+        unsafe {
+            copy_raw_to_vec(src.as_ptr(), 0, &mut dst);
+        }
+        assert!(dst.is_empty());
+    }
+
+    #[test]
+    fn pack_bgra_rows_to_bgr24_vec_handles_strided_pitch_dirty_dst_and_errors() {
+        // 3x2 BGRA，每行 12 字节有效像素 + 8 字节行对齐填充（RowPitch = 20）。
+        let width = 3usize;
+        let height = 2usize;
+        let pitch = 20usize;
+        let mut src = vec![0xAAu8; pitch * height];
+        let mut expected = Vec::with_capacity(width * height * 3);
+        for y in 0..height {
+            for x in 0..width {
+                let b = (y * 30 + x * 7 + 1) as u8;
+                let g = (y * 40 + x * 11 + 2) as u8;
+                let r = (200 - y * 15 - x * 13) as u8;
+                let a = 255u8;
+                let off = y * pitch + x * 4;
+                src[off..off + 4].copy_from_slice(&[b, g, r, a]);
+                expected.extend_from_slice(&[b, g, r]);
+            }
+        }
+
+        // 预填充脏数据并清空，模拟池化复用缓冲区。
+        let mut dst = vec![0xDDu8; 64];
+        dst.clear();
+        let orig_ptr = dst.as_ptr();
+        unsafe {
+            pack_bgra_rows_to_bgr24_vec(src.as_ptr(), pitch, width, height, &mut dst).unwrap();
+        }
+        assert_eq!(dst.len(), width * height * 3);
+        assert_eq!(dst, expected);
+        assert_eq!(dst.as_ptr(), orig_ptr);
+
+        // 非法 RowPitch 应报错且不破坏既有 dst 内容。
+        let sentinel = vec![1u8, 2, 3, 4];
+        let mut untouched = sentinel.clone();
+        let err = unsafe {
+            pack_bgra_rows_to_bgr24_vec(src.as_ptr(), width * 4 - 1, width, height, &mut untouched)
+        };
+        assert!(err.is_err());
+        assert_eq!(untouched, sentinel);
+    }
+
+    #[test]
+    fn pack_multi_roi_patch_into_spare_fills_pixels_and_zeroes_alignment_gaps() {
+        // ROI 0: 3x2 = 6 pixels -> 18 字节像素 + 6 字节 4 像素对齐间隙，offset = 0
+        // ROI 1: 5x1 = 5 pixels -> 15 字节像素 + 9 字节尾部对齐间隙，offset = 24
+        // total_bytes = (2 + 2) * 12 = 48
+        let patch0 = RoiPatch {
+            rect: RoiRect {
+                x: 0,
+                y: 0,
+                width: 3,
+                height: 2,
+            },
+            offset: 0,
+            stride: 9,
+        };
+        let patch1 = RoiPatch {
+            rect: RoiRect {
+                x: 0,
+                y: 0,
+                width: 5,
+                height: 1,
+            },
+            offset: 24,
+            stride: 15,
+        };
+        let exact_bytes = 48usize;
+
+        let mut src0 = [0x77u8; 16 * 2]; // pitch=16 >= 12
+        let mut expected = vec![0u8; exact_bytes];
+        for y in 0..2 {
+            for x in 0..3 {
+                let px = [(y * 10 + x + 1) as u8, (y * 20 + x + 2) as u8, (y * 30 + x + 3) as u8, 255];
+                src0[y * 16 + x * 4..y * 16 + x * 4 + 4].copy_from_slice(&px);
+                let d = patch0.offset + y * patch0.stride + x * 3;
+                expected[d..d + 3].copy_from_slice(&px[..3]);
+            }
+        }
+        let mut src1 = [0x88u8; 24]; // pitch=24 >= 20
+        for x in 0..5 {
+            let px = [(100 + x) as u8, (150 + x) as u8, (200 + x) as u8, 128];
+            src1[x * 4..x * 4 + 4].copy_from_slice(&px);
+            let d = patch1.offset + x * 3;
+            expected[d..d + 3].copy_from_slice(&px[..3]);
+        }
+
+        // 脏容量中全部预填充 0xCC，确保间隙与尾部字节被显式清零。
+        let mut dst = vec![0xCCu8; 64];
+        dst.clear();
+        dst.reserve(exact_bytes);
         {
-            return;
+            let spare = &mut dst.spare_capacity_mut()[..exact_bytes];
+            let c1 = unsafe {
+                pack_multi_roi_patch_into_spare(src0.as_ptr(), 16, &patch0, 0, spare).unwrap()
+            };
+            assert_eq!(c1, 18);
+            let c2 = unsafe {
+                pack_multi_roi_patch_into_spare(src1.as_ptr(), 24, &patch1, c1, spare).unwrap()
+            };
+            assert_eq!(c2, 39);
+            for b in &mut spare[c2..exact_bytes] {
+                b.write(0);
+            }
         }
-        let dev = dev.unwrap();
-        let ctx = ctx.unwrap();
+        unsafe {
+            dst.set_len(exact_bytes);
+        }
+        assert_eq!(dst.len(), exact_bytes);
+        assert_eq!(dst, expected);
+        assert!(dst[18..24].iter().all(|&b| b == 0));
+        assert!(dst[39..48].iter().all(|&b| b == 0));
+
+        // 错误路径：offset 倒退或越界时返回 Err，dst.len() 保持 0。
+        let mut err_dst = Vec::with_capacity(exact_bytes);
+        let err = {
+            let spare = &mut err_dst.spare_capacity_mut()[..exact_bytes];
+            unsafe { pack_multi_roi_patch_into_spare(src1.as_ptr(), 24, &patch1, 25, spare) }
+        };
+        assert!(err.is_err());
+        assert_eq!(err_dst.len(), 0);
+    }
+
+    #[test]
+    fn bounded_srv_cache_lru_eviction_format_key_and_clear() {
+        struct DropTrack(u32, Arc<AtomicUsize>);
+        impl Drop for DropTrack {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut cache = BoundedSrvCache::new(3);
+
+        cache.insert((0x1000, 87), DropTrack(1, drops.clone()));
+        cache.insert((0x2000, 87), DropTrack(2, drops.clone()));
+        // 相同纹理指针但不同 DXGI_FORMAT 必须视为不同缓存键。
+        cache.insert((0x1000, 28), DropTrack(3, drops.clone()));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        // 访问 (0x1000, 87) 使其成为最近使用，淘汰时应先淘汰 (0x2000, 87)。
+        assert_eq!(cache.get((0x1000, 87)).map(|v| v.0), Some(1));
+        cache.insert((0x3000, 87), DropTrack(4, drops.clone()));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert!(cache.get((0x2000, 87)).is_none());
+        assert_eq!(cache.get((0x1000, 87)).map(|v| v.0), Some(1));
+        assert_eq!(cache.get((0x1000, 28)).map(|v| v.0), Some(3));
+        assert_eq!(cache.get((0x3000, 87)).map(|v| v.0), Some(4));
+
+        // clear() 应立即释放全部条目的底层对象（对应释放 SRV 对纹理的 COM 强引用）。
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(drops.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn gpu_cs_packs_bgra_texture_crop_to_tight_bgr24() {
+        let Some((dev, ctx)) = create_test_d3d11_device() else {
+            return;
+        };
         let mut packer = GpuBgr24Packer::new(&dev);
         assert!(packer.is_gpu_cs_active());
 
@@ -1291,12 +1702,22 @@ mod tests {
             )
             .unwrap();
         assert!(used_cs);
+        assert_eq!(packer.srv_cache.len(), 1);
+        let first_srv_ptr = packer
+            .srv_cache
+            .get((tex.as_raw() as usize, DXGI_FORMAT_B8G8R8A8_UNORM.0))
+            .expect("SRV should be cached")
+            .as_raw() as usize;
 
-        let mut out_bgr = Vec::new();
+        // 模拟池化脏缓冲区（len == 0 但容量内残留非零字节）。
+        let mut out_bgr = vec![0xEEu8; 64];
+        out_bgr.clear();
+        let out_ptr = out_bgr.as_ptr();
         packer
             .map_staged_bgr24(&ctx, used_cs, 3, 2, &mut out_bgr)
             .unwrap();
         assert_eq!(out_bgr.len(), 3 * 2 * 3);
+        assert_eq!(out_bgr.as_ptr(), out_ptr);
 
         let mut expected = Vec::new();
         for y in 1..3 {
@@ -1307,7 +1728,8 @@ mod tests {
         }
         assert_eq!(out_bgr, expected);
 
-        // Also exercise ping-pong slot 1 + non-blocking DO_NOT_WAIT retry until GPU finishes.
+        // Also exercise ping-pong slot 1 + non-blocking DO_NOT_WAIT retry until GPU finishes,
+        // and verify the cached SRV is reused for the same texture.
         let used_cs_1 = packer
             .stage_cropped_bgr24_slot(
                 &dev,
@@ -1323,7 +1745,16 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut out_bgr_1 = Vec::new();
+        assert_eq!(packer.srv_cache.len(), 1);
+        let reused_srv_ptr = packer
+            .srv_cache
+            .get((tex.as_raw() as usize, DXGI_FORMAT_B8G8R8A8_UNORM.0))
+            .expect("SRV should remain cached")
+            .as_raw() as usize;
+        assert_eq!(reused_srv_ptr, first_srv_ptr, "相同纹理应命中 SRV 缓存");
+
+        let mut out_bgr_1 = vec![0xAAu8; 64];
+        out_bgr_1.clear();
         let mut got = false;
         for _ in 0..200 {
             if packer
@@ -1387,5 +1818,76 @@ mod tests {
             .map_staged_bgr24(&ctx, used_small, 3, 2, &mut out_small)
             .unwrap();
         assert_eq!(out_small, expected);
+
+        // 测试 Multi-ROI CS 路径（使用脏缓冲区）并复用同一个 SRV 缓存。
+        let rois = [
+            Bgr24Crop {
+                x: 1,
+                y: 1,
+                width: 3,
+                height: 2,
+            },
+            Bgr24Crop {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+        ];
+        let (multi_cs_used, patches_cs, total_bytes_cs) = packer
+            .stage_multi_roi_bgr24(&dev, &ctx, &tex, DXGI_FORMAT_B8G8R8A8_UNORM, &rois)
+            .unwrap();
+        assert!(multi_cs_used);
+        assert_eq!(packer.srv_cache.len(), 1);
+        let mut out_multi_cs = vec![0xBBu8; 128];
+        out_multi_cs.clear();
+        packer
+            .map_staged_multi_roi_bgr24(&ctx, true, total_bytes_cs, &mut out_multi_cs)
+            .unwrap();
+        assert_eq!(out_multi_cs.len(), total_bytes_cs as usize);
+
+        // 显式禁用 CS 验证单 ROI 与 Multi-ROI BGRA fallback 路径与 CS 路径结果逐字节一致。
+        packer.cs = None;
+        packer.multi_cs = None;
+        let used_fb = packer
+            .stage_cropped_bgr24(
+                &dev,
+                &ctx,
+                &tex,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                Bgr24Crop {
+                    x: 1,
+                    y: 1,
+                    width: 3,
+                    height: 2,
+                },
+            )
+            .unwrap();
+        assert!(!used_fb);
+        let mut out_fb = vec![0xCCu8; 64];
+        out_fb.clear();
+        packer
+            .map_staged_bgr24(&ctx, used_fb, 3, 2, &mut out_fb)
+            .unwrap();
+        assert_eq!(out_fb, expected);
+
+        let (multi_fb_used, patches_fb, total_bytes_fb) = packer
+            .stage_multi_roi_bgr24(&dev, &ctx, &tex, DXGI_FORMAT_B8G8R8A8_UNORM, &rois)
+            .unwrap();
+        assert!(!multi_fb_used);
+        assert_eq!(patches_fb, patches_cs);
+        assert_eq!(total_bytes_fb, total_bytes_cs);
+        let mut out_multi_fb = vec![0xDDu8; 128];
+        out_multi_fb.clear();
+        packer
+            .map_staged_multi_roi_bgr24(&ctx, false, total_bytes_fb, &mut out_multi_fb)
+            .unwrap();
+        assert_eq!(out_multi_fb, out_multi_cs);
+
+        // clear_srv_cache / reset_buffers 必须清空 SRV 缓存。
+        packer.clear_srv_cache();
+        assert_eq!(packer.srv_cache.len(), 0);
+        packer.reset_buffers();
+        assert_eq!(packer.srv_cache.len(), 0);
     }
 }

@@ -52,6 +52,8 @@ pub(super) struct LoopCtx<'a> {
     pub last_trigger_enqueue: &'a mut std::time::Instant,
     pub latest_frame_hub: &'a Arc<bgi_capture::LatestFrameHub>,
     pub auto_pick_matcher_cache: &'a Arc<Mutex<Option<bgi_cv::auto_pick_templates::AutoPickPromptMatcher>>>,
+    pub last_raw_key_publish: &'a mut std::time::Instant,
+    pub last_published_capture_stats: &'a mut Option<bgi_control::CaptureStats>,
     pub startup_cancelled: &'a mut bool,
     pub finished_non_group_task_id: &'a mut Option<u64>,
     pub core: &'a CoreEndpoint,
@@ -322,7 +324,8 @@ pub(super) async fn run_core_loop(
         }
     };
 
-    snapshot.available_windows = enumerate_candidate_windows(&snapshot.config.preferred_process);
+    snapshot.available_windows =
+        Arc::new(enumerate_candidate_windows(&snapshot.config.preferred_process));
     if let Some(pref) = find_preferred_game_window(
         &snapshot.available_windows,
         &snapshot.config.preferred_process,
@@ -354,18 +357,20 @@ pub(super) async fn run_core_loop(
         });
     }
 
-    snapshot.fight_strategies = crate::fight_host::list_fight_strategies();
+    snapshot.fight_strategies = Arc::new(crate::fight_host::list_fight_strategies());
     let domains = crate::domain_leyline::load_domains(Path::new(&snapshot.config.assets_dir));
-    snapshot.domain_names = domains.iter().map(|d| d.name.clone()).collect();
-    snapshot.domain_catalog = domains
-        .into_iter()
-        .map(|d| bgi_control::DomainCatalogEntry {
-            name: d.name,
-            category: d.category,
-            country: d.country,
-            rewards: d.rewards,
-        })
-        .collect();
+    snapshot.domain_names = Arc::new(domains.iter().map(|d| d.name.clone()).collect());
+    snapshot.domain_catalog = Arc::new(
+        domains
+            .into_iter()
+            .map(|d| bgi_control::DomainCatalogEntry {
+                name: d.name,
+                category: d.category,
+                country: d.country,
+                rewards: d.rewards,
+            })
+            .collect(),
+    );
 
     let repos_dir = crate::config_store::repos_dir();
     let (repo_tx, mut repo_rx) = mpsc::unbounded_channel::<RepoAsyncResult>();
@@ -420,11 +425,11 @@ pub(super) async fn run_core_loop(
     }
     // 当前正在执行的路径任务是否属于配置组（避免与手动寻路的 Finished 混淆）。
     let mut group_task_id: Option<u64> = None;
-    snapshot.script_groups = group_runner.summaries();
+    snapshot.script_groups = Arc::new(group_runner.summaries());
     let (js_valid, js_invalid) = crate::script_group::list_js_scripts_with_diagnostics(&user_dir);
-    snapshot.js_scripts = js_valid;
-    snapshot.invalid_js_scripts = js_invalid;
-    snapshot.key_mouse_scripts = crate::script_group::list_key_mouse_scripts(&user_dir);
+    snapshot.js_scripts = Arc::new(js_valid);
+    snapshot.invalid_js_scripts = Arc::new(js_invalid);
+    snapshot.key_mouse_scripts = Arc::new(crate::script_group::list_key_mouse_scripts(&user_dir));
 
     core.publish_snapshot(Arc::new(snapshot.clone()));
     core.emit_log(
@@ -507,6 +512,8 @@ pub(super) async fn run_core_loop(
     let mut last_trigger_enqueue = std::time::Instant::now() - Duration::from_secs(1);
     let mut frame_arrived_rx: Option<tokio::sync::watch::Receiver<u64>> = None;
     let mut last_event_capture = tokio::time::Instant::now() - Duration::from_secs(1);
+    let mut last_raw_key_publish = std::time::Instant::now() - Duration::from_secs(1);
+    let mut last_published_capture_stats: Option<bgi_control::CaptureStats> = None;
     let auto_pick_matcher_cache = cv_ocr.auto_pick_matcher_cache();
 
     let (dialog_tx, mut dialog_rx) = mpsc::unbounded_channel::<CoreCommand>();
@@ -848,9 +855,9 @@ pub(super) async fn run_core_loop(
                 if repo_res.rescan_local {
                     let (js_valid, js_invalid) =
                         crate::script_group::list_js_scripts_with_diagnostics(&user_dir);
-                    snapshot.js_scripts = js_valid;
-                    snapshot.invalid_js_scripts = js_invalid;
-                    snapshot.fight_strategies = crate::fight_host::list_fight_strategies();
+                    snapshot.js_scripts = Arc::new(js_valid);
+                    snapshot.invalid_js_scripts = Arc::new(js_invalid);
+                    snapshot.fight_strategies = Arc::new(crate::fight_host::list_fight_strategies());
                     if !snapshot.config.pathing_dir.is_empty() {
                         let dir = snapshot.config.pathing_dir.clone();
                         let tx = path_scan_tx.clone();
@@ -867,7 +874,7 @@ pub(super) async fn run_core_loop(
                     group_runner.set_pathing_root(resolve_pathing_root(&snapshot));
                     match group_runner.batch_add_projects(&group_name, &items) {
                         Ok(added) => {
-                            snapshot.script_groups = group_runner.summaries();
+                            snapshot.script_groups = Arc::new(group_runner.summaries());
                             core.emit_log(
                                 LogLevel::Info,
                                 "ScriptGroup",
@@ -898,7 +905,7 @@ pub(super) async fn run_core_loop(
             }
             Some((scanned_dir, scanned_paths, elapsed_ms)) = path_scan_rx.recv() => {
                 if scanned_dir == snapshot.config.pathing_dir {
-                    snapshot.paths = scanned_paths;
+                    snapshot.paths = Arc::new(scanned_paths);
                     if snapshot.active_path_file.is_none() {
                         snapshot.active_path_file = snapshot.paths.first().map(|p| p.file_path.clone());
                     }
@@ -1098,11 +1105,14 @@ pub(super) async fn run_core_loop(
                 SelectAction::None
             }
             _ = metrics_interval.tick() => {
-                snapshot.runtime_metrics = metrics_snapshot(&scheduler, &pipeline);
+                let next_metrics = metrics_snapshot(&scheduler, &pipeline);
                 if !snapshot.task_state.is_task_active() {
                     cv_ocr.unload_idle_models(Duration::from_secs(120));
                 }
-                core.publish_snapshot(Arc::new(snapshot.clone()));
+                if next_metrics != snapshot.runtime_metrics {
+                    snapshot.runtime_metrics = next_metrics;
+                    core.publish_snapshot(Arc::new(snapshot.clone()));
+                }
                 SelectAction::None
             }
         };
@@ -1158,6 +1168,8 @@ pub(super) async fn run_core_loop(
                 last_trigger_enqueue: &mut last_trigger_enqueue,
                 latest_frame_hub: &latest_frame_hub,
                 auto_pick_matcher_cache: &auto_pick_matcher_cache,
+                last_raw_key_publish: &mut last_raw_key_publish,
+                last_published_capture_stats: &mut last_published_capture_stats,
                 startup_cancelled: &mut startup_cancelled,
                 finished_non_group_task_id: &mut finished_non_group_task_id,
                 core: &core,

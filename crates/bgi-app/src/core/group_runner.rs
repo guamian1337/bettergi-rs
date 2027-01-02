@@ -24,7 +24,7 @@ async fn ensure_selected_window_bound(snapshot: &mut UiSnapshot, core: &CoreEndp
         return;
     };
     snapshot.selected_window = find_preferred_game_window(&list, &snapshot.config.preferred_process);
-    snapshot.available_windows = list;
+    snapshot.available_windows = Arc::new(list);
     if let Some(win) = &snapshot.selected_window {
         core.emit_log(
             LogLevel::Info,

@@ -53,7 +53,7 @@ fn sample_snapshot() -> UiSnapshot {
         width: 2560,
         height: 1440,
     });
-    snap.available_windows = vec![snap.selected_window.clone().unwrap()];
+    snap.available_windows = std::sync::Arc::new(vec![snap.selected_window.clone().unwrap()]);
     snap.capturer_active = true;
     snap.triggers_active = true;
     snap.raw_input_active = true;
@@ -61,14 +61,14 @@ fn sample_snapshot() -> UiSnapshot {
     snap.config.auto_eat = true;
     snap.config.quick_teleport = true;
     snap.config.pathing_auto_pick = true;
-    snap.paths = vec![PathSummary {
+    snap.paths = std::sync::Arc::new(vec![PathSummary {
         name: "202璃月-渌华池3".to_string(),
         file_path: "璃月/渌华池/202璃月-渌华池3.json".to_string(),
         waypoint_count: 26,
         supported_count: 24,
         skipped_actions: vec!["Combat".to_string()],
-    }];
-    snap.script_groups = vec![ScriptGroupSummary {
+    }]);
+    snap.script_groups = std::sync::Arc::new(vec![ScriptGroupSummary {
         index: 0,
         name: "日常一条龙".to_string(),
         project_count: 2,
@@ -84,7 +84,7 @@ fn sample_snapshot() -> UiSnapshot {
             run_num: 1,
             js_script_settings: None,
         }],
-    }];
+    }]);
     snap.task_state = TaskState::Pathing {
         task_id: 42,
         task_name: "202璃月-渌华池3".to_string(),
