@@ -1352,6 +1352,8 @@ impl CameraOrientationCalculator {
         let inv_gen_span = 1.0 / (g_max - g_min).max(0.15);
 
         let mut edge_360 = [0.0f32; THETA_LENGTH];
+        let mut lr_360 = [0.0f32; THETA_LENGTH];
+        let mut viol_360 = [0.0f32; THETA_LENGTH];
         for t in 0..THETA_LENGTH {
             let idx_l = (t + THETA_LENGTH - 45) % THETA_LENGTH;
             let idx_r = (t + 45) % THETA_LENGTH;
@@ -1360,9 +1362,10 @@ impl CameraOrientationCalculator {
             let gen_norm = ((sector_gen[t] - g_min) * inv_gen_span).clamp(0.0, 1.0);
             let l = score_l[idx_l];
             let r = score_r[idx_r];
-            edge_360[t] = ((l * r).sqrt()
-                + SINGLE_SIDE_WEIGHT * (l + r)
-                + GENERATIVE_CONSISTENCY_WEIGHT * gen_norm)
+            let lr = (l * r).sqrt() + SINGLE_SIDE_WEIGHT * (l + r);
+            lr_360[t] = lr;
+            viol_360[t] = sector_viol;
+            edge_360[t] = (lr + GENERATIVE_CONSISTENCY_WEIGHT * gen_norm)
                 * (-VIOLATION_PENALTY_SCALE * sector_viol).exp();
         }
 
@@ -1390,6 +1393,49 @@ impl CameraOrientationCalculator {
             if s > max_val {
                 max_val = s;
                 max_idx = i;
+            }
+        }
+
+        // 双峰仲裁：在纯白雪地平台等场景中，无边缘的雪面会凭 `gen_norm≈1` 获得 +0.25 虚高分，
+        // 与真实视角锥（高 `lr`、零 `viol`）形成接近的竞争峰，导致 180° 反复翻转。
+        // 仅当存在 >=45° 分离的竞争峰（总分 >=0.35*主峰）、主峰边缘证据极弱（lr < 0.10）
+        // 且物理违背度严格高于竞争峰（viol_alt < viol_best），而竞争峰具备真实边缘证据
+        // （lr >= 0.08 且 >= 2.0*lr_best）时，才切回真实边缘峰；正常高置信帧与暗水/合成帧完全不变。
+        let best_t = (max_idx / ORIENT_SCALE) % THETA_LENGTH;
+        let best_lr = lr_360[best_t];
+        let best_viol = viol_360[best_t];
+        if max_val > 0.06 && best_lr < 0.10 && best_viol > 0.0 {
+            let mut alt: Option<(usize, f32)> = None;
+            for t in 0..THETA_LENGTH {
+                let d = (t as i32 - best_t as i32)
+                    .abs()
+                    .min(THETA_LENGTH as i32 - (t as i32 - best_t as i32).abs());
+                if d < 45 {
+                    continue;
+                }
+                let s_t = smoothed[t * ORIENT_SCALE];
+                let lr_t = lr_360[t];
+                if s_t >= 0.35 * max_val
+                    && lr_t >= 0.08
+                    && lr_t >= best_lr * 2.0
+                    && viol_360[t] < best_viol
+                    && alt.is_none_or(|(_, prev_lr)| lr_t > prev_lr)
+                {
+                    alt = Some((t, lr_t));
+                }
+            }
+            if let Some((alt_t, _)) = alt {
+                let mut best_local_i = alt_t * ORIENT_SCALE;
+                let mut best_local_s = smoothed[best_local_i];
+                for off in -2i32..=2 {
+                    let cand = (best_local_i as i32 + off).rem_euclid(SCALED_LENGTH as i32) as usize;
+                    if smoothed[cand] > best_local_s {
+                        best_local_s = smoothed[cand];
+                        best_local_i = cand;
+                    }
+                }
+                max_idx = best_local_i;
+                max_val = best_local_s;
             }
         }
 
@@ -2892,5 +2938,62 @@ mod tests {
                 "frame {frame_idx} out_mask"
             );
         }
+    }
+
+    #[test]
+    fn bright_snow_opposite_sector_does_not_flip_camera_angle() {
+        // 构造合成雪地场景：右侧（0° 附近）存在大块高亮纯白平台，左侧（180°）存在真实半透明视角锥。
+        // 旧版加性 `0.25 * gen_norm` 会把无边缘白雪地抬高导致 180° 翻转；乘性门控后必须稳定命中真实视角锥。
+        let size = MINIMAP_SIZE as usize;
+        let cx = size as f32 * 0.5;
+        let cy = size as f32 * 0.5;
+        let mut buf = vec![0u8; size * size * 3];
+        let alpha = 0.20_f32;
+        let gt_deg = 180.0_f32;
+        for y in 0..size {
+            for x in 0..size {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                // 左半侧为偏暗蓝灰岩地（100,115,130），右半侧为纯白雪地平台（242,246,250）
+                let (mut b, mut g, mut r) = if dx > 6.0 {
+                    (250.0_f32, 246.0_f32, 242.0_f32)
+                } else {
+                    // 加一点细微纹理模拟真实岩石底图，使边缘梯度真实存在
+                    let tex = (((x * 13 + y * 7) % 17) as f32 - 8.0) * 1.2;
+                    (130.0 + tex, 115.0 + tex, 100.0 + tex)
+                };
+                // 在 gt_deg ± 45° 扇形内叠加半透明白色视角锥
+                let ang = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+                let diff = ((ang - gt_deg + 540.0).rem_euclid(360.0) - 180.0).abs();
+                let dist = dx.hypot(dy);
+                if diff <= 45.0 && (TPL_INN_RAD..=TPL_OUT_RAD).contains(&dist) {
+                    b = (1.0 - alpha) * b + alpha * 255.0;
+                    g = (1.0 - alpha) * g + alpha * 255.0;
+                    r = (1.0 - alpha) * r + alpha * 255.0;
+                }
+                let off = (y * size + x) * 3;
+                buf[off] = b.clamp(0.0, 255.0) as u8;
+                buf[off + 1] = g.clamp(0.0, 255.0) as u8;
+                buf[off + 2] = r.clamp(0.0, 255.0) as u8;
+            }
+        }
+        let mat = unsafe {
+            Mat::new_rows_cols_with_data_unsafe(
+                MINIMAP_SIZE,
+                MINIMAP_SIZE,
+                CV_8UC3,
+                buf.as_ptr() as *mut std::ffi::c_void,
+                size * 3,
+            )
+            .unwrap()
+        };
+        let mask = Mat::zeros(MINIMAP_SIZE, MINIMAP_SIZE, CV_8UC1).unwrap().to_mat().unwrap();
+        let calc = CameraOrientationCalculator::new().unwrap();
+        let (est, conf) = calc.predict_rotation(&mat, &mask).unwrap();
+        let err = ((est - gt_deg + 540.0).rem_euclid(360.0) - 180.0).abs();
+        assert!(
+            err < 10.0,
+            "expected camera angle near {gt_deg}°, got {est:.2}° (err={err:.2}°, conf={conf:.3})"
+        );
     }
 }
