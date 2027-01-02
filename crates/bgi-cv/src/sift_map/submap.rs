@@ -255,7 +255,8 @@ impl SubMapSiftMatcher {
             }
             let mut l0_buf = Vec::new();
             let (w, h) = copy_gray_mat_to_tight_vec(&img, &mut l0_buf)?;
-            let pyramid = MapPyramid3::build_from_gray_u8(&l0_buf, w, h, 11, 25_000)?;
+            drop(img);
+            let pyramid = MapPyramid3::build_from_gray_vec(l0_buf, w, h, 11, 25_000)?;
             loaded_floors.insert(floor);
             layers.push(SubMapLayer {
                 floor,
@@ -1577,7 +1578,7 @@ impl SubMapSiftMatcher {
 
         // 2B. 全局缓存 L3/L2 频谱 ZNCC 回退：先扫所有栅格层取最优峰值，再在 L0 执行一次 ICIA 验证
         if has_pyramid {
-            let mut packed_opt: Option<(usize, PackedZnccTemplate)> = None;
+            let mut packed_opt: Option<(usize, Vec<u8>, Vec<u8>)> = None;
             let mut best_coarse: Option<(usize, Similarity2D, f64)> = None;
 
             for &layer_idx in &order {
@@ -1589,13 +1590,13 @@ impl SubMapSiftMatcher {
                 let coarse_shift = 0.5 * (inv_coarse_s - 1.0);
                 let s_coarse = canonical_s_l0 * coarse_s;
                 let tw = ((q_sz as f64) * s_coarse).round() as usize;
-                if tw < 16 || tw > pyr.cached_zncc.map_w || tw > pyr.cached_zncc.map_h {
+                if tw < 16 || tw > pyr.coarse_w || tw > pyr.coarse_h {
                     continue;
                 }
-                let packed_ref = if let Some((cached_tw, ref p)) = packed_opt
+                let (tpl_u8_ref, tpl_m_ref) = if let Some((cached_tw, ref u8v, ref mv)) = packed_opt
                     && cached_tw == tw
                 {
-                    p
+                    (u8v.as_slice(), mv.as_slice())
                 } else {
                     let mut tpl_u8 = vec![0u8; tw * tw];
                     let mut tpl_m = vec![0u8; tw * tw];
@@ -1614,23 +1615,18 @@ impl SubMapSiftMatcher {
                             tpl_m[ty * tw + tx] = mask_u8_ref[sy0 * q_sz + sx0];
                         }
                     }
-                    let Ok(Some(packed)) = PackedZnccTemplate::from_u8_channels(
-                        &[&tpl_u8],
-                        tw,
-                        tw,
-                        tw,
-                        &tpl_m,
-                        tw,
-                    ) else {
-                        continue;
-                    };
-                    packed_opt = Some((tw, packed));
-                    &packed_opt.as_ref().expect("packed_opt just initialized").1
+                    packed_opt = Some((tw, tpl_u8, tpl_m));
+                    let entry = packed_opt.as_ref().expect("packed_opt just initialized");
+                    (entry.1.as_slice(), entry.2.as_slice())
                 };
 
-                if let Ok(((bx, by), coarse_score)) = pyr
-                    .cached_zncc
-                    .correlate_masked_zncc(packed_ref, &mut self.dense_scratch.cached_scratch)
+                if let Some(((bx, by), coarse_score)) = pyr.match_coarse_masked_zncc(
+                    tpl_u8_ref,
+                    tpl_m_ref,
+                    tw,
+                    tw,
+                    &mut self.dense_scratch.zncc_result,
+                )
                 {
                     let init_l0 = Similarity2D::from_translation_scale(
                         (bx as f64) * inv_coarse_s + coarse_shift,

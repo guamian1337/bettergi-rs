@@ -219,13 +219,42 @@ impl BigMapSiftMatcher {
         }
         let mut buf = Vec::new();
         let (w, h) = copy_gray_mat_to_tight_vec(&img, &mut buf)?;
-        let pyr = MapPyramid3::build_from_gray_u8(&buf, w, h, 11, 27_500)?;
+        drop(img);
+        let pyr = MapPyramid3::build_from_gray_vec(buf, w, h, 11, 27_500)?;
         self.fast_data = Some(pyr);
         Ok(true)
     }
 
     pub fn keypoint_count(&self) -> usize {
         self.train_pts.len()
+    }
+
+    /// 金字塔与二值特征索引（来自 `Teyvat_0_256.png`）是否已按需加载。
+    pub fn has_fast_index_loaded(&self) -> bool {
+        self.fast_data.is_some()
+    }
+
+    /// 估算大地图匹配器核心数据（H-IVF、关键点、UI 掩膜及可选 `MapPyramid3`）的字节数（下界）。
+    pub fn memory_bytes(&self) -> usize {
+        let n = self.train_pts.len();
+        let hivf_centroids = (BIGMAP_HIVF_K1 + BIGMAP_HIVF_K1 * BIGMAP_HIVF_K2)
+            * (SIFT_DIM + std::mem::size_of::<u32>())
+            + (BIGMAP_HIVF_K1 * BIGMAP_HIVF_K2 + 1) * std::mem::size_of::<usize>();
+        let hivf_bytes = if n == 0 {
+            0
+        } else {
+            // perm_pts([f32;2]) + perm_ang(u8) + perm_desc([u8;128]) + perm_norms(u32) + centroids
+            n * (std::mem::size_of::<[f32; 2]>() + 1 + SIFT_DIM + std::mem::size_of::<u32>())
+                + hivf_centroids
+        };
+        let pts_bytes = self.train_pts.capacity() * std::mem::size_of::<Point2f>();
+        let mask_bytes = (self.ui_mask_480x270.rows().max(0) as usize)
+            * (self.ui_mask_480x270.cols().max(0) as usize);
+        let fast_bytes = self
+            .fast_data
+            .as_ref()
+            .map_or(0, MapPyramid3::memory_bytes);
+        hivf_bytes + pts_bytes + mask_bytes + fast_bytes
     }
 
     pub fn coord_transform(&self) -> TeyvatCoordTransform {

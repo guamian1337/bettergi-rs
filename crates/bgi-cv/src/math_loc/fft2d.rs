@@ -104,7 +104,21 @@ pub fn is_smooth_235(mut n: usize) -> bool {
     n == 1
 }
 
-/// 返回不小于 `n` 的最小 `{2, 3, 5}` 平滑尺寸（`>= 1`）。
+/// 判断平滑尺寸是否对 AVX2 radix-2/4 友好（避免 `5^k` 与 `3²·5` 等全标量高开销分解）。
+#[inline]
+fn is_avx2_friendly_smooth(n: usize) -> bool {
+    if !is_smooth_235(n) {
+        return false;
+    }
+    if n < 32 {
+        return true;
+    }
+    n % 4 == 0 && n % 25 != 0 && !(n % 9 == 0 && n % 5 == 0)
+}
+
+/// 返回不小于 `n` 的最小 `{2, 3, 5}` 平滑尺寸（`>= 1`），
+/// 在仅增加少量填充（`<= ~8.3%`）时自动升级到 AVX2 友好分解（如 `625→640`, `150→160`, `720→768`），
+/// 严格保证幂等性（`next_smooth_size(next_smooth_size(n)) == next_smooth_size(n)`）。
 #[inline]
 pub fn next_smooth_size(n: usize) -> usize {
     if n <= 1 {
@@ -113,6 +127,17 @@ pub fn next_smooth_size(n: usize) -> usize {
     let mut cur = n;
     while !is_smooth_235(cur) {
         cur += 1;
+    }
+    if is_avx2_friendly_smooth(cur) {
+        return cur;
+    }
+    let limit = cur + (cur / 12).max(4);
+    let mut cand = cur + 1;
+    while cand <= limit {
+        if is_avx2_friendly_smooth(cand) {
+            return cand;
+        }
+        cand += 1;
     }
     cur
 }
@@ -1680,6 +1705,20 @@ impl CachedMapZncc {
 mod tests {
     use super::*;
     use crate::math_loc::zncc_kernel::{DirectSourceChannels, DirectZnccScratch, direct_masked_zncc_window};
+
+    #[test]
+    fn next_smooth_size_avoids_scalar_5_powers_and_is_idempotent() {
+        assert_eq!(next_smooth_size(608), 640);
+        assert_eq!(next_smooth_size(625), 640);
+        assert_eq!(next_smooth_size(150), 160);
+        assert_eq!(next_smooth_size(720), 768);
+        assert_eq!(next_smooth_size(125), 128);
+        for n in 1..=2048 {
+            let s = next_smooth_size(n);
+            assert!(s >= n && is_smooth_235(s), "n={n} -> s={s}");
+            assert_eq!(next_smooth_size(s), s, "not idempotent at n={n} -> s={s}");
+        }
+    }
 
     #[test]
     fn fft1d_matches_naive_dft_for_smooth_sizes() {

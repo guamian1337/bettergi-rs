@@ -142,6 +142,11 @@ pub struct CoreConfig {
     /// 2/4 或其他正整数=指定线程数（默认 2，上限 64）。`cv::setNumThreads` 非线程安全，修改后需重启生效。
     #[serde(default = "default_opencv_threads")]
     pub opencv_threads: i32,
+    /// 地图定位性能档位："low_memory"=低内存（仅地表+小缓存，~31 MiB），
+    /// "balanced"=均衡（全图层+32/48 MiB 缓存，~65–90 MiB，默认推荐），
+    /// "high_speed"=高速（预热 Tier0 FFT 加速缓存，~200–235 MiB）。即时生效。
+    #[serde(default = "default_map_perf_preset")]
+    pub map_perf_preset: String,
     #[serde(default)]
     pub enable_e_skill_classify: bool,
     #[serde(default)]
@@ -287,6 +292,10 @@ fn default_opencv_threads() -> i32 {
     2
 }
 
+fn default_map_perf_preset() -> String {
+    "balanced".to_string()
+}
+
 impl Default for CoreConfig {
     fn default() -> Self {
         Self {
@@ -334,6 +343,7 @@ impl Default for CoreConfig {
             ocr_backend: default_ocr_backend(),
             map_zoom_wheel_interval_ms: default_map_zoom_wheel_interval_ms(),
             opencv_threads: default_opencv_threads(),
+            map_perf_preset: default_map_perf_preset(),
             enable_e_skill_classify: false,
             task_limits: TaskLimitsConfig::default(),
             fishing_dry_run: true,

@@ -57,6 +57,15 @@ pub(super) fn wire_settings(
                         CoreCommand::SetOpenCvThreads(opencv_threads),
                     );
                 }
+                let map_preset =
+                    map_perf_preset_from_idx(w.global::<SettingsStore>().get_map_perf_preset_idx());
+                let cur_map_preset = cur_cfg.map_perf_preset.trim().to_ascii_lowercase();
+                if map_preset != cur_map_preset {
+                    st.send_cmd_silent(
+                        "保存地图定位性能档位",
+                        CoreCommand::SetMapPerfPreset(map_preset.to_string()),
+                    );
+                }
                 let zoom_wheel_ms = map_zoom_wheel_interval_from_idx(
                     w.global::<SettingsStore>().get_map_zoom_wheel_speed_idx(),
                 );
@@ -183,6 +192,14 @@ pub(crate) fn opencv_threads_from_idx(idx: i32) -> i32 {
     }
 }
 
+pub(crate) fn map_perf_preset_from_idx(idx: i32) -> &'static str {
+    match idx {
+        0 => "low_memory",
+        2 => "high_speed",
+        _ => "balanced",
+    }
+}
+
 pub(crate) fn map_zoom_wheel_interval_from_idx(idx: i32) -> u64 {
     match idx {
         0 => 20,
@@ -196,8 +213,8 @@ pub(crate) fn map_zoom_wheel_interval_from_idx(idx: i32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        map_zoom_wheel_interval_from_idx, opencv_threads_from_idx, ui_render_mode_from_idx,
-        wgc_readback_mode_from_idx,
+        map_perf_preset_from_idx, map_zoom_wheel_interval_from_idx, opencv_threads_from_idx,
+        ui_render_mode_from_idx, wgc_readback_mode_from_idx,
     };
 
     #[test]
@@ -228,6 +245,15 @@ mod tests {
         assert_eq!(opencv_threads_from_idx(3), 4);
         assert_eq!(opencv_threads_from_idx(-1), 0);
         assert_eq!(opencv_threads_from_idx(99), 0);
+    }
+
+    #[test]
+    fn map_perf_preset_from_idx_maps_expected_presets() {
+        assert_eq!(map_perf_preset_from_idx(0), "low_memory");
+        assert_eq!(map_perf_preset_from_idx(1), "balanced");
+        assert_eq!(map_perf_preset_from_idx(2), "high_speed");
+        assert_eq!(map_perf_preset_from_idx(-1), "balanced");
+        assert_eq!(map_perf_preset_from_idx(99), "balanced");
     }
 }
 

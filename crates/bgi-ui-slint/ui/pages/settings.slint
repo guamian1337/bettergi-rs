@@ -392,6 +392,20 @@ export component SettingsPage inherits VerticalLayout {
                             current-index: SettingsStore.opencv-threads-idx;
                             selected(idx) => { SettingsStore.opencv-threads-idx = idx; SettingsStore.save-general-settings(); }
                         }
+
+                        SettingSegmentRow {
+                            stacked: root.width < 680px;
+                            title: "地图定位性能档位";
+                            badge-label: "即时生效";
+                            description: SettingsStore.map-perf-preset-idx == 0
+                                ? "仅加载地表与小缓存（~31 MiB，极低内存环境首选，全局回退较慢）"
+                                : (SettingsStore.map-perf-preset-idx == 1
+                                    ? "全图层与 32/48 MiB 缓存（~65–90 MiB，推荐，零频谱膨胀）"
+                                    : "预热 Tier0 FFT 加速缓存（~200–235 MiB，内存充裕时使用）");
+                            options: ["低内存", "均衡", "高速"];
+                            current-index: SettingsStore.map-perf-preset-idx;
+                            selected(idx) => { SettingsStore.map-perf-preset-idx = idx; SettingsStore.save-general-settings(); }
+                        }
                     }
 
                     // 4. 高级与诊断选项（默认折叠）

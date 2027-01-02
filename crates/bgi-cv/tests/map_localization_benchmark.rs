@@ -26,7 +26,10 @@ use bgi_cv::sift_map::{
     BIGMAP_256_SCALE_TO_2048, BigMapSiftMatcher, MiniMapSiftLocalizer, SceneMapKind,
     SubMapSiftMatcher,
 };
-use bgi_cv::teyvat_minimap::{LayerLoadScope, TeyvatMiniMapLocalizer};
+use bgi_cv::teyvat_minimap::{
+    LayerLoadScope, LazyLoadStats, MapLocConfig, MapMemoryStats, MapPerfPreset,
+    TeyvatMiniMapLocalizer,
+};
 use bgi_cv::{CvImage, ImageFormat, OwnedImage};
 use opencv::core::{self, Mat, MatTraitConst, MatTraitConstManual, Size};
 use opencv::imgcodecs::imwrite;
@@ -110,22 +113,42 @@ impl BenchStats {
         }
     }
 
-    fn p95(xs: &[f64]) -> f64 {
+    fn percentile(xs: &[f64], p: f64) -> f64 {
         if xs.is_empty() {
             return 0.0;
         }
         let mut sorted = xs.to_vec();
         sorted.sort_by(|a, b| a.total_cmp(b));
-        let idx = ((sorted.len() as f64) * 0.95).ceil() as usize;
+        let idx = ((sorted.len() as f64) * p).ceil() as usize;
         sorted[idx.saturating_sub(1).min(sorted.len() - 1)]
+    }
+
+    fn p50(xs: &[f64]) -> f64 {
+        Self::percentile(xs, 0.50)
+    }
+
+    fn p95(xs: &[f64]) -> f64 {
+        Self::percentile(xs, 0.95)
+    }
+
+    fn max_val(xs: &[f64]) -> f64 {
+        xs.iter().copied().fold(0.0f64, f64::max)
     }
 
     fn mean_ms(&self) -> f64 {
         Self::mean(&self.latencies_ms)
     }
 
+    fn p50_ms(&self) -> f64 {
+        Self::p50(&self.latencies_ms)
+    }
+
     fn p95_ms(&self) -> f64 {
         Self::p95(&self.latencies_ms)
+    }
+
+    fn max_ms(&self) -> f64 {
+        Self::max_val(&self.latencies_ms)
     }
 
     fn mean_pos_err(&self) -> f64 {
@@ -164,6 +187,134 @@ fn matched_pos_means(
     } else {
         (b_sum / (cnt as f64), n_sum / (cnt as f64), cnt)
     }
+}
+
+fn print_latency_dist_row(name: &str, s: &BenchStats) {
+    println!(
+        "| {name:<34} | {:>5} | {:>7.2} | {:>7.2} | {:>7.2} | {:>7.2} |",
+        s.total_cases,
+        s.mean_ms(),
+        s.p50_ms(),
+        s.p95_ms(),
+        s.max_ms(),
+    );
+}
+
+fn print_latency_dist_header(title: &str) {
+    println!("\n=== {title} ===");
+    println!(
+        "| {:<34} | {:>5} | {:>7} | {:>7} | {:>7} | {:>7} |",
+        "Subset (New path)", "N", "Mean ms", "P50 ms", "P95 ms", "Max ms"
+    );
+    println!(
+        "|{:-<36}|{:-<7}|{:-<9}|{:-<9}|{:-<9}|{:-<9}|",
+        "", "", "", "", "", ""
+    );
+}
+
+fn resolve_failed_frames_dir() -> Option<PathBuf> {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let dbg = base.join("target").join("debug").join("log").join("failed");
+    if dbg.is_dir() {
+        return Some(dbg);
+    }
+    let rel = base.join("target").join("release").join("log").join("failed");
+    if rel.is_dir() {
+        return Some(rel);
+    }
+    None
+}
+
+fn bench_phase_mark(name: &str, start: Instant) {
+    println!("[PHASE {:>7.2}s] {name}", start.elapsed().as_secs_f64());
+}
+
+fn bench_preset_label() -> String {
+    match std::env::var("BGI_BENCH_PRESET")
+        .ok()
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("low") | Some("low_memory") | Some("lowmemory") => "low".to_string(),
+        Some("high") | Some("high_speed") | Some("highspeed") => "high".to_string(),
+        Some("balanced") | None | Some("") => "balanced".to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn bench_config_from_env(scope_override: Option<LayerLoadScope>) -> MapLocConfig {
+    let preset = match std::env::var("BGI_BENCH_PRESET")
+        .ok()
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("low") | Some("low_memory") | Some("lowmemory") => MapPerfPreset::LowMemory,
+        Some("high") | Some("high_speed") | Some("highspeed") => MapPerfPreset::HighSpeed,
+        _ => MapPerfPreset::Balanced,
+    };
+    let mut cfg = MapLocConfig::from_preset(preset);
+    if let Some(scope) = scope_override {
+        cfg.load_scope = scope;
+    }
+    if let Ok(v) = std::env::var("BGI_BENCH_WORKERS")
+        && let Ok(n) = v.trim().parse::<usize>()
+    {
+        cfg.max_scan_workers = n.max(1);
+    }
+    if let Ok(v) = std::env::var("BGI_BENCH_COARSE_MIB")
+        && let Ok(n) = v.trim().parse::<usize>()
+    {
+        cfg.coarse_budget_bytes = n * 1024 * 1024;
+    }
+    if let Ok(v) = std::env::var("BGI_BENCH_SPARSE_MIB")
+        && let Ok(n) = v.trim().parse::<usize>()
+    {
+        cfg.sparse_fine_budget_bytes = n * 1024 * 1024;
+    }
+    if let Ok(v) = std::env::var("BGI_BENCH_TIER0_FFT") {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => cfg.tier0_fft_cache = true,
+            "0" | "false" | "off" | "no" => cfg.tier0_fft_cache = false,
+            _ => {}
+        }
+    }
+    if let Ok(v) = std::env::var("BGI_BENCH_TOP_K")
+        && let Ok(n) = v.trim().parse::<usize>()
+    {
+        cfg.tier0_fallback_top_k = n;
+    }
+    cfg
+}
+
+fn print_memory_stats(label: &str, stats: &MapMemoryStats) {
+    let mib = |b: usize| b as f64 / (1024.0 * 1024.0);
+    println!(
+        "[MEM] {label}: total={:.2} MiB (pyramid={:.2}, coarse={:.2}, sparse_fine={:.2}, rescue={:.2}, tile_cache={:.2}, tier0_fft={:.2})",
+        mib(stats.total_bytes()),
+        mib(stats.pyramid_bytes),
+        mib(stats.coarse_bytes),
+        mib(stats.sparse_fine_bytes),
+        mib(stats.rescue_bytes),
+        mib(stats.tile_cache_bytes),
+        mib(stats.tier0_fft_cache_bytes),
+    );
+}
+
+fn print_lazy_stats(label: &str, st: &LazyLoadStats) {
+    println!(
+        "[LAZY] {label}: total={} ({:.1}ms) | sparse={} ({:.1}ms), coarse={} ({:.1}ms), rescue={} ({:.1}ms, reused_sparse={})",
+        st.total_loads(),
+        st.total_ms(),
+        st.sparse_fine_loads,
+        st.sparse_fine_ms,
+        st.coarse_loads,
+        st.coarse_ms,
+        st.rescue_loads,
+        st.rescue_ms,
+        st.rescue_reused_sparse,
+    );
 }
 
 fn print_comparison_row(name: &str, base: &BenchStats, new_s: &BenchStats) {
@@ -1454,6 +1605,8 @@ fn build_submap_cases_for_image(
 
 #[test]
 fn reproducible_baseline_vs_new_benchmark() {
+    let bench_t0 = Instant::now();
+    bench_phase_mark("start", bench_t0);
     let mut rng = SplitMix64::new(BENCH_SEED);
     let root = map_root_dir();
     let teyvat_dir = root.join("Teyvat");
@@ -1469,6 +1622,14 @@ fn reproducible_baseline_vs_new_benchmark() {
     } else {
         Vec::new()
     };
+    bench_phase_mark(
+        &format!(
+            "corpus_built (synth_mm={}, real_mm={})",
+            synth_mm_cases.len(),
+            real_mm_cases.len()
+        ),
+        bench_t0,
+    );
     if has_real_teyvat {
         assert!(
             real_mm_cases.len() >= 60,
@@ -1483,6 +1644,8 @@ fn reproducible_baseline_vs_new_benchmark() {
     let mut mm_track_new = BenchStats::default();
     let mut mm_global_base = BenchStats::default();
     let mut mm_global_new = BenchStats::default();
+    let mut mm_global_new_steady = BenchStats::default();
+    let mut mm_global_new_cold = BenchStats::default();
     let mut mm_canon_base = BenchStats::default();
     let mut mm_canon_new = BenchStats::default();
     let mut mm_base_matched_errs: Vec<Option<f64>> = Vec::new();
@@ -1496,6 +1659,8 @@ fn reproducible_baseline_vs_new_benchmark() {
                              mm_track_new: &mut BenchStats,
                              mm_global_base: &mut BenchStats,
                              mm_global_new: &mut BenchStats,
+                             mm_global_new_steady: &mut BenchStats,
+                             mm_global_new_cold: &mut BenchStats,
                              mm_canon_base: &mut BenchStats,
                              mm_canon_new: &mut BenchStats,
                              mm_base_matched_errs: &mut Vec<Option<f64>>,
@@ -1506,10 +1671,26 @@ fn reproducible_baseline_vs_new_benchmark() {
             if scoped_cases.is_empty() {
                 continue;
             }
-            let mut loc_base = TeyvatMiniMapLocalizer::new(dir, scope).unwrap();
-            let mut loc_new = TeyvatMiniMapLocalizer::new(dir, scope).unwrap();
+            let cfg = bench_config_from_env(Some(scope));
+            let load_t0 = Instant::now();
+            let mut loc_base = TeyvatMiniMapLocalizer::with_config(dir, cfg.clone()).unwrap();
             loc_base.ensure_loaded().unwrap();
+            let base_load_ms = load_t0.elapsed().as_secs_f64() * 1000.0;
+            let load_t1 = Instant::now();
+            let mut loc_new = TeyvatMiniMapLocalizer::with_config(dir, cfg.clone()).unwrap();
             loc_new.ensure_loaded().unwrap();
+            let new_load_ms = load_t1.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "[LOAD] Minimap {:?} preset={} workers={} coarse={}MiB sparse={}MiB tier0_fft={} top_k={} ({} layers): base={base_load_ms:.1}ms, new={new_load_ms:.1}ms",
+                scope,
+                bench_preset_label(),
+                cfg.max_scan_workers,
+                cfg.coarse_budget_bytes / (1024 * 1024),
+                cfg.sparse_fine_budget_bytes / (1024 * 1024),
+                cfg.tier0_fft_cache,
+                cfg.tier0_fallback_top_k,
+                loc_new.loaded_layer_count(),
+            );
 
             // 预热 1 次消除首帧懒缓存构造毛刺，再按统一输入循环评测
             let warm_view = scoped_cases[0].image.as_view();
@@ -1517,6 +1698,7 @@ fn reproducible_baseline_vs_new_benchmark() {
             let _ = loc_new.locate_pose_view(warm_view, None, 2, Some(scoped_cases[0].gt_cam_angle));
             loc_base.reset_last_layer();
             loc_new.reset_last_layer();
+            loc_new.reset_lazy_load_stats();
 
             for case in scoped_cases {
                 if case.reset_before {
@@ -1543,11 +1725,13 @@ fn reproducible_baseline_vs_new_benchmark() {
                 }
 
                 // New
+                let lazy_before = loc_new.lazy_load_stats().total_loads();
                 let t1 = Instant::now();
                 let new_res = loc_new
                     .locate_pose_view(view, case.prev_pos, 2, Some(case.gt_cam_angle))
                     .unwrap();
                 let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                let triggered_lazy = loc_new.lazy_load_stats().total_loads() > lazy_before;
                 if case.commit_after && new_res.is_some() {
                     loc_new.commit_last_layer();
                 }
@@ -1606,12 +1790,19 @@ fn reproducible_baseline_vs_new_benchmark() {
                 } else if case.prev_pos.is_none() {
                     record(mm_global_base, base_ms, base_err, None);
                     record(mm_global_new, new_ms, new_err, new_res.as_ref());
+                    if triggered_lazy {
+                        record(mm_global_new_cold, new_ms, new_err, None);
+                    } else {
+                        record(mm_global_new_steady, new_ms, new_err, None);
+                    }
                 }
                 if is_canonical {
                     record(mm_canon_base, base_ms, base_err, None);
                     record(mm_canon_new, new_ms, new_err, new_res.as_ref());
                 }
             }
+            print_memory_stats(&format!("Minimap {:?} (loc_new end)", scope), &loc_new.memory_stats());
+            print_lazy_stats(&format!("Minimap {:?} (loc_new)", scope), &loc_new.lazy_load_stats());
         }
     };
 
@@ -1624,6 +1815,8 @@ fn reproducible_baseline_vs_new_benchmark() {
         &mut mm_track_new,
         &mut mm_global_base,
         &mut mm_global_new,
+        &mut mm_global_new_steady,
+        &mut mm_global_new_cold,
         &mut mm_canon_base,
         &mut mm_canon_new,
         &mut mm_base_matched_errs,
@@ -1639,12 +1832,15 @@ fn reproducible_baseline_vs_new_benchmark() {
             &mut mm_track_new,
             &mut mm_global_base,
             &mut mm_global_new,
+            &mut mm_global_new_steady,
+            &mut mm_global_new_cold,
             &mut mm_canon_base,
             &mut mm_canon_new,
             &mut mm_base_matched_errs,
             &mut mm_new_matched_errs,
         );
     }
+    bench_phase_mark("minimap_template_done", bench_t0);
 
     // ------------------------------------------------------------------------
     // Pairing 2: MiniMapSiftLocalizer (Real Teyvat_0_2048_SIFT if present)
@@ -1661,8 +1857,17 @@ fn reproducible_baseline_vs_new_benchmark() {
     if has_real_teyvat && teyvat_dir.join("Teyvat_0_2048_SIFT.kp.bin").is_file() {
         let mut s_base = MiniMapSiftLocalizer::new(&teyvat_dir).unwrap();
         let mut s_new = MiniMapSiftLocalizer::new(&teyvat_dir).unwrap();
+        let s_t0 = Instant::now();
         s_base.ensure_loaded().unwrap();
+        let s_base_ms = s_t0.elapsed().as_secs_f64() * 1000.0;
+        let s_t1 = Instant::now();
         s_new.ensure_loaded().unwrap();
+        let s_new_ms = s_t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[LOAD] MiniMapSiftLocalizer: base={s_base_ms:.1}ms, new={s_new_ms:.1}ms | mem={:.2} MiB, has_map_256={}",
+            s_new.memory_bytes() as f64 / (1024.0 * 1024.0),
+            s_new.has_map_256_loaded(),
+        );
 
         let mapback_cases: Vec<&MinimapCase> = real_mm_cases
             .iter()
@@ -1736,8 +1941,15 @@ fn reproducible_baseline_vs_new_benchmark() {
         && teyvat_dir.join("Teyvat_0_256.png").is_file()
     {
         let mut bm_base = BigMapSiftMatcher::load_teyvat_256(&teyvat_dir).unwrap();
+        let bm_t0 = Instant::now();
         let mut bm_new = BigMapSiftMatcher::load_teyvat_256(&teyvat_dir).unwrap();
         bm_new.ensure_fast_index_loaded().unwrap();
+        println!(
+            "[LOAD] BigMapSiftMatcher (fast_index): {:.1}ms | mem={:.2} MiB, has_fast_index={}",
+            bm_t0.elapsed().as_secs_f64() * 1000.0,
+            bm_new.memory_bytes() as f64 / (1024.0 * 1024.0),
+            bm_new.has_fast_index_loaded(),
+        );
 
         let bm_cases = build_real_teyvat_bigmap_corpus(&teyvat_dir, bm_new.coord_transform(), &mut rng);
         if let Some(first) = bm_cases.first() {
@@ -2119,6 +2331,27 @@ fn reproducible_baseline_vs_new_benchmark() {
     print_comparison_row("4c. SubMap Minimap", &sub_mm_base, &sub_mm_new);
     print_comparison_row("5. Char Orientation (Err=deg)", &char_base_stats, &char_new_stats);
 
+    print_latency_dist_header("New-Path Latency Distribution (P50 / P95 / Max)");
+    print_latency_dist_row("1. Minimap Template (All)", &mm_all_new);
+    print_latency_dist_row("1a. Minimap Template (Track)", &mm_track_new);
+    print_latency_dist_row("1b. Minimap Template (Global)", &mm_global_new);
+    print_latency_dist_row("1b-steady. Global (no lazy load)", &mm_global_new_steady);
+    print_latency_dist_row("1b-cold. Global (triggered lazy)", &mm_global_new_cold);
+    print_latency_dist_row("1c. Minimap Template (Canon)", &mm_canon_new);
+    if sift_mm_all_new.total_cases > 0 {
+        print_latency_dist_row("2a. Minimap SIFT (Track)", &sift_mm_track_new);
+        print_latency_dist_row("2b. Minimap SIFT (Global)", &sift_mm_global_new);
+    }
+    if bm_all_new.total_cases > 0 {
+        print_latency_dist_row("3a. BigMap Teyvat (Global)", &bm_global_new);
+        print_latency_dist_row("3b. BigMap Teyvat (Track)", &bm_track_new);
+    }
+    print_latency_dist_row("4a. SubMap BigMap (Global)", &sub_global_new);
+    print_latency_dist_row("4b. SubMap BigMap (Track)", &sub_track_new);
+    print_latency_dist_row("4c. SubMap Minimap", &sub_mm_new);
+    print_latency_dist_row("5. Char Orientation", &char_new_stats);
+    bench_phase_mark("done", bench_t0);
+
     let (mm_m_base, mm_m_new, mm_m_cnt) = matched_pos_means(&mm_base_matched_errs, &mm_new_matched_errs);
     let (bm_m_base, bm_m_new, bm_m_cnt) = matched_pos_means(&bm_base_matched, &bm_new_matched);
     let (sub_m_base, sub_m_new, sub_m_cnt) = matched_pos_means(&sub_base_matched, &sub_new_matched);
@@ -2299,4 +2532,211 @@ fn reproducible_baseline_vs_new_benchmark() {
             char_base_stats.mean_ms()
         );
     }
+}
+
+/// 50 张真实运行失败帧（`target/debug/log/failed`，兼容 `release/log/failed` 回退）回归与诊断。
+/// 仅输出耗时（mean/p50/p95/max）、命中/未命中/报错率统计，不强行断言原失败帧必过。
+#[test]
+fn failed_frames_50_regression_diagnostics() {
+    let t0 = Instant::now();
+    let Some(failed_dir) = resolve_failed_frames_dir() else {
+        println!("[FAILED50] no failed frames directory found; skipping");
+        return;
+    };
+    let teyvat_dir = map_root_dir().join("Teyvat");
+    if !teyvat_dir.join("mapback_info.json").is_file() {
+        println!("[FAILED50] no real Teyvat map assets found; skipping");
+        return;
+    }
+
+    let mut frames: Vec<PathBuf> = fs::read_dir(&failed_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        })
+        .collect();
+    frames.sort();
+    println!(
+        "[FAILED50] dir={} count={}",
+        failed_dir.display(),
+        frames.len()
+    );
+    if frames.is_empty() {
+        return;
+    }
+
+    let mm_cfg = bench_config_from_env(None);
+    let mm_load_t0 = Instant::now();
+    let mut mm_loc = TeyvatMiniMapLocalizer::with_config(&teyvat_dir, mm_cfg.clone()).unwrap();
+    mm_loc.ensure_loaded().unwrap();
+    let mm_load_ms = mm_load_t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[FAILED50] preset={} scope={:?} workers={} coarse={}MiB sparse={}MiB tier0_fft={} top_k={}",
+        bench_preset_label(),
+        mm_cfg.load_scope,
+        mm_cfg.max_scan_workers,
+        mm_cfg.coarse_budget_bytes / (1024 * 1024),
+        mm_cfg.sparse_fine_budget_bytes / (1024 * 1024),
+        mm_cfg.tier0_fft_cache,
+        mm_cfg.tier0_fallback_top_k,
+    );
+    bench_phase_mark(
+        &format!(
+            "failed50_minimap_loaded ({} layers, {mm_load_ms:.1}ms)",
+            mm_loc.loaded_layer_count()
+        ),
+        t0,
+    );
+
+    let has_bigmap = teyvat_dir.join("Teyvat_0_256_SIFT.kp.bin").is_file()
+        && teyvat_dir.join("Teyvat_0_256.png").is_file();
+    let mut bm_opt = if has_bigmap {
+        let bm_load_t0 = Instant::now();
+        let mut bm = BigMapSiftMatcher::load_teyvat_256(&teyvat_dir).unwrap();
+        let _ = bm.ensure_fast_index_loaded();
+        println!(
+            "[FAILED50] BigMap cold load: {:.1}ms",
+            bm_load_t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Some(bm)
+    } else {
+        None
+    };
+
+    let mut mm_all = BenchStats::default();
+    let mut mm_all_steady = BenchStats::default();
+    let mut mm_all_cold = BenchStats::default();
+    let mut mm_bigfail = BenchStats::default();
+    let mut mm_unknown = BenchStats::default();
+    let mut mm_errors = 0usize;
+    let mut mm_extract_errors = 0usize;
+    let mut bm_stats = BenchStats::default();
+    let mut bm_errors = 0usize;
+    mm_loc.reset_lazy_load_stats();
+
+    for path in &frames {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown");
+        let is_bigmap_fail = name.contains("bigmap_sift_fail");
+        let img = match CvImage::imread_color(path).and_then(|c| c.to_owned_image()) {
+            Ok(i) => i,
+            Err(_) => {
+                mm_extract_errors += 1;
+                continue;
+            }
+        };
+
+        // Minimap global locate
+        mm_loc.reset_last_layer();
+        match bgi_cv::matchers::extract_minimap_bgr_view(img.as_view()) {
+            Ok(mm_cv) => {
+                if let Ok(mm_own) = mm_cv.to_owned_image() {
+                    let lazy_before = mm_loc.lazy_load_stats().total_loads();
+                    let s0 = Instant::now();
+                    let res = mm_loc.locate_pose_view(mm_own.as_view(), None, 2, None);
+                    let ms = s0.elapsed().as_secs_f64() * 1000.0;
+                    let triggered_lazy = mm_loc.lazy_load_stats().total_loads() > lazy_before;
+                    let ok = match res {
+                        Ok(Some(_)) => true,
+                        Ok(None) => false,
+                        Err(_) => {
+                            mm_errors += 1;
+                            false
+                        }
+                    };
+                    mm_all.total_cases += 1;
+                    mm_all.latencies_ms.push(ms);
+                    if ok {
+                        mm_all.successes += 1;
+                    }
+                    let split_bucket = if triggered_lazy {
+                        &mut mm_all_cold
+                    } else {
+                        &mut mm_all_steady
+                    };
+                    split_bucket.total_cases += 1;
+                    split_bucket.latencies_ms.push(ms);
+                    if ok {
+                        split_bucket.successes += 1;
+                    }
+                    let bucket = if is_bigmap_fail {
+                        &mut mm_bigfail
+                    } else {
+                        &mut mm_unknown
+                    };
+                    bucket.total_cases += 1;
+                    bucket.latencies_ms.push(ms);
+                    if ok {
+                        bucket.successes += 1;
+                    }
+                } else {
+                    mm_extract_errors += 1;
+                }
+            }
+            Err(_) => {
+                mm_extract_errors += 1;
+            }
+        }
+
+        // BigMap stateless locate on bigmap_sift_fail frames
+        if is_bigmap_fail
+            && let Some(bm) = bm_opt.as_mut()
+            && let Ok(gray_cv) = CvImage::imread_gray(path)
+            && let Ok(gray_own) = gray_cv.to_owned_image()
+        {
+            let s1 = Instant::now();
+            let res = bm.locate_big_map_pose_stateless_view(gray_own.as_view());
+            let ms = s1.elapsed().as_secs_f64() * 1000.0;
+            bm_stats.total_cases += 1;
+            bm_stats.latencies_ms.push(ms);
+            match res {
+                Ok(_) => bm_stats.successes += 1,
+                Err(_) => bm_errors += 1,
+            }
+        }
+    }
+
+    println!("\n=== Failed Frames (50x 1080p) Regression Diagnostics ===");
+    println!(
+        "| {:<34} | {:>5} | {:>6} | {:>7} | {:>7} | {:>7} | {:>7} | {:>4} |",
+        "Bucket", "N", "Hit %", "Mean ms", "P50 ms", "P95 ms", "Max ms", "Err"
+    );
+    println!(
+        "|{:-<36}|{:-<7}|{:-<8}|{:-<9}|{:-<9}|{:-<9}|{:-<9}|{:-<6}|",
+        "", "", "", "", "", "", "", ""
+    );
+    let print_bucket = |label: &str, st: &BenchStats, errs: usize| {
+        println!(
+            "| {label:<34} | {:>5} | {:>5.1}% | {:>7.2} | {:>7.2} | {:>7.2} | {:>7.2} | {:>4} |",
+            st.total_cases,
+            st.success_rate() * 100.0,
+            st.mean_ms(),
+            st.p50_ms(),
+            st.p95_ms(),
+            st.max_ms(),
+            errs,
+        );
+    };
+    print_bucket("Minimap (All failed frames)", &mm_all, mm_errors + mm_extract_errors);
+    print_bucket("Minimap steady (no lazy load)", &mm_all_steady, 0);
+    print_bucket("Minimap cold (triggered lazy)", &mm_all_cold, 0);
+    print_bucket("Minimap (bigmap_sift_fail)", &mm_bigfail, 0);
+    print_bucket("Minimap (active_unknown_frame)", &mm_unknown, 0);
+    print_bucket("BigMap stateless (bigmap_sift_fail)", &bm_stats, bm_errors);
+    print_memory_stats("FAILED50 minimap end", &mm_loc.memory_stats());
+    print_lazy_stats("FAILED50 minimap", &mm_loc.lazy_load_stats());
+    if let Some(bm) = bm_opt.as_ref() {
+        println!(
+            "[MEM] FAILED50 BigMap: {:.2} MiB (has_fast_index={})",
+            bm.memory_bytes() as f64 / (1024.0 * 1024.0),
+            bm.has_fast_index_loaded(),
+        );
+    }
+    bench_phase_mark("failed50_done", t0);
 }

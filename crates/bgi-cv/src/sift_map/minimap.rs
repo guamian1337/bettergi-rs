@@ -340,7 +340,46 @@ fn kmeans_small_simd(
 }
 
 /// 向量化 `dot_128_u7_u32` (AVX2 `_mm256_maddubs_epi16`) 驱动的 H-IVF 索引（并保留标量路径供基线对比）。
-struct FastHivfU7Index {
+/// 原地循环置换：`new[dst] = old[bucket_order[dst]]`，零额外描述子内存拷贝。
+fn apply_permutation_in_place(
+    bucket_order: &mut [u32],
+    pts: &mut [[f32; 2]],
+    angles: &mut [u8],
+    desc: &mut [[u8; SIFT_DIM]],
+    norms: &mut [u32],
+) {
+    let n = bucket_order.len();
+    for start in 0..n {
+        if bucket_order[start] as usize == start || bucket_order[start] == u32::MAX {
+            bucket_order[start] = u32::MAX;
+            continue;
+        }
+        let saved_pt = pts[start];
+        let saved_ang = angles[start];
+        let saved_desc = desc[start];
+        let saved_norm = norms[start];
+        let mut cur = start;
+        loop {
+            let src = bucket_order[cur] as usize;
+            bucket_order[cur] = u32::MAX;
+            if src == start {
+                pts[cur] = saved_pt;
+                angles[cur] = saved_ang;
+                desc[cur] = saved_desc;
+                norms[cur] = saved_norm;
+                break;
+            }
+            pts[cur] = pts[src];
+            angles[cur] = angles[src];
+            desc[cur] = desc[src];
+            norms[cur] = norms[src];
+            cur = src;
+        }
+    }
+}
+
+/// 仅持有质心与桶偏移的轻量 HIVF 索引核心（< 0.5 MiB），不重复保存全图描述子。
+struct FastHivfU7Core {
     k1: usize,
     k2: usize,
     coarse: Vec<[u8; SIFT_DIM]>,
@@ -348,18 +387,23 @@ struct FastHivfU7Index {
     fine: Vec<[u8; SIFT_DIM]>,
     fine_norms: Vec<u32>,
     offsets: Vec<usize>,
-    perm_pts: Vec<[f32; 2]>,
-    perm_ang: Vec<u8>,
-    perm_desc: Vec<[u8; SIFT_DIM]>,
-    perm_norms: Vec<u32>,
 }
 
-impl FastHivfU7Index {
-    fn build_from_u7(
-        pts: &[[f32; 2]],
-        angles: &[u8],
-        desc: Vec<[u8; SIFT_DIM]>,
-        norms: Vec<u32>,
+impl FastHivfU7Core {
+    fn memory_bytes(&self) -> usize {
+        self.coarse.capacity() * SIFT_DIM
+            + self.coarse_norms.capacity() * std::mem::size_of::<u32>()
+            + self.fine.capacity() * SIFT_DIM
+            + self.fine_norms.capacity() * std::mem::size_of::<u32>()
+            + self.offsets.capacity() * std::mem::size_of::<usize>()
+    }
+
+    /// 构建 2 级 HIVF 质心与桶偏移，并原地重排 `pts/angles/desc/norms`，避免全图描述子双份常驻与构建峰值翻倍。
+    fn build_in_place(
+        pts: &mut [[f32; 2]],
+        angles: &mut [u8],
+        desc: &mut [[u8; SIFT_DIM]],
+        norms: &mut [u32],
         k1: usize,
         k2: usize,
     ) -> Self {
@@ -378,10 +422,6 @@ impl FastHivfU7Index {
                 fine: Vec::new(),
                 fine_norms: Vec::new(),
                 offsets: vec![0],
-                perm_pts: Vec::new(),
-                perm_ang: Vec::new(),
-                perm_desc: Vec::new(),
-                perm_norms: Vec::new(),
             };
         }
 
@@ -398,8 +438,8 @@ impl FastHivfU7Index {
                 let start = t * chunk;
                 let c_ref = &coarse;
                 let cn_ref = &coarse_norms;
-                let d_ref = &desc;
-                let n_ref = &norms;
+                let d_ref: &[[u8; SIFT_DIM]] = desc;
+                let n_ref: &[u32] = norms;
                 sc.spawn(move || {
                     for (i, lab) in slice.iter_mut().enumerate() {
                         let gi = start + i;
@@ -436,8 +476,8 @@ impl FastHivfU7Index {
                 let mut hs = Vec::with_capacity(threads);
                 for t in 0..threads {
                     let b_ref = &c1_buckets;
-                    let d_ref = &desc;
-                    let n_ref = &norms;
+                    let d_ref: &[[u8; SIFT_DIM]] = desc;
+                    let n_ref: &[u32] = norms;
                     hs.push(sc.spawn(move || {
                         let mut local = Vec::new();
                         for c1 in (t..k1).step_by(threads) {
@@ -517,17 +557,11 @@ impl FastHivfU7Index {
                 bucket_order[s..e].sort_unstable_by_key(|&gi| angles[gi as usize]);
             }
         }
-        let mut perm_pts = Vec::with_capacity(n);
-        let mut perm_ang = Vec::with_capacity(n);
-        let mut perm_desc = Vec::with_capacity(n);
-        let mut perm_norms = Vec::with_capacity(n);
-        for gi in bucket_order {
-            let i = gi as usize;
-            perm_pts.push(pts[i]);
-            perm_ang.push(angles[i]);
-            perm_desc.push(desc[i]);
-            perm_norms.push(norms[i]);
-        }
+        drop(c1_labels);
+        drop(c1_buckets);
+        drop(fine_labels);
+        drop(cur);
+        apply_permutation_in_place(&mut bucket_order, pts, angles, desc, norms);
 
         Self {
             k1,
@@ -537,21 +571,15 @@ impl FastHivfU7Index {
             fine,
             fine_norms,
             offsets,
-            perm_pts,
-            perm_ang,
-            perm_desc,
-            perm_norms,
         }
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.perm_pts.len()
     }
 
     #[allow(clippy::too_many_arguments)]
     fn search_one<const USE_SIMD: bool>(
         &self,
+        perm_ang: &[u8],
+        perm_desc: &[[u8; SIFT_DIM]],
+        perm_norms: &[u32],
         q: &[u8; SIFT_DIM],
         qn: u32,
         q_ang: u8,
@@ -607,19 +635,19 @@ impl FastHivfU7Index {
             let e = self.offsets[fc + 1];
             let len = e - s;
             if !use_angle {
-                for (k, (desc, &norm)) in self.perm_desc[s..e]
+                for (k, (desc, &norm)) in perm_desc[s..e]
                     .iter()
-                    .zip(self.perm_norms[s..e].iter())
+                    .zip(perm_norms[s..e].iter())
                     .enumerate()
                 {
                     let d = (qn + norm).saturating_sub(dot(q, desc) << 1);
                     top2.push(d, (s + k) as u32);
                 }
             } else if len < 16 {
-                for ((k, &ang), (desc, &norm)) in self.perm_ang[s..e]
+                for ((k, &ang), (desc, &norm)) in perm_ang[s..e]
                     .iter()
                     .enumerate()
-                    .zip(self.perm_desc[s..e].iter().zip(self.perm_norms[s..e].iter()))
+                    .zip(perm_desc[s..e].iter().zip(perm_norms[s..e].iter()))
                 {
                     if circ_dist_u8(q_ang, ang) > max_angle_diff_u8 {
                         continue;
@@ -628,13 +656,13 @@ impl FastHivfU7Index {
                     top2.push(d, (s + k) as u32);
                 }
             } else {
-                let angs = &self.perm_ang[s..e];
+                let angs = &perm_ang[s..e];
                 let mut scan_range = |start_off: usize, end_off: usize| {
                     let base = s + start_off;
                     let end = s + end_off;
-                    for (k, (desc, &norm)) in self.perm_desc[base..end]
+                    for (k, (desc, &norm)) in perm_desc[base..end]
                         .iter()
-                        .zip(self.perm_norms[base..end].iter())
+                        .zip(perm_norms[base..end].iter())
                         .enumerate()
                     {
                         let d = (qn + norm).saturating_sub(dot(q, desc) << 1);
@@ -665,6 +693,10 @@ impl FastHivfU7Index {
     #[allow(clippy::too_many_arguments)]
     fn match_ratio_impl<const USE_SIMD: bool>(
         &self,
+        perm_pts: &[[f32; 2]],
+        perm_ang: &[u8],
+        perm_desc: &[[u8; SIFT_DIM]],
+        perm_norms: &[u32],
         query_pts: &[[f32; 2]],
         query_angles: &[u8],
         query_u7: &[[u8; SIFT_DIM]],
@@ -683,6 +715,9 @@ impl FastHivfU7Index {
         let mut c2_buf = Vec::with_capacity(nprobe1 * self.k2);
         for i in 0..query_u7.len() {
             let t2 = self.search_one::<USE_SIMD>(
+                perm_ang,
+                perm_desc,
+                perm_norms,
                 &query_u7[i],
                 query_norms[i],
                 query_angles[i],
@@ -694,11 +729,130 @@ impl FastHivfU7Index {
             );
             if t2.d1 < u32::MAX && (t2.d0 as u64) * ratio_sq_den < (t2.d1 as u64) * ratio_sq_num {
                 let qp = query_pts[i];
-                let tp = self.perm_pts[t2.idx0 as usize];
+                let tp = perm_pts[t2.idx0 as usize];
                 out_src.push((qp[0] as f64, qp[1] as f64));
                 out_dst.push((tp[0] as f64, tp[1] as f64));
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_ratio_simd(
+        &self,
+        perm_pts: &[[f32; 2]],
+        perm_ang: &[u8],
+        perm_desc: &[[u8; SIFT_DIM]],
+        perm_norms: &[u32],
+        query_pts: &[[f32; 2]],
+        query_angles: &[u8],
+        query_u7: &[[u8; SIFT_DIM]],
+        query_norms: &[u32],
+        nprobe1: usize,
+        nprobe2: usize,
+        max_angle_diff_u8: u8,
+        ratio_sq_num: u64,
+        ratio_sq_den: u64,
+        out_src: &mut Vec<(f64, f64)>,
+        out_dst: &mut Vec<(f64, f64)>,
+    ) {
+        self.match_ratio_impl::<true>(
+            perm_pts,
+            perm_ang,
+            perm_desc,
+            perm_norms,
+            query_pts,
+            query_angles,
+            query_u7,
+            query_norms,
+            nprobe1,
+            nprobe2,
+            max_angle_diff_u8,
+            ratio_sq_num,
+            ratio_sq_den,
+            out_src,
+            out_dst,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_ratio_scalar(
+        &self,
+        perm_pts: &[[f32; 2]],
+        perm_ang: &[u8],
+        perm_desc: &[[u8; SIFT_DIM]],
+        perm_norms: &[u32],
+        query_pts: &[[f32; 2]],
+        query_angles: &[u8],
+        query_u7: &[[u8; SIFT_DIM]],
+        query_norms: &[u32],
+        nprobe1: usize,
+        nprobe2: usize,
+        max_angle_diff_u8: u8,
+        ratio_sq_num: u64,
+        ratio_sq_den: u64,
+        out_src: &mut Vec<(f64, f64)>,
+        out_dst: &mut Vec<(f64, f64)>,
+    ) {
+        self.match_ratio_impl::<false>(
+            perm_pts,
+            perm_ang,
+            perm_desc,
+            perm_norms,
+            query_pts,
+            query_angles,
+            query_u7,
+            query_norms,
+            nprobe1,
+            nprobe2,
+            max_angle_diff_u8,
+            ratio_sq_num,
+            ratio_sq_den,
+            out_src,
+            out_dst,
+        );
+    }
+}
+
+/// 持有局部 3×3 块自有数据的 HIVF 索引（仅用于小块局部追踪）。
+struct FastHivfU7Index {
+    core: FastHivfU7Core,
+    perm_pts: Vec<[f32; 2]>,
+    perm_ang: Vec<u8>,
+    perm_desc: Vec<[u8; SIFT_DIM]>,
+    perm_norms: Vec<u32>,
+}
+
+impl FastHivfU7Index {
+    fn build_from_u7(
+        pts: &[[f32; 2]],
+        angles: &[u8],
+        mut desc: Vec<[u8; SIFT_DIM]>,
+        mut norms: Vec<u32>,
+        k1: usize,
+        k2: usize,
+    ) -> Self {
+        let mut perm_pts = pts.to_vec();
+        let mut perm_ang = angles.to_vec();
+        let core = FastHivfU7Core::build_in_place(
+            &mut perm_pts,
+            &mut perm_ang,
+            &mut desc,
+            &mut norms,
+            k1,
+            k2,
+        );
+        Self {
+            core,
+            perm_pts,
+            perm_ang,
+            perm_desc: desc,
+            perm_norms: norms,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.perm_pts.len()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -716,7 +870,11 @@ impl FastHivfU7Index {
         out_src: &mut Vec<(f64, f64)>,
         out_dst: &mut Vec<(f64, f64)>,
     ) {
-        self.match_ratio_impl::<true>(
+        self.core.match_ratio_simd(
+            &self.perm_pts,
+            &self.perm_ang,
+            &self.perm_desc,
+            &self.perm_norms,
             query_pts,
             query_angles,
             query_u7,
@@ -746,7 +904,11 @@ impl FastHivfU7Index {
         out_src: &mut Vec<(f64, f64)>,
         out_dst: &mut Vec<(f64, f64)>,
     ) {
-        self.match_ratio_impl::<false>(
+        self.core.match_ratio_scalar(
+            &self.perm_pts,
+            &self.perm_ang,
+            &self.perm_desc,
+            &self.perm_norms,
             query_pts,
             query_angles,
             query_u7,
@@ -785,6 +947,30 @@ impl BlockMatcher {
             Self::Hivf { index, .. } => index.len(),
         }
     }
+
+    fn memory_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Brute {
+                pts,
+                angles,
+                desc_u7,
+                norms,
+            } => {
+                pts.capacity() * std::mem::size_of::<[f32; 2]>()
+                    + angles.capacity()
+                    + desc_u7.capacity() * SIFT_DIM
+                    + norms.capacity() * std::mem::size_of::<u32>()
+            }
+            Self::Hivf { index, .. } => {
+                index.core.memory_bytes()
+                    + index.perm_pts.capacity() * std::mem::size_of::<[f32; 2]>()
+                    + index.perm_ang.capacity()
+                    + index.perm_desc.capacity() * SIFT_DIM
+                    + index.perm_norms.capacity() * std::mem::size_of::<u32>()
+            }
+        }
+    }
 }
 
 struct CachedMergedSiftBlock {
@@ -805,10 +991,34 @@ pub(super) struct MiniMapSiftLayer {
     cell_height: i32,
     cells: Vec<Vec<u32>>,
     cached_block: Option<CachedMergedSiftBlock>,
-    global_hivf: Option<(FastHivfU7Index, usize, usize)>,
+    global_hivf: Option<(FastHivfU7Core, usize, usize)>,
 }
 
 impl MiniMapSiftLayer {
+    fn memory_bytes(&self) -> usize {
+        let cells_inner: usize = self
+            .cells
+            .iter()
+            .map(|c| c.capacity() * std::mem::size_of::<u32>())
+            .sum();
+        let cached = self
+            .cached_block
+            .as_ref()
+            .map_or(0, |b| b.matcher.memory_bytes());
+        let global = self
+            .global_hivf
+            .as_ref()
+            .map_or(0, |(core, _, _)| core.memory_bytes());
+        self.train_pts.capacity() * std::mem::size_of::<[f32; 2]>()
+            + self.train_angles.capacity()
+            + self.train_u7.capacity() * SIFT_DIM
+            + self.train_norms.capacity() * std::mem::size_of::<u32>()
+            + self.cells.capacity() * std::mem::size_of::<Vec<u32>>()
+            + cells_inner
+            + cached
+            + global
+    }
+
     pub(super) fn from_u7_features(
         floor: i32,
         train_pts: Vec<[f32; 2]>,
@@ -1063,7 +1273,7 @@ impl MiniMapSiftLayer {
             } => {
                 if USE_SIMD {
                     let (np1, np2) = if angle_tol_u8 >= 128 {
-                        (*nprobe1, (*nprobe2 + 4).min(index.k1 * index.k2))
+                        (*nprobe1, (*nprobe2 + 4).min(index.core.k1 * index.core.k2))
                     } else {
                         (*nprobe1, *nprobe2)
                     };
@@ -1211,15 +1421,25 @@ impl MiniMapSiftLayer {
         if self.global_hivf.is_none() {
             let n = self.train_pts.len();
             let (k1, k2, nprobe1, nprobe2) = hivf_params_for_global(n);
-            let index = FastHivfU7Index::build_from_u7(
-                &self.train_pts,
-                &self.train_angles,
-                self.train_u7.clone(),
-                self.train_norms.clone(),
+            let core = FastHivfU7Core::build_in_place(
+                &mut self.train_pts,
+                &mut self.train_angles,
+                &mut self.train_u7,
+                &mut self.train_norms,
                 k1,
                 k2,
             );
-            self.global_hivf = Some((index, nprobe1, nprobe2));
+            // 原地重排后重建空间分格索引并清空旧局部块缓存，保持全局/局部共用同一份描述子
+            for cell in &mut self.cells {
+                cell.clear();
+            }
+            for (idx, pt) in self.train_pts.iter().enumerate() {
+                let r = ((pt[1] / self.cell_height as f32) as i32).clamp(0, self.split_rows - 1);
+                let c = ((pt[0] / self.cell_width as f32) as i32).clamp(0, self.split_cols - 1);
+                self.cells[(r * self.split_cols + c) as usize].push(idx as u32);
+            }
+            self.cached_block = None;
+            self.global_hivf = Some((core, nprobe1, nprobe2));
         }
         let (index, nprobe1, nprobe2) = self.global_hivf.as_ref().unwrap();
         if USE_SIMD {
@@ -1229,6 +1449,10 @@ impl MiniMapSiftLayer {
                 (*nprobe1, *nprobe2)
             };
             index.match_ratio_simd(
+                &self.train_pts,
+                &self.train_angles,
+                &self.train_u7,
+                &self.train_norms,
                 query_pts,
                 query_angles,
                 query_u7,
@@ -1243,6 +1467,10 @@ impl MiniMapSiftLayer {
             );
         } else {
             index.match_ratio_scalar(
+                &self.train_pts,
+                &self.train_angles,
+                &self.train_u7,
+                &self.train_norms,
                 query_pts,
                 query_angles,
                 query_u7,
@@ -1325,6 +1553,21 @@ impl MiniMapSiftLocalizer {
         self.layers.len()
     }
 
+    /// 惰性栅格底图 `Teyvat_0_256.png` 是否已解码常驻内存。
+    pub fn has_map_256_loaded(&self) -> bool {
+        self.map_256_gray.is_some()
+    }
+
+    /// 估算已加载图层与可选 `Teyvat_0_256.png` 灰度缓冲的字节数（下界）。
+    pub fn memory_bytes(&self) -> usize {
+        let layers_bytes: usize = self.layers.iter().map(MiniMapSiftLayer::memory_bytes).sum();
+        let map_256_bytes = self
+            .map_256_gray
+            .as_ref()
+            .map_or(0, |(buf, _, _)| buf.capacity());
+        layers_bytes + map_256_bytes
+    }
+
     pub fn ensure_loaded(&mut self) -> Result<(), CvError> {
         if !self.layers.is_empty() {
             return Ok(());
@@ -1399,29 +1642,6 @@ impl MiniMapSiftLocalizer {
             )?);
         }
         self.layers = layers;
-        let map_256_path = self.map_dir.join("Teyvat_0_256.png");
-        if !self.tried_load_256 {
-            self.tried_load_256 = true;
-            if map_256_path.is_file()
-                && let Ok(img_256) = imread(&*map_256_path.to_string_lossy(), IMREAD_GRAYSCALE)
-                && !img_256.empty()
-            {
-                let w = img_256.cols() as usize;
-                let h = img_256.rows() as usize;
-                let contig;
-                let r = if img_256.is_continuous() {
-                    &img_256
-                } else {
-                    contig = img_256.try_clone()?;
-                    &contig
-                };
-                if let Ok(bytes) = r.data_bytes()
-                    && bytes.len() >= w * h
-                {
-                    self.map_256_gray = Some((bytes[..w * h].to_vec(), w, h));
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1512,9 +1732,11 @@ impl MiniMapSiftLocalizer {
             let contig;
             let r = if img_256.is_continuous() {
                 &img_256
-            } else {
-                contig = img_256.try_clone()?;
+            } else if let Ok(cloned) = img_256.try_clone() {
+                contig = cloned;
                 &contig
+            } else {
+                return Ok(());
             };
             if let Ok(bytes) = r.data_bytes()
                 && bytes.len() >= w * h

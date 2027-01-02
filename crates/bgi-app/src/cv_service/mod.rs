@@ -21,7 +21,9 @@ use bgi_cv::orientation::MiniMapPreprocessor;
 use bgi_cv::quick_triggers::{AutoSkipTemplateMatcher, QuickTeleportMatcher, QuickTeleportProbe};
 use bgi_cv::reward_templates::RewardTemplateMatcher;
 use bgi_cv::sift_map::{BigMapSiftMatcher, MiniMapSiftLocalizer, SceneMapKind, SubMapSiftMatcher};
-use bgi_cv::teyvat_minimap::{LayerLoadScope, TeyvatMiniMapLocalizer};
+use bgi_cv::teyvat_minimap::{
+    MapLocConfig, MapMemoryStats, MapPerfPreset, TeyvatMiniMapLocalizer,
+};
 use bgi_cv::ui_templates::{
     MotionStatus as CvMotionStatus, ScreenProbe, UiScreenMatcher, UiScreenProbes, UiTemplateMatcher,
 };
@@ -150,6 +152,10 @@ struct OcrState {
     last_used: Option<Instant>,
 }
 
+/// 自动回退至 2048 SIFT 小地图定位后保持粘滞驻留的时间窗口，
+/// 避免在稀疏模板区域（如纳塔）每 3 次未命中就与模板定位器互拆重载。
+const MINIMAP_SIFT_FALLBACK_STICKY_TTL: Duration = Duration::from_secs(30);
+
 /// Domain 2: Minimap / BigMap SIFT matchers, orientation preprocessor, and map cache state.
 struct MapState {
     sift: Option<BigMapSiftMatcher>,
@@ -162,6 +168,12 @@ struct MapState {
     map_assets_gen: u64,
     last_minimap_pos: Option<(f32, f32)>,
     consecutive_minimap_template_misses: u32,
+    sift_fallback_until: Option<Instant>,
+    loc_config: MapLocConfig,
+    minimap_last_used: Option<Instant>,
+    minimap_sift_last_used: Option<Instant>,
+    sift_last_used: Option<Instant>,
+    submap_last_used: Option<Instant>,
 }
 
 /// Domain 3: Heavy ONNX vision models (YOLO, item icons, combat classifier) and weapon catalog.
@@ -271,6 +283,12 @@ impl CvOcrServices {
                 map_assets_gen: 0,
                 last_minimap_pos: None,
                 consecutive_minimap_template_misses: 0,
+                sift_fallback_until: None,
+                loc_config: MapLocConfig::default(),
+                minimap_last_used: None,
+                minimap_sift_last_used: None,
+                sift_last_used: None,
+                submap_last_used: None,
             }),
             infer: Mutex::new(HeavyInferState {
                 item_icon_recognizer: None,
@@ -449,11 +467,16 @@ impl CvOcrServices {
     pub(crate) fn install_prewarmed_minimap(
         &self,
         assets_gen: u64,
-        localizer: TeyvatMiniMapLocalizer,
+        mut localizer: TeyvatMiniMapLocalizer,
     ) {
         let mut map = self.map.lock().unwrap();
         if map.map_assets_gen == assets_gen && map.minimap.is_none() {
+            if localizer.config().load_scope != map.loc_config.load_scope {
+                return;
+            }
+            localizer.set_config(map.loc_config.clone());
             map.minimap = Some(localizer);
+            map.minimap_last_used = Some(Instant::now());
         }
     }
 
@@ -465,6 +488,7 @@ impl CvOcrServices {
         let mut map = self.map.lock().unwrap();
         if map.map_assets_gen == assets_gen && map.minimap_sift.is_none() {
             map.minimap_sift = Some(localizer);
+            map.minimap_sift_last_used = Some(Instant::now());
         }
     }
 
@@ -477,6 +501,7 @@ impl CvOcrServices {
         let mut map = self.map.lock().unwrap();
         if map.map_assets_gen == assets_gen && !map.submap_matchers.contains_key(&kind) {
             map.submap_matchers.insert(kind, matcher);
+            map.submap_last_used = Some(Instant::now());
         }
     }
 
@@ -518,7 +543,7 @@ impl CvOcrServices {
         Ok(())
     }
 
-    /// Unloads idle heavy inference models (currently PaddleOCR) to reclaim RSS when unused.
+    /// Unloads idle heavy inference models (PaddleOCR and idle map matchers) to reclaim RSS when unused.
     /// Uses `try_lock()` so it never blocks active OCR or any other CV domain.
     pub(crate) fn unload_idle_models(&self, idle_ttl: Duration) {
         if let Ok(mut state) = self.ocr.try_lock()
@@ -533,6 +558,52 @@ impl CvOcrServices {
                 "OCR",
                 format!("PaddleOCR 空闲超过 {}s，已释放推理会话", idle_ttl.as_secs()),
             );
+        }
+        if let Ok(mut map) = self.map.try_lock()
+            && map.loc_config.idle_ttl_secs > 0
+        {
+            let map_ttl = Duration::from_secs(map.loc_config.idle_ttl_secs);
+            let mut released = Vec::new();
+            if map.sift.is_some()
+                && map.sift_last_used.is_some_and(|last| last.elapsed() >= map_ttl)
+            {
+                map.sift = None;
+                map.sift_last_used = None;
+                released.push("大地图 SIFT");
+            }
+            if !map.submap_matchers.is_empty()
+                && map.submap_last_used.is_some_and(|last| last.elapsed() >= map_ttl)
+            {
+                map.submap_matchers.clear();
+                map.submap_last_used = None;
+                released.push("子地图");
+            }
+            if map.minimap.is_some()
+                && map.minimap_last_used.is_some_and(|last| last.elapsed() >= map_ttl)
+            {
+                map.minimap = None;
+                map.minimap_last_used = None;
+                released.push("小地图模板");
+            }
+            if map.minimap_sift.is_some()
+                && map.minimap_sift_last_used.is_some_and(|last| last.elapsed() >= map_ttl)
+            {
+                map.minimap_sift = None;
+                map.minimap_sift_last_used = None;
+                map.sift_fallback_until = None;
+                released.push("小地图 SIFT");
+            }
+            if !released.is_empty() {
+                self.log_pub.emit(
+                    LogLevel::Debug,
+                    "CV",
+                    format!(
+                        "{}定位器空闲超过 {}s，已释放内存",
+                        released.join("/"),
+                        map_ttl.as_secs()
+                    ),
+                );
+            }
         }
     }
 
@@ -552,6 +623,11 @@ impl CvOcrServices {
             map.minimap_sift = None;
             map.last_minimap_pos = None;
             map.consecutive_minimap_template_misses = 0;
+            map.sift_fallback_until = None;
+            map.minimap_last_used = None;
+            map.minimap_sift_last_used = None;
+            map.sift_last_used = None;
+            map.submap_last_used = None;
             map.submap_matchers.clear();
             map.map_assets_gen = map.map_assets_gen.wrapping_add(1);
         }
@@ -906,25 +982,89 @@ impl CvOcrServices {
         Ok(infer.weapon_name_catalog.as_mut().unwrap())
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn map_loc_config(&self) -> MapLocConfig {
+        self.map.lock().unwrap().loc_config.clone()
+    }
+
+    pub(crate) fn set_map_perf_preset_str(&self, raw: &str) -> Result<(MapPerfPreset, &'static str), String> {
+        let (preset, canonical) = parse_map_perf_preset(raw).ok_or_else(|| {
+            format!("无效的地图定位性能档位: {raw}（仅支持 low_memory、balanced 或 high_speed）")
+        })?;
+        self.set_map_perf_preset(preset);
+        Ok((preset, canonical))
+    }
+
+    pub(crate) fn set_map_perf_preset(&self, preset: MapPerfPreset) {
+        self.set_map_loc_config(MapLocConfig::from_preset(preset));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_map_loc_config(&self, config: MapLocConfig) {
+        let mut map = self.map.lock().unwrap();
+        let scope_changed = map
+            .minimap
+            .as_ref()
+            .is_some_and(|m| m.config().load_scope != config.load_scope);
+        let allow_sift = config.allow_sift_fallback;
+        map.loc_config = config.clone();
+        if !allow_sift {
+            map.sift_fallback_until = None;
+            map.consecutive_minimap_template_misses = 0;
+        }
+        if scope_changed {
+            map.minimap = None;
+            map.minimap_last_used = None;
+        } else if let Some(localizer) = map.minimap.as_mut() {
+            localizer.set_config(config);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn map_memory_stats(&self) -> MapMemoryStats {
+        let map = self.map.lock().unwrap();
+        if let Some(localizer) = map.minimap.as_ref() {
+            localizer.memory_stats()
+        } else {
+            MapMemoryStats {
+                pyramid_bytes: 0,
+                coarse_bytes: 0,
+                sparse_fine_bytes: 0,
+                rescue_bytes: 0,
+                tile_cache_bytes: 0,
+                tier0_fft_cache_bytes: 0,
+            }
+        }
+    }
+
     fn ensure_minimap_locked<'a>(
         &self,
         map: &'a mut MapState,
     ) -> Result<&'a mut TeyvatMiniMapLocalizer, String> {
+        map.minimap_last_used = Some(Instant::now());
         if map.minimap.is_none() {
+            map.minimap_sift = None;
+            map.minimap_sift_last_used = None;
+            map.sift_fallback_until = None;
             let teyvat_dir = self.teyvat_map_dir();
+            let config = map.loc_config.clone();
             let started = Instant::now();
             let mut localizer =
-                TeyvatMiniMapLocalizer::new(&teyvat_dir, LayerLoadScope::AllLayers)
+                TeyvatMiniMapLocalizer::with_config(&teyvat_dir, config.clone())
                     .map_err(|e| e.to_string())?;
             localizer.ensure_loaded().map_err(|e| e.to_string())?;
+            let stats = localizer.memory_stats();
             self.log_pub.emit(
                 LogLevel::Info,
                 "CV",
                 format!(
-                    "[小地图] 已加载全量地表与分层模板 ({} 层, {:.0}ms, 0.5x 稀疏瓦片={:.1} MiB)",
+                    "[小地图] 已加载模板 ({} 层, scope={:?}, {:.0}ms, total={:.1} MiB, 0.5x 稀疏瓦片={:.1} MiB, fft={:.1} MiB)",
                     localizer.loaded_layer_count(),
+                    config.load_scope,
                     started.elapsed().as_secs_f32() * 1000.0,
-                    localizer.sparse_arena_bytes() as f64 / (1024.0 * 1024.0),
+                    stats.total_bytes() as f64 / (1024.0 * 1024.0),
+                    stats.sparse_fine_bytes as f64 / (1024.0 * 1024.0),
+                    stats.tier0_fft_cache_bytes as f64 / (1024.0 * 1024.0),
                 ),
             );
             map.minimap = Some(localizer);
@@ -936,7 +1076,10 @@ impl CvOcrServices {
         &self,
         map: &'a mut MapState,
     ) -> Result<&'a mut MiniMapSiftLocalizer, String> {
+        map.minimap_sift_last_used = Some(Instant::now());
         if map.minimap_sift.is_none() {
+            map.minimap = None;
+            map.minimap_last_used = None;
             let teyvat_dir = self.teyvat_map_dir();
             let started = Instant::now();
             let mut localizer = MiniMapSiftLocalizer::new(&teyvat_dir).map_err(|e| e.to_string())?;
@@ -960,6 +1103,7 @@ impl CvOcrServices {
         &self,
         map: &'a mut MapState,
     ) -> Result<&'a mut BigMapSiftMatcher, String> {
+        map.sift_last_used = Some(Instant::now());
         if map.sift.is_none() {
             let teyvat_dir = self.teyvat_map_dir();
             let sift =
@@ -986,7 +1130,10 @@ impl CvOcrServices {
         map: &'a mut MapState,
         kind: SceneMapKind,
     ) -> Result<&'a mut SubMapSiftMatcher, String> {
+        map.submap_last_used = Some(Instant::now());
         if !map.submap_matchers.contains_key(&kind) {
+            // 仅保留当前活跃子图，切区即释放旧子图金字塔/特征库
+            map.submap_matchers.clear();
             let dir = self.submap_dir(kind);
             let started = Instant::now();
             let mut matcher = SubMapSiftMatcher::new(kind, &dir).map_err(|e| e.to_string())?;
@@ -1005,6 +1152,16 @@ impl CvOcrServices {
             map.submap_matchers.insert(kind, matcher);
         }
         Ok(map.submap_matchers.get_mut(&kind).unwrap())
+    }
+}
+
+/// 解析持久化的地图定位性能档位字符串，归一化为规范键值。
+pub(crate) fn parse_map_perf_preset(raw: &str) -> Option<(MapPerfPreset, &'static str)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low_memory" | "low" => Some((MapPerfPreset::LowMemory, "low_memory")),
+        "balanced" | "default" | "" => Some((MapPerfPreset::Balanced, "balanced")),
+        "high_speed" | "high" => Some((MapPerfPreset::HighSpeed, "high_speed")),
+        _ => None,
     }
 }
 

@@ -38,6 +38,14 @@ pub(super) fn opencv_threads_to_idx(threads: i32) -> i32 {
     }
 }
 
+pub(super) fn map_perf_preset_to_idx(preset: &str) -> i32 {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "low_memory" | "low" => 0,
+        "high_speed" | "high" => 2,
+        _ => 1,
+    }
+}
+
 pub(super) fn map_zoom_wheel_speed_to_idx(interval_ms: u64) -> i32 {
     match interval_ms {
         0..=2 => 4,
@@ -467,6 +475,14 @@ pub(super) fn hydrate_config_drafts(w: &AppWindow, cfg: &CoreConfig, prev: Optio
     });
     sync_field!(
         prev,
+        |p: &CoreConfig| p.map_perf_preset != cfg.map_perf_preset,
+        {
+            w.global::<SettingsStore>()
+                .set_map_perf_preset_idx(map_perf_preset_to_idx(&cfg.map_perf_preset));
+        }
+    );
+    sync_field!(
+        prev,
         |p: &CoreConfig| p.map_zoom_wheel_interval_ms != cfg.map_zoom_wheel_interval_ms,
         {
             w.global::<SettingsStore>()
@@ -587,6 +603,21 @@ mod tests {
                 "round-trip failed for idx={idx} (threads={threads})"
             );
         }
+    }
+
+    #[test]
+    fn map_perf_preset_round_trips_and_handles_aliases() {
+        for idx in 0..=2 {
+            let preset = crate::callbacks::map_perf_preset_from_idx(idx);
+            assert_eq!(
+                map_perf_preset_to_idx(preset),
+                idx,
+                "round-trip failed for idx={idx} (preset={preset})"
+            );
+        }
+        assert_eq!(map_perf_preset_to_idx("low"), 0);
+        assert_eq!(map_perf_preset_to_idx("HIGH"), 2);
+        assert_eq!(map_perf_preset_to_idx("unknown"), 1);
     }
 }
 

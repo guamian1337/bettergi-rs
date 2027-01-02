@@ -19,9 +19,14 @@ impl CvOcrServices {
 
     pub(crate) fn set_minimap_match_method(&self, method: Option<String>) {
         let mut map = self.map.lock().unwrap();
-        map.minimap_match_method = method
+        let next = method
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        if map.minimap_match_method != next {
+            map.minimap_match_method = next;
+            map.sift_fallback_until = None;
+            map.consecutive_minimap_template_misses = 0;
+        }
     }
 
     pub(crate) fn active_map_kind(&self) -> SceneMapKind {
@@ -48,6 +53,7 @@ impl CvOcrServices {
             map.active_map = next;
             map.last_minimap_pos = None;
             map.consecutive_minimap_template_misses = 0;
+            map.sift_fallback_until = None;
             if let Some(localizer) = map.minimap.as_mut() {
                 localizer.reset_last_layer();
             }
@@ -415,7 +421,18 @@ impl CvOcrServices {
         let mut map = self.map.lock().unwrap();
         let hint = prev_override.or(map.last_minimap_pos);
         let active_map = map.active_map;
-        let use_sift = map.uses_sift_minimap();
+        let explicit_sift = map.uses_sift_minimap();
+        let sticky_sift = !explicit_sift
+            && map.loc_config.allow_sift_fallback
+            && map.minimap_sift.is_some()
+            && map
+                .sift_fallback_until
+                .is_some_and(|until| Instant::now() < until);
+        if !explicit_sift && !sticky_sift && map.sift_fallback_until.take().is_some() {
+            // 粘滞窗口到期，恢复模板定位并清零连续未命中计数
+            map.consecutive_minimap_template_misses = 0;
+        }
+        let use_sift = explicit_sift || sticky_sift;
         let mut located = if !active_map.is_teyvat() {
             let mut hit = self
                 .ensure_submap_locked(&mut map, active_map)?
@@ -469,7 +486,8 @@ impl CvOcrServices {
                 map.consecutive_minimap_template_misses.saturating_add(1);
             // 即使 hint 为 None（如执行完 combat_script 重置坐标提示后，在纳塔鸡屁股等 0.5x 稀疏模板
             // 无法命中的区域），连续 3 次未命中也允许回退 2048 SIFT 定位，避免整条路线因初始定位失败中止。
-            if map.consecutive_minimap_template_misses >= 3
+            if map.loc_config.allow_sift_fallback
+                && map.consecutive_minimap_template_misses >= 3
                 && self
                     .teyvat_map_dir()
                     .join("Teyvat_0_2048_SIFT.kp.bin")
@@ -494,6 +512,12 @@ impl CvOcrServices {
                         ),
                     );
                     located = Some(sift_pose);
+                    map.sift_fallback_until =
+                        Some(Instant::now() + MINIMAP_SIFT_FALLBACK_STICKY_TTL);
+                } else if map.minimap_sift.is_some() {
+                    // 已经切到 SIFT 但本帧仍未命中时，同样进入粘滞窗口避免下一帧立即互拆重载
+                    map.sift_fallback_until =
+                        Some(Instant::now() + MINIMAP_SIFT_FALLBACK_STICKY_TTL);
                 }
             }
         }

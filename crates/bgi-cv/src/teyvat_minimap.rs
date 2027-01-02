@@ -1,9 +1,11 @@
-use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File};
+use std::io::Read;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
-#[cfg(test)]
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use opencv::core::{self, CV_32F, Mat, MatTraitConst, MatTraitConstManual, MatTraitManual, Rect, Scalar, Size};
@@ -11,24 +13,20 @@ use opencv::imgcodecs::{IMREAD_COLOR, IMREAD_GRAYSCALE, imread};
 use opencv::imgproc::{self, INTER_AREA, INTER_LINEAR, THRESH_BINARY};
 #[cfg(test)]
 use opencv::imgproc::INTER_CUBIC;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::CvError;
 use crate::matchers::{FastZnccMatcher, PreparedZnccTemplate};
 use crate::math_loc::fast_features::{
     BinaryFeatureIndex, BinaryMatchScratch, FULL_ANGLE_TOL_U8, extract_fast_features,
 };
-use crate::math_loc::fft2d::{
-    CachedMapZncc, CachedZnccScratch, Complex32, Fft2DScratch, FftPlan2D, fourier_mellin_similarity,
-    next_smooth_size,
-};
+use crate::math_loc::fft2d::{CachedMapZncc, CachedZnccScratch, fourier_mellin_similarity};
 use crate::math_loc::similarity::{
     IciaConfig, IciaScratch, IciaSource, PreparedIciaTemplate, fit_similarity_ransac,
     refine_similarity_icia,
 };
 use crate::math_loc::zncc_kernel::{
-    DirectSourceChannels, DirectZnccScratch, IntegralBoxScratch, PackedZnccTemplate,
-    box_zncc_accumulate_from_integrals, compute_integral_u8_into, direct_masked_zncc_window,
+    DirectSourceChannels, DirectZnccScratch, PackedZnccTemplate, direct_masked_zncc_window,
 };
 use crate::math_loc::{MiniMapPoseOutput, Similarity2D, wrap_angle_deg_signed};
 use crate::orientation::{MiniMapPreprocessor, compute_character_orientation_f32_view};
@@ -85,54 +83,289 @@ struct ExactMatchScratch {
     icia_scratch: IciaScratch,
 }
 
+#[derive(Default)]
 struct RoughScanWorkerScratch {
-    int_scratch: IntegralBoxScratch,
-    fft_scratch: Fft2DScratch,
     direct_scratch: DirectZnccScratch,
     cached_scratch: CachedZnccScratch,
-    map_spec: Vec<Complex32>,
-    map_spec_b: Vec<Complex32>,
-    tpl_spec: Vec<Complex32>,
-    tpl_spec_b: Vec<Complex32>,
-    num: Vec<f32>,
-    num_b: Vec<f32>,
     roi_u8: Vec<u8>,
-    plans: HashMap<(usize, usize), Arc<FftPlan2D>>,
 }
 
-impl Default for RoughScanWorkerScratch {
-    fn default() -> Self {
+/// OpenCV 全局线程数协调器：避免并行扫描期间多层线程超订。
+struct OpenCvThreadCoordinator {
+    active_parallel_scans: usize,
+    saved_num_threads: i32,
+}
+
+static OPENCV_THREAD_COORD: OnceLock<Mutex<OpenCvThreadCoordinator>> = OnceLock::new();
+
+/// RAII 守卫：在多线程并行扫描作用域内将 OpenCV 内部线程数临时设为 1，
+/// 最后一个并发守卫退出时恢复进入前的线程数。
+struct OpenCvSingleThreadGuard {
+    engaged: bool,
+}
+
+impl OpenCvSingleThreadGuard {
+    fn enter(workers: usize) -> Self {
+        if workers <= 1 {
+            return Self { engaged: false };
+        }
+        let mutex = OPENCV_THREAD_COORD.get_or_init(|| {
+            Mutex::new(OpenCvThreadCoordinator {
+                active_parallel_scans: 0,
+                saved_num_threads: -1,
+            })
+        });
+        if let Ok(mut g) = mutex.lock() {
+            if g.active_parallel_scans == 0 {
+                g.saved_num_threads = opencv::core::get_num_threads().unwrap_or(-1);
+                let _ = opencv::core::set_num_threads(1);
+            }
+            g.active_parallel_scans += 1;
+            Self { engaged: true }
+        } else {
+            Self { engaged: false }
+        }
+    }
+}
+
+impl Drop for OpenCvSingleThreadGuard {
+    fn drop(&mut self) {
+        if !self.engaged {
+            return;
+        }
+        if let Some(mutex) = OPENCV_THREAD_COORD.get()
+            && let Ok(mut g) = mutex.lock()
+        {
+            g.active_parallel_scans = g.active_parallel_scans.saturating_sub(1);
+            if g.active_parallel_scans == 0 && g.saved_num_threads >= 0 {
+                let _ = opencv::core::set_num_threads(g.saved_num_threads);
+            }
+        }
+    }
+}
+
+type ScopedTrampoline = unsafe fn(*const (), usize);
+
+struct PoolSharedState {
+    generation: u64,
+    shutdown: bool,
+    active_bg: usize,
+    remaining: usize,
+    job: Option<(ScopedTrampoline, usize)>,
+    panic_payload: Option<Box<dyn std::any::Any + Send>>,
+}
+
+struct PoolInner {
+    state: Mutex<PoolSharedState>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+}
+
+/// 轻量级持久化作用域线程池：避免每次全局扫描反复创建/销毁 OS 线程。
+///
+/// 后台线程数按需惰性创建（调用线程固定承担 `worker_id = 0`），
+/// 并在 `Drop` 或缩容时主动发出关闭信号并 `join` 全部线程，杜绝线程泄漏。
+struct ScanWorkerPool {
+    max_workers: usize,
+    inner: Arc<PoolInner>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl ScanWorkerPool {
+    fn new(max_workers: usize) -> Self {
         Self {
-            int_scratch: IntegralBoxScratch::default(),
-            fft_scratch: Fft2DScratch::default(),
-            direct_scratch: DirectZnccScratch::default(),
-            cached_scratch: CachedZnccScratch::default(),
-            map_spec: Vec::new(),
-            map_spec_b: Vec::new(),
-            tpl_spec: Vec::new(),
-            tpl_spec_b: Vec::new(),
-            num: Vec::new(),
-            num_b: Vec::new(),
-            roi_u8: Vec::new(),
-            plans: HashMap::new(),
+            max_workers: max_workers.max(1),
+            inner: Arc::new(PoolInner {
+                state: Mutex::new(PoolSharedState {
+                    generation: 0,
+                    shutdown: false,
+                    active_bg: 0,
+                    remaining: 0,
+                    job: None,
+                    panic_payload: None,
+                }),
+                work_cv: Condvar::new(),
+                done_cv: Condvar::new(),
+            }),
+            threads: Vec::new(),
+        }
+    }
+
+    fn set_max_workers(&mut self, max_workers: usize) {
+        let clamped = max_workers.max(1);
+        self.max_workers = clamped;
+        if self.threads.len() > clamped.saturating_sub(1) {
+            self.shutdown_threads();
+        }
+    }
+
+    fn shutdown_threads(&mut self) {
+        if self.threads.is_empty() {
+            return;
+        }
+        {
+            let mut st = match self.inner.state.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            st.shutdown = true;
+            st.generation = st.generation.wrapping_add(1);
+            self.inner.work_cv.notify_all();
+        }
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+        let mut st = match self.inner.state.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        st.shutdown = false;
+        st.active_bg = 0;
+        st.remaining = 0;
+        st.job = None;
+        st.panic_payload = None;
+    }
+
+    fn ensure_threads(&mut self, needed_bg: usize) {
+        if self.threads.len() >= needed_bg {
+            return;
+        }
+        let start_gen = match self.inner.state.lock() {
+            Ok(g) => g.generation,
+            Err(e) => e.into_inner().generation,
+        };
+        for wid in (self.threads.len() + 1)..=needed_bg {
+            let inner = Arc::clone(&self.inner);
+            let handle = std::thread::Builder::new()
+                .name(format!("bgi-map-scan-{wid}"))
+                .spawn(move || {
+                    let mut local_gen = start_gen;
+                    loop {
+                        let job_opt = {
+                            let mut st = match inner.state.lock() {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                            while st.generation == local_gen && !st.shutdown {
+                                st = match inner.work_cv.wait(st) {
+                                    Ok(g) => g,
+                                    Err(e) => e.into_inner(),
+                                };
+                            }
+                            if st.shutdown {
+                                return;
+                            }
+                            local_gen = st.generation;
+                            if wid <= st.active_bg {
+                                st.job
+                            } else {
+                                None
+                            }
+                        };
+
+                        if let Some((trampoline, ptr_addr)) = job_opt {
+                            let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+                                trampoline(ptr_addr as *const (), wid);
+                            }));
+                            let mut st = match inner.state.lock() {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                            if let Err(payload) = res
+                                && st.panic_payload.is_none()
+                            {
+                                st.panic_payload = Some(payload);
+                            }
+                            st.remaining = st.remaining.saturating_sub(1);
+                            if st.remaining == 0 {
+                                st.job = None;
+                                inner.done_cv.notify_all();
+                            }
+                        }
+                    }
+                })
+                .expect("failed to spawn map scan worker thread");
+            self.threads.push(handle);
+        }
+    }
+
+    /// 在 `workers` 个工作线程上同步执行 `f(worker_id)`（`worker_id ∈ 0..workers`，调用线程运行 `0`）。
+    ///
+    /// 安全性：通过 `WaitGuard` 保证即便调用线程或后台线程发生 panic，也会在借用帧退出前等待所有
+    /// 后台线程完成执行，因此栈上引用 `&f` 在整个任务生命周期内严格有效。
+    fn execute<F: Fn(usize) + Sync>(&mut self, workers: usize, f: F) {
+        let effective = workers.clamp(1, self.max_workers.max(1));
+        if effective <= 1 {
+            f(0);
+            return;
+        }
+        let bg = effective - 1;
+        self.ensure_threads(bg);
+
+        unsafe fn trampoline<F: Fn(usize) + Sync>(ptr: *const (), wid: usize) {
+            let f_ref = unsafe { &*(ptr as *const F) };
+            f_ref(wid);
+        }
+
+        struct WaitGuard<'a> {
+            inner: &'a PoolInner,
+        }
+        impl Drop for WaitGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = match self.inner.state.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                while st.remaining > 0 {
+                    st = match self.inner.done_cv.wait(st) {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                }
+                st.job = None;
+                st.active_bg = 0;
+            }
+        }
+
+        let ptr_addr = (&f as *const F) as usize;
+        {
+            let mut st = match self.inner.state.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            st.job = Some((trampoline::<F>, ptr_addr));
+            st.active_bg = bg;
+            st.remaining = bg;
+            st.panic_payload = None;
+            st.generation = st.generation.wrapping_add(1);
+            self.inner.work_cv.notify_all();
+        }
+
+        let caller_res = {
+            let _wait_guard = WaitGuard { inner: &self.inner };
+            catch_unwind(AssertUnwindSafe(|| f(0)))
+        };
+
+        let worker_panic = {
+            let mut st = match self.inner.state.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            st.panic_payload.take()
+        };
+
+        if let Err(payload) = caller_res {
+            resume_unwind(payload);
+        }
+        if let Some(payload) = worker_panic {
+            resume_unwind(payload);
         }
     }
 }
 
-impl RoughScanWorkerScratch {
-    fn seed_plans(&mut self, shared: &HashMap<(usize, usize), Arc<FftPlan2D>>) {
-        for (k, v) in shared {
-            self.plans.entry(*k).or_insert_with(|| Arc::clone(v));
-        }
-    }
-
-    fn plan_for(&mut self, w: usize, h: usize) -> Result<Arc<FftPlan2D>, CvError> {
-        if let Some(p) = self.plans.get(&(w, h)) {
-            return Ok(Arc::clone(p));
-        }
-        let p = Arc::new(FftPlan2D::new(w, h)?);
-        self.plans.insert((w, h), Arc::clone(&p));
-        Ok(p)
+impl Drop for ScanWorkerPool {
+    fn drop(&mut self) {
+        self.shutdown_threads();
     }
 }
 
@@ -425,31 +658,150 @@ fn default_scale() -> f32 {
     1.0
 }
 
+/// 估算非空 [`BinaryFeatureIndex`] 的常驻字节数（pts+scales+angles+descs + 4 张 CSR 哈希表）。
+fn estimate_binary_feature_index_bytes(index: &BinaryFeatureIndex) -> usize {
+    let n = index.len();
+    if n == 0 {
+        return 0;
+    }
+    // 4×65537×u32 桶偏移 + n×(8+4+1+32 + 4×4) 字节
+    4 * 65537 * std::mem::size_of::<u32>() + n * 61
+}
+
+/// 仅从 Tier0 `MapBack_*` 的 `0.1x` `FastZnccMatcher` 构建 `CachedMapZncc` 频谱与积分图缓存。
+fn build_tier0_cached_zncc(pm: &FastZnccMatcher) -> Option<CachedMapZncc> {
+    let pw = pm.width().max(0) as usize;
+    let ph = pm.height().max(0) as usize;
+    let need = pw.checked_mul(ph)?;
+    if need == 0 || pm.source.len() < 3 {
+        return None;
+    }
+    if !pm.source[0].is_continuous()
+        || !pm.source[1].is_continuous()
+        || !pm.source[2].is_continuous()
+    {
+        return None;
+    }
+    let b = pm.source[0].data_bytes().ok()?;
+    let g = pm.source[1].data_bytes().ok()?;
+    let r = pm.source[2].data_bytes().ok()?;
+    if b.len() < need || g.len() < need || r.len() < need {
+        return None;
+    }
+    CachedMapZncc::from_u8_planes(&[&b[..need], &g[..need], &r[..need]], pw, ph, pw).ok()
+}
+
+/// 读取 PNG/WebP 图像头尺寸（零全图解码，仅读前 64 字节）；不支持格式返回 `None`。
+fn read_image_dimensions(path: &Path) -> Option<(i32, i32)> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = [0u8; 64];
+    let n = f.read(&mut buf).ok()?;
+    // PNG: 8B signature + 4B length + "IHDR" + 4B width BE + 4B height BE
+    if n >= 24 && &buf[0..8] == b"\x89PNG\r\n\x1a\n" && &buf[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
+        let h = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
+        if w > 0 && h > 0 && w <= i32::MAX as u32 && h <= i32::MAX as u32 {
+            return Some((w as i32, h as i32));
+        }
+    }
+    // WebP: "RIFF" + 4B size + "WEBP" + chunk fourcc
+    if n >= 30 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
+        match &buf[12..16] {
+            b"VP8X" if n >= 30 => {
+                let w = 1 + u32::from_le_bytes([buf[24], buf[25], buf[26], 0]);
+                let h = 1 + u32::from_le_bytes([buf[27], buf[28], buf[29], 0]);
+                if w > 0 && h > 0 && w <= i32::MAX as u32 && h <= i32::MAX as u32 {
+                    return Some((w as i32, h as i32));
+                }
+            }
+            b"VP8L" if n >= 25 && buf[20] == 0x2f => {
+                let bits = u32::from_le_bytes([buf[21], buf[22], buf[23], buf[24]]);
+                let w = (bits & 0x3fff) + 1;
+                let h = ((bits >> 14) & 0x3fff) + 1;
+                return Some((w as i32, h as i32));
+            }
+            b"VP8 " if n >= 30 && buf[23] == 0x9d && buf[24] == 0x01 && buf[25] == 0x2a => {
+                let w = (u16::from_le_bytes([buf[26], buf[27]]) & 0x3fff) as i32;
+                let h = (u16::from_le_bytes([buf[28], buf[29]]) & 0x3fff) as i32;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn touch_lru(lru: &mut VecDeque<usize>, idx: usize) {
+    if let Some(pos) = lru.iter().position(|&x| x == idx) {
+        lru.remove(pos);
+    }
+    lru.push_back(idx);
+}
+
+fn build_coarse_matcher_from_mat(
+    color_mat: &Mat,
+) -> Result<(FastZnccMatcher, Option<[Vec<u8>; 3]>), CvError> {
+    let cw = color_mat.cols().max(0) as usize;
+    let ch = color_mat.rows().max(0) as usize;
+    if color_mat.cols() >= ROUGH_SIZE && color_mat.rows() >= ROUGH_SIZE {
+        Ok((
+            FastZnccMatcher::new(color_mat, Size::new(ROUGH_SIZE, ROUGH_SIZE))?,
+            None,
+        ))
+    } else {
+        // 小图层（< 52px）：保存真实 0.2x 通道并给基线 FastZnccMatcher 提供零填充兜底，绝不缩小到 < 26px
+        let mut split_src = opencv::core::Vector::<Mat>::new();
+        core::split(color_mat, &mut split_src)?;
+        let pb = split_src.get(0)?.data_bytes()?[..cw * ch].to_vec();
+        let pg = split_src.get(1)?.data_bytes()?[..cw * ch].to_vec();
+        let pr = split_src.get(2)?.data_bytes()?[..cw * ch].to_vec();
+        let mut padded = Mat::new_rows_cols_with_default(
+            color_mat.rows().max(ROUGH_SIZE),
+            color_mat.cols().max(ROUGH_SIZE),
+            core::CV_8UC3,
+            Scalar::all(0.0),
+        )?;
+        if color_mat.cols() > 0 && color_mat.rows() > 0 {
+            let mut dst = Mat::roi_mut(
+                &mut padded,
+                Rect::new(0, 0, color_mat.cols(), color_mat.rows()),
+            )?;
+            color_mat.copy_to(&mut dst)?;
+        }
+        Ok((
+            FastZnccMatcher::new(&padded, Size::new(ROUGH_SIZE, ROUGH_SIZE))?,
+            Some([pb, pg, pr]),
+        ))
+    }
+}
+
 pub struct TemplateMapLayer {
     pub layer_id: String,
     pub floor: i32,
     pub scale: f32,
     pub left: f32,
     pub top: f32,
-    coarse_matcher: FastZnccMatcher,
+    /// `0.2x` 彩色底图路径（用于按需解码构建 `coarse_matcher`）。
+    color_path: PathBuf,
+    /// `1.0x` 灰度底图路径（用于按需解码构建 `sparse_fine` 与救援索引）。
+    gray_path: PathBuf,
+    /// 惰性加载的 `0.2x` 粗匹配器（无 `pyramid_matcher` 的小图层常驻；大图层由 LRU 按需加载/淘汰）。
+    coarse_matcher: Option<FastZnccMatcher>,
     /// `0.2x` 原始 BGR 分离通道尺寸 `(w, h)`；用于纯 Rust 粗匹配与小图层（`< 52px`）防缩放护栏。
     coarse_size: (usize, usize),
     /// 仅当图层 `0.2x` 尺寸 `< ROUGH_SIZE` 时额外存储的 `u8` 通道（正常 `>= 52px` 层直接零拷贝借用 `coarse_matcher.source`）。
     small_coarse_planes: Option<[Vec<u8>; 3]>,
-    /// 仅对 `MapBack_*` 主地表大图构建的 `0.1x`（`26×26`）金字塔粗匹配器（用于基线对比）。
+    /// `0.1x`（`26×26`）OpenCV `FastZnccMatcher` 金字塔粗匹配器（仅存 3 通道 `u8` 平面，0 频谱缓存）。
     pyramid_matcher: Option<FastZnccMatcher>,
-    /// 纯 Rust 预计算 `0.1x` 频谱与积分图（`MapBack_*` 主地表 Tier 0 加速）。
+    /// 可选：仅针对 Tier0 `MapBack_*` `0.1x` 层构建的预计算 FFT 频谱与积分图缓存（`tier0_fft_cache=true` 时驻留）。
     cached_pyr_zncc: Option<CachedMapZncc>,
-    /// Tier 1/2（`cw >= 80 && ch >= 80`）的 `0.1x` BGR 平面（用于加速全图扫描，面积仅 `0.2x` 的 1/4）。
-    pyr_planes: Option<([Vec<u8>; 3], usize, usize)>,
-    /// 大尺寸 Tier 1/2 图层的 `0.1x` 预计算频谱与积分图（避免每帧重算 2D FFT 与积分图）。
-    pyr_cached_zncc: Option<CachedMapZncc>,
-    /// 惰性缓存 `0.2x` 灰度 `f32` 底图（仅当合成极小图旋转/缩放救援触发时构建）。
-    coarse_gray_f32: OnceLock<Vec<f32>>,
-    /// `MapBack_*` `0.5x` 稀疏灰度的 FAST-9 + rBRIEF 二值救援索引（随地图并行加载构建，零查询冷启动）。
+    /// 惰性构建的 `MapBack_*` `0.5x` 稀疏灰度 FAST-9 + rBRIEF 二值救援索引。
     fast_rescue_index: Option<BinaryFeatureIndex>,
-    /// `0.5x` 半分辨率下压缩后的 256×256 稀疏 LZ4 灰度瓦片地图。
-    sparse_fine: SparseTileGrayMap,
+    fast_rescue_attempted: bool,
+    /// 惰性加载的 `0.5x` 半分辨率压缩 256×256 稀疏 LZ4 灰度瓦片地图。
+    sparse_fine: Option<SparseTileGrayMap>,
     /// 原始 `1.0x` 灰度图尺寸（用于 `world_cell_bounds` 空间网格索引，避免缩水一半）。
     gray_size: (i32, i32),
 }
@@ -505,11 +857,23 @@ impl TemplateMapLayer {
         )
     }
 
+    fn coarse_matcher_ref(&self) -> Result<&FastZnccMatcher, CvError> {
+        self.coarse_matcher
+            .as_ref()
+            .ok_or_else(|| CvError::InvalidImage(format!("图层 {} coarse_matcher 尚未加载", self.layer_id)))
+    }
+
+    fn sparse_fine_ref(&self) -> Result<&SparseTileGrayMap, CvError> {
+        self.sparse_fine
+            .as_ref()
+            .ok_or_else(|| CvError::InvalidImage(format!("图层 {} sparse_fine 尚未加载", self.layer_id)))
+    }
+
     fn rough_match_global(
         &self,
         tpl: &PreparedZnccTemplate,
     ) -> Result<((f32, f32), f64), CvError> {
-        let (loc, val) = self.coarse_matcher.match_global(tpl)?;
+        let (loc, val) = self.coarse_matcher_ref()?.match_global(tpl)?;
         Ok((
             self.map_to_world(loc.x as f32, loc.y as f32, ROUGH_ZOOM, ROUGH_SIZE),
             val,
@@ -525,8 +889,8 @@ impl TemplateMapLayer {
             return self.rough_match_global(rough_tpl);
         };
         let (loc, val) = pm.match_global(pyr_tpl)?;
-        let sx = (self.coarse_matcher.width() as f32) / (pm.width().max(1) as f32);
-        let sy = (self.coarse_matcher.height() as f32) / (pm.height().max(1) as f32);
+        let sx = (self.coarse_size.0 as f32) / (pm.width().max(1) as f32);
+        let sy = (self.coarse_size.1 as f32) / (pm.height().max(1) as f32);
         Ok((
             self.map_to_world(loc.x as f32 * sx, loc.y as f32 * sy, ROUGH_ZOOM, ROUGH_SIZE),
             val,
@@ -538,6 +902,7 @@ impl TemplateMapLayer {
         tpl: &PreparedZnccTemplate,
         prev_world: (f32, f32),
     ) -> Result<Option<ScoredWorldPosition>, CvError> {
+        let cm = self.coarse_matcher_ref()?;
         let (rx, ry) = self.world_to_map(prev_world.0, prev_world.1, ROUGH_ZOOM);
         let desired = Self::search_rect(
             rx,
@@ -545,17 +910,12 @@ impl TemplateMapLayer {
             (ROUGH_SEARCH_RADIUS * self.scale) as i32,
             ROUGH_SIZE,
         );
-        let bounds = Rect::new(
-            0,
-            0,
-            self.coarse_matcher.width(),
-            self.coarse_matcher.height(),
-        );
+        let bounds = Rect::new(0, 0, cm.width(), cm.height());
         let roi = desired & bounds;
         if roi.width < ROUGH_SIZE || roi.height < ROUGH_SIZE {
             return Ok(None);
         }
-        let (loc, val) = self.coarse_matcher.match_roi(tpl, roi)?;
+        let (loc, val) = cm.match_roi(tpl, roi)?;
         Ok(Some((
             self.map_to_world(
                 (roi.x + loc.x) as f32,
@@ -588,11 +948,12 @@ impl TemplateMapLayer {
         let affine_vals: [f64; 6] = [scale, 0.0, tx, 0.0, scale, ty];
         let affine = Mat::from_slice(&affine_vals)?.reshape(1, 2)?.try_clone()?;
 
+        let cm = self.coarse_matcher_ref()?;
         let mut lo_chs: Vec<Mat> = Vec::with_capacity(3);
         for c in 0..3 {
             let mut warped = Mat::default();
             imgproc::warp_affine(
-                &self.coarse_matcher.source[c],
+                &cm.source[c],
                 &mut warped,
                 &affine,
                 Size::new(roi.width, roi.height),
@@ -648,17 +1009,18 @@ impl TemplateMapLayer {
     ) -> Result<Option<ScoredWorldPosition>, CvError> {
         let (ex, ey) = self.world_to_map(rough_world.0, rough_world.1, EXACT_ZOOM);
         let desired = Self::search_rect(ex, ey, search_radius, EXACT_SIZE);
-        let bounds = Rect::new(0, 0, self.sparse_fine.width, self.sparse_fine.height);
+        let sparse = self.sparse_fine_ref()?;
+        let bounds = Rect::new(0, 0, sparse.width, sparse.height);
         let roi = desired & bounds;
         if roi.width < EXACT_SIZE || roi.height < EXACT_SIZE {
             return Ok(None);
         }
-        self.sparse_fine
-            .extract_roi_into(layer_idx, roi, roi_buf, cache)?;
+        sparse.extract_roi_into(layer_idx, roi, roi_buf, cache)?;
 
         // 常规 3 通道彩色小地图模板：使用 Brovey 全色锐化 3 通道 ROI（即使极端双通道饱和仅剩单通道，
         // 仍需对应底图彩色通道而非 BT.601 灰度）；单通道灰度模板则直接走单通道掩膜 ZNCC。
-        let use_color = exact_tpl.source_channels >= 3 && self.coarse_matcher.source.len() == 3;
+        let use_color = exact_tpl.source_channels >= 3
+            && self.coarse_matcher.as_ref().is_some_and(|cm| cm.source.len() == 3);
         let src_channels = if use_color {
             self.build_pansharpened_roi_f32(roi_buf, roi)?
         } else {
@@ -717,40 +1079,24 @@ impl TemplateMapLayer {
         }
         let (cw, ch) = self.coarse_size;
         let need = cw * ch;
-        if self.coarse_matcher.source.len() < 3 {
+        let cm = self.coarse_matcher_ref()?;
+        if cm.source.len() < 3 {
             return Err(CvError::InvalidImage("粗匹配底图通道数不足 3".into()));
         }
         Ok([
-            &self.coarse_matcher.source[0].data_bytes()?[..need],
-            &self.coarse_matcher.source[1].data_bytes()?[..need],
-            &self.coarse_matcher.source[2].data_bytes()?[..need],
+            &cm.source[0].data_bytes()?[..need],
+            &cm.source[1].data_bytes()?[..need],
+            &cm.source[2].data_bytes()?[..need],
         ])
-    }
-
-    fn get_or_build_coarse_gray_f32(&self) -> Result<&[f32], CvError> {
-        if let Some(existing) = self.coarse_gray_f32.get() {
-            return Ok(existing);
-        }
-        let (cw, ch) = self.coarse_size;
-        let planes = self.coarse_planes()?;
-        let n = cw * ch;
-        let mut gray = vec![0.0f32; n];
-        let (pb, pg, pr) = (planes[0], planes[1], planes[2]);
-        for i in 0..n {
-            gray[i] = 0.114 * (pb[i] as f32) + 0.587 * (pg[i] as f32) + 0.299 * (pr[i] as f32);
-        }
-        let _ = self.coarse_gray_f32.set(gray);
-        Ok(self.coarse_gray_f32.get().unwrap())
     }
 
     fn rough_match_global_fast(
         &self,
+        rough_cv_tpl: &PreparedZnccTemplate,
         rough_tpl: &PackedZnccTemplate,
         scratch: &mut RoughScanWorkerScratch,
     ) -> Result<((f32, f32), f64), CvError> {
         let (mw, mh) = self.coarse_size;
-        let planes = self.coarse_planes()?;
-
         // 小图层防缩放护栏：0.2x 尺寸 < 52px 的图层绝不缩放到 < 26px，采用零填充 52px 窗口直接评估。
         if mw < ROUGH_SIZE as usize || mh < ROUGH_SIZE as usize {
             if mw < PYR_ROUGH_SIZE as usize || mh < PYR_ROUGH_SIZE as usize {
@@ -759,6 +1105,7 @@ impl TemplateMapLayer {
                     f64::NEG_INFINITY,
                 ));
             }
+            let planes = self.coarse_planes()?;
             let pw = mw.max(ROUGH_SIZE as usize);
             let ph = mh.max(ROUGH_SIZE as usize);
             let out_w = pw - ROUGH_SIZE as usize + 1;
@@ -797,6 +1144,7 @@ impl TemplateMapLayer {
         let out_w = mw - ROUGH_SIZE as usize + 1;
         let out_h = mh - ROUGH_SIZE as usize + 1;
         if out_w * out_h <= 1024 {
+            let planes = self.coarse_planes()?;
             let ((sx, sy), score) = direct_masked_zncc_window(
                 DirectSourceChannels::U8 {
                     planes: &planes,
@@ -817,101 +1165,61 @@ impl TemplateMapLayer {
             ));
         }
 
-        Self::correlate_u8_planes_fft_integral(
-            &planes,
-            mw,
-            mh,
-            mw,
-            rough_tpl,
-            scratch,
-        )
-        .map(|((bx, by), score)| {
-            (
-                self.map_to_world(bx as f32, by as f32, ROUGH_ZOOM, ROUGH_SIZE),
-                score,
-            )
-        })
+        self.rough_match_global(rough_cv_tpl)
     }
 
     fn rough_match_global_pyramid_fast(
         &self,
-        pyr_tpl: &PackedZnccTemplate,
+        pyr_cv_tpl: Option<&PreparedZnccTemplate>,
+        pyr_packed_tpl: Option<&PackedZnccTemplate>,
+        rough_cv_tpl: &PreparedZnccTemplate,
         rough_tpl: &PackedZnccTemplate,
         scratch: &mut RoughScanWorkerScratch,
     ) -> Result<((f32, f32), f64), CvError> {
-        let Some(cached) = &self.cached_pyr_zncc else {
-            return self.rough_match_global_fast(rough_tpl, scratch);
-        };
-        let ((lx, ly), score) =
-            cached.correlate_masked_zncc(pyr_tpl, &mut scratch.cached_scratch)?;
-        let sx = (self.coarse_size.0 as f32) / (cached.map_w.max(1) as f32);
-        let sy = (self.coarse_size.1 as f32) / (cached.map_h.max(1) as f32);
-        Ok((
-            self.map_to_world(lx as f32 * sx, ly as f32 * sy, ROUGH_ZOOM, ROUGH_SIZE),
-            score,
-        ))
+        if let (Some(cached), Some(pt)) = (&self.cached_pyr_zncc, pyr_packed_tpl) {
+            let ((lx, ly), score) =
+                cached.correlate_masked_zncc(pt, &mut scratch.cached_scratch)?;
+            let sx = (self.coarse_size.0 as f32) / (cached.map_w.max(1) as f32);
+            let sy = (self.coarse_size.1 as f32) / (cached.map_h.max(1) as f32);
+            return Ok((
+                self.map_to_world(lx as f32 * sx, ly as f32 * sy, ROUGH_ZOOM, ROUGH_SIZE),
+                score,
+            ));
+        }
+        if let Some(cv_tpl) = pyr_cv_tpl
+            && self.pyramid_matcher.is_some()
+        {
+            return self.rough_match_global_pyramid(cv_tpl, rough_cv_tpl);
+        }
+        self.rough_match_global_fast(rough_cv_tpl, rough_tpl, scratch)
     }
 
-    /// Tier 1/2 粗匹配快速通道：优先使用 `0.1x` 预计算频谱（大图）或 `0.1x` AVX2 直接窗口（中图），
+    /// Tier 1/2 粗匹配快速通道：优先使用 `0.1x` OpenCV `FastZnccMatcher`（无常驻频谱缓存、无内存炸弹），
     /// 返回 `(world_pos, score, used_pyr)` 以便后续仅对 Top 候选补测 `0.2x`。
     fn rough_match_tier12_fast(
         &self,
-        pyr_tpl: Option<&PackedZnccTemplate>,
+        pyr_cv_tpl: Option<&PreparedZnccTemplate>,
+        rough_cv_tpl: &PreparedZnccTemplate,
         rough_tpl: &PackedZnccTemplate,
         scratch: &mut RoughScanWorkerScratch,
     ) -> Result<((f32, f32), f64, bool), CvError> {
-        if let Some(pt) = pyr_tpl {
-            if let Some(cached) = &self.pyr_cached_zncc {
-                let ((lx, ly), score) =
-                    cached.correlate_masked_zncc(pt, &mut scratch.cached_scratch)?;
-                let sx = (self.coarse_size.0 as f32) / (cached.map_w.max(1) as f32);
-                let sy = (self.coarse_size.1 as f32) / (cached.map_h.max(1) as f32);
-                return Ok((
-                    self.map_to_world(lx as f32 * sx, ly as f32 * sy, ROUGH_ZOOM, ROUGH_SIZE),
-                    score,
-                    true,
-                ));
-            }
-            if let Some((planes, pw, ph)) = &self.pyr_planes {
-                let pw = *pw;
-                let ph = *ph;
-                let out_w = pw - PYR_ROUGH_SIZE as usize + 1;
-                let out_h = ph - PYR_ROUGH_SIZE as usize + 1;
-                let p_refs = [&planes[0][..], &planes[1][..], &planes[2][..]];
-                let ((lx, ly), score) = if out_w * out_h <= 4096 {
-                    direct_masked_zncc_window(
-                        DirectSourceChannels::U8 {
-                            planes: &p_refs,
-                            width: pw,
-                            height: ph,
-                            stride: pw,
-                        },
-                        pt,
-                        0,
-                        0,
-                        out_w,
-                        out_h,
-                        &mut scratch.direct_scratch,
-                    )?
-                } else {
-                    Self::correlate_u8_planes_fft_integral(&p_refs, pw, ph, pw, pt, scratch)
-                        .map(|((bx, by), sc)| ((bx as f32, by as f32), sc))?
-                };
-                let sx = (self.coarse_size.0 as f32) / (pw.max(1) as f32);
-                let sy = (self.coarse_size.1 as f32) / (ph.max(1) as f32);
-                return Ok((
-                    self.map_to_world(lx * sx, ly * sy, ROUGH_ZOOM, ROUGH_SIZE),
-                    score,
-                    true,
-                ));
-            }
+        if let (Some(pt), Some(pm)) = (pyr_cv_tpl, &self.pyramid_matcher) {
+            let (loc, score) = pm.match_global(pt)?;
+            let sx = (self.coarse_size.0 as f32) / (pm.width().max(1) as f32);
+            let sy = (self.coarse_size.1 as f32) / (pm.height().max(1) as f32);
+            return Ok((
+                self.map_to_world(loc.x as f32 * sx, loc.y as f32 * sy, ROUGH_ZOOM, ROUGH_SIZE),
+                score,
+                true,
+            ));
         }
-        let (pos, score) = self.rough_match_global_fast(rough_tpl, scratch)?;
+        let (pos, score) = self.rough_match_global_fast(rough_cv_tpl, rough_tpl, scratch)?;
         Ok((pos, score, false))
     }
 
     fn rough_match_local_fast(
         &self,
+        rough_cv_tpl: &PreparedZnccTemplate,
         rough_tpl: &PackedZnccTemplate,
         prev_world: (f32, f32),
         scratch: &mut RoughScanWorkerScratch,
@@ -932,18 +1240,18 @@ impl TemplateMapLayer {
         if roi.width < ROUGH_SIZE || roi.height < ROUGH_SIZE {
             return Ok(None);
         }
-        let planes = self.coarse_planes()?;
         let rw = roi.width as usize;
         let rh = roi.height as usize;
         let out_w = rw - ROUGH_SIZE as usize + 1;
         let out_h = rh - ROUGH_SIZE as usize + 1;
-        let roi_off = (roi.y as usize) * cw + (roi.x as usize);
-        let sub_planes = [
-            &planes[0][roi_off..],
-            &planes[1][roi_off..],
-            &planes[2][roi_off..],
-        ];
         if out_w * out_h <= 1024 {
+            let planes = self.coarse_planes()?;
+            let roi_off = (roi.y as usize) * cw + (roi.x as usize);
+            let sub_planes = [
+                &planes[0][roi_off..],
+                &planes[1][roi_off..],
+                &planes[2][roi_off..],
+            ];
             let ((sx, sy), score) = direct_masked_zncc_window(
                 DirectSourceChannels::U8 {
                     planes: &sub_planes,
@@ -968,270 +1276,7 @@ impl TemplateMapLayer {
                 score,
             )));
         }
-        let ((bx, by), score) = Self::correlate_u8_planes_fft_integral(
-            &sub_planes,
-            rw,
-            rh,
-            cw,
-            rough_tpl,
-            scratch,
-        )?;
-        Ok(Some((
-            self.map_to_world(
-                (roi.x + bx as i32) as f32,
-                (roi.y + by as i32) as f32,
-                ROUGH_ZOOM,
-                ROUGH_SIZE,
-            ),
-            score,
-        )))
-    }
-
-    fn correlate_u8_planes_fft_integral(
-        planes: &[&[u8]; 3],
-        mw: usize,
-        mh: usize,
-        stride: usize,
-        tpl: &PackedZnccTemplate,
-        scratch: &mut RoughScanWorkerScratch,
-    ) -> Result<((usize, usize), f64), CvError> {
-        let out_w = mw - tpl.width + 1;
-        let out_h = mh - tpl.height + 1;
-        let fw = next_smooth_size(mw);
-        let fh = next_smooth_size(mh);
-        let fft_len = fw * fh;
-        let plan = scratch.plan_for(fw, fh)?;
-
-        if scratch.map_spec.len() != fft_len {
-            scratch.map_spec.resize(fft_len, Complex32::ZERO);
-            scratch.map_spec_b.resize(fft_len, Complex32::ZERO);
-            scratch.tpl_spec.resize(fft_len, Complex32::ZERO);
-            scratch.tpl_spec_b.resize(fft_len, Complex32::ZERO);
-        }
-        if scratch.num.len() != out_w * out_h {
-            scratch.num.resize(out_w * out_h, 0.0);
-            scratch.num_b.resize(out_w * out_h, 0.0);
-        }
-        if scratch.int_scratch.acc.len() != out_w * out_h {
-            scratch.int_scratch.acc.resize(out_w * out_h, 0.0);
-        }
-
-        let mut step = 0usize;
-        while step < tpl.unit_planes.len() {
-            if step + 1 < tpl.unit_planes.len() {
-                // 双通道共轭对称打包：将两张实数地图与模板分别装入复数实部/虚部，
-                // 以 3 次 FFT/IFFT 完成 2 个通道的互相关（减少 33% 复数 FFT 开销）。
-                let (ch_a, weight_a, ref unit_a) = tpl.unit_planes[step];
-                let (ch_b, weight_b, ref unit_b) = tpl.unit_planes[step + 1];
-                let plane_a = planes[ch_a];
-                let plane_b = planes[ch_b];
-
-                scratch.map_spec.fill(Complex32::ZERO);
-                for y in 0..mh {
-                    let ra = &plane_a[y * stride..y * stride + mw];
-                    let rb = &plane_b[y * stride..y * stride + mw];
-                    let dst_row = &mut scratch.map_spec[y * fw..y * fw + mw];
-                    for x in 0..mw {
-                        dst_row[x] = Complex32 {
-                            re: ra[x] as f32,
-                            im: rb[x] as f32,
-                        };
-                    }
-                }
-                plan.fft2d_inplace(&mut scratch.map_spec, &mut scratch.fft_scratch);
-
-                scratch.tpl_spec.fill(Complex32::ZERO);
-                for y in 0..tpl.height {
-                    let ta = &unit_a[y * tpl.width..(y + 1) * tpl.width];
-                    let tb = &unit_b[y * tpl.width..(y + 1) * tpl.width];
-                    let dst_row = &mut scratch.tpl_spec[y * fw..y * fw + tpl.width];
-                    for x in 0..tpl.width {
-                        dst_row[x] = Complex32 {
-                            re: ta[x],
-                            im: tb[x],
-                        };
-                    }
-                }
-                plan.fft2d_inplace(&mut scratch.tpl_spec, &mut scratch.fft_scratch);
-
-                for y in 0..fh {
-                    let y_conj = if y == 0 { 0 } else { fh - y };
-                    let row = y * fw;
-                    let row_c = y_conj * fw;
-                    for x in 0..fw {
-                        let x_conj = if x == 0 { 0 } else { fw - x };
-                        let i = row + x;
-                        let j = row_c + x_conj;
-                        let zm = scratch.map_spec[i];
-                        let zmc = scratch.map_spec[j];
-                        let ma = Complex32 {
-                            re: 0.5 * (zm.re + zmc.re),
-                            im: 0.5 * (zm.im - zmc.im),
-                        };
-                        let mb = Complex32 {
-                            re: 0.5 * (zm.im + zmc.im),
-                            im: -0.5 * (zm.re - zmc.re),
-                        };
-                        let zt = scratch.tpl_spec[i];
-                        let ztc = scratch.tpl_spec[j];
-                        let ta = Complex32 {
-                            re: 0.5 * (zt.re + ztc.re),
-                            im: 0.5 * (zt.im - ztc.im),
-                        };
-                        let tb = Complex32 {
-                            re: 0.5 * (zt.im + ztc.im),
-                            im: -0.5 * (zt.re - ztc.re),
-                        };
-                        let ca = ma.mul_conj(ta);
-                        let cb = mb.mul_conj(tb);
-                        scratch.map_spec_b[i] = Complex32 {
-                            re: ca.re - cb.im,
-                            im: ca.im + cb.re,
-                        };
-                    }
-                }
-                plan.ifft2d_inplace(&mut scratch.map_spec_b, &mut scratch.fft_scratch);
-
-                for y in 0..out_h {
-                    let src_row = &scratch.map_spec_b[y * fw..y * fw + out_w];
-                    let da = &mut scratch.num[y * out_w..(y + 1) * out_w];
-                    let db = &mut scratch.num_b[y * out_w..(y + 1) * out_w];
-                    for x in 0..out_w {
-                        da[x] = src_row[x].re;
-                        db[x] = src_row[x].im;
-                    }
-                }
-
-                compute_integral_u8_into(
-                    plane_a,
-                    mw,
-                    mh,
-                    stride,
-                    &mut scratch.int_scratch.sum_u32,
-                    &mut scratch.int_scratch.sq_f64,
-                )?;
-                box_zncc_accumulate_from_integrals(
-                    &mut scratch.int_scratch.acc,
-                    &scratch.num,
-                    &scratch.int_scratch.sum_u32,
-                    &scratch.int_scratch.sq_f64,
-                    mw + 1,
-                    out_w,
-                    out_h,
-                    tpl.width,
-                    tpl.height,
-                    tpl.inv_n,
-                    tpl.var_floor_ch,
-                    weight_a,
-                    step == 0,
-                );
-
-                compute_integral_u8_into(
-                    plane_b,
-                    mw,
-                    mh,
-                    stride,
-                    &mut scratch.int_scratch.sum_u32,
-                    &mut scratch.int_scratch.sq_f64,
-                )?;
-                box_zncc_accumulate_from_integrals(
-                    &mut scratch.int_scratch.acc,
-                    &scratch.num_b,
-                    &scratch.int_scratch.sum_u32,
-                    &scratch.int_scratch.sq_f64,
-                    mw + 1,
-                    out_w,
-                    out_h,
-                    tpl.width,
-                    tpl.height,
-                    tpl.inv_n,
-                    tpl.var_floor_ch,
-                    weight_b,
-                    false,
-                );
-
-                step += 2;
-            } else {
-                let (ch_idx, weight, ref unit_dense) = tpl.unit_planes[step];
-                let plane = planes[ch_idx];
-                compute_integral_u8_into(
-                    plane,
-                    mw,
-                    mh,
-                    stride,
-                    &mut scratch.int_scratch.sum_u32,
-                    &mut scratch.int_scratch.sq_f64,
-                )?;
-
-                scratch.map_spec.fill(Complex32::ZERO);
-                for y in 0..mh {
-                    let src_row = &plane[y * stride..y * stride + mw];
-                    let dst_row = &mut scratch.map_spec[y * fw..y * fw + mw];
-                    for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
-                        d.re = s as f32;
-                    }
-                }
-                plan.fft2d_inplace(&mut scratch.map_spec, &mut scratch.fft_scratch);
-
-                scratch.tpl_spec.fill(Complex32::ZERO);
-                for y in 0..tpl.height {
-                    let src_row = &unit_dense[y * tpl.width..(y + 1) * tpl.width];
-                    let dst_row = &mut scratch.tpl_spec[y * fw..y * fw + tpl.width];
-                    for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
-                        d.re = s;
-                    }
-                }
-                plan.fft2d_inplace(&mut scratch.tpl_spec, &mut scratch.fft_scratch);
-
-                for i in 0..fft_len {
-                    scratch.map_spec[i] = scratch.map_spec[i].mul_conj(scratch.tpl_spec[i]);
-                }
-                plan.ifft2d_inplace(&mut scratch.map_spec, &mut scratch.fft_scratch);
-
-                for y in 0..out_h {
-                    let src_row = &scratch.map_spec[y * fw..y * fw + out_w];
-                    let dst_row = &mut scratch.num[y * out_w..(y + 1) * out_w];
-                    for (d, s) in dst_row.iter_mut().zip(src_row.iter()) {
-                        *d = s.re;
-                    }
-                }
-
-                box_zncc_accumulate_from_integrals(
-                    &mut scratch.int_scratch.acc,
-                    &scratch.num,
-                    &scratch.int_scratch.sum_u32,
-                    &scratch.int_scratch.sq_f64,
-                    mw + 1,
-                    out_w,
-                    out_h,
-                    tpl.width,
-                    tpl.height,
-                    tpl.inv_n,
-                    tpl.var_floor_ch,
-                    weight,
-                    step == 0,
-                );
-                step += 1;
-            }
-        }
-
-        let mut best_val = f32::NEG_INFINITY;
-        let mut best_x = 0usize;
-        let mut best_y = 0usize;
-        for y in 0..out_h {
-            let row = &scratch.int_scratch.acc[y * out_w..(y + 1) * out_w];
-            for (x, &v) in row.iter().enumerate() {
-                if v.is_finite() && v > best_val {
-                    best_val = v;
-                    best_x = x;
-                    best_y = y;
-                }
-            }
-        }
-        if !best_val.is_finite() {
-            return Err(CvError::MatchFailed("纯 Rust 粗匹配积分 ZNCC 得分无效".into()));
-        }
-        Ok(((best_x, best_y), (best_val as f64).clamp(-1.0, 1.0)))
+        self.rough_match_local(rough_cv_tpl, prev_world)
     }
 
     /// 纯 Rust 可分离双线性 Brovey 全色锐化（零 OpenCV `warp_affine`、零 `Mat` 堆分配）。
@@ -1336,13 +1381,13 @@ impl TemplateMapLayer {
     ) -> Result<Option<ExactPoseResult>, CvError> {
         let (ex, ey) = self.world_to_map(rough_world.0, rough_world.1, EXACT_ZOOM);
         let desired = Self::search_rect(ex, ey, search_radius, EXACT_SIZE);
-        let bounds = Rect::new(0, 0, self.sparse_fine.width, self.sparse_fine.height);
+        let sparse = self.sparse_fine_ref()?;
+        let bounds = Rect::new(0, 0, sparse.width, sparse.height);
         let roi = desired & bounds;
         if roi.width < EXACT_SIZE || roi.height < EXACT_SIZE {
             return Ok(None);
         }
-        self.sparse_fine
-            .extract_roi_into(layer_idx, roi, roi_buf, cache)?;
+        sparse.extract_roi_into(layer_idx, roi, roi_buf, cache)?;
 
         let roi_w = roi.width as usize;
         let roi_h = roi.height as usize;
@@ -1529,13 +1574,13 @@ impl TemplateMapLayer {
             desired_roi_size,
             desired_roi_size,
         );
-        let bounds = Rect::new(0, 0, self.sparse_fine.width, self.sparse_fine.height);
+        let sparse = self.sparse_fine_ref()?;
+        let bounds = Rect::new(0, 0, sparse.width, sparse.height);
         let roi = desired & bounds;
         if roi.width < 140 || roi.height < 140 {
             return Ok(None);
         }
-        self.sparse_fine
-            .extract_roi_into(layer_idx, roi, roi_buf, cache)?;
+        sparse.extract_roi_into(layer_idx, roi, roi_buf, cache)?;
         let roi_w = roi.width as usize;
         let roi_h = roi.height as usize;
         let fine_slice = &roi_buf.data_bytes()?[..roi_w * roi_h];
@@ -1617,13 +1662,13 @@ impl TemplateMapLayer {
             desired_roi_size,
             desired_roi_size,
         );
-        let bounds = Rect::new(0, 0, self.sparse_fine.width, self.sparse_fine.height);
+        let sparse = self.sparse_fine_ref()?;
+        let bounds = Rect::new(0, 0, sparse.width, sparse.height);
         let roi = desired & bounds;
         if roi.width < 160 || roi.height < 160 {
             return Ok(None);
         }
-        self.sparse_fine
-            .extract_roi_into(layer_idx, roi, roi_buf, cache)?;
+        sparse.extract_roi_into(layer_idx, roi, roi_buf, cache)?;
         let roi_w = roi.width as usize;
         let roi_h = roi.height as usize;
         let fine_slice = &roi_buf.data_bytes()?[..roi_w * roi_h];
@@ -1727,18 +1772,168 @@ pub struct MiniMapMatchOutput {
     pub used_camera_prior: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LayerLoadScope {
     /// Loads surface, terrain-patch, and city layers (including `template_match_studio_mapback` / `cities`), skipping underground `layer_map*` / `*layers*`.
     SurfaceOnly,
     /// Loads every layer JSON in the directory (including underground `layer_map*` and `template_match_studio_layers*`).
+    #[default]
     AllLayers,
+}
+
+/// 地图定位性能/内存预设档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MapPerfPreset {
+    /// 低内存档：仅地表图层、紧凑 LRU、禁用 Tier0 FFT 频谱缓存与自动 SIFT 回退。
+    LowMemory,
+    /// 均衡档（默认）：全图层、包住 8 张 `MapBack_*` `0.2x` 的 LRU 预算、禁用 Tier0 FFT 频谱缓存。
+    #[default]
+    Balanced,
+    /// 高速档：全图层、宽裕 LRU、仅对 Tier0 `MapBack_*` `0.1x` 启用 FFT 频谱缓存。
+    HighSpeed,
+}
+
+/// 地图定位运行参数配置（`bgi-cv` 纯机制参数，不含环境变量读取或应用层持久化）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MapLocConfig {
+    /// 地图图层加载范围（地表 / 全图层）。
+    pub load_scope: LayerLoadScope,
+    /// 惰性 `0.5x` 稀疏灰度瓦片地图 LRU 内存预算（字节）。
+    pub sparse_fine_budget_bytes: usize,
+    /// 惰性 `0.2x` 粗匹配器 LRU 内存预算（字节）。
+    pub coarse_budget_bytes: usize,
+    /// 惰性 `MapBack_*` FAST-9 + rBRIEF 救援索引最大缓存层数。
+    pub rescue_max_layers: usize,
+    /// 是否仅为 Tier0 `MapBack_*` `0.1x` 图层构建并复用 `CachedMapZncc` 频谱与积分图缓存。
+    pub tier0_fft_cache: bool,
+    /// Tier0 `0.2x` 兜底扫描最大层数（`0` 表示扫描全部 Tier0 层）。
+    pub tier0_fallback_top_k: usize,
+    /// 全局扫描最大并发工作线程数（含调用线程）。
+    pub max_scan_workers: usize,
+    /// 是否允许上层在模板连续未命中时自动加载/回退到 SIFT 大模型。
+    pub allow_sift_fallback: bool,
+    /// 空闲卸载阈值（秒）；`0` 表示常驻不卸载（由上层 `bgi-app` 消费）。
+    pub idle_ttl_secs: u64,
+}
+
+impl Default for MapLocConfig {
+    fn default() -> Self {
+        Self::from_preset(MapPerfPreset::Balanced)
+    }
+}
+
+impl MapLocConfig {
+    /// 按预设档位生成对应配置。
+    pub fn from_preset(preset: MapPerfPreset) -> Self {
+        match preset {
+            MapPerfPreset::LowMemory => Self {
+                load_scope: LayerLoadScope::SurfaceOnly,
+                sparse_fine_budget_bytes: 12 * 1024 * 1024,
+                coarse_budget_bytes: 8 * 1024 * 1024,
+                rescue_max_layers: 2,
+                tier0_fft_cache: false,
+                tier0_fallback_top_k: 1,
+                max_scan_workers: 2,
+                allow_sift_fallback: false,
+                idle_ttl_secs: 60,
+            },
+            MapPerfPreset::Balanced => Self {
+                load_scope: LayerLoadScope::AllLayers,
+                sparse_fine_budget_bytes: 48 * 1024 * 1024,
+                coarse_budget_bytes: 32 * 1024 * 1024,
+                rescue_max_layers: 8,
+                tier0_fft_cache: false,
+                tier0_fallback_top_k: 2,
+                max_scan_workers: 4,
+                allow_sift_fallback: true,
+                idle_ttl_secs: 120,
+            },
+            MapPerfPreset::HighSpeed => Self {
+                load_scope: LayerLoadScope::AllLayers,
+                sparse_fine_budget_bytes: 96 * 1024 * 1024,
+                coarse_budget_bytes: 64 * 1024 * 1024,
+                rescue_max_layers: 8,
+                tier0_fft_cache: true,
+                tier0_fallback_top_k: 0,
+                max_scan_workers: std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(5)
+                    .max(1),
+                allow_sift_fallback: true,
+                idle_ttl_secs: 0,
+            },
+        }
+    }
+}
+
+/// [`TeyvatMiniMapLocalizer`] 各内存分项统计（互不重叠，单位字节）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapMemoryStats {
+    /// 常驻 `0.1x` 金字塔 `u8` 平面字节数。
+    pub pyramid_bytes: usize,
+    /// 已加载 `0.2x` 粗匹配器与小图层 `u8` 平面字节数。
+    pub coarse_bytes: usize,
+    /// 已加载 `0.5x` 稀疏 LZ4 灰度瓦片压缩字节数。
+    pub sparse_fine_bytes: usize,
+    /// 已构建 `MapBack_*` FAST-9 + rBRIEF 救援索引估算字节数。
+    pub rescue_bytes: usize,
+    /// `TileCache` 已解压 `256×256` 灰度瓦片字节数。
+    pub tile_cache_bytes: usize,
+    /// Tier0 `0.1x` `CachedMapZncc` 频谱与积分图缓存字节数。
+    pub tier0_fft_cache_bytes: usize,
+}
+
+impl MapMemoryStats {
+    /// 返回全部互不重叠分项之和。
+    pub fn total_bytes(&self) -> usize {
+        self.pyramid_bytes
+            .saturating_add(self.coarse_bytes)
+            .saturating_add(self.sparse_fine_bytes)
+            .saturating_add(self.rescue_bytes)
+            .saturating_add(self.tile_cache_bytes)
+            .saturating_add(self.tier0_fft_cache_bytes)
+    }
+}
+
+/// 懒加载累计统计（用于区分冷懒加载帧与稳态扫描帧）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LazyLoadStats {
+    /// 累计触发的 `sparse_fine` 懒加载次数。
+    pub sparse_fine_loads: u64,
+    /// 累计触发的 `coarse_matcher` 懒加载次数。
+    pub coarse_loads: u64,
+    /// 累计触发的 `fast_rescue_index` 懒构建层数。
+    pub rescue_loads: u64,
+    /// 从已缓存 `sparse_fine` 复用（跳过 1.0x WebP 解码）的救援索引层数。
+    pub rescue_reused_sparse: u64,
+    /// 累计 `sparse_fine` 懒加载墙钟耗时（毫秒）。
+    pub sparse_fine_ms: f64,
+    /// 累计 `coarse_matcher` 懒加载墙钟耗时（毫秒）。
+    pub coarse_ms: f64,
+    /// 累计 `fast_rescue_index` 批量懒构建墙钟耗时（毫秒）。
+    pub rescue_ms: f64,
+}
+
+impl LazyLoadStats {
+    /// 返回全部懒加载总次数。
+    pub fn total_loads(&self) -> u64 {
+        self.sparse_fine_loads
+            .saturating_add(self.coarse_loads)
+            .saturating_add(self.rescue_loads)
+    }
+
+    /// 返回全部懒加载累计墙钟耗时（毫秒）。
+    pub fn total_ms(&self) -> f64 {
+        self.sparse_fine_ms + self.coarse_ms + self.rescue_ms
+    }
 }
 
 /// Template-match Teyvat minimap localizer backed by `0.5x` sparse LZ4 tiles.
 pub struct TeyvatMiniMapLocalizer {
     map_dir: PathBuf,
-    load_scope: LayerLoadScope,
+    config: MapLocConfig,
     preprocessor: MiniMapPreprocessor,
     layers: Vec<TemplateMapLayer>,
     /// 1024×1024 世界坐标空间均匀网格，用于局部追踪时 O(1) 查询重叠图层。
@@ -1750,6 +1945,12 @@ pub struct TeyvatMiniMapLocalizer {
     pending_layer_idx: Option<usize>,
     /// 16 瓦片 LRU 解压缓存。
     tile_cache: TileCache,
+    /// 惰性 `0.5x` 稀疏灰度图层 LRU 队列（队头最久未用，队尾最新）。
+    sparse_lru: VecDeque<usize>,
+    /// 惰性 `0.2x` 粗匹配器 LRU 队列（仅包含可淘汰的大图层）。
+    coarse_lru: VecDeque<usize>,
+    /// 惰性 `MapBack_*` 救援索引 LRU 队列。
+    rescue_lru: VecDeque<usize>,
     /// 精匹配复用的 ≤ 150×150 ROI 缓冲区。
     exact_roi_buf: Mat,
     /// 局部/全局旋转缩放救援复用的 `0.5x` ROI 缓冲区。
@@ -1758,6 +1959,10 @@ pub struct TeyvatMiniMapLocalizer {
     exact_scratch: ExactMatchScratch,
     /// 纯 Rust 粗匹配（单帧追踪/局部扫描）复用的零分配工作区。
     rough_scratch: RoughScanWorkerScratch,
+    /// 全局扫描复用的轻量级持久化线程池（按需惰性启动，`Drop` 自动回收）。
+    scan_pool: ScanWorkerPool,
+    /// 并行扫描各工作线程复用的零分配工作区（索引与 `worker_id` 一一对应）。
+    scan_scratches: Vec<Mutex<RoughScanWorkerScratch>>,
     /// 复用的 `130×130` / `52×52` / `26×26` 模板缩放缓冲（消除每帧 OpenCV `Mat` 堆分配）。
     exact_130_bgr_buf: Mat,
     exact_130_mk_avg_buf: Mat,
@@ -1768,22 +1973,33 @@ pub struct TeyvatMiniMapLocalizer {
     pyr_26_bgr_buf: Mat,
     pyr_26_mk_avg_buf: Mat,
     pyr_26_mk_buf: Mat,
-    /// 预热共享的 Tier 0/1/2 2D FFT 规划表 `(fw, fh) -> Arc<FftPlan2D>`。
-    fft_plan_cache: HashMap<(usize, usize), Arc<FftPlan2D>>,
-    /// 并行粗扫描复用的工作区池（保留已预热的 FFT 规划与对齐缓冲区，跨查询零分配）。
-    worker_scratches: Vec<RoughScanWorkerScratch>,
+
     /// `BinaryFeatureIndex` 检索复用缓冲区。
     rescue_kps_scratch: BinaryMatchScratch,
+    /// 懒加载累计统计（冷加载与稳态分桶诊断）。
+    lazy_stats: LazyLoadStats,
 }
 
 impl TeyvatMiniMapLocalizer {
+    /// 使用默认 `Balanced` 预设创建定位器，并按给定 `load_scope` 覆盖图层加载范围。
     pub fn new(
         map_dir: impl AsRef<Path>,
         load_scope: LayerLoadScope,
     ) -> Result<Self, CvError> {
+        let mut config = MapLocConfig::default();
+        config.load_scope = load_scope;
+        Self::with_config(map_dir, config)
+    }
+
+    /// 使用显式 [`MapLocConfig`] 创建定位器。
+    pub fn with_config(
+        map_dir: impl AsRef<Path>,
+        config: MapLocConfig,
+    ) -> Result<Self, CvError> {
+        let max_workers = config.max_scan_workers.max(1);
         Ok(Self {
             map_dir: map_dir.as_ref().to_path_buf(),
-            load_scope,
+            config,
             preprocessor: MiniMapPreprocessor::new()?,
             layers: Vec::new(),
             spatial_grid: HashMap::new(),
@@ -1791,10 +2007,15 @@ impl TeyvatMiniMapLocalizer {
             prev_layer_idx: None,
             pending_layer_idx: None,
             tile_cache: TileCache::default(),
+            sparse_lru: VecDeque::new(),
+            coarse_lru: VecDeque::new(),
+            rescue_lru: VecDeque::new(),
             exact_roi_buf: Mat::default(),
             rescue_roi_buf: Mat::default(),
             exact_scratch: ExactMatchScratch::default(),
             rough_scratch: RoughScanWorkerScratch::default(),
+            scan_pool: ScanWorkerPool::new(max_workers),
+            scan_scratches: Vec::new(),
             exact_130_bgr_buf: Mat::default(),
             exact_130_mk_avg_buf: Mat::default(),
             exact_130_mk_buf: Mat::default(),
@@ -1804,10 +2025,156 @@ impl TeyvatMiniMapLocalizer {
             pyr_26_bgr_buf: Mat::default(),
             pyr_26_mk_avg_buf: Mat::default(),
             pyr_26_mk_buf: Mat::default(),
-            fft_plan_cache: HashMap::new(),
-            worker_scratches: Vec::new(),
+
             rescue_kps_scratch: BinaryMatchScratch::default(),
+            lazy_stats: LazyLoadStats::default(),
         })
+    }
+
+    /// 返回累计懒加载统计（用于区分冷懒加载帧与稳态扫描帧）。
+    pub fn lazy_load_stats(&self) -> LazyLoadStats {
+        self.lazy_stats
+    }
+
+    /// 重置累计懒加载统计。
+    pub fn reset_lazy_load_stats(&mut self) {
+        self.lazy_stats = LazyLoadStats::default();
+    }
+
+    /// 返回当前生效的 [`MapLocConfig`]。
+    pub fn config(&self) -> &MapLocConfig {
+        &self.config
+    }
+
+    /// 动态更新定位器配置：即时同步线程池上限、Tier0 FFT 缓存启停及各项 LRU 预算。
+    pub fn set_config(&mut self, config: MapLocConfig) {
+        self.config = config;
+        self.scan_pool
+            .set_max_workers(self.config.max_scan_workers.max(1));
+        if !self.config.tier0_fft_cache {
+            for layer in &mut self.layers {
+                layer.cached_pyr_zncc = None;
+            }
+        } else if !self.layers.is_empty() {
+            self.ensure_tier0_fft_cache();
+        }
+        self.trim_sparse_lru(None);
+        self.trim_coarse_lru(None);
+        self.trim_rescue_lru(None);
+    }
+
+    /// 为尚未缓存的 Tier0 `MapBack_*` `0.1x` 图层构建 [`CachedMapZncc`]。
+    fn ensure_tier0_fft_cache(&mut self) {
+        if !self.config.tier0_fft_cache {
+            return;
+        }
+        let tier0 = self.tier_layers[0].clone();
+        for idx in tier0 {
+            let layer = &mut self.layers[idx];
+            if layer.cached_pyr_zncc.is_none()
+                && let Some(pm) = layer.pyramid_matcher.as_ref()
+            {
+                layer.cached_pyr_zncc = build_tier0_cached_zncc(pm);
+            }
+        }
+    }
+
+    /// 按当前预算裁剪 `sparse_lru`；`keep_idx` 为 `Some` 时至少保留当前查询图层。
+    fn trim_sparse_lru(&mut self, keep_idx: Option<usize>) {
+        let budget = self.config.sparse_fine_budget_bytes;
+        let min_len = usize::from(keep_idx.is_some());
+        let mut total_bytes = self.sparse_arena_bytes();
+        while total_bytes > budget && self.sparse_lru.len() > min_len {
+            let Some(evict) = self.sparse_lru.pop_front() else {
+                break;
+            };
+            if keep_idx == Some(evict) {
+                self.sparse_lru.push_back(evict);
+                continue;
+            }
+            if let Some(removed) = self.layers[evict].sparse_fine.take() {
+                total_bytes = total_bytes.saturating_sub(removed.compressed_bytes());
+            }
+        }
+    }
+
+    /// 按当前预算裁剪 `coarse_lru`；`keep_idx` 为 `Some` 时至少保留当前查询图层。
+    fn trim_coarse_lru(&mut self, keep_idx: Option<usize>) {
+        let budget = self.config.coarse_budget_bytes;
+        let min_len = usize::from(keep_idx.is_some());
+        let mut total_bytes: usize = self
+            .coarse_lru
+            .iter()
+            .filter_map(|&idx| self.layers[idx].coarse_matcher.as_ref())
+            .map(|m| {
+                (m.width().max(0) as usize)
+                    * (m.height().max(0) as usize)
+                    * m.source.len()
+            })
+            .sum();
+        while total_bytes > budget && self.coarse_lru.len() > min_len {
+            let Some(evict) = self.coarse_lru.pop_front() else {
+                break;
+            };
+            if keep_idx == Some(evict) {
+                self.coarse_lru.push_back(evict);
+                continue;
+            }
+            if let Some(removed) = self.layers[evict].coarse_matcher.take() {
+                let b = (removed.width().max(0) as usize)
+                    * (removed.height().max(0) as usize)
+                    * removed.source.len();
+                total_bytes = total_bytes.saturating_sub(b);
+            }
+        }
+    }
+
+    /// 按当前层数上限裁剪 `rescue_lru`；`keep_idx` 为 `Some` 时跳过刚构建的图层。
+    fn trim_rescue_lru(&mut self, keep_idx: Option<usize>) {
+        let max_layers = self.config.rescue_max_layers;
+        while self.rescue_lru.len() > max_layers {
+            let Some(evict) = self.rescue_lru.pop_front() else {
+                break;
+            };
+            if keep_idx == Some(evict) {
+                self.rescue_lru.push_back(evict);
+                break;
+            }
+            self.layers[evict].fast_rescue_index = None;
+            self.layers[evict].fast_rescue_attempted = false;
+        }
+    }
+
+    /// 返回互不重叠的分项内存统计。
+    pub fn memory_stats(&self) -> MapMemoryStats {
+        let mut stats = MapMemoryStats::default();
+        for layer in &self.layers {
+            if let Some(pm) = layer.pyramid_matcher.as_ref() {
+                stats.pyramid_bytes += (pm.width().max(0) as usize)
+                    * (pm.height().max(0) as usize)
+                    * pm.source.len();
+            }
+            if let Some(cm) = layer.coarse_matcher.as_ref() {
+                stats.coarse_bytes += (cm.width().max(0) as usize)
+                    * (cm.height().max(0) as usize)
+                    * cm.source.len();
+            }
+            if let Some(planes) = layer.small_coarse_planes.as_ref() {
+                stats.coarse_bytes += planes.iter().map(|p| p.len()).sum::<usize>();
+            }
+            if let Some(sf) = layer.sparse_fine.as_ref() {
+                stats.sparse_fine_bytes += sf.compressed_bytes();
+            }
+            if let Some(idx) = layer.fast_rescue_index.as_ref() {
+                stats.rescue_bytes += estimate_binary_feature_index_bytes(idx);
+            }
+            if let Some(cached) = layer.cached_pyr_zncc.as_ref() {
+                stats.tier0_fft_cache_bytes += cached.memory_bytes();
+            }
+        }
+        let tile_px = crate::sparse_tile::TILE_SIZE.max(0) as usize;
+        stats.tile_cache_bytes = self.tile_cache.len() * tile_px * tile_px;
+        stats
     }
 
     /// 外层运动学滤波接受本帧观测后显式提交图层索引。
@@ -1830,18 +2197,21 @@ impl TeyvatMiniMapLocalizer {
     pub fn sparse_arena_bytes(&self) -> usize {
         self.layers
             .iter()
-            .map(|l| l.sparse_fine.compressed_bytes())
+            .filter_map(|l| l.sparse_fine.as_ref())
+            .map(|s| s.compressed_bytes())
             .sum()
     }
 
-    /// 返回全部已加载图层粗匹配彩色图（`0.2x` 与主地表 `0.1x` 金字塔）的常驻字节数。
+    /// 返回全部已驻留图层粗匹配彩色图（`0.2x` 已加载层与常驻 `0.1x` 金字塔）的常驻字节数。
     pub fn coarse_bytes(&self) -> usize {
         self.layers
             .iter()
             .map(|l| {
-                let c_bytes = (l.coarse_matcher.width().max(0) as usize)
-                    * (l.coarse_matcher.height().max(0) as usize)
-                    * l.coarse_matcher.source.len();
+                let c_bytes = l.coarse_matcher.as_ref().map_or(0, |cm| {
+                    (cm.width().max(0) as usize)
+                        * (cm.height().max(0) as usize)
+                        * cm.source.len()
+                });
                 let p_bytes = l.pyramid_matcher.as_ref().map_or(0, |pm| {
                     (pm.width().max(0) as usize)
                         * (pm.height().max(0) as usize)
@@ -1852,18 +2222,355 @@ impl TeyvatMiniMapLocalizer {
             .sum()
     }
 
-    /// 返回全部预计算 FFT 频谱与积分图（`0.1x` 金字塔缓存）的常驻字节数。
+    /// 按需加载并 LRU 缓存指定图层的 `0.5x` 稀疏灰度瓦片地图。
+    fn ensure_sparse_fine_loaded(&mut self, layer_idx: usize) -> Result<(), CvError> {
+        if self.layers[layer_idx].sparse_fine.is_some() {
+            touch_lru(&mut self.sparse_lru, layer_idx);
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let gray_path = self.layers[layer_idx].gray_path.clone();
+        let gray_mat = imread(&*gray_path.to_string_lossy(), IMREAD_GRAYSCALE)?;
+        if gray_mat.empty() {
+            return Err(CvError::InvalidImage(format!(
+                "无法按需加载灰度底图: {}",
+                gray_path.display()
+            )));
+        }
+        let gray_size = (gray_mat.cols(), gray_mat.rows());
+        let half_w = (gray_size.0 / 2).max(1);
+        let half_h = (gray_size.1 / 2).max(1);
+        let mut half_gray = Mat::default();
+        imgproc::resize(
+            &gray_mat,
+            &mut half_gray,
+            Size::new(half_w, half_h),
+            0.0,
+            0.0,
+            INTER_AREA,
+        )?;
+        drop(gray_mat);
+        let sparse = SparseTileGrayMap::from_gray_mat(&half_gray, 0)?;
+        self.layers[layer_idx].gray_size = gray_size;
+        self.layers[layer_idx].sparse_fine = Some(sparse);
+        touch_lru(&mut self.sparse_lru, layer_idx);
+        self.trim_sparse_lru(Some(layer_idx));
+        self.lazy_stats.sparse_fine_loads += 1;
+        self.lazy_stats.sparse_fine_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(())
+    }
+
+    /// 按需加载并 LRU 缓存指定图层的 `0.2x` `coarse_matcher`（无 `0.1x` 金字塔的小图层常驻不淘汰）。
+    fn ensure_coarse_loaded(&mut self, layer_idx: usize) -> Result<(), CvError> {
+        if self.layers[layer_idx].coarse_matcher.is_some() {
+            if self.layers[layer_idx].pyramid_matcher.is_some() {
+                touch_lru(&mut self.coarse_lru, layer_idx);
+            }
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let color_path = self.layers[layer_idx].color_path.clone();
+        let color_mat = imread(&*color_path.to_string_lossy(), IMREAD_COLOR)?;
+        if color_mat.empty() {
+            return Err(CvError::InvalidImage(format!(
+                "无法按需加载彩色底图: {}",
+                color_path.display()
+            )));
+        }
+        let (cm, small_planes) = build_coarse_matcher_from_mat(&color_mat)?;
+        self.layers[layer_idx].coarse_matcher = Some(cm);
+        if small_planes.is_some() {
+            self.layers[layer_idx].small_coarse_planes = small_planes;
+        }
+        if self.layers[layer_idx].pyramid_matcher.is_some() {
+            touch_lru(&mut self.coarse_lru, layer_idx);
+            self.trim_coarse_lru(Some(layer_idx));
+        }
+        self.lazy_stats.coarse_loads += 1;
+        self.lazy_stats.coarse_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(())
+    }
+
+    /// 并行批量构建缺失的 `MapBack_*` FAST-9 + rBRIEF 救援索引：
+    /// 1. 复用已驻留的 `sparse_fine`（LZ4 解压约 10ms，彻底跳过 1.0x WebP 解码）；
+    /// 2. 未命中 `sparse_fine` 时单次解码 `1.0x` 灰度图，在预算充足时同 pass 顺带构建 `sparse_fine`；
+    /// 3. 通过持久化 `ScanWorkerPool` 按 LPT（面积降序）并发构建，消除单线程 3.6–4.8s 尖峰；
+    /// 4. 严格尊重 `rescue_max_layers` 常驻上限：超出上限但在本批次内构建的索引通过返回值供当帧临时匹配，
+    ///    保证低内存档位也保持 100% 救援召回率且不留多余常驻内存。
+    fn ensure_fast_rescue_batch_loaded(
+        &mut self,
+        indices: &[usize],
+    ) -> HashMap<usize, BinaryFeatureIndex> {
+        let mut transient = HashMap::new();
+        let max_layers = self.config.rescue_max_layers;
+        if max_layers == 0 || indices.is_empty() {
+            return transient;
+        }
+        let mut pending: Vec<usize> = Vec::new();
+        for &idx in indices {
+            let layer = &self.layers[idx];
+            if !layer.layer_id.starts_with("MapBack_") {
+                continue;
+            }
+            if layer.fast_rescue_index.is_some() {
+                touch_lru(&mut self.rescue_lru, idx);
+                continue;
+            }
+            if layer.fast_rescue_attempted {
+                continue;
+            }
+            pending.push(idx);
+        }
+        if pending.is_empty() {
+            return transient;
+        }
+        // LPT：按粗图面积降序派发，避免最大分片落入并行长尾。
+        pending.sort_by_key(|&idx| {
+            let l = &self.layers[idx];
+            std::cmp::Reverse((l.coarse_size.0 as u64) * (l.coarse_size.1 as u64))
+        });
+        for &idx in &pending {
+            self.layers[idx].fast_rescue_attempted = true;
+        }
+
+        let t0 = Instant::now();
+        let also_build_sparse = self.config.sparse_fine_budget_bytes >= 16 * 1024 * 1024;
+        let cpu_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let workers = cpu_count
+            .clamp(1, self.config.max_scan_workers.max(1))
+            .min(pending.len());
+
+        struct RescueBuildItem {
+            idx: usize,
+            index: Option<BinaryFeatureIndex>,
+            sparse: Option<(SparseTileGrayMap, (i32, i32))>,
+            reused_sparse: bool,
+        }
+
+        let build_one = |layers: &[TemplateMapLayer],
+                         idx: usize,
+                         half_buf: &mut Mat,
+                         tile_cache: &mut TileCache|
+         -> RescueBuildItem {
+            let layer = &layers[idx];
+            // 优先从已缓存的 0.5x sparse_fine 无损解压，彻底跳过 1.0x WebP 解码。
+            let (hw_i, hh_i, sparse_out, reused_sparse) =
+                if let Some(sf) = layer.sparse_fine.as_ref() {
+                    let roi = Rect::new(0, 0, sf.width, sf.height);
+                    if sf.extract_roi_into(idx, roi, half_buf, tile_cache).is_ok() {
+                        (sf.width, sf.height, None, true)
+                    } else {
+                        return RescueBuildItem {
+                            idx,
+                            index: None,
+                            sparse: None,
+                            reused_sparse: false,
+                        };
+                    }
+                } else {
+                    let Ok(gray_mat) = imread(&*layer.gray_path.to_string_lossy(), IMREAD_GRAYSCALE)
+                    else {
+                        return RescueBuildItem {
+                            idx,
+                            index: None,
+                            sparse: None,
+                            reused_sparse: false,
+                        };
+                    };
+                    if gray_mat.empty() {
+                        return RescueBuildItem {
+                            idx,
+                            index: None,
+                            sparse: None,
+                            reused_sparse: false,
+                        };
+                    }
+                    let gray_size = (gray_mat.cols(), gray_mat.rows());
+                    let hw_i = (gray_size.0 / 2).max(1);
+                    let hh_i = (gray_size.1 / 2).max(1);
+                    if hw_i < 96 || hh_i < 96 {
+                        return RescueBuildItem {
+                            idx,
+                            index: None,
+                            sparse: None,
+                            reused_sparse: false,
+                        };
+                    }
+                    if imgproc::resize(
+                        &gray_mat,
+                        half_buf,
+                        Size::new(hw_i, hh_i),
+                        0.0,
+                        0.0,
+                        INTER_AREA,
+                    )
+                    .is_err()
+                    {
+                        return RescueBuildItem {
+                            idx,
+                            index: None,
+                            sparse: None,
+                            reused_sparse: false,
+                        };
+                    }
+                    drop(gray_mat);
+                    let built_sparse = if also_build_sparse {
+                        SparseTileGrayMap::from_gray_mat(half_buf, 0)
+                            .ok()
+                            .map(|sf| (sf, gray_size))
+                    } else {
+                        None
+                    };
+                    (hw_i, hh_i, built_sparse, false)
+                };
+
+            if hw_i < 96 || hh_i < 96 {
+                return RescueBuildItem {
+                    idx,
+                    index: None,
+                    sparse: sparse_out,
+                    reused_sparse,
+                };
+            }
+            let hw = hw_i as usize;
+            let hh = hh_i as usize;
+            let half_contig;
+            let half_ref = if half_buf.is_continuous() {
+                &*half_buf
+            } else {
+                match half_buf.try_clone() {
+                    Ok(c) => {
+                        half_contig = c;
+                        &half_contig
+                    }
+                    Err(_) => {
+                        return RescueBuildItem {
+                            idx,
+                            index: None,
+                            sparse: sparse_out,
+                            reused_sparse,
+                        };
+                    }
+                }
+            };
+            let built_index = if let Ok(bytes) = half_ref.data_bytes()
+                && bytes.len() >= hw * hh
+                && let Ok(kps) =
+                    extract_fast_features(&bytes[..hw * hh], hw, hh, hw, None, 10, 12_000)
+            {
+                let index = BinaryFeatureIndex::build(kps, hw, hh);
+                if index.is_empty() { None } else { Some(index) }
+            } else {
+                None
+            };
+            RescueBuildItem {
+                idx,
+                index: built_index,
+                sparse: sparse_out,
+                reused_sparse,
+            }
+        };
+
+        let mut results: Vec<RescueBuildItem> = Vec::with_capacity(pending.len());
+        if workers <= 1 {
+            let mut half_buf = Mat::default();
+            let mut local_cache = TileCache::new(1);
+            for &idx in &pending {
+                results.push(build_one(&self.layers, idx, &mut half_buf, &mut local_cache));
+            }
+        } else {
+            let _ocv_guard = OpenCvSingleThreadGuard::enter(workers);
+            let next = AtomicUsize::new(0);
+            let worker_outs: Vec<Mutex<Vec<RescueBuildItem>>> =
+                (0..workers).map(|_| Mutex::new(Vec::new())).collect();
+            let next_ref = &next;
+            let outs_ref = &worker_outs;
+            let pending_ref = &pending;
+            let layers_ref = &self.layers;
+            let len = pending.len();
+            self.scan_pool.execute(workers, |wid| {
+                let mut local_out = Vec::new();
+                let mut half_buf = Mat::default();
+                let mut local_cache = TileCache::new(1);
+                loop {
+                    let ti = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if ti >= len {
+                        break;
+                    }
+                    let idx = pending_ref[ti];
+                    local_out.push(build_one(layers_ref, idx, &mut half_buf, &mut local_cache));
+                }
+                if !local_out.is_empty() {
+                    let mut g = match outs_ref[wid].lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    *g = local_out;
+                }
+            });
+            for slot in worker_outs {
+                results.extend(slot.into_inner().unwrap_or_else(|e| e.into_inner()));
+            }
+        }
+
+        let pending_set: HashSet<usize> = pending.iter().copied().collect();
+        let mut reused_count = 0u64;
+        let mut built_count = 0u64;
+        let mut touched_sparse = false;
+        for item in results {
+            built_count += 1;
+            if item.reused_sparse {
+                reused_count += 1;
+            }
+            if let Some((sf, gray_size)) = item.sparse
+                && self.layers[item.idx].sparse_fine.is_none()
+            {
+                self.layers[item.idx].gray_size = gray_size;
+                self.layers[item.idx].sparse_fine = Some(sf);
+                touch_lru(&mut self.sparse_lru, item.idx);
+                touched_sparse = true;
+            }
+            if let Some(index) = item.index {
+                self.layers[item.idx].fast_rescue_index = Some(index);
+                touch_lru(&mut self.rescue_lru, item.idx);
+                while self.rescue_lru.len() > max_layers {
+                    let Some(evict) = self.rescue_lru.pop_front() else {
+                        break;
+                    };
+                    if evict == item.idx {
+                        self.rescue_lru.push_back(evict);
+                        break;
+                    }
+                    if let Some(removed) = self.layers[evict].fast_rescue_index.take() {
+                        self.layers[evict].fast_rescue_attempted = false;
+                        if pending_set.contains(&evict) {
+                            transient.insert(evict, removed);
+                        }
+                    }
+                }
+            }
+        }
+        if touched_sparse {
+            self.trim_sparse_lru(None);
+        }
+        self.lazy_stats.rescue_loads += built_count;
+        self.lazy_stats.rescue_reused_sparse += reused_count;
+        self.lazy_stats.rescue_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        transient
+    }
+
+    /// 返回动态缓存字节数（`coarse_bytes + rescue_bytes + tile_cache_bytes + tier0_fft_cache_bytes`）。
     ///
-    /// 该部分通常远大于粗匹配底图，是进程 RSS 的主要来源；测试与诊断应把它计入
-    /// 真实常驻内存，避免仅统计 `coarse_bytes` + `sparse_arena_bytes` 造成低估。
+    /// 若需区分各互不重叠分项（包括常驻 `0.1x` `pyramid_bytes` 与 `0.5x` `sparse_fine_bytes`），请使用 [`Self::memory_stats`]。
     pub fn cache_bytes(&self) -> usize {
-        self.layers
-            .iter()
-            .map(|l| {
-                l.cached_pyr_zncc.as_ref().map_or(0, |c| c.memory_bytes())
-                    + l.pyr_cached_zncc.as_ref().map_or(0, |c| c.memory_bytes())
-            })
-            .sum()
+        let stats = self.memory_stats();
+        stats
+            .coarse_bytes
+            .saturating_add(stats.rescue_bytes)
+            .saturating_add(stats.tile_cache_bytes)
+            .saturating_add(stats.tier0_fft_cache_bytes)
     }
 
     pub fn has_layer(&self, layer_id: &str) -> bool {
@@ -1906,6 +2613,8 @@ impl TeyvatMiniMapLocalizer {
         rough_world: (f32, f32),
         search_radius: i32,
     ) -> Result<Option<ScoredWorldPosition>, CvError> {
+        self.ensure_sparse_fine_loaded(layer_idx)?;
+        self.ensure_coarse_loaded(layer_idx)?;
         self.layers[layer_idx].exact_match(
             layer_idx,
             &mut self.tile_cache,
@@ -1977,7 +2686,7 @@ impl TeyvatMiniMapLocalizer {
                         .is_some_and(|e| e.eq_ignore_ascii_case("json"))
                     && p.file_name()
                         .and_then(|n| n.to_str())
-                        .is_some_and(|n| Self::should_load_manifest(n, self.load_scope))
+                        .is_some_and(|n| Self::should_load_manifest(n, self.config.load_scope))
             })
             .collect();
         manifests.sort();
@@ -2011,7 +2720,7 @@ impl TeyvatMiniMapLocalizer {
                     self.tier_layers = [Vec::new(), Vec::new(), Vec::new()];
                     return Ok(false);
                 }
-                if self.load_scope == LayerLoadScope::SurfaceOnly
+                if self.config.load_scope == LayerLoadScope::SurfaceOnly
                     && (item.floor != 0 || item.layer_id.starts_with("LayeredMap_"))
                 {
                     continue;
@@ -2058,10 +2767,11 @@ impl TeyvatMiniMapLocalizer {
             );
         }
 
+        let build_tier0_fft = self.config.tier0_fft_cache;
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, 6)
+            .unwrap_or(2)
+            .clamp(1, 2)
             .min(jobs.len().max(1));
         let next_idx = AtomicUsize::new(0);
         let worker_errors = std::sync::Mutex::new(None::<CvError>);
@@ -2079,66 +2789,30 @@ impl TeyvatMiniMapLocalizer {
                 );
                 return Ok(None);
             }
-            let gray_mat = imread(&*job.gray_path.to_string_lossy(), IMREAD_GRAYSCALE)?;
-            if gray_mat.empty() {
-                tracing::warn!(
-                    target: "bgi::vision",
-                    layer_id = %job.item.layer_id,
-                    path = %job.gray_path.display(),
-                    "skipping map layer with empty gray image"
-                );
-                return Ok(None);
-            }
-            let gray_size = (gray_mat.cols(), gray_mat.rows());
-            let half_w = (gray_size.0 / 2).max(1);
-            let half_h = (gray_size.1 / 2).max(1);
-            let mut half_gray = Mat::default();
-            imgproc::resize(
-                &gray_mat,
-                &mut half_gray,
-                Size::new(half_w, half_h),
-                0.0,
-                0.0,
-                INTER_AREA,
-            )?;
-            let sparse_fine = SparseTileGrayMap::from_gray_mat(&half_gray, 0)?;
+            // 仅读取灰度图头尺寸，避免启动阶段解码全部 351 张灰度大图（峰值内存大幅降低）。
+            let gray_size = match read_image_dimensions(&job.gray_path) {
+                Some(sz) => sz,
+                None => {
+                    let gray_mat = imread(&*job.gray_path.to_string_lossy(), IMREAD_GRAYSCALE)?;
+                    if gray_mat.empty() {
+                        tracing::warn!(
+                            target: "bgi::vision",
+                            layer_id = %job.item.layer_id,
+                            path = %job.gray_path.display(),
+                            "skipping map layer with empty gray image"
+                        );
+                        return Ok(None);
+                    }
+                    (gray_mat.cols(), gray_mat.rows())
+                }
+            };
             let cw = color_mat.cols().max(0) as usize;
             let ch = color_mat.rows().max(0) as usize;
-            let (coarse_matcher, small_coarse_planes) =
-                if color_mat.cols() >= ROUGH_SIZE && color_mat.rows() >= ROUGH_SIZE {
-                    (
-                        FastZnccMatcher::new(&color_mat, Size::new(ROUGH_SIZE, ROUGH_SIZE))?,
-                        None,
-                    )
-                } else {
-                    // 小图层（< 52px）：保存真实 0.2x 通道并给基线 FastZnccMatcher 提供零填充兜底，绝不缩小到 < 26px
-                    let mut split_src = opencv::core::Vector::<Mat>::new();
-                    core::split(&color_mat, &mut split_src)?;
-                    let pb = split_src.get(0)?.data_bytes()?[..cw * ch].to_vec();
-                    let pg = split_src.get(1)?.data_bytes()?[..cw * ch].to_vec();
-                    let pr = split_src.get(2)?.data_bytes()?[..cw * ch].to_vec();
-                    let mut padded = Mat::new_rows_cols_with_default(
-                        color_mat.rows().max(ROUGH_SIZE),
-                        color_mat.cols().max(ROUGH_SIZE),
-                        core::CV_8UC3,
-                        Scalar::all(0.0),
-                    )?;
-                    if color_mat.cols() > 0 && color_mat.rows() > 0 {
-                        let mut dst = Mat::roi_mut(
-                            &mut padded,
-                            Rect::new(0, 0, color_mat.cols(), color_mat.rows()),
-                        )?;
-                        color_mat.copy_to(&mut dst)?;
-                    }
-                    (
-                        FastZnccMatcher::new(&padded, Size::new(ROUGH_SIZE, ROUGH_SIZE))?,
-                        Some([pb, pg, pr]),
-                    )
-                };
             let is_mapback = job.item.layer_id.starts_with("MapBack_");
-            let (pyramid_matcher, cached_pyr_zncc) = if is_mapback
+            let pyramid_matcher = if (is_mapback
                 && color_mat.cols() >= PYR_ROUGH_SIZE * 2
-                && color_mat.rows() >= PYR_ROUGH_SIZE * 2
+                && color_mat.rows() >= PYR_ROUGH_SIZE * 2)
+                || (!is_mapback && color_mat.cols() >= 80 && color_mat.rows() >= 80)
             {
                 let mut pyr_color = Mat::default();
                 imgproc::resize(
@@ -2149,85 +2823,22 @@ impl TeyvatMiniMapLocalizer {
                     0.0,
                     INTER_AREA,
                 )?;
-                let pm = FastZnccMatcher::new(
-                    &pyr_color,
-                    Size::new(PYR_ROUGH_SIZE, PYR_ROUGH_SIZE),
-                )?;
-                let pw = pm.width() as usize;
-                let ph = pm.height() as usize;
-                let need = pw * ph;
-                let cached = if pm.source.len() >= 3 {
-                    let planes = [
-                        &pm.source[0].data_bytes()?[..need],
-                        &pm.source[1].data_bytes()?[..need],
-                        &pm.source[2].data_bytes()?[..need],
-                    ];
-                    CachedMapZncc::from_u8_planes(&planes, pw, ph, pw).ok()
-                } else {
-                    None
-                };
-                (Some(pm), cached)
-            } else {
-                (None, None)
-            };
-            let (pyr_planes, pyr_cached_zncc) = if !is_mapback
-                && color_mat.cols() >= 80
-                && color_mat.rows() >= 80
-            {
-                let pw = (color_mat.cols() / 2).max(1) as usize;
-                let ph = (color_mat.rows() / 2).max(1) as usize;
-                let mut pyr_color = Mat::default();
-                imgproc::resize(
-                    &color_mat,
-                    &mut pyr_color,
-                    Size::new(pw as i32, ph as i32),
-                    0.0,
-                    0.0,
-                    INTER_AREA,
-                )?;
-                let mut split_pyr = opencv::core::Vector::<Mat>::new();
-                core::split(&pyr_color, &mut split_pyr)?;
-                let need = pw * ph;
-                let pb = split_pyr.get(0)?.data_bytes()?[..need].to_vec();
-                let pg = split_pyr.get(1)?.data_bytes()?[..need].to_vec();
-                let pr = split_pyr.get(2)?.data_bytes()?[..need].to_vec();
-                let out_w = pw.saturating_sub(PYR_ROUGH_SIZE as usize) + 1;
-                let out_h = ph.saturating_sub(PYR_ROUGH_SIZE as usize) + 1;
-                if out_w * out_h > 256 {
-                    let cached = CachedMapZncc::from_u8_planes(&[&pb, &pg, &pr], pw, ph, pw).ok();
-                    if cached.is_some() {
-                        (None, cached)
-                    } else {
-                        (Some(([pb, pg, pr], pw, ph)), None)
-                    }
-                } else {
-                    (Some(([pb, pg, pr], pw, ph)), None)
-                }
-            } else {
-                (None, None)
-            };
-            let fast_rescue_index = if is_mapback && half_w >= 96 && half_h >= 96 {
-                let hw = half_w as usize;
-                let hh = half_h as usize;
-                let half_contig;
-                let half_ref = if half_gray.is_continuous() {
-                    &half_gray
-                } else {
-                    half_contig = half_gray.try_clone()?;
-                    &half_contig
-                };
-                if let Ok(bytes) = half_ref.data_bytes()
-                    && bytes.len() >= hw * hh
-                    && let Ok(kps) =
-                        extract_fast_features(&bytes[..hw * hh], hw, hh, hw, None, 10, 12_000)
-                {
-                    let index = BinaryFeatureIndex::build(kps, hw, hh);
-                    if index.is_empty() { None } else { Some(index) }
-                } else {
-                    None
-                }
+                FastZnccMatcher::new(&pyr_color, Size::new(PYR_ROUGH_SIZE, PYR_ROUGH_SIZE)).ok()
             } else {
                 None
+            };
+            let cached_pyr_zncc = if build_tier0_fft && is_mapback {
+                pyramid_matcher.as_ref().and_then(build_tier0_cached_zncc)
+            } else {
+                None
+            };
+            // 若已构建轻量 0.1x 金字塔，0.2x coarse_matcher 改由 LRU 按需加载，显著压缩常驻内存；
+            // 无金字塔的小图层（< 80px）体积极小，直接常驻以便并行扫描零锁访问。
+            let (coarse_matcher, small_coarse_planes) = if pyramid_matcher.is_some() {
+                (None, None)
+            } else {
+                let (cm, planes) = build_coarse_matcher_from_mat(&color_mat)?;
+                (Some(cm), planes)
             };
             Ok(Some(TemplateMapLayer {
                 layer_id: job.item.layer_id.clone(),
@@ -2235,16 +2846,16 @@ impl TeyvatMiniMapLocalizer {
                 scale: job.item.scale,
                 left: job.item.left,
                 top: job.item.top,
+                color_path: job.color_path.clone(),
+                gray_path: job.gray_path.clone(),
                 coarse_matcher,
                 coarse_size: (cw, ch),
                 small_coarse_planes,
                 pyramid_matcher,
                 cached_pyr_zncc,
-                pyr_planes,
-                pyr_cached_zncc,
-                coarse_gray_f32: OnceLock::new(),
-                fast_rescue_index,
-                sparse_fine,
+                fast_rescue_index: None,
+                fast_rescue_attempted: false,
+                sparse_fine: None,
                 gray_size,
             }))
         };
@@ -2315,52 +2926,16 @@ impl TeyvatMiniMapLocalizer {
         for tier in &mut tier_layers {
             tier.sort_by_key(|&idx| {
                 let l = &loaded[idx];
-                std::cmp::Reverse(
-                    (l.coarse_matcher.width().max(0) as u64)
-                        * (l.coarse_matcher.height().max(0) as u64),
-                )
+                std::cmp::Reverse((l.coarse_size.0 as u64) * (l.coarse_size.1 as u64))
             });
         }
 
         self.layers = loaded;
         self.spatial_grid = spatial_grid;
         self.tier_layers = tier_layers;
-        self.fft_plan_cache.clear();
-        for l in &self.layers {
-            let (cw, ch) = l.coarse_size;
-            if cw >= ROUGH_SIZE as usize
-                && ch >= ROUGH_SIZE as usize
-                && (cw - ROUGH_SIZE as usize + 1) * (ch - ROUGH_SIZE as usize + 1) > 1024
-            {
-                let fw = next_smooth_size(cw);
-                let fh = next_smooth_size(ch);
-                if !self.fft_plan_cache.contains_key(&(fw, fh))
-                    && let Ok(plan) = FftPlan2D::new(fw, fh)
-                {
-                    self.fft_plan_cache.insert((fw, fh), Arc::new(plan));
-                }
-            }
-            if let Some((_, pw, ph)) = l.pyr_planes
-                && pw >= PYR_ROUGH_SIZE as usize
-                && ph >= PYR_ROUGH_SIZE as usize
-                && (pw - PYR_ROUGH_SIZE as usize + 1) * (ph - PYR_ROUGH_SIZE as usize + 1) > 256
-            {
-                let fw = next_smooth_size(pw);
-                let fh = next_smooth_size(ph);
-                if !self.fft_plan_cache.contains_key(&(fw, fh))
-                    && let Ok(plan) = FftPlan2D::new(fw, fh)
-                {
-                    self.fft_plan_cache.insert((fw, fh), Arc::new(plan));
-                }
-            }
-        }
-        self.rough_scratch.seed_plans(&self.fft_plan_cache);
-        self.worker_scratches.clear();
-        for _ in 0..6 {
-            let mut ws = RoughScanWorkerScratch::default();
-            ws.seed_plans(&self.fft_plan_cache);
-            self.worker_scratches.push(ws);
-        }
+        self.sparse_lru.clear();
+        self.coarse_lru.clear();
+        self.rescue_lru.clear();
         Ok(true)
     }
 
@@ -2473,8 +3048,29 @@ impl TeyvatMiniMapLocalizer {
     }
 
     /// 剪枝至能量最高的前 2 个有效通道（并重新归一化权重）：
-    /// 让粗匹配的 `CachedMapZncc` 与 `correlate_u8_planes_fft_integral` 只需 1 次打包复数 FFT + 1 次 IFFT（耗时减半），
+    /// 粗匹配仅保留能量最高的 2 个通道（减少 33% 通道相关性开销），
     /// 精匹配 `0.5x` 仍保持全 3 通道高精度。
+    fn prune_prepared_to_top2(mut tpl: PreparedZnccTemplate) -> PreparedZnccTemplate {
+        if tpl.active_channels.len() > 2 {
+            if let Some((min_i, _)) = tpl
+                .active_channels
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.1.total_cmp(&b.1.1))
+            {
+                tpl.active_channels.remove(min_i);
+                let w_sum: f32 = tpl.active_channels.iter().map(|c| c.1).sum();
+                if w_sum > 1e-6 {
+                    let inv = 1.0 / w_sum;
+                    for c in &mut tpl.active_channels {
+                        c.1 *= inv;
+                    }
+                }
+            }
+        }
+        tpl
+    }
+
     fn prune_to_top2_channels(mut tpl: PackedZnccTemplate) -> PackedZnccTemplate {
         if tpl.unit_planes.len() > 2 {
             if let Some((min_i, _)) = tpl
@@ -2607,6 +3203,8 @@ impl TeyvatMiniMapLocalizer {
         if let Some(prev) = prev_game_pos
             && let Some(prev_idx) = self.prev_layer_idx
             && prev_idx < self.layers.len()
+            && self.ensure_sparse_fine_loaded(prev_idx).is_ok()
+            && self.ensure_coarse_loaded(prev_idx).is_ok()
             && let Some(eb) = get_exact_bundle(
                 &mut exact_bundle,
                 &mini_bgr,
@@ -2690,6 +3288,12 @@ impl TeyvatMiniMapLocalizer {
             return Ok(None);
         };
         let rough_tpl = Self::prune_to_top2_channels(rough_tpl_raw);
+        let Some(rough_cv_tpl_raw) =
+            PreparedZnccTemplate::from_bgr(&self.rough_52_bgr_buf, &self.rough_52_mk_buf)?
+        else {
+            return Ok(None);
+        };
+        let rough_cv_tpl = Self::prune_prepared_to_top2(rough_cv_tpl_raw);
 
         let mut best_layer_idx = None;
         let mut best_pos = (0.0f32, 0.0f32);
@@ -2708,12 +3312,14 @@ impl TeyvatMiniMapLocalizer {
         let scan_layers_parallel_fast = |layers: &[TemplateMapLayer],
                                          indices: &[usize],
                                          max_workers: usize,
-                                         pyr_tpl: Option<&PackedZnccTemplate>,
+                                         pyr_cv_tpl: Option<&PreparedZnccTemplate>,
+                                         pyr_packed_tpl: Option<&PackedZnccTemplate>,
+                                         rough_cv_tpl: &PreparedZnccTemplate,
                                          rough_tpl: &PackedZnccTemplate,
                                          tier12_mode: bool,
-                                         single_scratch: &mut RoughScanWorkerScratch,
-                                         worker_pool: &mut Vec<RoughScanWorkerScratch>,
-                                         plan_cache: &HashMap<(usize, usize), Arc<FftPlan2D>>|
+                                         scan_pool: &mut ScanWorkerPool,
+                                         scan_scratches: &mut Vec<Mutex<RoughScanWorkerScratch>>,
+                                         single_scratch: &mut RoughScanWorkerScratch|
          -> Result<Vec<(usize, (f32, f32), f64, bool)>, CvError> {
             let len = indices.len();
             if len == 0 {
@@ -2722,105 +3328,143 @@ impl TeyvatMiniMapLocalizer {
             let cpu_count = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4);
-            let workers = cpu_count.clamp(1, max_workers).min(len);
+            let workers = cpu_count.clamp(1, max_workers.max(1)).min(len);
             if workers <= 1 {
                 let mut out = Vec::with_capacity(len);
                 for &idx in indices {
                     let (pos, score, used_pyr) = if tier12_mode {
-                        layers[idx].rough_match_tier12_fast(pyr_tpl, rough_tpl, single_scratch)?
+                        layers[idx].rough_match_tier12_fast(
+                            pyr_cv_tpl,
+                            rough_cv_tpl,
+                            rough_tpl,
+                            single_scratch,
+                        )?
+                    } else if pyr_cv_tpl.is_some() || pyr_packed_tpl.is_some() {
+                        let (p, s) = layers[idx].rough_match_global_pyramid_fast(
+                            pyr_cv_tpl,
+                            pyr_packed_tpl,
+                            rough_cv_tpl,
+                            rough_tpl,
+                            single_scratch,
+                        )?;
+                        (p, s, true)
                     } else {
-                        match pyr_tpl {
-                            Some(pt) => {
-                                let (p, s) = layers[idx].rough_match_global_pyramid_fast(
-                                    pt,
-                                    rough_tpl,
-                                    single_scratch,
-                                )?;
-                                (p, s, true)
-                            }
-                            None => {
-                                let (p, s) = layers[idx]
-                                    .rough_match_global_fast(rough_tpl, single_scratch)?;
-                                (p, s, false)
-                            }
-                        }
+                        let (p, s) = layers[idx].rough_match_global_fast(
+                            rough_cv_tpl,
+                            rough_tpl,
+                            single_scratch,
+                        )?;
+                        (p, s, false)
                     };
                     out.push((idx, pos, score, used_pyr));
                 }
                 return Ok(out);
             }
-            while worker_pool.len() < workers {
-                let mut ws = RoughScanWorkerScratch::default();
-                ws.seed_plans(plan_cache);
-                worker_pool.push(ws);
-            }
-            let mut active_scratches: Vec<RoughScanWorkerScratch> =
-                worker_pool.drain(..workers).collect();
 
+            if scan_scratches.len() < workers {
+                scan_scratches.resize_with(workers, || {
+                    Mutex::new(RoughScanWorkerScratch::default())
+                });
+            }
+            let _ocv_guard = OpenCvSingleThreadGuard::enter(workers);
             let next = AtomicUsize::new(0);
-            let worker_err = std::sync::Mutex::new(None::<CvError>);
-            let slots: Vec<std::sync::Mutex<Option<(usize, (f32, f32), f64, bool)>>> =
-                (0..len).map(|_| std::sync::Mutex::new(None)).collect();
+            let has_err = AtomicBool::new(false);
+            let worker_err = Mutex::new(None::<CvError>);
+            let worker_outs: Vec<Mutex<Vec<(usize, (f32, f32), f64, bool)>>> =
+                (0..workers).map(|_| Mutex::new(Vec::new())).collect();
+            let scratches_slice = &scan_scratches[..workers];
             let next_ref = &next;
+            let has_err_ref = &has_err;
             let err_ref = &worker_err;
-            let slots_ref = &slots;
-            std::thread::scope(|s| {
-                for w_scratch in &mut active_scratches {
-                    s.spawn(move || {
-                        loop {
-                            if err_ref.lock().unwrap().is_some() {
-                                break;
-                            }
-                            let ti = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if ti >= len {
-                                break;
-                            }
-                            let idx = indices[ti];
-                            let res = if tier12_mode {
-                                layers[idx].rough_match_tier12_fast(pyr_tpl, rough_tpl, w_scratch)
-                            } else {
-                                match pyr_tpl {
-                                    Some(pt) => layers[idx]
-                                        .rough_match_global_pyramid_fast(pt, rough_tpl, w_scratch)
-                                        .map(|(p, s)| (p, s, true)),
-                                    None => layers[idx]
-                                        .rough_match_global_fast(rough_tpl, w_scratch)
-                                        .map(|(p, s)| (p, s, false)),
-                                }
-                            };
-                            match res {
-                                Ok((pos, score, used_pyr)) => {
-                                    *slots_ref[ti].lock().unwrap() = Some((idx, pos, score, used_pyr));
-                                }
-                                Err(e) => {
-                                    let mut g = err_ref.lock().unwrap();
-                                    if g.is_none() {
-                                        *g = Some(e);
-                                    }
-                                    break;
-                                }
-                            }
+            let outs_ref = &worker_outs;
+            scan_pool.execute(workers, |wid| {
+                let mut local_out = Vec::new();
+                let mut scratch_guard = match scratches_slice[wid].lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                loop {
+                    if has_err_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let ti = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if ti >= len {
+                        break;
+                    }
+                    let idx = indices[ti];
+                    let res = if tier12_mode {
+                        layers[idx].rough_match_tier12_fast(
+                            pyr_cv_tpl,
+                            rough_cv_tpl,
+                            rough_tpl,
+                            &mut scratch_guard,
+                        )
+                    } else if pyr_cv_tpl.is_some() || pyr_packed_tpl.is_some() {
+                        layers[idx]
+                            .rough_match_global_pyramid_fast(
+                                pyr_cv_tpl,
+                                pyr_packed_tpl,
+                                rough_cv_tpl,
+                                rough_tpl,
+                                &mut scratch_guard,
+                            )
+                            .map(|(p, s)| (p, s, true))
+                    } else {
+                        layers[idx]
+                            .rough_match_global_fast(
+                                rough_cv_tpl,
+                                rough_tpl,
+                                &mut scratch_guard,
+                            )
+                            .map(|(p, s)| (p, s, false))
+                    };
+                    match res {
+                        Ok((pos, score, used_pyr)) => {
+                            local_out.push((idx, pos, score, used_pyr));
                         }
-                    });
+                        Err(e) => {
+                            has_err_ref.store(true, Ordering::Relaxed);
+                            let mut g = match err_ref.lock() {
+                                Ok(g) => g,
+                                Err(pe) => pe.into_inner(),
+                            };
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                }
+                if !local_out.is_empty() {
+                    let mut out_guard = match outs_ref[wid].lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    *out_guard = local_out;
                 }
             });
-            worker_pool.extend(active_scratches);
 
-            if let Some(err) = worker_err.into_inner().unwrap() {
+            if let Some(err) = worker_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
                 return Err(err);
             }
-            Ok(slots
-                .into_iter()
-                .filter_map(|m| m.into_inner().unwrap())
-                .collect())
+            let mut merged = Vec::with_capacity(len);
+            for slot in worker_outs {
+                merged.extend(slot.into_inner().unwrap_or_else(|e| e.into_inner()));
+            }
+            Ok(merged)
         };
 
         match prev_game_pos {
             Some(prev) => {
                 if let Some(prev_idx) = self.prev_layer_idx
+                    && prev_idx < self.layers.len()
+                {
+                    let _ = self.ensure_coarse_loaded(prev_idx);
+                }
+                if let Some(prev_idx) = self.prev_layer_idx
                     && let Some(layer) = self.layers.get(prev_idx)
                     && let Some((pos, score)) =
-                        layer.rough_match_local_fast(&rough_tpl, prev, &mut self.rough_scratch)?
+                        layer.rough_match_local_fast(&rough_cv_tpl, &rough_tpl, prev, &mut self.rough_scratch)?
                 {
                     record_candidate(prev_idx, pos, score);
                     if score > best_rough_score {
@@ -2830,6 +3474,7 @@ impl TeyvatMiniMapLocalizer {
                     }
                     if best_layer_idx == Some(prev_idx)
                         && best_rough_score >= ROUGH_MIN_SCORE
+                        && self.ensure_sparse_fine_loaded(prev_idx).is_ok()
                         && let Some(eb) = get_exact_bundle(
                             &mut exact_bundle,
                             &mini_bgr,
@@ -2863,7 +3508,11 @@ impl TeyvatMiniMapLocalizer {
                         if Some(idx) == self.prev_layer_idx {
                             continue;
                         }
+                        if self.ensure_coarse_loaded(idx).is_err() {
+                            continue;
+                        }
                         if let Some((pos, score)) = self.layers[idx].rough_match_local_fast(
+                            &rough_cv_tpl,
                             &rough_tpl,
                             prev,
                             &mut self.rough_scratch,
@@ -2879,13 +3528,11 @@ impl TeyvatMiniMapLocalizer {
                 }
             }
             None => {
-                // 全局分级扫描：Tier 0 (0.1x CachedMapZncc) -> Tier 1 (City/Patch 0.1x+Top8 0.2x) -> Tier 2 (LayeredMap 0.1x+Top8 0.2x)
-                let mut pyr_tpl: Option<PackedZnccTemplate> = None;
-                if self.layers.iter().any(|l| {
-                    l.cached_pyr_zncc.is_some()
-                        || l.pyr_cached_zncc.is_some()
-                        || l.pyr_planes.is_some()
-                }) {
+                // 全局分级扫描：默认使用 0.1x OpenCV FastZnccMatcher（0 频谱缓存）；
+                // 当 `tier0_fft_cache = true` 时，仅 Tier0 MapBack_* 复用 `CachedMapZncc` 频谱加速。
+                let mut pyr_cv_tpl: Option<PreparedZnccTemplate> = None;
+                let mut pyr_packed_tpl: Option<PackedZnccTemplate> = None;
+                if self.layers.iter().any(|l| l.pyramid_matcher.is_some()) {
                     imgproc::resize(
                         &mini_bgr,
                         &mut self.pyr_26_bgr_buf,
@@ -2909,39 +3556,57 @@ impl TeyvatMiniMapLocalizer {
                         255.0,
                         THRESH_BINARY,
                     )?;
-                    let pw = PYR_ROUGH_SIZE as usize;
-                    let ph = PYR_ROUGH_SIZE as usize;
-                    let p_bgr =
-                        Self::mat_to_contiguous_u8_slice(&self.pyr_26_bgr_buf, pw * ph * 3)?;
-                    let p_mk = Self::mat_to_contiguous_u8_slice(&self.pyr_26_mk_buf, pw * ph)?;
-                    pyr_tpl = PackedZnccTemplate::from_interleaved_bgr(
-                        &p_bgr,
-                        pw,
-                        ph,
-                        pw * 3,
-                        &p_mk,
-                        pw,
+                    pyr_cv_tpl = PreparedZnccTemplate::from_bgr(
+                        &self.pyr_26_bgr_buf,
+                        &self.pyr_26_mk_buf,
                     )?
-                    .map(Self::prune_to_top2_channels);
+                    .map(Self::prune_prepared_to_top2);
+                    if self.config.tier0_fft_cache
+                        && self.tier_layers[0]
+                            .iter()
+                            .any(|&idx| self.layers[idx].cached_pyr_zncc.is_some())
+                    {
+                        let pw = PYR_ROUGH_SIZE as usize;
+                        let ph = PYR_ROUGH_SIZE as usize;
+                        let pyr_bgr_bytes =
+                            Self::mat_to_contiguous_u8_slice(&self.pyr_26_bgr_buf, pw * ph * 3)?;
+                        let pyr_mask_bytes =
+                            Self::mat_to_contiguous_u8_slice(&self.pyr_26_mk_buf, pw * ph)?;
+                        pyr_packed_tpl = PackedZnccTemplate::from_interleaved_bgr(
+                            &pyr_bgr_bytes,
+                            pw,
+                            ph,
+                            pw * 3,
+                            &pyr_mask_bytes,
+                            pw,
+                        )?
+                        .map(Self::prune_to_top2_channels);
+                    }
                 }
 
                 let mut tested_exact: Option<(usize, (f32, f32))> = None;
+                let max_workers = self.config.max_scan_workers.max(1);
                 for tier in 0usize..3 {
-                    let use_pyr = tier == 0 && pyr_tpl.is_some();
+                    let use_pyr = tier == 0 && (pyr_cv_tpl.is_some() || pyr_packed_tpl.is_some());
                     if use_pyr {
                         tier0_used_pyramid = true;
                     }
-                    let max_workers = if tier == 0 { 8 } else { 8 };
                     let tier_results = scan_layers_parallel_fast(
                         &self.layers,
                         &self.tier_layers[tier],
                         max_workers,
-                        pyr_tpl.as_ref(),
+                        pyr_cv_tpl.as_ref(),
+                        if tier == 0 {
+                            pyr_packed_tpl.as_ref()
+                        } else {
+                            None
+                        },
+                        &rough_cv_tpl,
                         &rough_tpl,
                         tier > 0,
+                        &mut self.scan_pool,
+                        &mut self.scan_scratches,
                         &mut self.rough_scratch,
-                        &mut self.worker_scratches,
-                        &self.fft_plan_cache,
                     )?;
 
                     if tier == 0 {
@@ -2977,7 +3642,11 @@ impl TeyvatMiniMapLocalizer {
                         }
                         pyr_hits.sort_by(|a, b| b.2.total_cmp(&a.2));
                         for (idx, pos_01x, _) in pyr_hits.into_iter().take(8) {
+                            if self.ensure_coarse_loaded(idx).is_err() {
+                                continue;
+                            }
                             if let Some((pos, score)) = self.layers[idx].rough_match_local_fast(
+                                &rough_cv_tpl,
                                 &rough_tpl,
                                 pos_01x,
                                 &mut self.rough_scratch,
@@ -2997,7 +3666,9 @@ impl TeyvatMiniMapLocalizer {
                         && tested_exact != Some((top_idx, best_pos))
                     {
                         tested_exact = Some((top_idx, best_pos));
-                        if let Some(eb) = get_exact_bundle(
+                        if self.ensure_sparse_fine_loaded(top_idx).is_ok()
+                            && self.ensure_coarse_loaded(top_idx).is_ok()
+                            && let Some(eb) = get_exact_bundle(
                             &mut exact_bundle,
                             &mini_bgr,
                             &mask,
@@ -3067,6 +3738,11 @@ impl TeyvatMiniMapLocalizer {
                 };
                 let mut found: Option<(usize, ExactPoseResult)> = None;
                 for (i, &(layer_idx, rough_pos)) in ordered_candidates.iter().enumerate() {
+                    if localizer.ensure_sparse_fine_loaded(layer_idx).is_err()
+                        || localizer.ensure_coarse_loaded(layer_idx).is_err()
+                    {
+                        continue;
+                    }
                     if let Some(res) = localizer.layers[layer_idx].exact_match_fast(
                         layer_idx,
                         &mut localizer.tile_cache,
@@ -3099,14 +3775,12 @@ impl TeyvatMiniMapLocalizer {
                 best_rough_score,
             )?;
 
-            // 若 0.1x 全图粗分很弱（< 0.45，典型为全局旋转/大幅缩放），优先执行 ~2ms FAST-9 + rBRIEF 救援，
+            // 若 0.1x 全图粗分很弱（< 0.45，典型为全局旋转/大幅缩放），按需构建并执行 FAST-9 + rBRIEF 救援，
             // 命中即可跳过 ~25ms 的 0.2x Tier 0 兜底扫描；未命中再继续 0.2x 兜底。
             if best_exact.is_none()
                 && prev_game_pos.is_none()
                 && best_rough_score < 0.45
-                && self.tier_layers[0]
-                    .iter()
-                    .any(|&idx| self.layers[idx].fast_rescue_index.is_some())
+                && !self.tier_layers[0].is_empty()
                 && let Some(eb) = get_exact_bundle(
                     &mut exact_bundle,
                     &mini_bgr,
@@ -3135,8 +3809,14 @@ impl TeyvatMiniMapLocalizer {
                     let mut src_pts = Vec::new();
                     let mut dst_pts = Vec::new();
                     let mut layer_fits: Vec<(usize, Similarity2D)> = Vec::new();
-                    for &idx in &self.tier_layers[0] {
-                        let Some(index) = self.layers[idx].fast_rescue_index.as_ref() else {
+                    let tier0_list = self.tier_layers[0].clone();
+                    let transient_rescue = self.ensure_fast_rescue_batch_loaded(&tier0_list);
+                    for idx in tier0_list {
+                        let Some(index) = self.layers[idx]
+                            .fast_rescue_index
+                            .as_ref()
+                            .or_else(|| transient_rescue.get(&idx))
+                        else {
                             continue;
                         };
                         index.match_query(
@@ -3185,6 +3865,11 @@ impl TeyvatMiniMapLocalizer {
                     layer_fits.sort_by(|a, b| b.1.inliers.cmp(&a.1.inliers));
                     let mut verified_best: Option<(usize, ExactPoseResult)> = None;
                     for (idx, sim) in layer_fits.into_iter().take(3) {
+                        if self.ensure_sparse_fine_loaded(idx).is_err()
+                            || self.ensure_coarse_loaded(idx).is_err()
+                        {
+                            continue;
+                        }
                         if let Some(res) = self.layers[idx].verify_similarity_pose_at_center(
                             idx,
                             &mut self.tile_cache,
@@ -3207,74 +3892,117 @@ impl TeyvatMiniMapLocalizer {
                 }
             }
 
-            // 0.2x Tier 0 兜底扫描（仅在粗分 >= 0.25 时扫描 Top-1 Tier 0 层，按需现场计算 FFT+积分图，不常驻缓存）
+            // 0.2x Tier 0 兜底扫描（按 `tier0_fallback_top_k` 选取，`0` 表示全部 Tier0 层；按面积 LPT 派发）
             if best_exact.is_none()
                 && prev_game_pos.is_none()
                 && tier0_used_pyramid
                 && best_rough_score >= 0.25
             {
-                let mut fb_indices: Vec<usize> = if !tier0_scores.is_empty() {
-                    tier0_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    tier0_scores.iter().take(1).map(|&(idx, _)| idx).collect()
-                } else {
+                let top_k = self.config.tier0_fallback_top_k;
+                let mut fb_indices: Vec<usize> = if top_k == 0 || tier0_scores.is_empty() {
                     self.tier_layers[0].clone()
+                } else {
+                    tier0_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    tier0_scores
+                        .iter()
+                        .take(top_k)
+                        .map(|&(idx, _)| idx)
+                        .collect()
                 };
                 if fb_indices.is_empty() {
                     fb_indices = self.tier_layers[0].clone();
+                }
+                // LPT：按粗图面积降序派发，避免最大分片落入长尾。
+                fb_indices.sort_by_key(|&idx| {
+                    let l = &self.layers[idx];
+                    std::cmp::Reverse((l.coarse_size.0 as u64) * (l.coarse_size.1 as u64))
+                });
+                for &idx in &fb_indices {
+                    let _ = self.ensure_coarse_loaded(idx);
                 }
                 let fb_len = fb_indices.len();
                 let workers = std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(4)
-                    .clamp(1, 4)
+                    .clamp(1, self.config.max_scan_workers.max(1))
                     .min(fb_len.max(1));
-                while self.worker_scratches.len() < workers {
-                    let mut ws = RoughScanWorkerScratch::default();
-                    ws.seed_plans(&self.fft_plan_cache);
-                    self.worker_scratches.push(ws);
-                }
-                let mut active_scratches: Vec<RoughScanWorkerScratch> =
-                    self.worker_scratches.drain(..workers).collect();
-                let next = AtomicUsize::new(0);
-                let slots: Vec<std::sync::Mutex<Option<(usize, (f32, f32), f64)>>> =
-                    (0..fb_len).map(|_| std::sync::Mutex::new(None)).collect();
-                let next_ref = &next;
-                let slots_ref = &slots;
-                let tier0_ref = &fb_indices;
-                let layers_ref = &self.layers;
-                let rough_tpl_ref = &rough_tpl;
-                std::thread::scope(|s| {
-                    for w_scratch in &mut active_scratches {
-                        s.spawn(move || {
-                            loop {
-                                let ti = next_ref.fetch_add(1, Ordering::Relaxed);
-                                if ti >= fb_len {
-                                    break;
-                                }
-                                let idx = tier0_ref[ti];
-                                let layer = &layers_ref[idx];
-                                let res = layer.rough_match_global_fast(rough_tpl_ref, w_scratch);
-                                if let Ok((pos, score)) = res {
-                                    *slots_ref[ti].lock().unwrap() = Some((idx, pos, score));
-                                }
-                            }
-                        });
-                    }
-                });
-                self.worker_scratches.extend(active_scratches);
                 let mut fb_cands = Vec::with_capacity(fb_len);
                 let mut fb_idx = None;
                 let mut fb_pos = (0.0f32, 0.0f32);
                 let mut fb_score = f64::NEG_INFINITY;
-                for slot in slots {
-                    if let Some((idx, pos, score)) = slot.into_inner().unwrap()
-                        && score.is_finite()
-                    {
-                        fb_cands.push((idx, pos, score));
-                        if score > fb_score {
-                            fb_idx = Some(idx);
-                            fb_pos = pos;
-                            fb_score = score;
+                if workers <= 1 {
+                    for &idx in &fb_indices {
+                        if let Ok((pos, score)) = self.layers[idx].rough_match_global_fast(
+                            &rough_cv_tpl,
+                            &rough_tpl,
+                            &mut self.rough_scratch,
+                        ) && score.is_finite()
+                        {
+                            fb_cands.push((idx, pos, score));
+                            if score > fb_score {
+                                fb_idx = Some(idx);
+                                fb_pos = pos;
+                                fb_score = score;
+                            }
+                        }
+                    }
+                } else {
+                    if self.scan_scratches.len() < workers {
+                        self.scan_scratches.resize_with(workers, || {
+                            Mutex::new(RoughScanWorkerScratch::default())
+                        });
+                    }
+                    let _ocv_guard = OpenCvSingleThreadGuard::enter(workers);
+                    let next = AtomicUsize::new(0);
+                    let worker_outs: Vec<Mutex<Vec<(usize, (f32, f32), f64)>>> =
+                        (0..workers).map(|_| Mutex::new(Vec::new())).collect();
+                    let next_ref = &next;
+                    let outs_ref = &worker_outs;
+                    let tier0_ref = &fb_indices;
+                    let layers_ref = &self.layers;
+                    let scratches_slice = &self.scan_scratches[..workers];
+                    let rough_cv_tpl_ref = &rough_cv_tpl;
+                    let rough_tpl_ref = &rough_tpl;
+                    self.scan_pool.execute(workers, |wid| {
+                        let mut local_out = Vec::new();
+                        let mut scratch_guard = match scratches_slice[wid].lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        loop {
+                            let ti = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if ti >= fb_len {
+                                break;
+                            }
+                            let idx = tier0_ref[ti];
+                            if let Ok((pos, score)) = layers_ref[idx].rough_match_global_fast(
+                                rough_cv_tpl_ref,
+                                rough_tpl_ref,
+                                &mut scratch_guard,
+                            ) {
+                                local_out.push((idx, pos, score));
+                            }
+                        }
+                        if !local_out.is_empty() {
+                            let mut out_guard = match outs_ref[wid].lock() {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                            *out_guard = local_out;
+                        }
+                    });
+                    for slot in worker_outs {
+                        for (idx, pos, score) in
+                            slot.into_inner().unwrap_or_else(|e| e.into_inner())
+                        {
+                            if score.is_finite() {
+                                fb_cands.push((idx, pos, score));
+                                if score > fb_score {
+                                    fb_idx = Some(idx);
+                                    fb_pos = pos;
+                                    fb_score = score;
+                                }
+                            }
                         }
                     }
                 }
@@ -3331,6 +4059,11 @@ impl TeyvatMiniMapLocalizer {
                 let mask_exact_u8 = &eb.mask_u8;
 
                 for idx in rescue_layers {
+                    if self.ensure_sparse_fine_loaded(idx).is_err()
+                        || self.ensure_coarse_loaded(idx).is_err()
+                    {
+                        continue;
+                    }
                     if let Some(res) = self.layers[idx].rescue_local_fourier_mellin(
                         idx,
                         &mut self.tile_cache,
@@ -3367,8 +4100,14 @@ impl TeyvatMiniMapLocalizer {
                     let mut src_pts = Vec::new();
                     let mut dst_pts = Vec::new();
                     let mut layer_fits: Vec<(usize, Similarity2D)> = Vec::new();
-                    for &idx in &self.tier_layers[0] {
-                        let Some(index) = self.layers[idx].fast_rescue_index.as_ref() else {
+                    let tier0_list = self.tier_layers[0].clone();
+                    let transient_rescue = self.ensure_fast_rescue_batch_loaded(&tier0_list);
+                    for idx in tier0_list {
+                        let Some(index) = self.layers[idx]
+                            .fast_rescue_index
+                            .as_ref()
+                            .or_else(|| transient_rescue.get(&idx))
+                        else {
                             continue;
                         };
                         index.match_query(
@@ -3417,6 +4156,11 @@ impl TeyvatMiniMapLocalizer {
                     layer_fits.sort_by(|a, b| b.1.inliers.cmp(&a.1.inliers));
                     let mut verified_best: Option<(usize, ExactPoseResult)> = None;
                     for (idx, sim) in layer_fits.into_iter().take(3) {
+                        if self.ensure_sparse_fine_loaded(idx).is_err()
+                            || self.ensure_coarse_loaded(idx).is_err()
+                        {
+                            continue;
+                        }
                         if let Some(res) = self.layers[idx].verify_similarity_pose_at_center(
                             idx,
                             &mut self.tile_cache,
@@ -3455,15 +4199,20 @@ impl TeyvatMiniMapLocalizer {
                             + 0.299 * (rough_bgr_bytes[p + 2] as f32);
                     }
                     let mut hits: Vec<(usize, f32, f32, f32)> = Vec::new();
-                    for &idx in &self.tier_layers[0] {
+                    let tier0_list = self.tier_layers[0].clone();
+                    for idx in tier0_list {
+                        if self.ensure_coarse_loaded(idx).is_err() {
+                            continue;
+                        }
                         let layer = &self.layers[idx];
                         let (cw, ch) = layer.coarse_size;
                         if cw < 96 || ch < 96 {
                             continue;
                         }
-                        let Ok(gray_full) = layer.get_or_build_coarse_gray_f32() else {
+                        let Ok(planes) = layer.coarse_planes() else {
                             continue;
                         };
+                        let (pb, pg, pr) = (planes[0], planes[1], planes[2]);
                         let tw = cw.min(128);
                         let th = ch.min(128);
                         let mut ys: Vec<usize> = (0..=ch.saturating_sub(th)).step_by(64).collect();
@@ -3474,12 +4223,20 @@ impl TeyvatMiniMapLocalizer {
                         if xs.last().copied() != Some(cw - tw) {
                             xs.push(cw - tw);
                         }
-                        let mut tile_buf = Vec::new();
+                        let mut tile_buf = Vec::with_capacity(tw * th);
                         for &ty in &ys {
                             for &tx in &xs {
                                 tile_buf.clear();
                                 for y in ty..(ty + th) {
-                                    tile_buf.extend_from_slice(&gray_full[y * cw + tx..y * cw + tx + tw]);
+                                    let row = y * cw + tx;
+                                    for x in 0..tw {
+                                        let i = row + x;
+                                        tile_buf.push(
+                                            0.114 * (pb[i] as f32)
+                                                + 0.587 * (pg[i] as f32)
+                                                + 0.299 * (pr[i] as f32),
+                                        );
+                                    }
                                 }
                                 if let Some((pose, zncc)) = fourier_mellin_similarity(
                                     &rough_gray_f32,
@@ -3516,6 +4273,11 @@ impl TeyvatMiniMapLocalizer {
                     let query_gray_f32 = eb.gray_f32.as_deref().unwrap();
                     let mask_exact_u8 = &eb.mask_u8;
                     for (idx, wx, wy, _) in hits.into_iter().take(4) {
+                        if self.ensure_sparse_fine_loaded(idx).is_err()
+                            || self.ensure_coarse_loaded(idx).is_err()
+                        {
+                            continue;
+                        }
                         if let Some(res) = self.layers[idx].rescue_local_fourier_mellin(
                             idx,
                             &mut self.tile_cache,
@@ -3733,6 +4495,11 @@ impl TeyvatMiniMapLocalizer {
         match prev_game_pos {
             Some(prev) => {
                 if let Some(prev_idx) = self.prev_layer_idx
+                    && prev_idx < self.layers.len()
+                {
+                    let _ = self.ensure_coarse_loaded(prev_idx);
+                }
+                if let Some(prev_idx) = self.prev_layer_idx
                     && let Some(layer) = self.layers.get(prev_idx)
                     && let Some((pos, score)) = layer.rough_match_local(&rough_tpl, prev)?
                 {
@@ -3770,6 +4537,9 @@ impl TeyvatMiniMapLocalizer {
                     let nearby = self.overlapping_layers(prev, ROUGH_SEARCH_RADIUS);
                     for idx in nearby {
                         if Some(idx) == self.prev_layer_idx {
+                            continue;
+                        }
+                        if self.ensure_coarse_loaded(idx).is_err() {
                             continue;
                         }
                         if let Some((pos, score)) =
@@ -3834,7 +4604,7 @@ impl TeyvatMiniMapLocalizer {
                         &self.layers,
                         &self.tier_layers[tier],
                         max_workers,
-                        if use_pyr { pyr_tpl.as_ref() } else { None },
+                        pyr_tpl.as_ref(),
                         &rough_tpl,
                     )?;
 
@@ -3940,19 +4710,18 @@ impl TeyvatMiniMapLocalizer {
             )?;
 
             if best_exact.is_none() && tier0_used_pyramid {
-                let fallback_results = scan_layers_parallel(
-                    &self.layers,
-                    &self.tier_layers[0],
-                    4,
-                    None,
-                    &rough_tpl,
-                )?;
-                let mut fb_cands = Vec::with_capacity(fallback_results.len());
+                let mut fb_cands = Vec::with_capacity(self.tier_layers[0].len());
                 let mut fb_idx = None;
                 let mut fb_pos = (0.0f32, 0.0f32);
                 let mut fb_score = f64::NEG_INFINITY;
-                for (idx, pos, score) in fallback_results {
-                    if score.is_finite() {
+                let tier0_list = self.tier_layers[0].clone();
+                for idx in tier0_list {
+                    if self.ensure_coarse_loaded(idx).is_err() {
+                        continue;
+                    }
+                    if let Ok((pos, score)) = self.layers[idx].rough_match_global(&rough_tpl)
+                        && score.is_finite()
+                    {
                         fb_cands.push((idx, pos, score));
                         if score > fb_score {
                             fb_idx = Some(idx);
@@ -4011,6 +4780,19 @@ mod tests {
         assert!(localizer.loaded_layer_count() >= 5);
     }
 
+    fn failed_log_dir_for_tests() -> PathBuf {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target");
+        let release = target.join("release").join("log").join("failed");
+        if release.is_dir() {
+            release
+        } else {
+            target.join("debug").join("log").join("failed")
+        }
+    }
+
     #[test]
     fn locates_real_world_minimap_captures_with_surface_and_city_layers() {
         let owned_dir = teyvat_map_dir_for_tests();
@@ -4018,13 +4800,7 @@ mod tests {
         if !dir.join("mapback_info.json").exists() {
             return;
         }
-        let failed_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join("release")
-            .join("log")
-            .join("failed");
+        let failed_dir = failed_log_dir_for_tests();
         let samples = [
             (
                 failed_dir.join("20261125-102225_221-bigmap_sift_fail-4.png"),
@@ -4098,32 +4874,31 @@ mod tests {
         localizer.ensure_loaded().unwrap();
         let load_ms = t0.elapsed().as_secs_f32() * 1000.0;
         let count = localizer.loaded_layer_count();
-        let compressed_mb = localizer.sparse_arena_bytes() as f64 / (1024.0 * 1024.0);
-        let coarse_mb = localizer.coarse_bytes() as f64 / (1024.0 * 1024.0);
+        let stats = localizer.memory_stats();
         let raw_half_mb: f64 = localizer
             .layers
             .iter()
-            .map(|l| l.sparse_fine.uncompressed_bytes())
+            .filter_map(|l| l.sparse_fine.as_ref())
+            .map(|s| s.uncompressed_bytes())
             .sum::<usize>() as f64
             / (1024.0 * 1024.0);
-        let cache_mb = localizer.cache_bytes() as f64 / (1024.0 * 1024.0);
+        let mib = |b: usize| b as f64 / (1024.0 * 1024.0);
         println!(
-            "AllLayers loaded {count} layers in {load_ms:.1}ms (coarse={coarse_mb:.2} MiB, fft+integral caches={cache_mb:.2} MiB, 0.5x sparse arena={compressed_mb:.2} MiB, total={:.2} MiB, raw_half={raw_half_mb:.2} MiB)",
-            coarse_mb + compressed_mb + cache_mb
+            "AllLayers loaded {count} layers in {load_ms:.1}ms (pyramid={:.2} MiB, coarse={:.2} MiB, sparse_fine={:.2} MiB, rescue={:.2} MiB, tile_cache={:.2} MiB, tier0_fft={:.2} MiB, total={:.2} MiB, raw_half={raw_half_mb:.2} MiB)",
+            mib(stats.pyramid_bytes),
+            mib(stats.coarse_bytes),
+            mib(stats.sparse_fine_bytes),
+            mib(stats.rescue_bytes),
+            mib(stats.tile_cache_bytes),
+            mib(stats.tier0_fft_cache_bytes),
+            mib(stats.total_bytes())
         );
         assert!(
             count > 100,
             "expected > 100 layers with AllLayers, got {count}"
         );
 
-        let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join("release")
-            .join("log")
-            .join("failed")
-            .join("20261125-102148_054-bigmap_sift_fail-3.png");
+        let sample = failed_log_dir_for_tests().join("20261125-102148_054-bigmap_sift_fail-3.png");
         if sample.exists() {
             let full = imread(&*sample.to_string_lossy(), IMREAD_COLOR).unwrap();
             let mm = crate::matchers::extract_minimap_bgr(&full).unwrap();
@@ -4299,9 +5074,10 @@ mod tests {
         let mut localizer =
             TeyvatMiniMapLocalizer::new(&dir, LayerLoadScope::SurfaceOnly).unwrap();
         localizer.ensure_loaded().unwrap();
+        localizer.ensure_sparse_fine_loaded(0).unwrap();
         assert_eq!(localizer.layers[0].gray_size, (gw, gh));
-        assert_eq!(localizer.layers[0].sparse_fine.width, gw / 2);
-        assert_eq!(localizer.layers[0].sparse_fine.height, gh / 2);
+        assert_eq!(localizer.layers[0].sparse_fine.as_ref().unwrap().width, gw / 2);
+        assert_eq!(localizer.layers[0].sparse_fine.as_ref().unwrap().height, gh / 2);
         // world_cell_bounds 必须基于原图尺寸 (601x601 -> [-301, 300])，不能缩水成 0.5x。
         assert_eq!(localizer.layers[0].world_cell_bounds(), (-1, 0, -1, 0));
 

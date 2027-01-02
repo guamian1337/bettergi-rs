@@ -23,6 +23,7 @@ pub use image::{
     crop_roi_to_bgr_owned, hsv_white_mask_view, rgb_in_range_connected_rects_4_view,
     rgb_in_range_mask_view, with_mat_view,
 };
+pub use teyvat_minimap::{LayerLoadScope, MapLocConfig, MapMemoryStats, MapPerfPreset};
 
 /// 设置 OpenCV 内部线程池线程数并返回实际生效值。
 pub fn set_num_threads(n: i32) -> Result<i32, CvError> {

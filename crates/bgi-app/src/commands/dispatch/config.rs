@@ -378,6 +378,21 @@ pub(super) async fn try_handle(
             );
             Ok(())
         }
+        CoreCommand::SetMapPerfPreset(raw) => {
+            let (_preset, canonical) = cv_ocr.set_map_perf_preset_str(&raw)?;
+            snapshot.config.map_perf_preset = canonical.to_string();
+            let desc = match canonical {
+                "low_memory" => "低内存（~31 MiB，仅地表与小缓存）",
+                "high_speed" => "高速（~200–235 MiB，含 Tier0 FFT 加速缓存）",
+                _ => "均衡（~65–90 MiB，推荐默认）",
+            };
+            core.emit_log(
+                LogLevel::Info,
+                "Config",
+                format!("地图定位性能档位已设为: {desc}（即时生效）"),
+            );
+            Ok(())
+        }
         CoreCommand::SetEnableESkillClassify(enabled) => {
             snapshot.config.enable_e_skill_classify = enabled;
             core.emit_log(

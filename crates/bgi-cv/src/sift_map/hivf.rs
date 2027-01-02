@@ -127,16 +127,18 @@ pub fn quantize_f32_rows_to_u7(raw: &[f32]) -> (Vec<[u8; SIFT_DIM]>, Vec<u32>) {
     (out, norms)
 }
 
-/// 128 维 `u7` 点积核：使用独立 8 路 `u32` 累加器消除循环内反复水平归约，仅在结尾归约一次。
+/// 128 维 `u8` 点积核：复用 `math_loc::zncc_kernel::dot_128_u32`（AVX2 加速，安全支持全范围 `0..=255`）。
+#[allow(dead_code)]
 #[inline(always)]
 pub fn dot_128_u32(a: &[u8; SIFT_DIM], b: &[u8; SIFT_DIM]) -> u32 {
-    let mut acc = [0u32; 8];
-    for (ac, bc) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
-        for j in 0..8 {
-            acc[j] += (ac[j] as u32) * (bc[j] as u32);
-        }
-    }
-    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+    crate::math_loc::zncc_kernel::dot_128_u32(a, b)
+}
+
+/// 128 维 RootSIFT `u7`（元素值 `<= 127`）高速点积核：复用 AVX2 `_mm256_maddubs_epi16`（零 `unsafe`）。
+#[inline(always)]
+fn dot_128_u7(a: &[u8; SIFT_DIM], b: &[u8; SIFT_DIM]) -> u32 {
+    debug_assert!(a.iter().all(|&v| v <= 127) && b.iter().all(|&v| v <= 127));
+    crate::math_loc::zncc_kernel::dot_128_u7_u32(a, b)
 }
 
 fn kmeans_small(
@@ -169,7 +171,7 @@ fn kmeans_small(
             let mut best_d = u32::MAX;
             let mut best_c = 0usize;
             for c in 0..k {
-                let d = (sn + cnorms[c]).saturating_sub(dot_128_u32(sv, &cents[c]) << 1);
+                let d = (sn + cnorms[c]).saturating_sub(dot_128_u7(sv, &cents[c]) << 1);
                 if d < best_d {
                     best_d = d;
                     best_c = c;
@@ -292,7 +294,7 @@ impl HIvfIndex {
                         let mut bd = u32::MAX;
                         let mut bc = 0u16;
                         for c in 0..k1 {
-                            let d = (vn + cn_ref[c]).saturating_sub(dot_128_u32(v, &c_ref[c]) << 1);
+                            let d = (vn + cn_ref[c]).saturating_sub(dot_128_u7(v, &c_ref[c]) << 1);
                             if d < bd {
                                 bd = d;
                                 bc = c as u16;
@@ -353,7 +355,7 @@ impl HIvfIndex {
                                 let mut bc = 0u16;
                                 for c2 in 0..k2 {
                                     let d = (vn + fcn[c2])
-                                        .saturating_sub(dot_128_u32(v, &fc[c2]) << 1);
+                                        .saturating_sub(dot_128_u7(v, &fc[c2]) << 1);
                                     if d < bd {
                                         bd = d;
                                         bc = c2 as u16;
@@ -452,7 +454,7 @@ impl HIvfIndex {
         let np1 = nprobe1.min(self.k1);
         c1_buf.clear();
         for c1 in 0..self.k1 {
-            let d = (qn + self.coarse_norms[c1]).saturating_sub(dot_128_u32(q, &self.coarse[c1]) << 1);
+            let d = (qn + self.coarse_norms[c1]).saturating_sub(dot_128_u7(q, &self.coarse[c1]) << 1);
             c1_buf.push((d, c1));
         }
         if np1 < self.k1 {
@@ -468,7 +470,7 @@ impl HIvfIndex {
                     continue;
                 }
                 let d =
-                    (qn + self.fine_norms[fc]).saturating_sub(dot_128_u32(q, &self.fine[fc]) << 1);
+                    (qn + self.fine_norms[fc]).saturating_sub(dot_128_u7(q, &self.fine[fc]) << 1);
                 c2_buf.push((d, fc));
             }
         }
@@ -504,7 +506,7 @@ impl HIvfIndex {
                     if circ_dist_u8(q_ang, ang) > max_angle_diff_u8 {
                         continue;
                     }
-                    let d = (qn + norm).saturating_sub(dot_128_u32(q, desc) << 1);
+                    let d = (qn + norm).saturating_sub(dot_128_u7(q, desc) << 1);
                     top2.push(d, (s + k) as u32);
                 }
             } else {
@@ -565,7 +567,7 @@ impl HIvfIndex {
         top2: &mut Top2,
     ) {
         for (k, (desc, &norm)) in descs.iter().zip(norms.iter()).enumerate() {
-            let d = (qn + norm).saturating_sub(dot_128_u32(q, desc) << 1);
+            let d = (qn + norm).saturating_sub(dot_128_u7(q, desc) << 1);
             top2.push(d, (base_idx + k) as u32);
         }
     }
@@ -645,7 +647,7 @@ pub fn match_ratio_brute_u7(
                 continue;
             }
             let d = (qn + train_norms[idx])
-                .saturating_sub(dot_128_u32(q, &train_u7[idx]) << 1);
+                .saturating_sub(dot_128_u7(q, &train_u7[idx]) << 1);
             top2.push(d, idx as u32);
         }
         if top2.d1 < u32::MAX && (top2.d0 as u64) * ratio_sq_den < (top2.d1 as u64) * ratio_sq_num
@@ -759,7 +761,7 @@ mod tests {
                         continue;
                     }
                     let d = (norms[7] + idx.perm_norms[i])
-                        .saturating_sub(dot_128_u32(&u7[7], &idx.perm_desc[i]) << 1);
+                        .saturating_sub(dot_128_u7(&u7[7], &idx.perm_desc[i]) << 1);
                     expected.push(d, i as u32);
                 }
                 assert_eq!(got.d0, expected.d0, "q_ang={q_ang} tol={tol}");

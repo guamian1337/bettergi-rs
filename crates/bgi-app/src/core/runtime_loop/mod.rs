@@ -286,6 +286,20 @@ pub(super) async fn run_core_loop(
         PathBuf::from(&snapshot.config.assets_dir),
         core.log_publisher(),
     ));
+    match cv_ocr.set_map_perf_preset_str(&snapshot.config.map_perf_preset) {
+        Ok((_preset, canonical)) => {
+            snapshot.config.map_perf_preset = canonical.to_string();
+        }
+        Err(err) => {
+            core.emit_log(
+                LogLevel::Warn,
+                "Config",
+                format!("{err}，已回退至 balanced 档位"),
+            );
+            snapshot.config.map_perf_preset = "balanced".to_string();
+            cv_ocr.set_map_perf_preset(bgi_cv::teyvat_minimap::MapPerfPreset::Balanced);
+        }
+    }
 
     let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<RawInputSignal>();
     let raw_hub = match RawInputHub::start(snapshot.config.hotkeys.clone(), move |sig| {

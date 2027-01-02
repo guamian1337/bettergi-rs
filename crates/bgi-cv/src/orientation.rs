@@ -5,7 +5,7 @@ use opencv::core::{
 use opencv::imgproc::{
     self, CHAIN_APPROX_SIMPLE, COLOR_BGR2GRAY, COLOR_BGR2HSV, COLOR_GRAY2BGR,
     INTER_LINEAR, MORPH_CLOSE, MORPH_ELLIPSE, MORPH_OPEN,
-    RETR_EXTERNAL, THRESH_BINARY, WARP_POLAR_LINEAR,
+    RETR_EXTERNAL, THRESH_BINARY, WARP_FILL_OUTLIERS, WARP_POLAR_LINEAR,
 };
 use opencv::prelude::{MatExprTraitConst, MatTrait};
 
@@ -997,7 +997,8 @@ pub(crate) fn compute_camera_gia_fallback(minimap_bgr: &Mat) -> Result<f32, CvEr
         Size::new(360, 360),
         center,
         360.0,
-        INTER_LINEAR | WARP_POLAR_LINEAR,
+        // 必须带 WARP_FILL_OUTLIERS，否则越界极坐标像素走 BORDER_TRANSPARENT，会保留未初始化堆内存。
+        INTER_LINEAR | WARP_POLAR_LINEAR | WARP_FILL_OUTLIERS,
     )?;
 
     let polar_roi = Mat::roi(&polar, Rect::new(10, 0, 70, polar.rows()))?;
@@ -1968,5 +1969,90 @@ mod tests {
         }
         let mae = errs.iter().sum::<f64>() / (errs.len() as f64);
         assert!(mae < 1.5, "camera_orientation snow/texture MAE={mae:.3}");
+    }
+
+    #[test]
+    fn camera_orientation_gia_fallback_is_deterministic() {
+        // 复用 48 帧雪地/高对比纹理输入（全部 conf < 0.2，会触发 compute_camera_gia_fallback）
+        // 在两次调用之间交替分配并释放不同填充值的 360×360 缓冲区，验证不会读取未初始化堆内存。
+        let frames: Vec<(Vec<u8>, f32)> = [0usize, 6, 20, 44]
+            .into_iter()
+            .map(|i| {
+                let gt_cam = ((i as f32) * 7.5 + 5.0).rem_euclid(360.0);
+                let bg_luma = if i % 4 == 0 { 205u8 } else { 88u8 };
+                let mut buf = vec![0u8; 156 * 156 * 3];
+                for y in 0..156usize {
+                    for x in 0..156usize {
+                        let tex = (((x * 13 + y * 29 + i * 7) % 37) as i32 - 18) as f32;
+                        let base = (bg_luma as f32 + tex).clamp(20.0, 230.0);
+                        let dx = x as f32 - 78.0;
+                        let dy = y as f32 - 78.0;
+                        let r = dx.hypot(dy);
+                        let ang = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+                        let diff = ((ang - gt_cam + 540.0).rem_euclid(360.0) - 180.0).abs();
+                        let a2 = if diff <= 45.5 {
+                            ((137.0 + 1.43 * r).min(255.0)) / 255.0
+                        } else {
+                            1.0
+                        };
+                        let v = (base * a2 + 255.0 * (1.0 - a2)).clamp(0.0, 255.0) as u8;
+                        let p = (y * 156 + x) * 3;
+                        buf[p] = v;
+                        buf[p + 1] = v;
+                        buf[p + 2] = v;
+                    }
+                }
+                (buf, gt_cam)
+            })
+            .collect();
+
+        let mut preproc = MiniMapPreprocessor::new().unwrap();
+        let baseline: Vec<(u32, u32)> = frames
+            .iter()
+            .map(|(buf, _)| {
+                let view =
+                    crate::ImageView::try_new(buf, 156, 156, 156 * 3, crate::ImageFormat::Bgr24)
+                        .unwrap();
+                let (ang, conf) = preproc.compute_camera_orientation_view(view).unwrap();
+                assert!(conf < 0.2, "test frame expected to exercise GIA fallback");
+                (ang.to_bits(), conf.to_bits())
+            })
+            .collect();
+
+        for fill in [0.0f64, 255.0, 123.0, 37.0, 211.0] {
+            for iter in 0..10 {
+                // 刻意污染分配器可能复用的 360×360 CV_8UC1 内存页
+                let poison = Mat::new_rows_cols_with_default(
+                    360,
+                    360,
+                    CV_8UC1,
+                    Scalar::all(fill),
+                )
+                .unwrap();
+                drop(poison);
+
+                let mut fresh = MiniMapPreprocessor::new().unwrap();
+                for (k, (buf, gt)) in frames.iter().enumerate() {
+                    let view = crate::ImageView::try_new(
+                        buf,
+                        156,
+                        156,
+                        156 * 3,
+                        crate::ImageFormat::Bgr24,
+                    )
+                    .unwrap();
+                    let (ang, conf) = if iter % 2 == 0 {
+                        preproc.compute_camera_orientation_view(view).unwrap()
+                    } else {
+                        fresh.compute_camera_orientation_view(view).unwrap()
+                    };
+                    assert_eq!(
+                        (ang.to_bits(), conf.to_bits()),
+                        baseline[k],
+                        "non-deterministic orientation at fill={fill} iter={iter} frame={k} gt={gt}"
+                    );
+                }
+            }
+        }
     }
 }

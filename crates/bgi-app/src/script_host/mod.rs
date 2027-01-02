@@ -41,6 +41,66 @@ pub(crate) use helpers::{parse_vk_public, play_key_mouse_standalone};
 use helpers::*;
 use vision::*;
 
+/// 脚本模板字节预算 LRU 缓存上限（32 MiB）与最大条目数上限（256），
+/// 避免大图无界占用内存以及满额全清造成的解码抖动。
+const MAX_SCRIPT_TEMPLATE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SCRIPT_TEMPLATE_CACHE_ENTRIES: usize = 256;
+
+struct CachedScriptTemplate {
+    image: Arc<CvImage>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct ScriptTemplateCache {
+    entries: HashMap<PathBuf, CachedScriptTemplate>,
+    lru: VecDeque<PathBuf>,
+    total_bytes: usize,
+}
+
+impl ScriptTemplateCache {
+    fn touch(&mut self, key: &PathBuf) {
+        if let Some(pos) = self.lru.iter().position(|k| k == key) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(key.clone());
+    }
+
+    fn get(&mut self, key: &PathBuf) -> Option<&Arc<CvImage>> {
+        if !self.entries.contains_key(key) {
+            return None;
+        }
+        self.touch(key);
+        self.entries.get(key).map(|e| &e.image)
+    }
+
+    fn insert(&mut self, key: PathBuf, image: Arc<CvImage>) {
+        let bytes = (image.cols().max(0) as usize)
+            .saturating_mul(image.rows().max(0) as usize)
+            .saturating_mul(image.channels().max(1) as usize);
+        if bytes > MAX_SCRIPT_TEMPLATE_CACHE_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+            if let Some(pos) = self.lru.iter().position(|k| k == &key) {
+                self.lru.remove(pos);
+            }
+        }
+        while (self.total_bytes.saturating_add(bytes) > MAX_SCRIPT_TEMPLATE_CACHE_BYTES
+            || self.entries.len() >= MAX_SCRIPT_TEMPLATE_CACHE_ENTRIES)
+            && let Some(evict_key) = self.lru.pop_front()
+        {
+            if let Some(removed) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.lru.push_back(key.clone());
+        self.entries.insert(key, CachedScriptTemplate { image, bytes });
+    }
+}
+
 /// 一次 JS 运行共享的游戏侧服务。所有字段均来自 core 的同一组实例，
 /// 避免 JS 截图与预览/寻路各自打开互相竞争的抓图会话。
 pub(crate) struct ScriptHostRuntime {
@@ -61,7 +121,7 @@ pub(crate) struct ScriptHostRuntime {
     pub mining_limits: MiningActionLimits,
     pub enable_e_skill_classify: bool,
     metrics: Mutex<GameMetrics>,
-    template_cache: Mutex<HashMap<PathBuf, Arc<CvImage>>>,
+    template_cache: Mutex<ScriptTemplateCache>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -358,7 +418,7 @@ impl CoreHostKernel {
             mining_limits,
             enable_e_skill_classify,
             metrics: Mutex::new(GameMetrics::default()),
-            template_cache: Mutex::new(HashMap::new()),
+            template_cache: Mutex::new(ScriptTemplateCache::default()),
         });
         self.router = crate::script_modules::build_router(
             self.project_dir.clone(),

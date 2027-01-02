@@ -1195,7 +1195,7 @@ pub fn box_zncc_accumulate_from_integrals(
     is_first: bool,
 ) {
     let box_area = (w_box * h_box).max(1) as f64;
-    let inv_box = (1.0 / box_area) as f32;
+    let inv_box = 1.0 / box_area;
     let scale_var = (1.0 / (inv_n * box_area)) as f32;
     let vf = var_floor_ch as f32;
 
@@ -1216,17 +1216,18 @@ pub fn box_zncc_accumulate_from_integrals(
 
         if is_first {
             for x in 0..out_cols {
-                let s = (sb_r[x] as i64 - st_r[x] as i64 - sb_l[x] as i64 + st_l[x] as i64) as f32;
-                let q = (qb_r[x] - qt_r[x] - qb_l[x] + qt_l[x]) as f32;
-                let d = q - s * s * inv_box;
+                // 在 f64 内完成 q - s²/box_area 减法再降为 f32，避免大模板或低正则底噪下的抵消误差
+                let s = (sb_r[x] as i64 - st_r[x] as i64 - sb_l[x] as i64 + st_l[x] as i64) as f64;
+                let q = qb_r[x] - qt_r[x] - qb_l[x] + qt_l[x];
+                let d = (q - s * s * inv_box) as f32;
                 let pos = if d > 0.0 { d } else { 0.0 };
                 acc_row[x] = weight * num_row[x] / (scale_var * pos + vf).sqrt();
             }
         } else {
             for x in 0..out_cols {
-                let s = (sb_r[x] as i64 - st_r[x] as i64 - sb_l[x] as i64 + st_l[x] as i64) as f32;
-                let q = (qb_r[x] - qt_r[x] - qb_l[x] + qt_l[x]) as f32;
-                let d = q - s * s * inv_box;
+                let s = (sb_r[x] as i64 - st_r[x] as i64 - sb_l[x] as i64 + st_l[x] as i64) as f64;
+                let q = qb_r[x] - qt_r[x] - qb_l[x] + qt_l[x];
+                let d = (q - s * s * inv_box) as f32;
                 let pos = if d > 0.0 { d } else { 0.0 };
                 acc_row[x] += weight * num_row[x] / (scale_var * pos + vf).sqrt();
             }

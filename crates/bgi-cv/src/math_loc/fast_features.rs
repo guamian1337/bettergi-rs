@@ -39,14 +39,14 @@ pub struct GrayPyramid {
 }
 
 /// 对 `u8` 单通道图像执行 `[1, 4, 6, 4, 1] / 16` 可分离 5-tap 高斯平滑。
+/// 使用 5 行环形缓冲（`5 * w * 2B`，5632 宽仅 ~56 KiB）替代全图 `Vec<u16>`（~52 MiB），
+/// 输出与原实现逐比特一致且大幅降低峰值 `VmHWM` 与缓存未命中。
 fn smooth_14641_u8(src: &[u8], w: usize, h: usize, stride: usize) -> Vec<u8> {
     if w == 0 || h == 0 {
         return Vec::new();
     }
-    let mut tmp = vec![0u16; w * h];
-    for y in 0..h {
-        let row = &src[y * stride..y * stride + w];
-        let dst = &mut tmp[y * w..(y + 1) * w];
+    let horiz_row = |sy: usize, dst: &mut [u16]| {
+        let row = &src[sy * stride..sy * stride + w];
         for x in 0..w {
             let x_m2 = x.saturating_sub(2);
             let x_m1 = x.saturating_sub(1);
@@ -58,22 +58,45 @@ fn smooth_14641_u8(src: &[u8], w: usize, h: usize, stride: usize) -> Vec<u8> {
                 + 4 * (row[x_p1] as u16)
                 + row[x_p2] as u16;
         }
-    }
+    };
 
+    let mut ring = [
+        vec![0u16; w],
+        vec![0u16; w],
+        vec![0u16; w],
+        vec![0u16; w],
+        vec![0u16; w],
+    ];
+    let mut ring_y = [usize::MAX; 5];
     let mut out = vec![0u8; w * h];
+
     for y in 0..h {
-        let y_m2 = y.saturating_sub(2) * w;
-        let y_m1 = y.saturating_sub(1) * w;
-        let y_0 = y * w;
-        let y_p1 = (y + 1).min(h - 1) * w;
-        let y_p2 = (y + 2).min(h - 1) * w;
+        let ys = [
+            y.saturating_sub(2),
+            y.saturating_sub(1),
+            y,
+            (y + 1).min(h - 1),
+            (y + 2).min(h - 1),
+        ];
+        for &sy in &ys {
+            let slot = sy % 5;
+            if ring_y[slot] != sy {
+                horiz_row(sy, &mut ring[slot]);
+                ring_y[slot] = sy;
+            }
+        }
+        let r0 = &ring[ys[0] % 5];
+        let r1 = &ring[ys[1] % 5];
+        let r2 = &ring[ys[2] % 5];
+        let r3 = &ring[ys[3] % 5];
+        let r4 = &ring[ys[4] % 5];
         let dst = &mut out[y * w..(y + 1) * w];
         for x in 0..w {
-            let v = tmp[y_m2 + x] as u32
-                + 4 * (tmp[y_m1 + x] as u32)
-                + 6 * (tmp[y_0 + x] as u32)
-                + 4 * (tmp[y_p1 + x] as u32)
-                + tmp[y_p2 + x] as u32;
+            let v = r0[x] as u32
+                + 4 * (r1[x] as u32)
+                + 6 * (r2[x] as u32)
+                + 4 * (r3[x] as u32)
+                + r4[x] as u32;
             dst[x] = ((v + 128) >> 8).min(255) as u8;
         }
     }
@@ -127,6 +150,16 @@ impl GrayPyramid {
         for y in 0..height {
             l0.extend_from_slice(&gray[y * stride..y * stride + width]);
         }
+        Self::build_owned(l0, width, height)
+    }
+
+    /// 零拷贝接管紧凑 `L0` 灰度缓冲并构建 5 尺度金字塔，避免重复分配整张大图。
+    pub fn build_owned(l0: Vec<u8>, width: usize, height: usize) -> Result<Self, CvError> {
+        if width < 8 || height < 8 || l0.len() < width * height {
+            return Err(CvError::InvalidImage("金字塔输入灰度图像尺寸无效".into()));
+        }
+        let mut l0 = l0;
+        l0.truncate(width * height);
 
         let mut levels = Vec::with_capacity(5);
         levels.push(PyramidLevel {
@@ -298,6 +331,114 @@ fn intensity_centroid_angle_u8(gray: &[u8], w: usize, x: usize, y: usize) -> u8 
     ((angle * (256.0 / TAU)).round() as i32).rem_euclid(256) as u8
 }
 
+/// rBRIEF 旋转后最大坐标偏移为 `round(sqrt(12²+12²)) = 17`，局部平滑补丁边长为 `35×35`。
+const RBRIEF_PATCH_RADIUS: usize = 17;
+const RBRIEF_PATCH_SIDE: usize = RBRIEF_PATCH_RADIUS * 2 + 1;
+const RBRIEF_PATCH_AREA: usize = RBRIEF_PATCH_SIDE * RBRIEF_PATCH_SIDE;
+const RBRIEF_HORIZ_ROWS: usize = RBRIEF_PATCH_SIDE + 4;
+
+/// 针对单个关键点 `(kx, ky)` 周围 `35×35` 区域执行可分离 `[1,4,6,4,1]/16` 平滑，
+/// 边界钳制与全图 [`smooth_14641_u8`] 逐比特一致，且完全驻留 L1 缓存（~3.9 KiB）。
+fn smooth_local_patch_14641_u8(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    kx: usize,
+    ky: usize,
+    horiz_buf: &mut [u16; RBRIEF_HORIZ_ROWS * RBRIEF_PATCH_SIDE],
+    patch_out: &mut [u8; RBRIEF_PATCH_AREA],
+) {
+    let x0 = kx as isize - RBRIEF_PATCH_RADIUS as isize;
+    let y0 = ky as isize - RBRIEF_PATCH_RADIUS as isize;
+    let max_x = w.saturating_sub(1);
+    let max_y = h.saturating_sub(1);
+
+    for ry in 0..RBRIEF_HORIZ_ROWS {
+        let sy = (y0 + ry as isize - 2).clamp(0, max_y as isize) as usize;
+        let row = &src[sy * w..(sy + 1) * w];
+        let dst = &mut horiz_buf[ry * RBRIEF_PATCH_SIDE..(ry + 1) * RBRIEF_PATCH_SIDE];
+        for rx in 0..RBRIEF_PATCH_SIDE {
+            let sx = (x0 + rx as isize).clamp(0, max_x as isize) as usize;
+            let xm2 = sx.saturating_sub(2);
+            let xm1 = sx.saturating_sub(1);
+            let xp1 = (sx + 1).min(max_x);
+            let xp2 = (sx + 2).min(max_x);
+            dst[rx] = row[xm2] as u16
+                + 4 * (row[xm1] as u16)
+                + 6 * (row[sx] as u16)
+                + 4 * (row[xp1] as u16)
+                + row[xp2] as u16;
+        }
+    }
+
+    for py in 0..RBRIEF_PATCH_SIDE {
+        let r0 = &horiz_buf[py * RBRIEF_PATCH_SIDE..(py + 1) * RBRIEF_PATCH_SIDE];
+        let r1 = &horiz_buf[(py + 1) * RBRIEF_PATCH_SIDE..(py + 2) * RBRIEF_PATCH_SIDE];
+        let r2 = &horiz_buf[(py + 2) * RBRIEF_PATCH_SIDE..(py + 3) * RBRIEF_PATCH_SIDE];
+        let r3 = &horiz_buf[(py + 3) * RBRIEF_PATCH_SIDE..(py + 4) * RBRIEF_PATCH_SIDE];
+        let r4 = &horiz_buf[(py + 4) * RBRIEF_PATCH_SIDE..(py + 5) * RBRIEF_PATCH_SIDE];
+        let dst = &mut patch_out[py * RBRIEF_PATCH_SIDE..(py + 1) * RBRIEF_PATCH_SIDE];
+        for px in 0..RBRIEF_PATCH_SIDE {
+            let v = r0[px] as u32
+                + 4 * (r1[px] as u32)
+                + 6 * (r2[px] as u32)
+                + 4 * (r3[px] as u32)
+                + r4[px] as u32;
+            dst[px] = ((v + 128) >> 8).min(255) as u8;
+        }
+    }
+}
+
+/// 从 `35×35` 局部平滑补丁抽取 256-bit 旋转舵向 rBRIEF 描述子（与全图版本逐比特一致）。
+#[inline]
+fn compute_steered_rbrief_from_patch(
+    patch: &[u8; RBRIEF_PATCH_AREA],
+    w: usize,
+    h: usize,
+    x: usize,
+    y: usize,
+    angle_u8: u8,
+) -> [u64; 4] {
+    let theta = (angle_u8 as f32) * (TAU / 256.0);
+    let (sin_t, cos_t) = theta.sin_cos();
+    let pairs = &*RBRIEF_PAIRS;
+    let mut desc = [0u64; 4];
+    let cx = x as f32;
+    let cy = y as f32;
+    let x0 = x as isize - RBRIEF_PATCH_RADIUS as isize;
+    let y0 = y as isize - RBRIEF_PATCH_RADIUS as isize;
+    let max_x = w.saturating_sub(1) as isize;
+    let max_y = h.saturating_sub(1) as isize;
+    let max_p = (RBRIEF_PATCH_SIDE - 1) as isize;
+
+    for word_idx in 0..4 {
+        let mut word = 0u64;
+        let base = word_idx * 64;
+        for bit in 0..64 {
+            let (px1, py1, px2, py2) = pairs[base + bit];
+            let rx1 = ((cx + cos_t * (px1 as f32) - sin_t * (py1 as f32)).round() as isize)
+                .clamp(0, max_x);
+            let ry1 = ((cy + sin_t * (px1 as f32) + cos_t * (py1 as f32)).round() as isize)
+                .clamp(0, max_y);
+            let rx2 = ((cx + cos_t * (px2 as f32) - sin_t * (py2 as f32)).round() as isize)
+                .clamp(0, max_x);
+            let ry2 = ((cy + sin_t * (px2 as f32) + cos_t * (py2 as f32)).round() as isize)
+                .clamp(0, max_y);
+            let lx1 = (rx1 - x0).clamp(0, max_p) as usize;
+            let ly1 = (ry1 - y0).clamp(0, max_p) as usize;
+            let lx2 = (rx2 - x0).clamp(0, max_p) as usize;
+            let ly2 = (ry2 - y0).clamp(0, max_p) as usize;
+            let v1 = patch[ly1 * RBRIEF_PATCH_SIDE + lx1];
+            let v2 = patch[ly2 * RBRIEF_PATCH_SIDE + lx2];
+            if v1 < v2 {
+                word |= 1u64 << bit;
+            }
+        }
+        desc[word_idx] = word;
+    }
+    desc
+}
+
 /// 对平滑后灰度图在 `(x, y)` 处按舵向角 `angle_u8` 抽取 256-bit rBRIEF 描述子。
 #[inline]
 fn compute_steered_rbrief(
@@ -371,11 +512,10 @@ pub fn extract_fast_features_from_pyramid(
             continue;
         }
         let gray = &level.gray;
-        let smoothed = smooth_14641_u8(gray, w, h, w);
 
         let cell_cols = (w / NMS_CELL_PX).max(1);
         let cell_rows = (h / NMS_CELL_PX).max(1);
-        let mut cell_best: Vec<Option<(usize, usize, f32)>> = vec![None; cell_rows * cell_cols];
+        let mut cell_best: Vec<(u32, u32, f32)> = vec![(0, 0, 0.0); cell_rows * cell_cols];
 
         let mut offsets_idx = [0isize; 16];
         for (k, &(dx, dy)) in FAST_CIRCLE_OFFSETS.iter().enumerate() {
@@ -442,30 +582,57 @@ pub fn extract_fast_features_from_pyramid(
 
                 let cx = (x / NMS_CELL_PX).min(cell_cols - 1);
                 let cell_idx = cy.min(cell_rows - 1) * cell_cols + cx;
-                if cell_best[cell_idx].is_none_or(|(_, _, best_s)| score > best_s) {
-                    cell_best[cell_idx] = Some((x, y, score));
+                if score > cell_best[cell_idx].2 {
+                    cell_best[cell_idx] = (x as u32, y as u32, score);
                 }
             }
         }
 
-        let mut lvl_pts: Vec<(usize, usize, f32)> = cell_best.into_iter().flatten().collect();
+        let mut lvl_pts: Vec<(usize, usize, f32)> = cell_best
+            .into_iter()
+            .filter(|&(_, _, s)| s > 0.0)
+            .map(|(x, y, s)| (x as usize, y as usize, s))
+            .collect();
+        if lvl_pts.is_empty() {
+            continue;
+        }
         if lvl_pts.len() > per_level_budget {
             lvl_pts.select_nth_unstable_by(per_level_budget, |a, b| b.2.total_cmp(&a.2));
             lvl_pts.truncate(per_level_budget);
         }
 
         let inv_scale = 1.0 / level.scale;
-        for (x, y, score) in lvl_pts {
-            let angle_u8 = intensity_centroid_angle_u8(gray, w, x, y);
-            let desc = compute_steered_rbrief(&smoothed, w, h, x, y, angle_u8);
-            all_kps.push(FastKeypoint {
-                x: x as f32 * inv_scale,
-                y: y as f32 * inv_scale,
-                scale: level.scale,
-                angle_u8,
-                score,
-                desc,
-            });
+        // 关键点稀疏时改用 L1 驻留的 35×35 局部平滑补丁，避免对 L0/L1/L2 做二次全图平滑与整帧分配
+        if lvl_pts.len().saturating_mul(RBRIEF_PATCH_AREA) < w.saturating_mul(h) {
+            let mut horiz_buf = [0u16; RBRIEF_HORIZ_ROWS * RBRIEF_PATCH_SIDE];
+            let mut patch_buf = [0u8; RBRIEF_PATCH_AREA];
+            for (x, y, score) in lvl_pts {
+                let angle_u8 = intensity_centroid_angle_u8(gray, w, x, y);
+                smooth_local_patch_14641_u8(gray, w, h, x, y, &mut horiz_buf, &mut patch_buf);
+                let desc = compute_steered_rbrief_from_patch(&patch_buf, w, h, x, y, angle_u8);
+                all_kps.push(FastKeypoint {
+                    x: x as f32 * inv_scale,
+                    y: y as f32 * inv_scale,
+                    scale: level.scale,
+                    angle_u8,
+                    score,
+                    desc,
+                });
+            }
+        } else {
+            let smoothed = smooth_14641_u8(gray, w, h, w);
+            for (x, y, score) in lvl_pts {
+                let angle_u8 = intensity_centroid_angle_u8(gray, w, x, y);
+                let desc = compute_steered_rbrief(&smoothed, w, h, x, y, angle_u8);
+                all_kps.push(FastKeypoint {
+                    x: x as f32 * inv_scale,
+                    y: y as f32 * inv_scale,
+                    scale: level.scale,
+                    angle_u8,
+                    score,
+                    desc,
+                });
+            }
         }
     }
 
@@ -910,6 +1077,28 @@ mod tests {
                 "deg={deg}: inliers={}, pos_err={pos_err:.2}",
                 fit.inliers
             );
+        }
+    }
+
+    #[test]
+    fn local_patch_rbrief_is_bit_identical_to_full_smooth() {
+        let (w, h) = (96usize, 80usize);
+        let mut img = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                img[y * w + x] = (((x * 31 + y * 17) ^ (x * y / 5)) & 0xFF) as u8;
+            }
+        }
+        let smoothed = smooth_14641_u8(&img, w, h, w);
+        let mut horiz_buf = [0u16; RBRIEF_HORIZ_ROWS * RBRIEF_PATCH_SIDE];
+        let mut patch_buf = [0u8; RBRIEF_PATCH_AREA];
+        for &(kx, ky) in &[(18usize, 18usize), (47, 39), (w - 19, h - 19), (25, h - 20)] {
+            smooth_local_patch_14641_u8(&img, w, h, kx, ky, &mut horiz_buf, &mut patch_buf);
+            for ang in (0..=255u8).step_by(17) {
+                let d_full = compute_steered_rbrief(&smoothed, w, h, kx, ky, ang);
+                let d_patch = compute_steered_rbrief_from_patch(&patch_buf, w, h, kx, ky, ang);
+                assert_eq!(d_full, d_patch, "mismatch at ({kx},{ky}) ang={ang}");
+            }
         }
     }
 

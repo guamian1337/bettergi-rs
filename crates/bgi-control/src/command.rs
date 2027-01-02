@@ -143,6 +143,7 @@ pub enum CoreCommand {
     SetWgcReadbackMode(String),
     SetMapZoomWheelIntervalMs(u64),
     SetOpenCvThreads(i32),
+    SetMapPerfPreset(String),
     SetEnableESkillClassify(bool),
     RefreshPaths,
     SelectPath {

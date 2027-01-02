@@ -618,46 +618,167 @@ pub(super) struct PyramidPlane {
     pub gray: Vec<u8>,
 }
 
-/// 3 级灰度金字塔 + `BinaryFeatureIndex` + `L3 (0.125x)` 缓存频谱 ZNCC 加速结构。
+/// 3 级灰度金字塔 + `BinaryFeatureIndex` + `L3 (0.125x)` OpenCV `FastZnccMatcher` 粗搜（零频谱缓存 + 方差下界保护）。
 pub(super) struct MapPyramid3 {
     pub l0: PyramidPlane,
     pub l1: PyramidPlane,
     pub l2: PyramidPlane,
-    pub cached_zncc: crate::math_loc::fft2d::CachedMapZncc,
+    pub coarse_matcher: crate::matchers::FastZnccMatcher,
+    pub coarse_w: usize,
+    pub coarse_h: usize,
     pub cached_scale: f32,
     pub fast_index: crate::math_loc::fast_features::BinaryFeatureIndex,
 }
 
+/// 与 `BinaryFeatureIndex::build` 的内部 `INDEX_MAX_KEYPOINTS` 保持一致。
+const FAST_INDEX_MAX_KEYPOINTS: usize = 25_000;
+
+/// 按 `weights` 比例裁剪各层关键点总量至 `budget`，利用水位线迭代把稀疏层的未用配额回流给稠密层，
+/// 确保 `BinaryFeatureIndex::build` 不会触发全局 Harris 截断而饿死高尺度粗层。
+fn trim_level_keypoints_to_budget(
+    level_kps: &mut [Vec<crate::math_loc::fast_features::FastKeypoint>],
+    weights: &[usize],
+    budget: usize,
+) {
+    let n = level_kps.len().min(weights.len());
+    let total: usize = level_kps.iter().map(Vec::len).sum();
+    if total <= budget || n == 0 {
+        return;
+    }
+
+    let mut quotas = vec![0usize; n];
+    let mut active = vec![true; n];
+    let mut remaining = budget;
+
+    loop {
+        let mut active_weight: usize = 0;
+        for i in 0..n {
+            if active[i] {
+                active_weight += weights[i].max(1);
+            }
+        }
+        if active_weight == 0 || remaining == 0 {
+            break;
+        }
+
+        let mut assigned = vec![0usize; n];
+        let mut assigned_sum = 0usize;
+        let mut remainders: Vec<(u128, usize)> = Vec::with_capacity(n);
+        for i in 0..n {
+            if !active[i] {
+                continue;
+            }
+            let w = weights[i].max(1) as u128;
+            let num = (remaining as u128) * w;
+            let denom = active_weight as u128;
+            let q = (num / denom) as usize;
+            assigned[i] = q;
+            assigned_sum += q;
+            remainders.push((num % denom, i));
+        }
+
+        let mut leftover = remaining.saturating_sub(assigned_sum);
+        if leftover > 0 {
+            // 按余数降序、层索引升序分配取整余量
+            remainders.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for &(_, i) in &remainders {
+                if leftover == 0 {
+                    break;
+                }
+                assigned[i] += 1;
+                leftover -= 1;
+            }
+        }
+
+        let mut locked_any = false;
+        for i in 0..n {
+            if active[i] && level_kps[i].len() <= assigned[i] {
+                quotas[i] = level_kps[i].len();
+                remaining = remaining.saturating_sub(quotas[i]);
+                active[i] = false;
+                locked_any = true;
+            }
+        }
+        if !locked_any {
+            for i in 0..n {
+                if active[i] {
+                    quotas[i] = assigned[i];
+                }
+            }
+            break;
+        }
+    }
+
+    for (i, kps) in level_kps.iter_mut().take(n).enumerate() {
+        let cap = quotas[i];
+        if kps.len() > cap {
+            kps.select_nth_unstable_by(cap, |a, b| b.score.total_cmp(&a.score));
+            kps.truncate(cap);
+        }
+    }
+}
+
 impl MapPyramid3 {
-    pub(super) fn build_from_gray_u8(
-        gray_l0: &[u8],
+    pub(super) fn memory_bytes(&self) -> usize {
+        let planes = self.l0.gray.capacity() + self.l1.gray.capacity() + self.l2.gray.capacity();
+        let coarse_plane = self.coarse_w * self.coarse_h;
+        let n = self.fast_index.pts.len();
+        let fast_index_bytes = if n == 0 {
+            0
+        } else {
+            // pts(8) + scales(4) + angles(1) + descs(32) + 4*n*u32 entries(16) + 4*65537*u32 offsets
+            n * 61 + 4 * 65_537 * std::mem::size_of::<u32>()
+        };
+        planes + coarse_plane + fast_index_bytes
+    }
+
+    pub(super) fn build_from_gray_vec(
+        gray_l0: Vec<u8>,
         width: usize,
         height: usize,
         fast_thresh: u8,
-        _max_kps: usize,
+        max_kps: usize,
     ) -> Result<Self, CvError> {
         use crate::math_loc::fast_features::{
-            BinaryFeatureIndex, FastKeypoint, GrayPyramid, extract_fast_features_from_pyramid,
+            BinaryFeatureIndex, FastKeypoint, GrayPyramid, PyramidLevel,
+            extract_fast_features_from_pyramid,
         };
-        use crate::math_loc::fft2d::CachedMapZncc;
 
-        let mut pyr = GrayPyramid::build(gray_l0, width, height, width)?;
-        // 均衡分配 5 个金字塔尺度的特征预算，防止 L0 高频角点挤占 L1/L2 高缩放特征配额
+        let mut pyr = GrayPyramid::build_owned(gray_l0, width, height)?;
+        // 均衡分配 5 个金字塔尺度的特征预算，防止 L0 高频角点挤占 L1/L2 高缩放特征配额；
+        // 先按层保留配额再裁剪至 FAST_INDEX_MAX_KEYPOINTS，避免 BinaryFeatureIndex 全局截断饿死粗层。
+        // 通过 mem::take 借出各层缓冲再归还，避免克隆 L0（~26 MiB）拉高瞬时峰值 VmHWM。
         const LEVEL_CAPS: [usize; 5] = [10_000, 6_500, 5_000, 3_500, 2_500];
-        let mut all_kps: Vec<FastKeypoint> = Vec::with_capacity(27_500);
+        let mut level_kps: Vec<Vec<FastKeypoint>> = Vec::with_capacity(LEVEL_CAPS.len());
         for (lvl_idx, &cap) in LEVEL_CAPS.iter().enumerate() {
-            if let Some(level) = pyr.levels.get(lvl_idx) {
-                let single = GrayPyramid {
+            if lvl_idx < pyr.levels.len() {
+                let lw = pyr.levels[lvl_idx].width;
+                let lh = pyr.levels[lvl_idx].height;
+                let lscale = pyr.levels[lvl_idx].scale;
+                let lgray = std::mem::take(&mut pyr.levels[lvl_idx].gray);
+                let mut single = GrayPyramid {
                     base_width: pyr.base_width,
                     base_height: pyr.base_height,
-                    levels: vec![level.clone()],
+                    levels: vec![PyramidLevel {
+                        width: lw,
+                        height: lh,
+                        scale: lscale,
+                        gray: lgray,
+                    }],
                 };
-                if let Ok(kps) =
+                let extracted =
                     extract_fast_features_from_pyramid(&single, None, width, fast_thresh, cap)
-                {
-                    all_kps.extend(kps);
-                }
+                        .unwrap_or_default();
+                level_kps.push(extracted);
+                pyr.levels[lvl_idx].gray = std::mem::take(&mut single.levels[0].gray);
             }
+        }
+        let target_budget = max_kps.min(FAST_INDEX_MAX_KEYPOINTS);
+        trim_level_keypoints_to_budget(&mut level_kps, &LEVEL_CAPS, target_budget);
+        let total_kps: usize = level_kps.iter().map(Vec::len).sum();
+        let mut all_kps: Vec<FastKeypoint> = Vec::with_capacity(total_kps);
+        for kps in level_kps {
+            all_kps.extend(kps);
         }
         let fast_index = BinaryFeatureIndex::build(all_kps, width, height);
 
@@ -684,25 +805,84 @@ impl MapPyramid3 {
             gray: lv4.gray,
         };
 
-        // 构建 L3 (0.125x) 用于快速全局稠密救援（像素数仅为 L2 的 1/4），尺寸不足 128 时回退 L2
-        let (cached_zncc, cached_scale) = if l2.width >= 256 && l2.height >= 256 {
-            let mut l2_pyr = GrayPyramid::build(&l2.gray, l2.width, l2.height, l2.width)?;
-            let l3 = l2_pyr.levels.swap_remove(2);
-            let cached = CachedMapZncc::from_u8_planes(&[&l3.gray], l3.width, l3.height, l3.width)?;
-            (cached, 0.125f32)
-        } else {
-            let cached = CachedMapZncc::from_u8_planes(&[&l2.gray], l2.width, l2.height, l2.width)?;
-            (cached, 0.25f32)
-        };
+        // 构建 L3 (0.125x) OpenCV `FastZnccMatcher`（零频谱常驻内存，自带平坦区域方差下界），尺寸不足时回退 L2
+        let (coarse_matcher, coarse_w, coarse_h, cached_scale) =
+            if l2.width >= 256 && l2.height >= 256 {
+                let mut l2_pyr = GrayPyramid::build(&l2.gray, l2.width, l2.height, l2.width)?;
+                let l3 = l2_pyr.levels.swap_remove(2);
+                let mat = Mat::from_slice(&l3.gray)?
+                    .reshape(1, l3.height as i32)?
+                    .try_clone()?;
+                let matcher = crate::matchers::FastZnccMatcher::new(
+                    &mat,
+                    opencv::core::Size::new(4, 4),
+                )?;
+                (matcher, l3.width, l3.height, 0.125f32)
+            } else {
+                let mat = Mat::from_slice(&l2.gray)?
+                    .reshape(1, l2.height as i32)?
+                    .try_clone()?;
+                let matcher = crate::matchers::FastZnccMatcher::new(
+                    &mat,
+                    opencv::core::Size::new(4, 4),
+                )?;
+                (matcher, l2.width, l2.height, 0.25f32)
+            };
 
         Ok(Self {
             l0,
             l1,
             l2,
-            cached_zncc,
+            coarse_matcher,
+            coarse_w,
+            coarse_h,
             cached_scale,
             fast_index,
         })
+    }
+
+    /// 使用 OpenCV `FastZnccMatcher`（内部 IPP FFT + 平坦区域方差下界）执行单通道带掩膜 ZNCC 粗搜（零频谱缓存）。
+    pub(super) fn match_coarse_masked_zncc(
+        &self,
+        tpl_u8: &[u8],
+        tpl_mask: &[u8],
+        tw: usize,
+        th: usize,
+        _result_buf: &mut Mat,
+    ) -> Option<((usize, usize), f64)> {
+        if tw < 4 || th < 4 || tw > self.coarse_w || th > self.coarse_h {
+            return None;
+        }
+        if tpl_u8.len() < tw * th || tpl_mask.len() < tw * th {
+            return None;
+        }
+        let tpl_mat = unsafe {
+            Mat::new_rows_cols_with_data_unsafe(
+                th as i32,
+                tw as i32,
+                opencv::core::CV_8UC1,
+                tpl_u8.as_ptr() as *mut std::ffi::c_void,
+                tw,
+            )
+            .ok()?
+        };
+        let mask_mat = unsafe {
+            Mat::new_rows_cols_with_data_unsafe(
+                th as i32,
+                tw as i32,
+                opencv::core::CV_8UC1,
+                tpl_mask.as_ptr() as *mut std::ffi::c_void,
+                tw,
+            )
+            .ok()?
+        };
+        let prepared = crate::matchers::PreparedZnccTemplate::from_bgr(&tpl_mat, &mask_mat)
+            .ok()??;
+        let (pt, score) = self.coarse_matcher.match_global(&prepared).ok()?;
+        if !score.is_finite() || pt.x < 0 || pt.y < 0 {
+            return None;
+        }
+        Some(((pt.x as usize, pt.y as usize), score))
     }
 
     #[inline]
@@ -722,7 +902,7 @@ pub(super) struct DenseMapScratch {
     pub pc_plan_128: Option<crate::math_loc::fft2d::FftPlan2D>,
     pub pc_scratch: crate::math_loc::fft2d::PhaseCorrelateScratch,
     pub icia_scratch: crate::math_loc::similarity::IciaScratch,
-    pub cached_scratch: crate::math_loc::fft2d::CachedZnccScratch,
+    pub zncc_result: Mat,
     pub warped_q: Vec<f32>,
     pub ref_patch: Vec<f32>,
     pub tpl_u8: Vec<u8>,
@@ -737,7 +917,7 @@ impl Default for DenseMapScratch {
             pc_plan_128: crate::math_loc::fft2d::FftPlan2D::new(128, 128).ok(),
             pc_scratch: Default::default(),
             icia_scratch: Default::default(),
-            cached_scratch: Default::default(),
+            zncc_result: Mat::default(),
             warped_q: Vec::new(),
             ref_patch: Vec::new(),
             tpl_u8: Vec::new(),
@@ -1257,7 +1437,6 @@ pub(super) fn rescue_dense_multiscale_on_pyramid(
     icia_tpl: &crate::math_loc::similarity::PreparedIciaTemplate,
     scratch: &mut DenseMapScratch,
 ) -> Result<Option<crate::math_loc::BigMapPoseOutput>, CvError> {
-    use crate::math_loc::zncc_kernel::PackedZnccTemplate;
     use crate::math_loc::{
         BigMapMatchSource, BigMapPoseOutput, Similarity2D, calibrated_dense_rescue_inliers,
         wrap_angle_deg_signed,
@@ -1296,24 +1475,13 @@ pub(super) fn rescue_dense_multiscale_on_pyramid(
             ) else {
                 continue;
             };
-            if tw > pyr.cached_zncc.map_w || th > pyr.cached_zncc.map_h {
-                continue;
-            }
-            let Ok(Some(packed)) = PackedZnccTemplate::from_u8_channels(
-                &[&scratch.tpl_u8],
-                tw,
-                th,
-                tw,
+            let Some(((bx, by), _coarse_zncc)) = pyr.match_coarse_masked_zncc(
+                &scratch.tpl_u8,
                 &scratch.tpl_mask,
                 tw,
+                th,
+                &mut scratch.zncc_result,
             ) else {
-                continue;
-            };
-
-            let Ok(((bx, by), _coarse_zncc)) = pyr
-                .cached_zncc
-                .correlate_masked_zncc(&packed, &mut scratch.cached_scratch)
-            else {
                 continue;
             };
 
