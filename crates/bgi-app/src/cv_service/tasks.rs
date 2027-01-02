@@ -13,14 +13,29 @@ impl CvOcrServices {
         with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
             let camera_angle = extract_minimap_bgr_view(full_bgr).ok().and_then(|minimap_bgr| {
                 let minimap_view = minimap_bgr.as_image_view().ok()?;
-                let mut map = self.map.lock().unwrap();
-                if map.orient.is_none() {
-                    map.orient = MiniMapPreprocessor::new().ok();
-                }
-                map.orient
-                    .as_mut()
-                    .and_then(|o| o.compute_camera_orientation_view(minimap_view).ok())
-                    .map(|(angle, _conf)| angle)
+                let orient_res = {
+                    let mut map = self.map.lock().unwrap();
+                    if map.orient.is_none() {
+                        map.orient = MiniMapPreprocessor::new().ok();
+                    }
+                    map.orient
+                        .as_mut()
+                        .and_then(|o| o.compute_camera_orientation_view(minimap_view).ok())
+                };
+                orient_res.map(|(angle, conf)| {
+                    if Self::orient_debug_enabled() {
+                        self.maybe_save_orient_debug_view(
+                            crate::orient_recorder::OrientFrameMeta {
+                                source: "tree",
+                                cam_angle: angle,
+                                cam_conf: conf,
+                                char_angle: None,
+                            },
+                            minimap_view,
+                        );
+                    }
+                    angle
+                })
             });
             let mut infer = self.infer.lock().unwrap();
             let tree_box = self
@@ -47,16 +62,28 @@ impl CvOcrServices {
                 return Ok(None);
             };
             let minimap_view = minimap_bgr.as_image_view().map_err(|e| e.to_string())?;
-            let mut map = self.map.lock().unwrap();
-            if map.orient.is_none() {
-                map.orient = Some(MiniMapPreprocessor::new().map_err(|e| e.to_string())?);
+            let (angle, conf) = {
+                let mut map = self.map.lock().unwrap();
+                if map.orient.is_none() {
+                    map.orient = Some(MiniMapPreprocessor::new().map_err(|e| e.to_string())?);
+                }
+                map.orient
+                    .as_mut()
+                    .unwrap()
+                    .compute_camera_orientation_view(minimap_view)
+                    .map_err(|e| e.to_string())?
+            };
+            if Self::orient_debug_enabled() {
+                self.maybe_save_orient_debug_view(
+                    crate::orient_recorder::OrientFrameMeta {
+                        source: "cam",
+                        cam_angle: angle,
+                        cam_conf: conf,
+                        char_angle: None,
+                    },
+                    minimap_view,
+                );
             }
-            let (angle, _conf) = map
-                .orient
-                .as_mut()
-                .unwrap()
-                .compute_camera_orientation_view(minimap_view)
-                .map_err(|e| e.to_string())?;
             Ok(Some(angle))
         })
     }

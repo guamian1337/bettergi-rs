@@ -790,6 +790,27 @@ impl CvImage {
         Ok(buf.as_slice().to_vec())
     }
 
+    /// 按指定 OpenCV 编码参数（如 `IMWRITE_WEBP_QUALITY`）编码图像到内存字节数组。
+    pub fn imencode_with_params(&self, ext: &str, params: &[i32]) -> Result<Vec<u8>, CvError> {
+        let mut buf = Vector::<u8>::new();
+        let cv_params = Vector::<i32>::from_slice(params);
+        let ok = imgcodecs::imencode(ext, &self.0, &mut buf, &cv_params)?;
+        if !ok {
+            return Err(CvError::InvalidImage(format!("图像编码失败: {ext}")));
+        }
+        Ok(buf.as_slice().to_vec())
+    }
+
+    /// 将图像编码为 WebP（`quality` 1..=100 为有损，>100 为无损）。
+    pub fn encode_webp(&self, quality: i32) -> Result<Vec<u8>, CvError> {
+        self.imencode_with_params(".webp", &[imgcodecs::IMWRITE_WEBP_QUALITY, quality])
+    }
+
+    /// 将图像编码为 JPEG（`quality` 1..=100）。
+    pub fn encode_jpeg(&self, quality: i32) -> Result<Vec<u8>, CvError> {
+        self.imencode_with_params(".jpg", &[imgcodecs::IMWRITE_JPEG_QUALITY, quality])
+    }
+
     /// 执行 `TM_CCOEFF_NORMED` 模板匹配并返回响应矩阵（`CV_32FC1`）。
     pub fn match_template_ccoeff_normed(&self, template: &CvImage) -> Result<Self, CvError> {
         let mut scores = Mat::default();
@@ -1141,6 +1162,12 @@ mod tests {
         let png = img.imencode(".png").unwrap();
         let decoded = CvImage::imdecode_color(&png).unwrap();
         assert_eq!(decoded.at_bgr(5, 4).unwrap(), [255, 255, 255]);
+        let webp = img.encode_webp(90).unwrap();
+        assert!(!webp.is_empty());
+        let webp_ll = img.encode_webp(101).unwrap();
+        assert!(!webp_ll.is_empty());
+        let jpg = img.encode_jpeg(90).unwrap();
+        assert!(!jpg.is_empty());
 
         // match_template_ccoeff_normed + min_max_loc (float32 rejects as_image_view)
         // 纯色矩形方差为 0 会使 TM_CCOEFF_NORMED 退化，在目标 ROI 内写入非对称纹理以产生唯一峰值。

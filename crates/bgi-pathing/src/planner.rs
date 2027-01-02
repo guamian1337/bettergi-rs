@@ -224,16 +224,29 @@ pub fn safe_zone_drag_target(
     } else {
         1.0
     };
-    let margin = 80.0 * scale;
-    let z_left = (135.0 * scale + margin).min(half_w);
-    let z_right = (w - 120.0 * scale - margin).max(half_w);
-    let z_top = (115.0 * scale + margin).min(half_h);
-    let z_bottom = (h - 100.0 * scale - margin).max(half_h);
-
-    let min_tx = half_w + (z_left - half_w) * zoom_out_ratio;
-    let max_tx = half_w + (z_right - half_w) * zoom_out_ratio;
-    let min_ty = half_h + (z_top - half_h) * zoom_out_ratio;
-    let max_ty = half_h + (z_bottom - half_h) * zoom_out_ratio;
+    // 当需要放大时，将拖拽误差余量（38px）直接扣在 cur_zoom 空间：
+    // 因为放大后会按 cur_zoom / landing_zoom 放大误差；不放大时保留常规 120px 内缩余量。
+    let (min_tx, max_tx, min_ty, max_ty) = if zoom_out_ratio < 1.0 {
+        let z_left = 142.0 * scale;
+        let z_right = w - 152.0 * scale;
+        let z_top = 122.0 * scale;
+        let z_bottom = h - 102.0 * scale;
+        let err_px = 38.0 * scale;
+        (
+            (half_w + (z_left - half_w) * zoom_out_ratio + err_px).min(half_w),
+            (half_w + (z_right - half_w) * zoom_out_ratio - err_px).max(half_w),
+            (half_h + (z_top - half_h) * zoom_out_ratio + err_px).min(half_h),
+            (half_h + (z_bottom - half_h) * zoom_out_ratio - err_px).max(half_h),
+        )
+    } else {
+        let margin = 120.0 * scale;
+        (
+            (135.0 * scale + margin).min(half_w),
+            (w - 120.0 * scale - margin).max(half_w),
+            (115.0 * scale + margin).min(half_h),
+            (h - 100.0 * scale - margin).max(half_h),
+        )
+    };
 
     let mut tx = click_x.clamp(min_tx, max_tx);
     let mut ty = click_y.clamp(min_ty, max_ty);
@@ -243,15 +256,26 @@ pub fn safe_zone_drag_target(
         return (half_w, half_h);
     }
 
-    // 校验放大后预测落点不踩 HUD 危险矩形（如左上标题/底部居中按钮）；若命中则向中心微收。
+    // 校验放大后预测落点（以及叠加 cur_zoom 误差角点）不踩 HUD 危险矩形；若命中则向中心微收。
     let check_zoom = if zoom_out_ratio < 1.0 {
         target_click_zoom
     } else {
         cur_zoom
     };
-    for _ in 0..8 {
-        let (px, py) = predict_post_zoom_click(tx, ty, width, height, cur_zoom, check_zoom);
-        if is_bigmap_click_in_safe_zone(px, py, width, height) {
+    let check_err = if zoom_out_ratio < 1.0 { 38.0 * scale } else { 0.0 };
+    for _ in 0..10 {
+        let corners = [
+            (tx, ty),
+            (tx - check_err, ty - check_err),
+            (tx + check_err, ty - check_err),
+            (tx - check_err, ty + check_err),
+            (tx + check_err, ty + check_err),
+        ];
+        let all_safe = corners.into_iter().all(|(cx_t, cy_t)| {
+            let (px, py) = predict_post_zoom_click(cx_t, cy_t, width, height, cur_zoom, check_zoom);
+            is_bigmap_click_in_safe_zone(px, py, width, height)
+        });
+        if all_safe {
             break;
         }
         tx = tx + (half_w - tx) * 0.25;
@@ -290,7 +314,8 @@ fn compute_bigmap_drag_inner_to_target(
     let scale = (w / 1920.0).min(h / 1080.0);
 
     let min_x = (125.0 * scale).clamp(40.0, w * 0.25);
-    let max_x = (w - 150.0 * scale).clamp(w * 0.75, w - 40.0);
+    // 收紧右边界至 w-175（避开右侧 HUD 危险区 1780-pad 10 = 1770，防 task=10 x1=1768 擦边吞拖）。
+    let max_x = (w - 175.0 * scale).clamp(w * 0.75, w - 40.0);
     let min_y = (115.0 * scale).clamp(36.0, h * 0.25);
     let max_y = (h - 115.0 * scale).clamp(h * 0.75, h - 36.0);
 
@@ -646,7 +671,41 @@ pub fn compute_bigmap_drag_to_target_avoiding_icons_affine(
     slope: f64,
     deadzone_px: f64,
 ) -> BigMapDragPlan {
-    compute_bigmap_drag_avoiding_icons_inner(
+    collect_bigmap_drag_candidates_affine(
+        click_x,
+        click_y,
+        target_x,
+        target_y,
+        proj,
+        is_teyvat,
+        base_offset_1080,
+        extra_avoid_starts,
+        slope,
+        deadzone_px,
+        1,
+    )
+    .into_iter()
+    .next()
+    .expect("always yields at least one fallback plan")
+}
+
+/// 按优先级返回最多 `max_candidates` 个避开 HUD 与 `tp.json` 已知图标的候选拖拽计划，
+/// 供调用方进一步用无图标底图局部残差筛选首个真正干净（无地脉花/铁匠铺/未知图标）的起点。
+#[allow(clippy::too_many_arguments)]
+pub fn collect_bigmap_drag_candidates_affine(
+    click_x: f32,
+    click_y: f32,
+    target_x: f32,
+    target_y: f32,
+    proj: &BigMapProjection,
+    is_teyvat: bool,
+    base_offset_1080: (f32, f32),
+    extra_avoid_starts: &[(f32, f32)],
+    slope: f64,
+    deadzone_px: f64,
+    max_candidates: usize,
+) -> Vec<BigMapDragPlan> {
+    collect_bigmap_drag_avoiding_icons_inner(
         click_x,
         click_y,
         proj,
@@ -658,6 +717,7 @@ pub fn compute_bigmap_drag_to_target_avoiding_icons_affine(
             slope: slope.clamp(0.65, 1.15),
             deadzone_px: deadzone_px.clamp(0.0, 120.0),
         },
+        max_candidates.max(1),
     )
 }
 
@@ -672,6 +732,34 @@ fn compute_bigmap_drag_avoiding_icons_inner(
     target_opt: Option<(f32, f32)>,
     comp: DragCompensation,
 ) -> BigMapDragPlan {
+    collect_bigmap_drag_avoiding_icons_inner(
+        click_x,
+        click_y,
+        proj,
+        is_teyvat,
+        base_offset_1080,
+        extra_avoid_starts,
+        target_opt,
+        comp,
+        1,
+    )
+    .into_iter()
+    .next()
+    .expect("always yields at least one fallback plan")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_bigmap_drag_avoiding_icons_inner(
+    click_x: f32,
+    click_y: f32,
+    proj: &BigMapProjection,
+    is_teyvat: bool,
+    base_offset_1080: (f32, f32),
+    extra_avoid_starts: &[(f32, f32)],
+    target_opt: Option<(f32, f32)>,
+    comp: DragCompensation,
+    max_candidates: usize,
+) -> Vec<BigMapDragPlan> {
     let (bx1, by1, bx2, by2) = compute_bigmap_drag_inner_to_target(
         click_x,
         click_y,
@@ -765,17 +853,18 @@ fn compute_bigmap_drag_avoiding_icons_inner(
         by1_f + base_offset_1080.1 * scale,
     );
 
+    let mut candidates: Vec<BigMapDragPlan> = Vec::with_capacity(max_candidates.min(16));
     let mut best: Option<(BigMapDragPlan, f32, f32)> = None;
-    let mut evaluate_candidate = |x1: f32, y1: f32, avoided: bool| -> Option<BigMapDragPlan> {
+    let mut evaluate_candidate = |x1: f32, y1: f32, avoided: bool| -> bool {
         let x1 = x1.clamp(pad_x, max_x);
         let y1 = y1.clamp(pad_y, max_y);
         // Only the mouse-down start point triggers UI buttons or map icons.
         if hits_bigmap_ui_danger(x1, y1, w, h) {
-            return None;
+            return false;
         }
         let (x2, y2, len) = drag_end_preserving_dir(x1, y1, step_x, step_y, w, h, end_margin);
         if base_len > 20.0 * scale && len < min_drag_len {
-            return None;
+            return false;
         }
         let clearance = min_clearance(x1, y1);
         let plan = BigMapDragPlan {
@@ -787,7 +876,11 @@ fn compute_bigmap_drag_avoiding_icons_inner(
             min_icon_clearance_px: clearance,
         };
         if clearance >= icon_r {
-            return Some(plan);
+            // Avoid duplicate rounded start points when clamped to the same edge.
+            if candidates.iter().all(|c| c.x1 != plan.x1 || c.y1 != plan.y1) {
+                candidates.push(plan);
+            }
+            return candidates.len() >= max_candidates;
         }
         let replace = match &best {
             None => true,
@@ -799,15 +892,15 @@ fn compute_bigmap_drag_avoiding_icons_inner(
         if replace {
             best = Some((plan, clearance, len));
         }
-        None
+        false
     };
 
     for &(rx, ry) in RING_OFFSETS {
         let x1 = bx1_f + (base_offset_1080.0 + rx) * scale;
         let y1 = by1_f + (base_offset_1080.1 + ry) * scale;
         let avoided = base_clearance < icon_r && (rx != 0.0 || ry != 0.0);
-        if let Some(plan) = evaluate_candidate(x1, y1, avoided) {
-            return plan;
+        if evaluate_candidate(x1, y1, avoided) {
+            return candidates;
         }
     }
 
@@ -831,19 +924,22 @@ fn compute_bigmap_drag_avoiding_icons_inner(
     for &(ox, oy) in FALLBACK_CENTER_OFFSETS {
         let x1 = w * 0.5 + ox * scale;
         let y1 = h * 0.5 + oy * scale;
-        if let Some(plan) = evaluate_candidate(x1, y1, true) {
-            return plan;
+        if evaluate_candidate(x1, y1, true) {
+            return candidates;
         }
     }
 
-    best.map(|(p, _, _)| p).unwrap_or(BigMapDragPlan {
+    if !candidates.is_empty() {
+        return candidates;
+    }
+    vec![best.map(|(p, _, _)| p).unwrap_or(BigMapDragPlan {
         x1: bx1,
         y1: by1,
         x2: bx2,
         y2: by2,
         avoided_icon: false,
         min_icon_clearance_px: min_clearance(bx1_f, by1_f),
-    })
+    })]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1069,10 +1165,10 @@ impl DragGainTracker {
     }
 }
 
-/// 根据目标周围官方锚点拥挤度选择最有利的点击缩放倍率（对齐 C# 96px 最近邻安全间距）：
+/// 根据目标周围官方锚点拥挤度选择最有利的点击缩放倍率（60px 最近邻安全中心距）：
 /// - 稀疏区 (`nn_dist >= 140`，zoom=3.4 时屏距 > 97px) 选 `3.2`（留出 0.2 余量给 `BIGMAP_CLICK_MAX_ZOOM=3.4`）；
-/// - 密集区 (`nn_dist < 140`) 按 `(nn_dist * 2.361 / 96.0).clamp(1.0, 2.4)` 精准拉近，
-///   彻底避免如稻妻借景之馆（73u）与纳塔天蛇船（47u）在 3.2 倍下点击框住多个相邻锚点。
+/// - 密集区 (`nn_dist < 140`) 按 `(nn_dist * 2.361 / 60.0).clamp(1.0, 2.4)` 精准拉近，
+///   在有模板吸附与拥挤一步缩放兜底的前提下避免过度拉满 `1.0` 切丢地形纹理。
 pub fn recommended_bigmap_click_zoom(tp_x: f64, tp_y: f64, is_teyvat: bool) -> f32 {
     if !is_teyvat {
         return 2.4;
@@ -1081,7 +1177,7 @@ pub fn recommended_bigmap_click_zoom(tp_x: f64, tp_y: f64, is_teyvat: bool) -> f
     if !nn_dist.is_finite() || nn_dist >= 140.0 {
         3.2
     } else {
-        ((nn_dist * 2.361 / 96.0) as f32).clamp(1.0, 2.4)
+        ((nn_dist * 2.361 / 60.0) as f32).clamp(1.0, 2.4)
     }
 }
 
@@ -1640,15 +1736,17 @@ mod tests {
         assert!(!should_zoom_out_for_pan_linf(0.0, 1500.0, 2.4, 2.4));
         // 3000px 垂直距离 @ zoom=2.4：需要 3+ 步，缩到 5.9 严格更优
         assert!(should_zoom_out_for_pan_linf(0.0, 3000.0, 2.4, 2.4));
-        // 稀疏野外点选 3.2（避免 3.4 落地 3.46 触发二次补缩），密集点按 96px 间距拉近至 <=2.4
+        // 稀疏野外点选 3.2（避免 3.4 落地 3.46 触发二次补缩），密集点按 60px 中心距拉近至 <=2.4
         assert_eq!(recommended_bigmap_click_zoom(5746.1, -2664.3, true), 3.2);
         let dense_city_zoom = recommended_bigmap_click_zoom(118.0, 2651.5, true);
         assert!(dense_city_zoom <= 2.4 && dense_city_zoom >= 1.0, "got {dense_city_zoom}");
-        // 稻妻借景之馆（最近邻 ~73u）与纳塔天蛇船旁锚点（最近邻 ~47u）必须要求拉近放大
+        // 稻妻借景之馆（~73u）、纳塔天蛇船（~47u）与至冬影蚀的遗伤（~38.8u）按 60px 分离，既不误点又保留地形纹理
         let inazuma_zoom = recommended_bigmap_click_zoom(-3229.9, -3872.2, true);
-        assert!(inazuma_zoom < 2.0, "inazuma domain must zoom in below 2.0, got {inazuma_zoom}");
+        assert!((2.0..=2.4).contains(&inazuma_zoom), "inazuma domain should land ~2.4, got {inazuma_zoom}");
         let natlan_zoom = recommended_bigmap_click_zoom(10112.8, -140.5, true);
-        assert!(natlan_zoom < 1.3, "natlan dense waypoint must zoom in near 1.0, got {natlan_zoom}");
+        assert!((1.5..=2.1).contains(&natlan_zoom), "natlan dense waypoint should land ~1.85, got {natlan_zoom}");
+        let snezhnaya_domain_zoom = recommended_bigmap_click_zoom(3669.8, 8898.8, true);
+        assert!((1.4..=1.7).contains(&snezhnaya_domain_zoom), "snezhnaya domain should land ~1.53, got {snezhnaya_domain_zoom}");
         // 滑块一次拉远停在 5.50 时（p25276 task=52），禁止再浪费 ~290ms 补拉到 5.90
         assert!(!should_zoom_out_for_pan_linf(9675.0, 4050.0, 5.50, 3.2));
     }
@@ -1742,8 +1840,8 @@ mod tests {
 
     #[test]
     fn affine_drag_model_adds_deadzone_and_calibrates_slope() {
-        // 短拖 200px：高缩放默认 slope=1.00, deadzone=63px => 目标跨度 263px
-        let (cx1, _, cx2, _) = compute_bigmap_drag_affine(747.5, 540.0, 1920, 1080, 1.00, 63.0);
+        // 短拖 200px：高缩放默认 slope=1.00, deadzone=63px => 目标跨度 263px（cx=(125+1745)/2=935.0）
+        let (cx1, _, cx2, _) = compute_bigmap_drag_affine(735.0, 540.0, 1920, 1080, 1.00, 63.0);
         assert!(
             ((cx2 - cx1).abs() - 263).abs() <= 2,
             "expected ~263px span with 63px deadzone, got {}",
@@ -1762,17 +1860,25 @@ mod tests {
 
     #[test]
     fn safe_zone_drag_target_stops_inside_zoomed_safe_zone_instead_of_center() {
-        // zoom=3.25（无需放大）时，左侧 50px 的点只需停到左边安全区内 (~215px)，不拉到 960px
+        // zoom=3.25 -> 3.2 时，左侧 50px 的点停在缩放前安全区 + cur_zoom 误差余量（38px）
         let (tx, ty) = safe_zone_drag_target(50.0, 540.0, 1920, 1080, 3.25, 3.2);
-        assert!(tx < 300.0 && tx >= 200.0, "expected near left safe edge, got ({tx},{ty})");
+        assert!(tx < 240.0 && tx >= 170.0, "expected near left safe edge ~186, got ({tx},{ty})");
         assert!((ty - 540.0).abs() < 1.0);
         assert!(is_bigmap_click_in_safe_zone(tx, ty, 1920, 1080));
 
-        // zoom=6.0 -> 3.2 时，左侧远点只需停到缩放前对应的安全区左边缘 (~563px)，显著短于 960px
+        // zoom=6.0 -> 3.2 时，左侧远点只需停到缩放前对应的安全区左边缘 (~558px)，显著短于 960px
         let (tx6, ty6) = safe_zone_drag_target(-200.0, 540.0, 1920, 1080, 6.0, 3.2);
-        assert!(tx6 < 620.0 && tx6 >= 520.0, "expected zoomed left edge ~563, got ({tx6},{ty6})");
+        assert!(tx6 < 620.0 && tx6 >= 520.0, "expected zoomed left edge ~558, got ({tx6},{ty6})");
         let (px, py) = predict_post_zoom_click(tx6, ty6, 1920, 1080, 6.0, 3.2);
         assert!(is_bigmap_click_in_safe_zone(px, py, 1920, 1080));
+
+        // 最坏倍率 zoom=1.0：从 cur_zoom=5.9 拖入的落点即使直接拉满 1.0（再叠加 ±35px 误差）也不出界
+        let (tx1, ty1) = safe_zone_drag_target(-400.0, -200.0, 1920, 1080, 5.9, 1.0);
+        let (px1, py1) = predict_post_zoom_click(tx1 - 35.0, ty1 - 35.0, 1920, 1080, 5.9, 1.0);
+        assert!(
+            is_bigmap_click_in_safe_zone(px1, py1, 1920, 1080),
+            "worst-case zoom=1.0 with 35px drag error left safe zone: ({px1},{py1})"
+        );
 
         // 右上角越界点同样应保证放大后避开顶部 HUD 危险矩形
         let (txc, tyc) = safe_zone_drag_target(2200.0, -300.0, 1920, 1080, 6.0, 2.4);

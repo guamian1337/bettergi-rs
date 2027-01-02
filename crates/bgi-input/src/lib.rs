@@ -5,7 +5,8 @@ use thiserror::Error;
 
 pub use raw_input::{RawInputHub, RawInputSignal};
 pub use simulator::{
-    focus_window, input_text, is_extended_key, is_foreground_window, is_key_down, key_down,
+    focus_window, input_text, is_cursor_captured, is_extended_key, is_foreground_window,
+    is_key_down, key_down,
     key_tap, key_tap_checked, key_tap_checked_if, key_up, minimize_and_activate_window,
     mouse_drag_client, mouse_drag_client_raw, mouse_left_click, mouse_left_click_client,
     mouse_left_click_client_checked,

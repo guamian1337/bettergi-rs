@@ -1106,9 +1106,6 @@ pub(super) async fn run_core_loop(
             }
             _ = metrics_interval.tick() => {
                 let next_metrics = metrics_snapshot(&scheduler, &pipeline);
-                if !snapshot.task_state.is_task_active() {
-                    cv_ocr.unload_idle_models(Duration::from_secs(120));
-                }
                 if next_metrics != snapshot.runtime_metrics {
                     snapshot.runtime_metrics = next_metrics;
                     core.publish_snapshot(Arc::new(snapshot.clone()));

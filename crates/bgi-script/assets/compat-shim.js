@@ -180,6 +180,7 @@
     uid: () => asyncCall("genshin.uid", []),
     returnMainUi: () => asyncCall("genshin.returnMainUi", []),
     tp: (...args) => asyncCall("genshin.tp", args),
+    tpDryRun: (...args) => asyncCall("genshin.tpDryRun", args),
     tpToStatueOfTheSeven: () => asyncCall("genshin.tpToStatueOfTheSeven", []),
     switchParty: (name) => asyncCall("genshin.switchParty", [name]),
     switchCharacter: (index) => asyncCall("genshin.switchCharacter", [index]),

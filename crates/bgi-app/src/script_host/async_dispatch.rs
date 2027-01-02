@@ -101,7 +101,8 @@ impl CoreHostKernel {
                     run_blocking(move || Self::tp_to_statue(runtime, cancel)).await?;
                     Ok(Value::Null)
                 }
-                "genshin.tp" => {
+                "genshin.tp" | "genshin.tpDryRun" => {
+                    let dry_run = name == "genshin.tpDryRun";
                     let x = Self::arg_f64(args.as_slice(), 0)?;
                     let y = Self::arg_f64(args.as_slice(), 1)?;
                     let map_name = args
@@ -116,10 +117,19 @@ impl CoreHostKernel {
                     run_blocking(move || {
                         let mut host = runtime.pathing_host(next_task_id, cancel);
                         bgi_pathing::PathingHost::set_active_map(&mut host, &map_name);
-                        let result = TpTask::teleport(&mut host, x, y);
+                        let result = if dry_run {
+                            TpTask::teleport_dry_run(&mut host, x, y)
+                        } else {
+                            TpTask::teleport(&mut host, x, y)
+                        };
                         bgi_pathing::PathingHost::set_active_map(&mut host, "Teyvat");
                         bgi_input::release_all_keys();
-                        result.map_err(|e| HostError::Runtime("genshin.tp".into(), e))
+                        let label = if dry_run {
+                            "genshin.tpDryRun"
+                        } else {
+                            "genshin.tp"
+                        };
+                        result.map_err(|e| HostError::Runtime(label.into(), e))
                     })
                     .await?;
                     Ok(Value::Null)

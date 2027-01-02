@@ -24,7 +24,6 @@ impl CvOcrServices {
             .filter(|s| !s.is_empty());
         if map.minimap_match_method != next {
             map.minimap_match_method = next;
-            map.sift_fallback_until = None;
             map.consecutive_minimap_template_misses = 0;
         }
     }
@@ -53,7 +52,6 @@ impl CvOcrServices {
             map.active_map = next;
             map.last_minimap_pos = None;
             map.consecutive_minimap_template_misses = 0;
-            map.sift_fallback_until = None;
             if let Some(localizer) = map.minimap.as_mut() {
                 localizer.reset_last_layer();
             }
@@ -421,18 +419,7 @@ impl CvOcrServices {
         let mut map = self.map.lock().unwrap();
         let hint = prev_override.or(map.last_minimap_pos);
         let active_map = map.active_map;
-        let explicit_sift = map.uses_sift_minimap();
-        let sticky_sift = !explicit_sift
-            && map.loc_config.allow_sift_fallback
-            && map.minimap_sift.is_some()
-            && map
-                .sift_fallback_until
-                .is_some_and(|until| Instant::now() < until);
-        if !explicit_sift && !sticky_sift && map.sift_fallback_until.take().is_some() {
-            // 粘滞窗口到期，恢复模板定位并清零连续未命中计数
-            map.consecutive_minimap_template_misses = 0;
-        }
-        let use_sift = explicit_sift || sticky_sift;
+        let use_sift = map.uses_sift_minimap();
         let mut located = if !active_map.is_teyvat() {
             let mut hit = self
                 .ensure_submap_locked(&mut map, active_map)?
@@ -512,12 +499,6 @@ impl CvOcrServices {
                         ),
                     );
                     located = Some(sift_pose);
-                    map.sift_fallback_until =
-                        Some(Instant::now() + MINIMAP_SIFT_FALLBACK_STICKY_TTL);
-                } else if map.minimap_sift.is_some() {
-                    // 已经切到 SIFT 但本帧仍未命中时，同样进入粘滞窗口避免下一帧立即互拆重载
-                    map.sift_fallback_until =
-                        Some(Instant::now() + MINIMAP_SIFT_FALLBACK_STICKY_TTL);
                 }
             }
         }
@@ -601,11 +582,67 @@ impl CvOcrServices {
                 );
             }
             map.consecutive_minimap_template_misses = 0;
+            drop(map);
+            if Self::orient_debug_enabled() {
+                self.maybe_save_orient_debug_view(
+                    crate::orient_recorder::OrientFrameMeta {
+                        source: "minimap",
+                        cam_angle: m.camera_angle,
+                        cam_conf: m.camera_confidence,
+                        char_angle: pose.character_angle,
+                    },
+                    minimap_bgr,
+                );
+            }
             // 纯视觉层不介入运动学判定；调用方过滤后通过 set_last_minimap_pos 显式提交。
             Ok(Some(pose))
         } else {
             Ok(None)
         }
+    }
+
+    pub(crate) fn save_bigmap_debug_capture_step(
+        &self,
+        tag: &str,
+        reason: &str,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+    ) {
+        self.record_failed_capture(tag, reason, bytes, width, height, is_bgr24, true);
+    }
+
+    pub(crate) fn find_first_clean_bigmap_point_step(
+        &self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        proj: &bgi_pathing::BigMapProjection,
+        points: &[(i32, i32)],
+    ) -> Option<usize> {
+        if points.is_empty() {
+            return None;
+        }
+        let format = if is_bgr24 {
+            bgi_cv::ImageFormat::Bgr24
+        } else {
+            bgi_cv::ImageFormat::Bgra32
+        };
+        let stride = (width as usize) * format.channels();
+        let view = bgi_cv::ImageView::try_new(bytes, width, height, stride, format).ok()?;
+        let map = self.map.lock().ok()?;
+        if !map.active_map.is_teyvat() {
+            return Some(0);
+        }
+        let matcher = map.sift.as_ref()?;
+        matcher.find_first_clean_bigmap_point_view(
+            view,
+            (proj.game_tl_x, proj.game_tl_y),
+            (proj.game_br_x, proj.game_br_y),
+            points,
+        )
     }
 
     pub(crate) fn locate_bigmap_step(
@@ -649,7 +686,9 @@ impl CvOcrServices {
             let kind = map.active_map;
             if !kind.is_teyvat() {
                 match self.ensure_submap_locked(&mut map, kind) {
-                    Ok(m) => m.locate_big_map_pose_view(full_bgr).map_err(|e| e.to_string()),
+                    Ok(m) => m
+                        .locate_big_map_pose_stateless_view(full_bgr)
+                        .map_err(|e| e.to_string()),
                     Err(e) => {
                         setup_err = Some(e.clone());
                         Err(e)
@@ -657,7 +696,9 @@ impl CvOcrServices {
                 }
             } else {
                 match self.ensure_sift_locked(&mut map) {
-                    Ok(m) => m.locate_big_map_pose_view(full_bgr).map_err(|e| e.to_string()),
+                    Ok(m) => m
+                        .locate_big_map_pose_stateless_view(full_bgr)
+                        .map_err(|e| e.to_string()),
                     Err(e) => {
                         setup_err = Some(e.clone());
                         Err(e)
@@ -697,7 +738,7 @@ impl CvOcrServices {
                 let m = pose.rect;
                 let span_x = m.game_tl_x - m.game_br_x;
                 let span_y = m.game_tl_y - m.game_br_y;
-                if m.inliers < 12 {
+                if m.inliers < 8 {
                     let msg = format!(
                         "[大地图 SIFT] 内点数偏低 center=({:.1},{:.1}) tl=({:.1},{:.1}) br=({:.1},{:.1}) span=({span_x:.0},{span_y:.0}) zoom={:.2} rot={:.1}° match_source={:?} kps={} good={} inliers={} src={width}x{height} ({elapsed_ms:.1}ms)",
                         m.game_center_x,

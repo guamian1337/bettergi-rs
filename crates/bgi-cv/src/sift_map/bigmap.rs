@@ -20,8 +20,7 @@ use super::{
     DenseMapScratch, MapPyramid3, copy_gray_mat_to_tight_vec, extract_fast_features_2level,
     fit_similarity_ransac, fit_translation_scale_ransac, hough_filter_binary_matches,
     infer_teyvat_coord_transform, load_descriptors_png_u8, load_keypoints_with_angle_bin,
-    refine_pose_icia_on_level, rescue_dense_multiscale_on_pyramid, track_dense_pose_on_pyramid,
-    validate_rotated_bigmap_corners,
+    refine_pose_icia_on_level, track_dense_pose_on_pyramid, validate_rotated_bigmap_corners,
 };
 
 const BIGMAP_HIVF_K1: usize = 16;
@@ -232,6 +231,69 @@ impl BigMapSiftMatcher {
     /// 金字塔与二值特征索引（来自 `Teyvat_0_256.png`）是否已按需加载。
     pub fn has_fast_index_loaded(&self) -> bool {
         self.fast_data.is_some()
+    }
+
+    /// 基于常驻无图标底图 `fast_data.l0`（零额外内存），在 `points` 中按顺序查找首个
+    /// 无图标/无文字遮挡的干净拖拽起点。直接在原图 `Gray8`/`Bgr24`/`Bgra32` 局部 `±24px`
+    /// patch 内采样并做 Bilinear `stride=1` 均值去偏移残差，平均早退耗时 ~12~36µs（最坏 25 点 ~0.30ms）。
+    ///
+    /// 当底图未加载时直接返回 `Some(0)`（不做过滤）。
+    pub fn find_first_clean_bigmap_point_view(
+        &self,
+        full: crate::ImageView<'_>,
+        game_tl: (f32, f32),
+        game_br: (f32, f32),
+        points: &[(i32, i32)],
+    ) -> Option<usize> {
+        if points.is_empty() {
+            return None;
+        }
+        let Some(pyr) = self.fast_data.as_ref() else {
+            return Some(0);
+        };
+        let fw = full.width as i32;
+        let fh = full.height as i32;
+        if fw < 320 || fh < 240 {
+            return Some(0);
+        }
+        let scale = (fw as f32 / 1920.0).min(fh as f32 / 1080.0).max(0.25);
+        let rad = (24.0 * scale).round().clamp(16.0, 32.0) as i32;
+        let span_gx = game_br.0 - game_tl.0;
+        let span_gy = game_br.1 - game_tl.1;
+        if span_gx.abs() < 1.0 || span_gy.abs() < 1.0 {
+            return Some(0);
+        }
+        // `game_to_image` 返回 2048 级像素坐标，再除以 8.0 得到 `Teyvat_0_256` 坐标。
+        let (tl_img_x, tl_img_y) = self.coord.game_to_image(game_tl.0, game_tl.1);
+        let (br_img_x, br_img_y) = self.coord.game_to_image(game_br.0, game_br.1);
+        let tl_bx = tl_img_x / BIGMAP_256_SCALE_TO_2048;
+        let tl_by = tl_img_y / BIGMAP_256_SCALE_TO_2048;
+        let step_bx = (br_img_x / BIGMAP_256_SCALE_TO_2048 - tl_bx) / (fw as f32);
+        let step_by = (br_img_y / BIGMAP_256_SCALE_TO_2048 - tl_by) / (fh as f32);
+
+        let mut q_buf = Vec::with_capacity(((rad * 2 + 1) * (rad * 2 + 1)) as usize);
+        let mut b_buf = Vec::with_capacity(q_buf.capacity());
+
+        for (idx, &(cx, cy)) in points.iter().enumerate() {
+            if is_bigmap_patch_clean_bilinear(
+                &pyr.l0.gray,
+                pyr.l0.width,
+                pyr.l0.height,
+                full,
+                tl_bx,
+                tl_by,
+                step_bx,
+                step_by,
+                cx,
+                cy,
+                rad,
+                &mut q_buf,
+                &mut b_buf,
+            ) {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     /// 估算大地图匹配器核心数据（H-IVF、关键点、UI 掩膜及可选 `MapPyramid3`）的字节数（下界）。
@@ -1107,36 +1169,8 @@ impl BigMapSiftMatcher {
         }
         let active_icia = icia_tpl_opt.as_ref().or(clahe_icia_opt.as_ref());
 
-        // Step 3C-0: 优先执行 0° L3 缓存频谱多尺度稠密救援（~5-8 ms，避免在暗图/zoom~1.0/低纹理帧白跑 SIFT）
-        const BIGMAP_RESCUE_ZOOMS: [f64; 3] = [1.20, 2.35, 3.60];
-        if let (Some(pyr), Some(icia_tpl)) = (self.fast_data.as_ref(), active_icia) {
-            let dense_query: &[u8] = if icia_tpl_opt.is_some() {
-                &self.query_u8_buf
-            } else {
-                &self.clahe_u8_buf
-            };
-            if let Ok(Some(rescued)) = rescue_dense_multiscale_on_pyramid(
-                pyr,
-                dense_query,
-                &self.mask_u8_buf,
-                res_w,
-                res_h,
-                frame_width,
-                frame_height,
-                self.coord,
-                BIGMAP_256_SCALE_TO_2048,
-                100.0,
-                60.0,
-                &BIGMAP_RESCUE_ZOOMS,
-                false,
-                icia_tpl,
-                &mut self.dense_scratch,
-            ) {
-                return Ok(rescued);
-            }
-        }
-
-        // Step 3D: OpenCV SIFT + H-IVF 4-DOF 兜底（仅当 FastFeatures 与 0° DenseRescue 均未命中时运行）
+        // Step 3C: OpenCV SIFT + H-IVF 4-DOF 兜底（仅当 FastFeatures 未命中时运行；
+        // 不再前置无先验 DenseRescue，避免在稻妻/黑海等低纹理区域误匹配跨区或地图外）。
         let active_mask: Option<&Mat> = if has_mask {
             if res_w_i32 == 480 && res_h_i32 == 270 {
                 Some(&self.ui_mask_480x270)
@@ -1385,6 +1419,104 @@ pub struct BigMapRectMatch {
     pub inliers: usize,
     pub query_kps: usize,
     pub good_matches: usize,
+}
+
+/// 无图标底图局部 `±rad` 均值去偏移残差检查：
+/// - 实测游戏画面相对 `Teyvat_0_256.png` 整体暗 23~28 灰阶，故先减 patch 均值偏移；
+/// - 超过 20% 采样落在底图缺块（`bv < 5`）时直接放行，避免未收录地区误杀全部候选点；
+/// - 残差 `>= 26` 的像素占比 `< 12%` 判定为干净地形。
+#[allow(clippy::too_many_arguments)]
+fn is_bigmap_patch_clean_bilinear(
+    base: &[u8],
+    bw: usize,
+    bh: usize,
+    frame: crate::ImageView<'_>,
+    tl_bx: f32,
+    tl_by: f32,
+    step_bx: f32,
+    step_by: f32,
+    cx: i32,
+    cy: i32,
+    rad: i32,
+    q_buf: &mut Vec<u8>,
+    b_buf: &mut Vec<u8>,
+) -> bool {
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    let x0 = (cx - rad).max(0);
+    let y0 = (cy - rad).max(0);
+    let x1 = (cx + rad).min(fw);
+    let y1 = (cy + rad).min(fh);
+    if x1 - x0 < 8 || y1 - y0 < 8 || bw < 2 || bh < 2 {
+        return true;
+    }
+    let ch = frame.format.channels();
+    let max_bx = (bw - 2) as i32;
+    let max_by = (bh - 2) as i32;
+
+    q_buf.clear();
+    b_buf.clear();
+    let mut sum_q = 0i32;
+    let mut sum_b = 0i32;
+    let mut black_count = 0usize;
+
+    for y in y0..y1 {
+        let row_off = (y as usize) * frame.stride;
+        let row = &frame.data[row_off..];
+        let mut bx = tl_bx + (x0 as f32) * step_bx;
+        let by = tl_by + (y as f32) * step_by;
+        let byi = by.floor() as i32;
+        if byi < 0 || byi > max_by {
+            continue;
+        }
+        let fy = by - (byi as f32);
+        let row_b0 = (byi as usize) * bw;
+        let row_b1 = row_b0 + bw;
+        for x in x0..x1 {
+            let bxi = bx.floor() as i32;
+            if bxi >= 0 && bxi <= max_bx {
+                let fx = bx - (bxi as f32);
+                let bxi_u = bxi as usize;
+                let p00 = base[row_b0 + bxi_u] as f32;
+                let p10 = base[row_b0 + bxi_u + 1] as f32;
+                let p01 = base[row_b1 + bxi_u] as f32;
+                let p11 = base[row_b1 + bxi_u + 1] as f32;
+                let top = p00 + (p10 - p00) * fx;
+                let bot = p01 + (p11 - p01) * fx;
+                let bv = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+                if bv < 5 {
+                    black_count += 1;
+                }
+                let qv = match ch {
+                    1 => row[x as usize],
+                    _ => {
+                        let i = (x as usize) * ch;
+                        // BT.601 快速整数灰度（BGR/BGRA 通道顺序）
+                        ((row[i] as u32 * 29 + row[i + 1] as u32 * 150 + row[i + 2] as u32 * 77)
+                            >> 8) as u8
+                    }
+                };
+                q_buf.push(qv);
+                b_buf.push(bv);
+                sum_q += qv as i32;
+                sum_b += bv as i32;
+            }
+            bx += step_bx;
+        }
+    }
+
+    let count = q_buf.len();
+    if count < 64 || black_count * 5 > count {
+        return true;
+    }
+    let shift = (sum_q - sum_b) / (count as i32);
+    let mut bad_count = 0usize;
+    for (&qv, &bv) in q_buf.iter().zip(b_buf.iter()) {
+        if (qv as i32 - bv as i32 - shift).abs() >= 26 {
+            bad_count += 1;
+        }
+    }
+    bad_count * 100 < count * 12
 }
 
 #[cfg(test)]
@@ -1660,5 +1792,74 @@ mod tests {
             sy += 12.0;
             sz += 0.10;
         }
+    }
+
+    #[test]
+    fn bigmap_patch_clean_bilinear_handles_tone_shift_icons_and_missing_tiles() {
+        let (bw, bh) = (256usize, 256usize);
+        let mut base = vec![120u8; bw * bh];
+        for y in 0..bh {
+            for x in 0..bw {
+                // Smooth terrain gradient
+                base[y * bw + x] = (90 + ((x * 40) / bw) + ((y * 30) / bh)) as u8;
+            }
+        }
+        // Darken frame by -26 gray levels (matches real game vs Teyvat_0_256.png tone offset)
+        let (fw, fh) = (320u32, 240u32);
+        let mut bgra = vec![0u8; (fw * fh * 4) as usize];
+        for y in 0..fh as usize {
+            for x in 0..fw as usize {
+                let g = base[y * bw / fh as usize * bw + x * bw / fw as usize].saturating_sub(26);
+                let i = (y * fw as usize + x) * 4;
+                bgra[i] = g;
+                bgra[i + 1] = g;
+                bgra[i + 2] = g;
+                bgra[i + 3] = 255;
+            }
+        }
+        let step_bx = bw as f32 / fw as f32;
+        let step_by = bh as f32 / fh as f32;
+        let mut q_buf = Vec::new();
+        let mut b_buf = Vec::new();
+
+        // 1. Clean terrain with global -26 brightness offset -> clean (true)
+        let view_clean = crate::ImageView::try_new(
+            &bgra,
+            fw,
+            fh,
+            (fw * 4) as usize,
+            crate::ImageFormat::Bgra32,
+        )
+        .unwrap();
+        assert!(is_bigmap_patch_clean_bilinear(
+            &base, bw, bh, view_clean, 0.0, 0.0, step_bx, step_by, 120, 120, 24, &mut q_buf, &mut b_buf
+        ));
+
+        // 2. Draw a bright icon square (24x24) over (120, 120) -> dirty (false)
+        for y in 108..132 {
+            for x in 108..132 {
+                let i = (y * fw as usize + x) * 4;
+                bgra[i] = 250;
+                bgra[i + 1] = 250;
+                bgra[i + 2] = 250;
+            }
+        }
+        let view_icon = crate::ImageView::try_new(
+            &bgra,
+            fw,
+            fh,
+            (fw * 4) as usize,
+            crate::ImageFormat::Bgra32,
+        )
+        .unwrap();
+        assert!(!is_bigmap_patch_clean_bilinear(
+            &base, bw, bh, view_icon, 0.0, 0.0, step_bx, step_by, 120, 120, 24, &mut q_buf, &mut b_buf
+        ));
+
+        // 3. Missing black tile in base map (>20% zero) -> bypassed (true)
+        let black_base = vec![0u8; bw * bh];
+        assert!(is_bigmap_patch_clean_bilinear(
+            &black_base, bw, bh, view_icon, 0.0, 0.0, step_bx, step_by, 120, 120, 24, &mut q_buf, &mut b_buf
+        ));
     }
 }

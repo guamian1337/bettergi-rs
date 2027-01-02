@@ -1334,6 +1334,9 @@ pub(super) fn track_dense_pose_on_pyramid(
     let inliers = calibrated_dense_tracking_inliers(zncc);
     pose_l0.inliers = inliers;
     let rotation_deg = wrap_angle_deg_signed(pose_l0.rotation_rad.to_degrees() as f32);
+    if wrap_angle_deg_signed(rotation_deg - prev.rotation_deg).abs() > 0.8 {
+        return Ok(None);
+    }
 
     Ok(Some(BigMapPoseOutput {
         rect: bigmap::BigMapRectMatch {

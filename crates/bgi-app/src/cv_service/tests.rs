@@ -342,33 +342,6 @@ fn lock_domains_are_independent_and_do_not_block_each_other() {
 }
 
 #[test]
-fn unload_idle_models_is_non_blocking_when_ocr_is_busy_and_keeps_idle_ttl() {
-    let (_, _, core) = create_control_bus(UiSnapshot::default());
-    let services = Arc::new(CvOcrServices::new(PathBuf::from("."), core.log_publisher()));
-
-    // Set an expired last_used timestamp while OCR lock is held by another thread:
-    // `unload_idle_models` must return promptly via try_lock instead of blocking.
-    {
-        let mut ocr = services.ocr.lock().unwrap();
-        ocr.last_used = Some(Instant::now() - Duration::from_secs(600));
-        let s = services.clone();
-        let started = Instant::now();
-        std::thread::spawn(move || {
-            s.unload_idle_models(Duration::from_secs(120));
-        })
-        .join()
-        .unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "unload_idle_models should not block while ocr lock is held"
-        );
-    }
-
-    // Once free, unload_idle_models executes cleanly even with no loaded engine.
-    services.unload_idle_models(Duration::from_secs(120));
-}
-
-#[test]
 fn ocr_lock_poisoning_does_not_poison_other_domains() {
     let (_, _, core) = create_control_bus(UiSnapshot::default());
     let services = Arc::new(CvOcrServices::new(PathBuf::from("."), core.log_publisher()));
@@ -397,7 +370,6 @@ fn set_assets_dir_resets_all_domains_without_deadlock() {
     let services = CvOcrServices::new(PathBuf::from("."), core.log_publisher());
 
     services.set_last_minimap_pos(Some((100.0, 200.0)));
-    services.ocr.lock().unwrap().last_used = Some(Instant::now());
     services.templates.lock().unwrap().cooking_page = true;
     services.infer.lock().unwrap().combat_load_e = Some(true);
     let prev_gen = services.map.lock().unwrap().map_assets_gen;
@@ -409,7 +381,6 @@ fn set_assets_dir_resets_all_domains_without_deadlock() {
         services.map.lock().unwrap().map_assets_gen,
         prev_gen.wrapping_add(1)
     );
-    assert!(services.ocr.lock().unwrap().last_used.is_none());
     assert!(!services.templates.lock().unwrap().cooking_page);
     assert!(services.infer.lock().unwrap().combat_load_e.is_none());
 }

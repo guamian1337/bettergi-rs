@@ -927,9 +927,28 @@ impl PathingHost for CorePathingHost {
     }
 
     fn mouse_move_rel(&mut self, dx: i32, dy: i32) {
-        if bgi_input::mouse_move_rel_checked(self.hwnd, dx, dy).is_ok()
-            && (dx != 0 || dy != 0)
-        {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        if !bgi_input::is_foreground_window(self.hwnd) {
+            return;
+        }
+        if !bgi_input::is_cursor_captured() {
+            self.on_log(LogLevel::Warn, "检测到鼠标未被游戏捕获，暂停".to_string());
+            let mut last_log = Instant::now();
+            while !bgi_input::is_cursor_captured() {
+                if self.is_cancelled() || !bgi_input::is_foreground_window(self.hwnd) {
+                    return;
+                }
+                if last_log.elapsed() >= Duration::from_secs(10) {
+                    self.on_log(LogLevel::Warn, "检测到鼠标未被游戏捕获，暂停".to_string());
+                    last_log = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            return;
+        }
+        if bgi_input::mouse_move_rel_checked(self.hwnd, dx, dy).is_ok() {
             let sent_at = Instant::now();
             self.last_camera_move_at = Some(sent_at);
             if dx != 0 {
@@ -1163,6 +1182,76 @@ impl PathingHost for CorePathingHost {
             frame.height,
             frame.format.is_bgr24(),
         )
+    }
+
+    fn snap_bigmap_teleport_icon(
+        &mut self,
+        cx: f32,
+        cy: f32,
+    ) -> Result<bgi_pathing::BigMapIconSnap, String> {
+        let Some(frame) = self.capture_raw_frame()? else {
+            return Ok(bgi_pathing::BigMapIconSnap::default());
+        };
+        self.cv_ocr.snap_bigmap_teleport_icon_step(
+            frame.data.as_slice(),
+            frame.width,
+            frame.height,
+            frame.format.is_bgr24(),
+            cx,
+            cy,
+        )
+    }
+
+    fn snap_bigmap_teleport_icon_wide(
+        &mut self,
+        cx: f32,
+        cy: f32,
+    ) -> Result<bgi_pathing::BigMapIconSnap, String> {
+        let Some(frame) = self.capture_raw_frame()? else {
+            return Ok(bgi_pathing::BigMapIconSnap::default());
+        };
+        self.cv_ocr.snap_bigmap_teleport_icon_wide_step(
+            frame.data.as_slice(),
+            frame.width,
+            frame.height,
+            frame.format.is_bgr24(),
+            cx,
+            cy,
+        )
+    }
+
+    fn find_first_clean_bigmap_point(
+        &mut self,
+        proj: &bgi_pathing::BigMapProjection,
+        points: &[(i32, i32)],
+    ) -> Option<usize> {
+        if points.is_empty() {
+            return None;
+        }
+        let Ok(Some(frame)) = self.capture_raw_frame() else {
+            return Some(0);
+        };
+        self.cv_ocr.find_first_clean_bigmap_point_step(
+            frame.data.as_slice(),
+            frame.width,
+            frame.height,
+            frame.format.is_bgr24(),
+            proj,
+            points,
+        )
+    }
+
+    fn save_bigmap_debug_capture(&mut self, tag: &str, reason: &str) {
+        if let Ok(Some(frame)) = self.capture_raw_frame() {
+            self.cv_ocr.save_bigmap_debug_capture_step(
+                tag,
+                reason,
+                frame.data.as_slice(),
+                frame.width,
+                frame.height,
+                frame.format.is_bgr24(),
+            );
+        }
     }
 
     fn detect_motion_status(&mut self) -> Result<MotionStatus, String> {

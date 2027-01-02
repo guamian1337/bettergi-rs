@@ -1813,8 +1813,6 @@ pub struct MapLocConfig {
     pub max_scan_workers: usize,
     /// 是否允许上层在模板连续未命中时自动加载/回退到 SIFT 大模型。
     pub allow_sift_fallback: bool,
-    /// 空闲卸载阈值（秒）；`0` 表示常驻不卸载（由上层 `bgi-app` 消费）。
-    pub idle_ttl_secs: u64,
 }
 
 impl Default for MapLocConfig {
@@ -1836,7 +1834,6 @@ impl MapLocConfig {
                 tier0_fallback_top_k: 1,
                 max_scan_workers: 2,
                 allow_sift_fallback: false,
-                idle_ttl_secs: 60,
             },
             MapPerfPreset::Balanced => Self {
                 load_scope: LayerLoadScope::AllLayers,
@@ -1847,7 +1844,6 @@ impl MapLocConfig {
                 tier0_fallback_top_k: 2,
                 max_scan_workers: 4,
                 allow_sift_fallback: true,
-                idle_ttl_secs: 120,
             },
             MapPerfPreset::HighSpeed => Self {
                 load_scope: LayerLoadScope::AllLayers,
@@ -1862,7 +1858,6 @@ impl MapLocConfig {
                     .min(5)
                     .max(1),
                 allow_sift_fallback: true,
-                idle_ttl_secs: 0,
             },
         }
     }

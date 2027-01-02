@@ -146,15 +146,10 @@ pub(crate) struct SkillCdTeamSnapshot {
     pub complete: bool,
 }
 
-/// Domain 1: PaddleOCR engine and idle-unload tracking.
+/// Domain 1: PaddleOCR engine.
 struct OcrState {
     ocr: Option<PaddleOcrEngine>,
-    last_used: Option<Instant>,
 }
-
-/// 自动回退至 2048 SIFT 小地图定位后保持粘滞驻留的时间窗口，
-/// 避免在稀疏模板区域（如纳塔）每 3 次未命中就与模板定位器互拆重载。
-const MINIMAP_SIFT_FALLBACK_STICKY_TTL: Duration = Duration::from_secs(30);
 
 /// Domain 2: Minimap / BigMap SIFT matchers, orientation preprocessor, and map cache state.
 struct MapState {
@@ -168,12 +163,7 @@ struct MapState {
     map_assets_gen: u64,
     last_minimap_pos: Option<(f32, f32)>,
     consecutive_minimap_template_misses: u32,
-    sift_fallback_until: Option<Instant>,
     loc_config: MapLocConfig,
-    minimap_last_used: Option<Instant>,
-    minimap_sift_last_used: Option<Instant>,
-    sift_last_used: Option<Instant>,
-    submap_last_used: Option<Instant>,
 }
 
 /// Domain 3: Heavy ONNX vision models (YOLO, item icons, combat classifier) and weapon catalog.
@@ -221,6 +211,8 @@ pub(crate) struct CvOcrServices {
     log_pub: LogPublisher,
     auto_pick_shared: Arc<Mutex<Option<AutoPickPromptMatcher>>>,
     last_failed_save: Mutex<Option<Instant>>,
+    last_orient_save: Mutex<Option<Instant>>,
+    orient_video: Mutex<Option<crate::orient_recorder::OrientVideoRecorder>>,
     team_cache: Mutex<crate::combat_vision::TeamRecognitionCache>,
     ocr: Mutex<OcrState>,
     map: Mutex<MapState>,
@@ -267,10 +259,11 @@ impl CvOcrServices {
             log_pub,
             auto_pick_shared: Arc::new(Mutex::new(None)),
             last_failed_save: Mutex::new(None),
+            last_orient_save: Mutex::new(None),
+            orient_video: Mutex::new(None),
             team_cache: Mutex::new(crate::combat_vision::TeamRecognitionCache::default()),
             ocr: Mutex::new(OcrState {
                 ocr: None,
-                last_used: None,
             }),
             map: Mutex::new(MapState {
                 sift: None,
@@ -283,12 +276,7 @@ impl CvOcrServices {
                 map_assets_gen: 0,
                 last_minimap_pos: None,
                 consecutive_minimap_template_misses: 0,
-                sift_fallback_until: None,
                 loc_config: MapLocConfig::default(),
-                minimap_last_used: None,
-                minimap_sift_last_used: None,
-                sift_last_used: None,
-                submap_last_used: None,
             }),
             infer: Mutex::new(HeavyInferState {
                 item_icon_recognizer: None,
@@ -434,6 +422,156 @@ impl CvOcrServices {
         crate::logging::save_failed_image(tag, width, height, is_bgr24, bytes).map(Some)
     }
 
+    pub(crate) fn orient_debug_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("BGI_SAVE_ORIENT_IMAGES")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        })
+    }
+
+    fn orient_debug_format() -> crate::logging::OrientImageFormat {
+        static FMT: std::sync::OnceLock<crate::logging::OrientImageFormat> =
+            std::sync::OnceLock::new();
+        *FMT.get_or_init(|| {
+            std::env::var("BGI_SAVE_ORIENT_FORMAT")
+                .map(|v| crate::logging::OrientImageFormat::from_env_str(&v))
+                .unwrap_or(crate::logging::OrientImageFormat::Webp)
+        })
+    }
+
+    fn orient_debug_pack_tar() -> bool {
+        static PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *PACK.get_or_init(|| {
+            std::env::var("BGI_SAVE_ORIENT_PACK")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        })
+    }
+
+    fn orient_debug_interval() -> Duration {
+        static INTERVAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+        *INTERVAL.get_or_init(|| {
+            let ms = std::env::var("BGI_SAVE_ORIENT_INTERVAL_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(200);
+            Duration::from_millis(ms)
+        })
+    }
+
+    pub(crate) fn maybe_save_orient_debug_view(
+        &self,
+        meta: crate::orient_recorder::OrientFrameMeta<'_>,
+        view: bgi_cv::ImageView<'_>,
+    ) {
+        if !Self::orient_debug_enabled() {
+            return;
+        }
+        let interval = Self::orient_debug_interval();
+        if !interval.is_zero() {
+            let mut last = self.last_orient_save.lock().unwrap();
+            if last.is_some_and(|t| t.elapsed() < interval) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let fmt = Self::orient_debug_format();
+        let video_spec = match fmt {
+            crate::logging::OrientImageFormat::Av1 => {
+                Some(crate::orient_recorder::OrientVideoSpec {
+                    av1: true,
+                    ffv1: false,
+                    x264_rgb: false,
+                    x264_y444: false,
+                })
+            }
+            crate::logging::OrientImageFormat::Ffv1 => {
+                Some(crate::orient_recorder::OrientVideoSpec {
+                    av1: false,
+                    ffv1: true,
+                    x264_rgb: false,
+                    x264_y444: false,
+                })
+            }
+            crate::logging::OrientImageFormat::X264Rgb => {
+                Some(crate::orient_recorder::OrientVideoSpec {
+                    av1: false,
+                    ffv1: false,
+                    x264_rgb: true,
+                    x264_y444: false,
+                })
+            }
+            crate::logging::OrientImageFormat::X264 => {
+                Some(crate::orient_recorder::OrientVideoSpec {
+                    av1: false,
+                    ffv1: false,
+                    x264_rgb: false,
+                    x264_y444: true,
+                })
+            }
+            crate::logging::OrientImageFormat::Both => {
+                Some(crate::orient_recorder::OrientVideoSpec::BOTH_AV1_FFV1)
+            }
+            crate::logging::OrientImageFormat::Av1X264Rgb => {
+                Some(crate::orient_recorder::OrientVideoSpec {
+                    av1: true,
+                    ffv1: false,
+                    x264_rgb: true,
+                    x264_y444: false,
+                })
+            }
+            crate::logging::OrientImageFormat::Av1X264 => {
+                Some(crate::orient_recorder::OrientVideoSpec {
+                    av1: true,
+                    ffv1: false,
+                    x264_rgb: false,
+                    x264_y444: true,
+                })
+            }
+            _ => None,
+        };
+        if let Some(spec) = video_spec {
+            let mut guard = self.orient_video.lock().unwrap();
+            let rec = guard.get_or_insert_with(|| {
+                crate::orient_recorder::OrientVideoRecorder::new(
+                    crate::logging::orient_debug_dir_path(),
+                    crate::logging::orient_debug_base_name(),
+                    spec,
+                )
+            });
+            if let Err(err) = rec.record_frame(view, meta) {
+                self.log_pub.emit(
+                    LogLevel::Warn,
+                    "CV",
+                    format!("[角度调试] 写入视频流失败 ({}): {err}", meta.source),
+                );
+            }
+            return;
+        }
+        let tag = meta.image_tag();
+        match crate::logging::save_orient_debug_view(
+            &tag,
+            view,
+            fmt,
+            Self::orient_debug_pack_tar(),
+        ) {
+            Ok(p) => {
+                self.log_pub.emit(
+                    LogLevel::Debug,
+                    "CV",
+                    format!("[角度调试] 已保存小地图 ({tag}): {}", p.display()),
+                );
+            }
+            Err(err) => {
+                self.log_pub.emit(
+                    LogLevel::Warn,
+                    "CV",
+                    format!("[角度调试] 保存小地图失败 ({tag}): {err}"),
+                );
+            }
+        }
+    }
+
     /// 返回当前活动地图的预热参数；若对应引擎已常驻则返回 `None`。
     pub(crate) fn map_prewarm_plan(&self) -> Option<(SceneMapKind, bool, PathBuf, u64)> {
         let (kind, use_sift, assets_gen) = {
@@ -476,7 +614,6 @@ impl CvOcrServices {
             }
             localizer.set_config(map.loc_config.clone());
             map.minimap = Some(localizer);
-            map.minimap_last_used = Some(Instant::now());
         }
     }
 
@@ -488,7 +625,6 @@ impl CvOcrServices {
         let mut map = self.map.lock().unwrap();
         if map.map_assets_gen == assets_gen && map.minimap_sift.is_none() {
             map.minimap_sift = Some(localizer);
-            map.minimap_sift_last_used = Some(Instant::now());
         }
     }
 
@@ -501,7 +637,6 @@ impl CvOcrServices {
         let mut map = self.map.lock().unwrap();
         if map.map_assets_gen == assets_gen && !map.submap_matchers.contains_key(&kind) {
             map.submap_matchers.insert(kind, matcher);
-            map.submap_last_used = Some(Instant::now());
         }
     }
 
@@ -539,72 +674,7 @@ impl CvOcrServices {
             let engine = PaddleOcrEngine::new(paths);
             state.ocr = Some(engine);
         }
-        state.last_used = Some(Instant::now());
         Ok(())
-    }
-
-    /// Unloads idle heavy inference models (PaddleOCR and idle map matchers) to reclaim RSS when unused.
-    /// Uses `try_lock()` so it never blocks active OCR or any other CV domain.
-    pub(crate) fn unload_idle_models(&self, idle_ttl: Duration) {
-        if let Ok(mut state) = self.ocr.try_lock()
-            && let Some(last) = state.last_used
-            && last.elapsed() >= idle_ttl
-            && let Some(engine) = state.ocr.as_mut()
-            && engine.is_loaded()
-        {
-            engine.unload_now();
-            self.log_pub.emit(
-                LogLevel::Debug,
-                "OCR",
-                format!("PaddleOCR 空闲超过 {}s，已释放推理会话", idle_ttl.as_secs()),
-            );
-        }
-        if let Ok(mut map) = self.map.try_lock()
-            && map.loc_config.idle_ttl_secs > 0
-        {
-            let map_ttl = Duration::from_secs(map.loc_config.idle_ttl_secs);
-            let mut released = Vec::new();
-            if map.sift.is_some()
-                && map.sift_last_used.is_some_and(|last| last.elapsed() >= map_ttl)
-            {
-                map.sift = None;
-                map.sift_last_used = None;
-                released.push("大地图 SIFT");
-            }
-            if !map.submap_matchers.is_empty()
-                && map.submap_last_used.is_some_and(|last| last.elapsed() >= map_ttl)
-            {
-                map.submap_matchers.clear();
-                map.submap_last_used = None;
-                released.push("子地图");
-            }
-            if map.minimap.is_some()
-                && map.minimap_last_used.is_some_and(|last| last.elapsed() >= map_ttl)
-            {
-                map.minimap = None;
-                map.minimap_last_used = None;
-                released.push("小地图模板");
-            }
-            if map.minimap_sift.is_some()
-                && map.minimap_sift_last_used.is_some_and(|last| last.elapsed() >= map_ttl)
-            {
-                map.minimap_sift = None;
-                map.minimap_sift_last_used = None;
-                map.sift_fallback_until = None;
-                released.push("小地图 SIFT");
-            }
-            if !released.is_empty() {
-                self.log_pub.emit(
-                    LogLevel::Debug,
-                    "CV",
-                    format!(
-                        "{}定位器空闲超过 {}s，已释放内存",
-                        released.join("/"),
-                        map_ttl.as_secs()
-                    ),
-                );
-            }
-        }
     }
 
     pub(crate) fn set_assets_dir(&self, dir: PathBuf) {
@@ -623,18 +693,12 @@ impl CvOcrServices {
             map.minimap_sift = None;
             map.last_minimap_pos = None;
             map.consecutive_minimap_template_misses = 0;
-            map.sift_fallback_until = None;
-            map.minimap_last_used = None;
-            map.minimap_sift_last_used = None;
-            map.sift_last_used = None;
-            map.submap_last_used = None;
             map.submap_matchers.clear();
             map.map_assets_gen = map.map_assets_gen.wrapping_add(1);
         }
         {
             let mut ocr = self.ocr.lock().unwrap();
             ocr.ocr = None;
-            ocr.last_used = None;
         }
         {
             let mut infer = self.infer.lock().unwrap();
@@ -1009,12 +1073,10 @@ impl CvOcrServices {
         let allow_sift = config.allow_sift_fallback;
         map.loc_config = config.clone();
         if !allow_sift {
-            map.sift_fallback_until = None;
             map.consecutive_minimap_template_misses = 0;
         }
         if scope_changed {
             map.minimap = None;
-            map.minimap_last_used = None;
         } else if let Some(localizer) = map.minimap.as_mut() {
             localizer.set_config(config);
         }
@@ -1041,11 +1103,7 @@ impl CvOcrServices {
         &self,
         map: &'a mut MapState,
     ) -> Result<&'a mut TeyvatMiniMapLocalizer, String> {
-        map.minimap_last_used = Some(Instant::now());
         if map.minimap.is_none() {
-            map.minimap_sift = None;
-            map.minimap_sift_last_used = None;
-            map.sift_fallback_until = None;
             let teyvat_dir = self.teyvat_map_dir();
             let config = map.loc_config.clone();
             let started = Instant::now();
@@ -1076,10 +1134,7 @@ impl CvOcrServices {
         &self,
         map: &'a mut MapState,
     ) -> Result<&'a mut MiniMapSiftLocalizer, String> {
-        map.minimap_sift_last_used = Some(Instant::now());
         if map.minimap_sift.is_none() {
-            map.minimap = None;
-            map.minimap_last_used = None;
             let teyvat_dir = self.teyvat_map_dir();
             let started = Instant::now();
             let mut localizer = MiniMapSiftLocalizer::new(&teyvat_dir).map_err(|e| e.to_string())?;
@@ -1103,7 +1158,6 @@ impl CvOcrServices {
         &self,
         map: &'a mut MapState,
     ) -> Result<&'a mut BigMapSiftMatcher, String> {
-        map.sift_last_used = Some(Instant::now());
         if map.sift.is_none() {
             let teyvat_dir = self.teyvat_map_dir();
             let sift =
@@ -1130,7 +1184,6 @@ impl CvOcrServices {
         map: &'a mut MapState,
         kind: SceneMapKind,
     ) -> Result<&'a mut SubMapSiftMatcher, String> {
-        map.submap_last_used = Some(Instant::now());
         if !map.submap_matchers.contains_key(&kind) {
             // 仅保留当前活跃子图，切区即释放旧子图金字塔/特征库
             map.submap_matchers.clear();

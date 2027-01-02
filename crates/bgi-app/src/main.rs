@@ -19,6 +19,7 @@ mod http_client;
 mod mask_overlay;
 mod mining_host;
 mod notifier;
+mod orient_recorder;
 mod overlay_features;
 mod pathing_actions;
 mod pathing_host;

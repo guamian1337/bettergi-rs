@@ -16,7 +16,6 @@ use crate::planner::{
 use crate::{PathingTaskFile, Waypoint};
 
 const BIGMAP_CLICK_MAX_ZOOM: f32 = 3.4;
-const BIGMAP_CLICK_TARGET_ZOOM: f32 = 2.4;
 const BIGMAP_ZOOM_OUT_TARGET_ZOOM: f32 = 5.9;
 
 /// 对齐 C# RetryException 语义（PathExecutor.cs:656/:672/:810/:897 + Avatar.cs:151/:224）：
@@ -78,6 +77,16 @@ pub struct BigMapLayerButtons {
     pub underground_switch: Option<(i32, i32)>,
     /// Center `(x, y)` of ground/surface layer button (`MapUndergroundToGroundButton`).
     pub to_ground: Option<(i32, i32)>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BigMapIconSnap {
+    /// 吸附到的最近可点击图标像素中心（未在误差窗内命中时为 `None`）。
+    pub snapped_center: Option<(i32, i32)>,
+    /// 目标周围半径内去重后的可点击图标总数；`>= 2` 表示拥挤/可能重叠。
+    pub nearby_icon_count: usize,
+    /// 拥挤时目标最近图标与其余相邻图标之间的最小 1080p 归一化屏距（用于一步缩放到位）。
+    pub min_icon_dist_1080: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -255,6 +264,25 @@ pub trait PathingHost {
     fn detect_teleport_confirm_button(&mut self) -> Result<Option<(i32, i32)>, String> {
         Ok(None)
     }
+    /// 点击大地图传送图标前，在投影点 `(cx, cy)` 附近做局部图标模板吸附与拥挤检测。
+    fn snap_bigmap_teleport_icon(&mut self, _cx: f32, _cy: f32) -> Result<BigMapIconSnap, String> {
+        Ok(BigMapIconSnap::default())
+    }
+    /// 宽窗吸附入口：仅用于 SIFT 失配后的相似变换直点兜底（覆盖大倍率放大误差）。
+    fn snap_bigmap_teleport_icon_wide(&mut self, cx: f32, cy: f32) -> Result<BigMapIconSnap, String> {
+        self.snap_bigmap_teleport_icon(cx, cy)
+    }
+    /// 基于常驻无图标底图局部残差，按顺序查找首个无图标/无文字遮挡的干净拖拽起点。
+    /// 返回 `points` 中首个干净点的下标（默认返回 `Some(0)` 不做过滤）。
+    fn find_first_clean_bigmap_point(
+        &mut self,
+        _proj: &BigMapProjection,
+        points: &[(i32, i32)],
+    ) -> Option<usize> {
+        if points.is_empty() { None } else { Some(0) }
+    }
+    /// 在大地图拖动无变化/卡死时可选保存一帧调试截图（默认 no-op）。
+    fn save_bigmap_debug_capture(&mut self, _tag: &str, _reason: &str) {}
     fn detect_motion_status(&mut self) -> Result<MotionStatus, String> {
         Ok(MotionStatus::Normal)
     }

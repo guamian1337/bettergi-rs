@@ -16,9 +16,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetActiveWindow, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowW, GetClientRect, GetForegroundWindow, GetSystemMetrics, IsIconic,
-    SC_RESTORE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SendMessageW, SetForegroundWindow, WM_COMMAND, WM_SYSCOMMAND,
+    BringWindowToTop, CURSOR_SHOWING, CURSORINFO, FindWindowW, GetClientRect, GetCursorInfo,
+    GetForegroundWindow, GetSystemMetrics, IsIconic, SC_RESTORE, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SendMessageW, SetForegroundWindow,
+    WM_COMMAND, WM_SYSCOMMAND,
 };
 use windows::core::w;
 
@@ -181,6 +182,19 @@ pub fn window_client_size(hwnd: isize) -> Option<(u32, u32)> {
 
 pub fn is_foreground_window(hwnd: isize) -> bool {
     hwnd != 0 && unsafe { GetForegroundWindow() == HWND(hwnd as *mut _) }
+}
+
+/// Checks whether the OS cursor is hidden (as when a 3D game captures mouse input for camera look).
+/// Returns `true` if `GetCursorInfo` fails so transient API errors do not stall input.
+pub fn is_cursor_captured() -> bool {
+    let mut ci = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetCursorInfo(&mut ci) }.is_err() {
+        return true;
+    }
+    (ci.flags.0 & CURSOR_SHOWING.0) == 0
 }
 
 pub fn window_dpi_scale(hwnd: isize) -> f32 {

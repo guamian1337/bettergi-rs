@@ -298,6 +298,53 @@ impl CvOcrServices {
         })
     }
 
+    /// 点击前在投影点 `(cx, cy)` 附近做局部图标模板吸附与拥挤检测（<0.5ms）。
+    pub(crate) fn snap_bigmap_teleport_icon_step(
+        &self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        cx: f32,
+        cy: f32,
+    ) -> Result<bgi_pathing::BigMapIconSnap, String> {
+        with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
+            let mut tpl = self.templates.lock().unwrap();
+            let res = self
+                .ensure_quick_teleport_matcher_locked(&mut tpl)?
+                .snap_bigmap_teleport_icon_view(full_bgr, cx, cy)
+                .map_err(|e| e.to_string())?;
+            Ok(bgi_pathing::BigMapIconSnap {
+                snapped_center: res.snapped_center,
+                nearby_icon_count: res.nearby_icon_count,
+                min_icon_dist_1080: res.min_icon_dist_1080,
+            })
+        })
+    }
+
+    pub(crate) fn snap_bigmap_teleport_icon_wide_step(
+        &self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr24: bool,
+        cx: f32,
+        cy: f32,
+    ) -> Result<bgi_pathing::BigMapIconSnap, String> {
+        with_frame_image_view(bytes, width, height, is_bgr24, |full_bgr| {
+            let mut tpl = self.templates.lock().unwrap();
+            let res = self
+                .ensure_quick_teleport_matcher_locked(&mut tpl)?
+                .snap_bigmap_teleport_icon_wide_view(full_bgr, cx, cy)
+                .map_err(|e| e.to_string())?;
+            Ok(bgi_pathing::BigMapIconSnap {
+                snapped_center: res.snapped_center,
+                nearby_icon_count: res.nearby_icon_count,
+                min_icon_dist_1080: res.min_icon_dist_1080,
+            })
+        })
+    }
+
     pub(crate) fn reset_cooking_ui_cache(&self) {
         if let Ok(mut tpl) = self.templates.try_lock() {
             tpl.cooking_ui_checked = None;

@@ -21,6 +21,7 @@ use windows::core::{PCWSTR, w};
 const MAX_LOG_AGE_DAYS: i64 = 14;
 const MAX_LOG_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_FAILED_IMAGES: usize = 50;
+const MAX_ORIENT_DEBUG_IMAGES: usize = 2000;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const OPEN_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 
@@ -132,6 +133,10 @@ pub fn failed_dir_path() -> PathBuf {
     log_dir_path().join("failed")
 }
 
+pub fn orient_debug_dir_path() -> PathBuf {
+    log_dir_path().join("orient_debug")
+}
+
 pub fn waypoints_dir_path() -> PathBuf {
     log_dir_path().join("waypoints")
 }
@@ -241,6 +246,238 @@ pub fn save_failed_image(
 }
 
 pub fn save_failed_view(tag: &str, view: bgi_cv::ImageView<'_>) -> Result<PathBuf, String> {
+    save_bgr24_view_in_dir(&failed_dir_path(), tag, view, MAX_FAILED_IMAGES)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrientImageFormat {
+    Webp,
+    WebpLossless,
+    Jpeg,
+    Png,
+    Av1,
+    Ffv1,
+    /// `libx264rgb -crf 0` 严格位无损 RGB。
+    X264Rgb,
+    /// `libx264 -crf 0 -pix_fmt yuv444p` 紧凑近无损（比 FFV1 小约一半，取整误差 ≤2）。
+    X264,
+    /// 同时录制 AV1（帧间高压缩）与 FFV1（严格无损 RGB）双轨 + 共享 `.jsonl` 索引。
+    Both,
+    /// 同时录制 AV1 + `libx264rgb` 无损双轨。
+    Av1X264Rgb,
+    /// 同时录制 AV1 + `libx264 yuv444p` 紧凑双轨。
+    Av1X264,
+}
+
+impl OrientImageFormat {
+    pub fn from_env_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "webp-lossless" | "webp_lossless" | "lossless" => Self::WebpLossless,
+            "jpg" | "jpeg" => Self::Jpeg,
+            "png" => Self::Png,
+            "av1" => Self::Av1,
+            "ffv1" => Self::Ffv1,
+            "x264rgb" | "x264-rgb" | "x264_rgb" => Self::X264Rgb,
+            "x264" | "x264y444" | "x264-y444" | "x264_yuv444p" => Self::X264,
+            "both" | "av1+ffv1" | "ffv1+av1" => Self::Both,
+            "av1+x264rgb" | "x264rgb+av1" => Self::Av1X264Rgb,
+            "av1+x264" | "x264+av1" => Self::Av1X264,
+            _ => Self::Webp,
+        }
+    }
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Webp | Self::WebpLossless => "webp",
+            Self::Jpeg => "jpg",
+            Self::Png => "png",
+            Self::Av1
+            | Self::Ffv1
+            | Self::X264Rgb
+            | Self::X264
+            | Self::Both
+            | Self::Av1X264Rgb
+            | Self::Av1X264 => "mkv",
+        }
+    }
+}
+
+pub fn orient_debug_base_name() -> String {
+    let st = unsafe { GetLocalTime() };
+    if crate::config_store::has_custom_data_dir() {
+        format!("orient-{:04}{:02}{:02}", st.wYear, st.wMonth, st.wDay)
+    } else {
+        format!(
+            "orient-{:04}{:02}{:02}-p{}",
+            st.wYear,
+            st.wMonth,
+            st.wDay,
+            std::process::id()
+        )
+    }
+}
+
+/// Saves a minimap image used for angle recognition into `<log_dir>/orient_debug/`
+/// using a compact format (default WebP q=90). When `pack_tar` is true, appends into a
+/// single crash-safe POSIX ustar `.tar` archive per process/day.
+pub fn save_orient_debug_view(
+    tag: &str,
+    view: bgi_cv::ImageView<'_>,
+    format: OrientImageFormat,
+    pack_tar: bool,
+) -> Result<PathBuf, String> {
+    if view.is_empty() || view.format != bgi_cv::ImageFormat::Bgr24 {
+        return Err(format!(
+            "角度调试截图必须是有效的 Bgr24 ImageView，实际为 {}x{}、格式 {:?}",
+            view.width, view.height, view.format
+        ));
+    }
+    let cv_img = bgi_cv::CvImage::from_view(view).map_err(|e| e.to_string())?;
+    let encoded = match format {
+        OrientImageFormat::Webp => cv_img.encode_webp(90),
+        OrientImageFormat::WebpLossless => cv_img.encode_webp(101),
+        OrientImageFormat::Jpeg => cv_img.encode_jpeg(90),
+        OrientImageFormat::Png => cv_img.imencode(".png"),
+        OrientImageFormat::Av1
+        | OrientImageFormat::Ffv1
+        | OrientImageFormat::X264Rgb
+        | OrientImageFormat::X264
+        | OrientImageFormat::Both
+        | OrientImageFormat::Av1X264Rgb
+        | OrientImageFormat::Av1X264 => {
+            return Err("视频格式请通过 OrientVideoRecorder 写入".to_string());
+        }
+    }
+    .map_err(|e| format!("编码角度调试图像失败 ({}): {e}", format.ext()))?;
+
+    let dir = orient_debug_dir_path();
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("创建角度调试目录失败 ({}): {e}", dir.display()))?;
+
+    let st = unsafe { GetLocalTime() };
+    let seq = FAILED_IMG_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let safe_tag = sanitize_image_tag(tag);
+    let ext = format.ext();
+    let entry_name = if crate::config_store::has_custom_data_dir() {
+        format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}_{:03}-{safe_tag}-{seq}.{ext}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
+        )
+    } else {
+        format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}_{:03}-p{}-{safe_tag}-{seq}.{ext}",
+            st.wYear,
+            st.wMonth,
+            st.wDay,
+            st.wHour,
+            st.wMinute,
+            st.wSecond,
+            st.wMilliseconds,
+            std::process::id()
+        )
+    };
+
+    if pack_tar {
+        let tar_name = if crate::config_store::has_custom_data_dir() {
+            format!("orient-{:04}{:02}{:02}.tar", st.wYear, st.wMonth, st.wDay)
+        } else {
+            format!(
+                "orient-{:04}{:02}{:02}-p{}.tar",
+                st.wYear,
+                st.wMonth,
+                st.wDay,
+                std::process::id()
+            )
+        };
+        let tar_path = dir.join(tar_name);
+        append_tar_entry(&tar_path, &entry_name, &encoded)?;
+        Ok(tar_path)
+    } else {
+        let path = dir.join(entry_name);
+        fs::write(&path, &encoded)
+            .map_err(|e| format!("保存角度调试图失败 ({}): {e}", path.display()))?;
+        prune_old_failed_images(&dir, MAX_ORIENT_DEBUG_IMAGES);
+        Ok(path)
+    }
+}
+
+fn sanitize_image_tag(tag: &str) -> String {
+    tag.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Appends one file entry to a POSIX ustar `.tar` archive without needing a central directory,
+/// so the archive stays readable even if the process exits abruptly.
+fn append_tar_entry(tar_path: &Path, entry_name: &str, data: &[u8]) -> Result<(), String> {
+    static TAR_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = TAR_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+
+    let mut header = [0u8; 512];
+    let mut name_bytes = entry_name.as_bytes();
+    let truncated_buf;
+    if name_bytes.len() > 100 {
+        // Keep the trailing extension intact if a tag is unusually long.
+        let ext_part = entry_name
+            .rfind('.')
+            .map(|i| &entry_name[i..])
+            .unwrap_or("");
+        let keep_prefix = 100usize.saturating_sub(ext_part.len());
+        truncated_buf = format!("{}{}", &entry_name[..keep_prefix], ext_part);
+        name_bytes = truncated_buf.as_bytes();
+    }
+    header[..name_bytes.len()].copy_from_slice(name_bytes);
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    let size_oct = format!("{:011o}\0", data.len());
+    header[124..136].copy_from_slice(size_oct.as_bytes());
+    let mtime = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mtime_oct = format!("{mtime:011o}\0");
+    header[136..148].copy_from_slice(mtime_oct.as_bytes());
+    header[148..156].copy_from_slice(b"        ");
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let chksum: u32 = header.iter().map(|&b| b as u32).sum();
+    let chksum_oct = format!("{chksum:06o}\0 ");
+    header[148..156].copy_from_slice(chksum_oct.as_bytes());
+
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(tar_path)
+        .map_err(|e| format!("打开角度调试包失败 ({}): {e}", tar_path.display()))?;
+    file.write_all(&header)
+        .and_then(|()| file.write_all(data))
+        .and_then(|()| {
+            let rem = data.len() % 512;
+            if rem != 0 {
+                let pad = [0u8; 512];
+                file.write_all(&pad[..512 - rem])
+            } else {
+                Ok(())
+            }
+        })
+        .and_then(|()| file.flush())
+        .map_err(|e| format!("写入角度调试包失败 ({}): {e}", tar_path.display()))
+}
+
+fn save_bgr24_view_in_dir(
+    dir: &Path,
+    tag: &str,
+    view: bgi_cv::ImageView<'_>,
+    max_keep: usize,
+) -> Result<PathBuf, String> {
     if view.is_empty() || view.format != bgi_cv::ImageFormat::Bgr24 {
         return Err(format!(
             "失败截图必须是有效的 Bgr24 ImageView，实际为 {}x{}、格式 {:?}",
@@ -265,7 +502,7 @@ pub fn save_failed_view(tag: &str, view: bgi_cv::ImageView<'_>) -> Result<PathBu
         owned = view.to_owned_image();
         owned.data()
     };
-    save_failed_image(tag, view.width, view.height, true, bytes)
+    save_image_in_dir_with_limit(dir, tag, view.width, view.height, true, bytes, max_keep)
 }
 
 fn save_failed_image_in_dir(
@@ -275,6 +512,18 @@ fn save_failed_image_in_dir(
     height: u32,
     is_bgr24: bool,
     bytes: &[u8],
+) -> Result<PathBuf, String> {
+    save_image_in_dir_with_limit(dir, tag, width, height, is_bgr24, bytes, MAX_FAILED_IMAGES)
+}
+
+fn save_image_in_dir_with_limit(
+    dir: &Path,
+    tag: &str,
+    width: u32,
+    height: u32,
+    is_bgr24: bool,
+    bytes: &[u8],
+    max_keep: usize,
 ) -> Result<PathBuf, String> {
     if width == 0 || height == 0 {
         return Err(format!("无效分辨率 {width}x{height}，跳过保存"));
@@ -293,16 +542,7 @@ fn save_failed_image_in_dir(
 
     let st = unsafe { GetLocalTime() };
     let seq = FAILED_IMG_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    let safe_tag: String = tag
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let safe_tag = sanitize_image_tag(tag);
     let filename = if crate::config_store::has_custom_data_dir() {
         format!(
             "{:04}{:02}{:02}-{:02}{:02}{:02}_{:03}-{safe_tag}-{seq}.png",
@@ -335,7 +575,7 @@ fn save_failed_image_in_dir(
     img.save(&path)
         .map_err(|e| format!("保存失败截图出错 ({}): {e}", path.display()))?;
 
-    prune_old_failed_images(dir, MAX_FAILED_IMAGES);
+    prune_old_failed_images(dir, max_keep);
     Ok(path)
 }
 
@@ -347,7 +587,7 @@ fn prune_old_failed_images(dir: &Path, keep: usize) {
         .filter_map(|res| res.ok())
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".png") {
+            if name.ends_with(".png") || name.ends_with(".webp") || name.ends_with(".jpg") {
                 Some((name, entry.path()))
             } else {
                 None
@@ -1050,5 +1290,47 @@ mod tests {
         assert!(failed.load(Ordering::Relaxed) >= 1);
 
         let _ = fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn append_tar_entry_writes_valid_ustar_blocks() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tar_path = std::env::temp_dir().join(format!("bettergi-orient-tar-{unique}.tar"));
+        let _ = fs::remove_file(&tar_path);
+
+        let payload1 = b"hello-webp";
+        let payload2 = vec![0xABu8; 512];
+        append_tar_entry(&tar_path, "a.webp", payload1).unwrap();
+        append_tar_entry(&tar_path, "b.webp", &payload2).unwrap();
+
+        let bytes = fs::read(&tar_path).unwrap();
+        // Entry 1: 512 header + 512 padded payload; Entry 2: 512 header + 512 exact payload.
+        assert_eq!(bytes.len(), 2048);
+        for (offset, expected_name, expected_data) in [
+            (0usize, "a.webp", payload1.as_slice()),
+            (1024usize, "b.webp", payload2.as_slice()),
+        ] {
+            let hdr = &bytes[offset..offset + 512];
+            assert_eq!(&hdr[257..263], b"ustar\0");
+            assert_eq!(&hdr[..expected_name.len()], expected_name.as_bytes());
+            let size_str = std::str::from_utf8(&hdr[124..135]).unwrap();
+            assert_eq!(usize::from_str_radix(size_str, 8).unwrap(), expected_data.len());
+            let stored_chk = usize::from_str_radix(
+                std::str::from_utf8(&hdr[148..154]).unwrap(),
+                8,
+            )
+            .unwrap();
+            let mut sum: usize = 0;
+            for (i, &b) in hdr.iter().enumerate() {
+                sum += if (148..156).contains(&i) { b' ' as usize } else { b as usize };
+            }
+            assert_eq!(stored_chk, sum);
+            assert_eq!(&bytes[offset + 512..offset + 512 + expected_data.len()], expected_data);
+        }
+
+        let _ = fs::remove_file(&tar_path);
     }
 }
